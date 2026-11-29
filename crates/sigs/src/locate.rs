@@ -15,6 +15,8 @@ pub mod menu;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod ready;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+pub mod rail;
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod settings;
 pub mod spotify;
 pub mod staff;
@@ -258,6 +260,23 @@ pub const LOCATORS: &[Locator] = &[
                found.sibling
             )
          })
+      },
+   },
+   #[cfg(target_arch = "x86_64")]
+   Locator {
+      name:     "server rail",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = rail::rail(ix)?;
+         Ok(format!(
+            "render {}, mark folder {:#x}, entries +{:#x}, items +{:#x} by {:#x}, id +{:#x}",
+            hookable(ix, found.render)?,
+            found.mark_folder,
+            found.entries,
+            found.items,
+            found.item_size,
+            found.server_id
+         ))
       },
    },
    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]

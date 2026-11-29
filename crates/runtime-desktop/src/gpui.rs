@@ -1146,6 +1146,52 @@ pub fn push_any(parent: &mut RawDiv, child: &mut RawAnyElement) -> bool {
    Builder { sym }.push_any(parent, child)
 }
 
+/// Puts `header` above the `Div` Discord built at `div`, in a column that
+/// takes the `Div`'s place and gives it the height left.
+///
+/// # Safety
+///
+/// `div` is a whole `gpui::Div` that no one else touches during the call.
+pub unsafe fn put_above(div: *mut u8, header: RawDiv) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   if sym.div_push_any.is_none() {
+      return false;
+   }
+   let b = Builder { sym };
+   let size = sym.layout.div.size;
+   let mut orig = RawDiv::zeroed();
+   // SAFETY: takes the `Div` out of `div`; a `Div` is written back below.
+   unsafe { ptr::copy_nonoverlapping(div, orig.as_mut_ptr(), size) };
+   b.style_div(&mut orig, |s| {
+      s.length(s.at.size[1], fraction(1.0));
+      s.length(s.at.min_size[1], gpui_px(0.0));
+      s.float(s.at.flex_shrink, 1.0);
+   });
+   let mut any = MaybeUninit::<RawAnyElement>::uninit();
+   // SAFETY: moves the `Div` into a 32-byte `AnyElement`.
+   let mut any = unsafe {
+      (sym.div_into_any)(any.as_mut_ptr(), &raw mut orig);
+      any.assume_init()
+   };
+   let mut outer = b.v_stack(0.0);
+   b.style_div(&mut outer, |s| s.length(s.at.size[1], fraction(1.0)));
+   outer = b.push_div(outer, header);
+   b.push_any(&mut outer, &mut any);
+   // SAFETY: `div` has room for a whole `Div`, which `outer` is.
+   unsafe { ptr::copy_nonoverlapping(outer.as_mut_ptr(), div, size) };
+   true
+}
+
+/// `text` in `color` at `px` pixels, in a `Div` of its own.
+pub fn text_div(text: &str, color: [f32; 4], px: f32) -> Option<RawDiv> {
+   Builder {
+      sym: SYMBOLS.get()?,
+   }
+   .text_line(text, color, px)
+}
+
 pub fn str_to_any(text: &str) -> Option<RawAnyElement> {
    let str_into_any = SYMBOLS.get()?.str_into_any?;
    let mut ss = SharedString::from_str(text);
