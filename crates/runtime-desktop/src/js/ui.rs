@@ -57,6 +57,7 @@ use crate::{
       self,
       RenderedAccessory,
    },
+   account_pings,
    call_idle::{
       self,
       Timer,
@@ -1226,6 +1227,34 @@ fn add_read_all_button<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Fu
    })
 }
 
+/// `phoenix.ui.showAccountPings`: the pings show while any plugin holds them.
+fn show_account_pings<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ACCOUNT_PINGS: AtomicU64 = AtomicU64::new(1);
+
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !account_pings::show(true) {
+      return noop_handle(ctx);
+   }
+   let hold = NEXT_ACCOUNT_PINGS.fetch_add(1, Ordering::Relaxed);
+   registry
+      .account_pings
+      .borrow_mut()
+      .push((hold, plugin.to_owned()));
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      let mut holds = registry.account_pings.borrow_mut();
+      let before = holds.len();
+      holds.retain(|(held, _)| *held != hold);
+      if holds.len() != before {
+         account_pings::show(false);
+      }
+   })
+}
+
 fn hold_spotify<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -1859,6 +1888,15 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          "addReadAllButton",
          Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
             add_read_all_button(&ctx, &read_all_owner)
+         })?,
+      )?;
+   }
+   if account_pings::ready() {
+      let account_pings_owner = plugin.to_owned();
+      ui.set(
+         "showAccountPings",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            show_account_pings(&ctx, &account_pings_owner)
          })?,
       )?;
    }

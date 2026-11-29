@@ -1573,6 +1573,10 @@ declare namespace Phoenix {
     /// Pressing it marks every server on the list read, like Mark As Read on a folder. Available on
     /// Windows and Linux Desktop Phoenix builds with a recognized server list.
     addReadAllButton?(): Remover;
+    /// Shows how many pings each signed-in account has next to it in the account switcher, until
+    /// the returned function runs. Available on Windows Desktop Phoenix builds with a recognized
+    /// account switcher.
+    showAccountPings?(): Remover;
     /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
     /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
     /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS

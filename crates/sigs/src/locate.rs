@@ -2,6 +2,8 @@
 //! every binary of its [`Family`], whatever the ISA.
 
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
+pub mod accounts;
+#[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod call_idle;
 #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
 pub mod channel;
@@ -276,6 +278,24 @@ pub const LOCATORS: &[Locator] = &[
             found.items,
             found.item_size,
             found.server_id
+         ))
+      },
+   },
+   #[cfg(target_arch = "x86_64")]
+   Locator {
+      name:     "account pings",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = accounts::account_pings(ix)?;
+         Ok(format!(
+            "mentions {:#x} through store +{:#x}, global {:#x} +{:#x}, tag {:#x} at +{:#x}, sites {:x?}",
+            found.mentions,
+            found.store_field,
+            found.global,
+            found.records,
+            found.tag,
+            found.discrim,
+            found.sites
          ))
       },
    },

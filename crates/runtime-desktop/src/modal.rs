@@ -2172,6 +2172,8 @@ unsafe extern "C" fn overlay_render_detour(
    WINDOW_SEEN.store(true, Ordering::Release);
    // SAFETY: `cx` is null or the `Context<Workspace>` drawing `window`.
    unsafe { crate::read_all::note_workspace(window, cx) };
+   // SAFETY: as above, a `Context` opens with `&mut App`.
+   unsafe { crate::account_pings::note_app(cx) };
    push_modal(sret, window, cx);
    // Banners go here even while Settings is open and draws its own copy over
    // itself: this one lies right under it, and is already there the moment
