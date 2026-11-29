@@ -26,7 +26,7 @@ Open [sunbird.tools](https://sunbird.tools/) and pick your platform. The install
 - **Android (9+, arm64 and armv7):** the site builds a ready-to-install Sunbird APK in your browser, either as `com.discord` or side by side as `com.discord.phoenix`, with the plugins you pick (and, if you want them, custom plugins or a Frida gadget).
 - **iOS:** the site prepares a Sunbird IPA from a decrypted Discord IPA in your browser, ready to sideload with a tool such as AltStore or Sideloadly.
 - **Windows (x86-64):** run `SunbirdSetup.exe` from the site. It installs the Sunbird launcher, which starts Discord with the mod loaded and updates itself on every launch. It also adds a no-plugin fallback shortcut for Discord builds Sunbird has not caught up with yet.
-- **Linux (x86-64):** run the command below. It installs the Sunbird launcher and app menu entry, plus the same no-plugin fallback.
+- **Linux (x86-64, and arm64 in progress):** run the command below. It installs the Sunbird launcher and app menu entry, plus the same no-plugin fallback, and picks the loader that matches Discord's own architecture.
 
   ```sh
   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
@@ -78,6 +78,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 | Plugin | What it does |
 |---|---|
 | [`global-badges`](plugins/global-badges) | Shows user badges from other Discord client mods on profiles |
+| [`member-count`](plugins/member-count) | Shows how many members a server has, and how many are online, in its tooltip in the server list (Desktop) |
 | [`permissions-viewer`](plugins/permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |
 | [`platform-indicators`](plugins/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`reviewdb`](plugins/reviewdb) | Adds a ReviewDB tab to user profiles |
@@ -169,7 +170,7 @@ Run `node web/tools/bundle-plugins.ts --out <dir> my-plugin` to bundle one plugi
 | API | Use it for |
 |---|---|
 | `phoenix.gateway`, `phoenix.on`, `phoenix.hook` | Watching or changing gateway events as Phoenix handles them. |
-| `phoenix.ui` | Buttons, message accessories and actions, decorations, profile content, dialogs, pages, notifications, clipboard, and toasts. |
+| `phoenix.ui` | Buttons, message accessories and actions, decorations, server tooltips, profile content, dialogs, pages, notifications, clipboard, and toasts. |
 | `phoenix.commands` | Slash commands in the message box. |
 | `phoenix.messages` | Local-only messages and interceptors for text you send. |
 | `phoenix.settings`, `phoenix.storage`, `phoenix.log` | Settings controls, per-plugin JSON storage, and log lines. |

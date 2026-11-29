@@ -1237,7 +1237,7 @@ pub fn picture_mask(image: &Image<'_>) -> Found<PictureMask> {
 }
 
 /// Discord's own GPUI and Mana builders the settings page calls.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Gpui {
    /// The `Location` `div_new` takes, a static in `.rdata`.
    pub caller_loc:       usize,
@@ -1267,13 +1267,15 @@ pub struct Gpui {
 /// `StyleRefinement` field offsets, read by name from its derived `Debug`.
 /// Edges are `[top, right, bottom, left]`, corners `[top_left, top_right,
 /// bottom_right, bottom_left]` and sizes `[width, height]`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct StyleOffsets {
    /// `StyleRefinement` bytes, from `Interactivity::default`'s box.
    pub bytes:           usize,
    pub font_size:       usize,
    pub line_height:     usize,
    pub font_family:     usize,
+   /// `Option<FontWeight>`, which builds from before it may not print.
+   pub font_weight:     Option<usize>,
    pub text_color:      usize,
    pub white_space:     usize,
    pub flex_shrink:     usize,
@@ -1299,7 +1301,7 @@ pub struct StyleOffsets {
 
 /// `gpui::Div`: its size, `SmallVec<[AnyElement; 2]>` children, and boxed
 /// `Interactivity`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct DivLayout {
    pub size:               usize,
    pub children:           usize,
@@ -1308,7 +1310,7 @@ pub struct DivLayout {
 }
 
 /// `mana_gpui::components::switch::Switch`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct SwitchLayout {
    pub size:        usize,
    pub label:       usize,
@@ -1317,7 +1319,7 @@ pub struct SwitchLayout {
 }
 
 /// `mana_gpui::components::button::Button`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ButtonLayout {
    pub size:     usize,
    pub on_click: usize,
@@ -1327,7 +1329,7 @@ pub struct ButtonLayout {
 }
 
 /// What the settings page and accessories build by hand.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct GpuiLayout {
    pub style:  StyleOffsets,
    pub div:    DivLayout,
@@ -1432,6 +1434,7 @@ pub(crate) fn style_from_fields(
       font_size: get("text.font_size")?,
       line_height: get("text.line_height")?,
       font_family: get("text.font_family")?,
+      font_weight: fields.get("text.font_weight").copied(),
       text_color: get("text.color")?,
       white_space: get("text.white_space")?,
       flex_shrink: get("flex_shrink")?,
@@ -1464,6 +1467,7 @@ pub(crate) fn style_from_fields(
       (style.font_size, 8),
       (style.line_height, 8),
       (style.font_family, 24),
+      (style.font_weight.unwrap_or_default(), 8),
       (style.text_color, 20),
       (style.white_space, 1),
       (style.flex_shrink, 8),
@@ -1699,14 +1703,40 @@ fn hex_disp(text: &str) -> Option<usize> {
 
 /// What the island in front of a hooked call hands its detour after the
 /// callee's own arguments, and what frame slots are read from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Frame {
    /// A register of the caller: `rbp`, which Win64 frames address their slots
    /// from, or a callee-saved register holding a pointer the detour reads.
-   Reg(Register),
+   Reg(#[serde(with = "register")] Register),
    /// The caller's `rsp` at the call. System V frames address their slots
    /// from it, keeping no frame pointer.
    Stack,
+}
+
+/// A register by its `iced_x86` number, for saved locator results.
+mod register {
+   use iced_x86::Register;
+   use serde::{
+      Deserialize,
+      Deserializer,
+      Serializer,
+      de::Error,
+   };
+
+   #[expect(
+      clippy::trivially_copy_pass_by_ref,
+      reason = "serde's `with` passes the field by reference"
+   )]
+   pub fn serialize<S: Serializer>(register: &Register, serializer: S) -> Result<S::Ok, S::Error> {
+      serializer.serialize_u8(*register as u8)
+   }
+
+   pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Register, D::Error> {
+      let number = u8::deserialize(deserializer)?;
+      Register::values()
+         .find(|register| *register as u8 == number)
+         .ok_or_else(|| D::Error::custom(format!("no register {number}")))
+   }
 }
 
 impl Frame {
@@ -1870,6 +1900,7 @@ fn returned_into(
 }
 
 /// The member list's row renderer, and where its name joins the row.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MemberRow {
    pub func: usize,
    pub name: MemberName,
@@ -1881,7 +1912,7 @@ pub struct MemberRow {
 /// closure keeps its environment pointer in a frame slot on Win64 and in a
 /// callee-saved register on System V, and the environment a pointer to the
 /// member's user id.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MemberName {
    pub sites:        Vec<usize>,
    /// What the islands hand the detour.
@@ -2034,7 +2065,7 @@ pub fn member_row(image: &Image<'_>) -> Found<MemberRow> {
 /// with `Div::child` by value, `(sret, div, &name) -> Div`. One-to-one DMs keep
 /// their recipient as an `Option<UserId>` copied into two frame slots, the
 /// one the row's presence dot (`dm-status`) is keyed by; group DMs have none.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DmRow {
    pub func:  usize,
    /// The call adding the name box.
@@ -2192,7 +2223,7 @@ pub fn dm_row(image: &Image<'_>) -> Found<DmRow> {
 ///
 /// Headers are not GPUI `Div`s but Discord's own `Rc<Node>` handles: every
 /// builder call takes the handle and returns it, cloned first when shared.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageHeader {
    /// The calls adding the name, one per display mode.
    pub sites:      Vec<HeaderSite>,
@@ -2204,7 +2235,7 @@ pub struct MessageHeader {
 }
 
 /// Discord's node SVG leaf, drawn from an asset path.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NodeSvg {
    /// `svg_new(out, path ptr, path len, size: f32)`.
    pub new:   usize,
@@ -2217,7 +2248,7 @@ pub struct NodeSvg {
 }
 
 /// A `call child_node` adding the name wrapper to a header row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HeaderSite {
    pub site: usize,
    /// `[frame+slot]` holds the message id at the call.
@@ -2515,7 +2546,7 @@ fn node_svg(image: &Image<'_>, body: usize) -> Found<NodeSvg> {
 const BUNDLED_SVG: &[u8] = b"features_ui/platform-spotify.svg";
 
 /// GPUI's `Svg` element builders.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SvgBuilders {
    /// `svg()`: `(sret, &caller_location) -> Svg`.
    pub new:       usize,
@@ -2709,6 +2740,7 @@ pub fn composer_gift(image: &Image<'_>) -> Found<usize> {
 
 /// `MessageContextMenu` builder and native `MenuItem` helpers for injecting
 /// `phoenix.ui.addMessageAction` entries into right-click and `...` menus.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MessageContextMenu {
    pub build_fn:          usize,
    pub msg_ptr_offset:    usize,
@@ -2723,7 +2755,7 @@ pub struct MessageContextMenu {
 }
 
 /// `MenuItem` and its `Action` variant.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct MenuLayout {
    pub size:         usize,
    /// `MenuItemProps` inside `MenuItem::Action`.
@@ -3010,6 +3042,7 @@ fn string_leas(image: &Image<'_>, needles: &[&[u8]]) -> HashMap<usize, Vec<usize
 /// builders, `Vec<AnyElement>::push`, `Div::id` (required for mouse-wheel
 /// scrolling), GPUI's `WM_USER+5` force-redraw validation-number offset, and
 /// the backdrop's click-outside wiring.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Modal {
    pub overlay_render:           usize,
    pub vec_push_any:             usize,
@@ -3024,7 +3057,7 @@ pub struct Modal {
 }
 
 /// `mana_html::hosted::modal::Modal`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ModalLayout {
    pub size:     usize,
    /// `Vec<AnyElement>` of body children and of footer buttons.
@@ -3044,7 +3077,7 @@ pub struct ModalLayout {
 /// `Interactivity::on_mouse_down` pushes a `Box<dyn Fn(&MouseDownEvent,
 /// DispatchPhase, &Hitbox, &mut Window, &mut App)>`, whose wrapper checks
 /// `Hitbox::is_hovered` and calls `cx.stop_propagation()`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct Dismiss {
    /// `Interactivity` offset of the mouse-down listener `Vec`.
    pub mouse_down_listeners: usize,
@@ -3239,7 +3272,7 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
 /// `status` an `Rc<Cell<u8>>` (7 idle, 5 requested, 1 in flight, 2 again),
 /// `ping` the calloop `Ping` whose callback calls [`Self::frame`] on every
 /// requested window, and `requested` an `Rc<Cell<Option<Instant>>>`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct WaylandFrame {
    /// `WaylandWindowStatePtr::frame(&window, requested, force)`, which hands
    /// the window's `request_frame` callback `state + force_render` as its
@@ -3294,7 +3327,9 @@ pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
 #[derive(Clone, Copy, Debug)]
 pub struct VaScalerSkip {
    pub at:    usize,
-   pub patch: &'static [u8],
+   /// The first `len` bytes are written.
+   pub patch: [u8; 4],
+   pub len:   usize,
 }
 
 /// The `jne` before the `vapostproc` lookup that jumps where a failed lookup
@@ -3324,14 +3359,15 @@ pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
             return None;
          }
          // `jne rel8` becomes `jmp rel8`, `jne rel32` a `nop` and `jmp rel32`.
-         let patch: &'static [u8] = match image.read(skip.addr, 2)? {
-            [0x75, _] => &[0xEB],
-            [0x0F, 0x85] => &[0x90, 0xE9],
+         let (patch, len) = match image.read(skip.addr, 2)? {
+            [0x75, _] => ([0xEB, 0, 0, 0], 1),
+            [0x0F, 0x85] => ([0x90, 0xE9, 0, 0], 2),
             _ => return None,
          };
          Some(VaScalerSkip {
             at: skip.addr,
             patch,
+            len,
          })
       })
       .collect::<Vec<_>>();
@@ -3340,7 +3376,7 @@ pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
 
 /// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
 /// it in the `Platform` vtable.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct LinuxPrimaryDisplay {
    pub primary_display: usize,
    pub displays:        usize,
@@ -3663,6 +3699,7 @@ fn on_mouse_down_shape(
 
 /// Native Mana/GPUI `FieldState`, `TextInput`, and `TextArea` bindings for
 /// in-app URL entry and plugin code editing.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct TextFields {
    pub cx_new_single:       usize,
    pub cx_new_multiline:    usize,
@@ -3682,7 +3719,7 @@ pub struct TextFields {
 
 /// Mana `FieldState`, the hosted `TextInput` and `TextArea` built on it, and
 /// the GPUI handles they go through.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct FieldLayout {
    pub text_input_size:   usize,
    pub text_input_entity: usize,
@@ -4280,7 +4317,8 @@ pub struct ScaleFadeLayout {
 #[derive(Debug, Clone, Copy)]
 pub struct ScaleFade {
    pub into_any:   usize,
-   pub caller_loc: usize,
+   /// `None` where `into_any` takes no `Location` (Linux arm64).
+   pub caller_loc: Option<usize>,
    pub layout:     ScaleFadeLayout,
 }
 
@@ -4508,7 +4546,7 @@ pub fn animation_frame(image: &Image<'_>) -> Found<usize> {
 
 /// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
 /// and `drop_in_place::<serde_json::Value>`, which frees what it returns.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MessageJson {
    /// `fn(out: *mut Result<Value, Error>, message: *const Message)`.
    pub to_value:   usize,
@@ -4584,7 +4622,7 @@ pub fn message_json(image: &Image<'_>) -> Found<MessageJson> {
 
 /// Each `lea r64, [rip + disp32]` in `code` mapped at `addr`, as (instruction,
 /// target).
-fn rip_leas(code: &[u8], addr: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+pub(crate) fn rip_leas(code: &[u8], addr: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
    memchr::memchr_iter(0x8D, code).filter_map(move |pos| {
       let rex = *code.get(pos.checked_sub(1)?)?;
       let modrm = *code.get(pos + 1)?;
