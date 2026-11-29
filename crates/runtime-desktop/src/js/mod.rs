@@ -20,6 +20,7 @@ use rquickjs::{
 
 use crate::{
    accessories,
+   account_limit,
    account_pings,
    call_idle::{
       self,
@@ -78,6 +79,8 @@ pub struct Desktop<'js> {
    pub read_all:         RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.showAccountPings` holds by id and plugin.
    pub account_pings:    RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.liftAccountLimit` holds by id and plugin.
+   pub account_limit:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.spotify` holds by id, plugin and tweak.
    pub spotify:          RefCell<Vec<(u64, String, Tweak)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
@@ -107,8 +110,8 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
-/// Lets go of the sidebar collapses, Read All buttons and account pings `name`
-/// holds.
+/// Lets go of the sidebar collapses, Read All buttons, account pings and
+/// account limit lifts `name` holds.
 fn release_rail_holds(registry: &Desktop<'_>, name: &str) {
    registry.collapses.borrow_mut().retain(|(_, plugin)| {
       let held = plugin == name;
@@ -131,11 +134,19 @@ fn release_rail_holds(registry: &Desktop<'_>, name: &str) {
       }
       !held
    });
+   registry.account_limit.borrow_mut().retain(|(_, plugin)| {
+      let held = plugin == name;
+      if held {
+         account_limit::lift(false);
+      }
+      !held
+   });
 }
 
 /// Drops the accessories, member decorations, context menu actions, open page
 /// callbacks, banners, emoji pick handlers, hidden counts, call idle holds,
-/// sidebar collapses, Read All buttons, account pings, header and composer buttons and
+/// sidebar collapses, Read All buttons, account pings, account limit lifts,
+/// header and composer buttons and
 /// shortcuts `name`
 /// registered and redraws Discord without them.
 pub fn unload(ctx: &Ctx<'_>, name: &str) {

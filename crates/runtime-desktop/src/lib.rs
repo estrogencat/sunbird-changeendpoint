@@ -9,6 +9,7 @@
 ))]
 
 mod accessories;
+mod account_limit;
 mod account_pings;
 mod account_switch;
 mod attachments;
@@ -291,6 +292,7 @@ pub fn prepare() -> Result<(), Error> {
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("read_all", || read_all::install(&image, &ix));
    feature("account_pings", || account_pings::install(&image, &ix));
+   feature("account_limit", || account_limit::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));

@@ -299,6 +299,18 @@ pub const LOCATORS: &[Locator] = &[
          ))
       },
    },
+   #[cfg(target_arch = "x86_64")]
+   Locator {
+      name:     "account limit",
+      families: DESKTOP,
+      run:      |ix| hookable(ix, accounts::account_limit(ix)?),
+   },
+   #[cfg(target_arch = "x86_64")]
+   Locator {
+      name:     "account overflow",
+      families: DESKTOP,
+      run:      |ix| hookable(ix, accounts::account_overflow(ix)?),
+   },
    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
    Locator {
       name:     "call idle",

@@ -1577,6 +1577,9 @@ declare namespace Phoenix {
     /// the returned function runs. Available on Windows Desktop Phoenix builds with a recognized
     /// account switcher.
     showAccountPings?(): Remover;
+    /// Lets you sign in to more than five accounts at once, until the returned function runs.
+    /// Available on Windows Desktop Phoenix builds with a recognized account switcher.
+    liftAccountLimit?(): Remover;
     /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
     /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
     /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS

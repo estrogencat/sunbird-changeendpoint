@@ -57,6 +57,7 @@ use crate::{
       self,
       RenderedAccessory,
    },
+   account_limit,
    account_pings,
    call_idle::{
       self,
@@ -1255,6 +1256,35 @@ fn show_account_pings<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Fun
    })
 }
 
+/// `phoenix.ui.liftAccountLimit`: the limit stays lifted while any plugin holds
+/// it.
+fn lift_account_limit<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ACCOUNT_LIMIT: AtomicU64 = AtomicU64::new(1);
+
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !account_limit::lift(true) {
+      return noop_handle(ctx);
+   }
+   let hold = NEXT_ACCOUNT_LIMIT.fetch_add(1, Ordering::Relaxed);
+   registry
+      .account_limit
+      .borrow_mut()
+      .push((hold, plugin.to_owned()));
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      let mut holds = registry.account_limit.borrow_mut();
+      let before = holds.len();
+      holds.retain(|(held, _)| *held != hold);
+      if holds.len() != before {
+         account_limit::lift(false);
+      }
+   })
+}
+
 fn hold_spotify<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -1897,6 +1927,15 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          "showAccountPings",
          Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
             show_account_pings(&ctx, &account_pings_owner)
+         })?,
+      )?;
+   }
+   if account_limit::ready() {
+      let account_limit_owner = plugin.to_owned();
+      ui.set(
+         "liftAccountLimit",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            lift_account_limit(&ctx, &account_limit_owner)
          })?,
       )?;
    }

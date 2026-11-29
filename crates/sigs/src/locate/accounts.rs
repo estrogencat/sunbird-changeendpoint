@@ -9,6 +9,10 @@
 //!
 //! Every list of accounts in the switcher formats an account's
 //! `#discriminator` with one helper, called once per row.
+//!
+//! Adding an account first asks one check whether fewer than five are signed
+//! in, and saving them drops every account past the fifth.
+//! `phoenix.ui.liftAccountLimit` turns both off.
 
 use crate::{
    Found,
@@ -19,6 +23,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
    },
 };
 
@@ -283,6 +288,121 @@ fn global_lookup(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
          matches!(step.op, Op::Offset { reg, base, offset } if reg == arg && base == arg && offset >= 0x100)
       });
    looks_up.then_some((global, records))
+}
+
+/// How many instructions the account limit check spans.
+const LIMIT_HEAD: usize = 24;
+/// The most accounts Discord lets you sign in to at once.
+const MOST_SIGNED_IN: u64 = 5;
+
+/// The account limit check, `bool fn(notice: &mut Notice, accounts: usize)`.
+///
+/// Both the Manage Accounts modal and the sign-in window ask it before adding
+/// an account. It returns whether `accounts` is under the limit, and otherwise
+/// flags the notice and sets it to the "Sorry, you can only..." message:
+///
+/// ```text
+/// cmp rdx, 5; jb under
+/// mov byte [rcx + flag], 1
+/// cmp qword [rcx], -3; ja set   ; drop a logged out name first
+/// ...
+/// mov qword [notice], -1
+/// under: cmp rsi, 5; setb al
+/// ```
+pub fn account_limit(ix: &Index<'_>) -> Found<usize> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err("the account limit is only decoded on Windows".to_owned());
+   }
+   let (Some(notice), Some(accounts)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let found = ix.heads(LIMIT_HEAD, |head| limit_check(head, notice, accounts));
+   let checks = found.iter().map(|func| func.start).collect::<Vec<_>>();
+   match checks.as_slice() {
+      &[check] => Ok(check),
+      [] => Err("no account limit check".to_owned()),
+      _ => Err(format!("account limit checks {checks:x?}")),
+   }
+}
+
+fn limit_check(head: &[Step], notice: Reg, accounts: Reg) -> bool {
+   let Some(at) = head.iter().position(|step| {
+      matches!(step.op, Op::Cmp { reg, value: MOST_SIGNED_IN } if reg == accounts)
+   }) else {
+      return false;
+   };
+   let rest = &head[at + 1..];
+   let flags = rest.iter().any(|step| {
+      matches!(step.op, Op::Store { value: Value::Imm(1), base, size: 1, .. } if base == notice)
+   });
+   let replaces = rest.iter().any(|step| {
+      matches!(step.op, Op::CmpMem { base, offset: 0, size: 8, value } if base == notice && value == u64::MAX - 2)
+   });
+   let sets = rest.iter().any(|step| {
+      matches!(step.op, Op::Store { value: Value::Imm(u64::MAX), offset: 0, size: 8, .. })
+   });
+   let answers = rest
+      .iter()
+      .any(|step| matches!(step.op, Op::Cmp { value: MOST_SIGNED_IN, .. }));
+   matches!(rest.first().map(|step| step.op), Some(Op::Branch(_)))
+      && flags
+      && replaces
+      && sets
+      && answers
+}
+
+/// How many instructions the overflow split spans before its truncate.
+const OVERFLOW_HEAD: usize = 24;
+/// The size of a saved account in the list written to `accounts.json`.
+const SAVED_ACCOUNT: u64 = 0x68;
+
+/// The overflow split, `Vec<Saved> fn(out: &mut Vec<Saved>, saved: &mut
+/// Vec<Saved>)`.
+///
+/// Saving the signed-in accounts splits off everything past the fifth, and the
+/// caller deletes those accounts' saved sign-ins:
+///
+/// ```text
+/// mov rbx, [rdx + 0x10]; cmp rbx, 5; jbe empty
+/// sub rbx, 5
+/// (allocate rbx accounts of 0x68 bytes)
+/// mov qword [rdx + 0x10], 5
+/// (copy the tail into out)
+/// ```
+pub fn account_overflow(ix: &Index<'_>) -> Found<usize> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err("the account overflow is only decoded on Windows".to_owned());
+   }
+   let Some(saved) = ix.isa.arg(1) else {
+      return Err("no argument registers".to_owned());
+   };
+   let found = ix.heads(OVERFLOW_HEAD, |head| overflow_split(head, saved));
+   let splits = found.iter().map(|func| func.start).collect::<Vec<_>>();
+   match splits.as_slice() {
+      &[split] => Ok(split),
+      [] => Err("no account overflow split".to_owned()),
+      _ => Err(format!("account overflow splits {splits:x?}")),
+   }
+}
+
+fn overflow_split(head: &[Step], saved: Reg) -> bool {
+   let Some(at) = head.windows(3).position(|steps| {
+      matches!(
+         (steps[0].op, steps[1].op, steps[2].op),
+         (Op::Load { reg, base, offset: 16, size: 8 }, Op::Cmp { reg: cmp, value: MOST_SIGNED_IN }, Op::Branch(_))
+            if base == saved && cmp == reg
+      )
+   }) else {
+      return false;
+   };
+   let rest = &head[at + 3..];
+   let sized = rest
+      .iter()
+      .any(|step| matches!(step.op, Op::Store { value: Value::Imm(SAVED_ACCOUNT), .. }));
+   let truncates = rest.iter().any(|step| {
+      matches!(step.op, Op::Store { value: Value::Imm(MOST_SIGNED_IN), offset: 16, size: 8, .. })
+   });
+   sized && truncates
 }
 
 /// The discriminator helper: `cmp qword [account + field], -1`, then a test of
