@@ -12,6 +12,8 @@ use std::borrow::Cow;
 pub const GADGET: &str = "libfrg.so";
 const CONFIG: &str = "libfrg.config.so";
 const SCRIPT: &str = "libfrg.js.so";
+/// Every file [`files`] adds to the native library directory.
+pub const FILES: [&str; 3] = [GADGET, CONFIG, SCRIPT];
 
 /// The gadget's script, `bootstrap` (frida/bootstrap.js) with `plugins`.
 ///

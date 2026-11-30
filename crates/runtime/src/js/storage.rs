@@ -4,7 +4,7 @@
 use std::{
    fs,
    io::ErrorKind,
-   path::PathBuf,
+   path::Path,
 };
 
 use rquickjs::{
@@ -17,6 +17,7 @@ use rquickjs::{
 };
 
 use crate::{
+   atomic_file,
    io_error,
    js::{
       background::{
@@ -41,18 +42,6 @@ pub fn storage<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js
       Exception::throw_type(ctx, &format!("{} is not a JSON object", path.display()))
    })?;
 
-   let persist = move |ctx: &Ctx<'js>, store: &Object<'js>, path: &PathBuf| {
-      let json = ctx
-         .json_stringify(store.clone())?
-         .map(|json| json.to_string())
-         .transpose()?;
-      let write = || {
-         fs::create_dir_all(path.parent().expect("storage paths have a parent"))?;
-         fs::write(path, json.unwrap_or_default())
-      };
-      write().map_err(|err| throw(ctx, &io_error(path)(err)))
-   };
-
    let storage = Object::new(ctx.clone())?;
    let read = store.clone();
    storage.set(
@@ -67,8 +56,18 @@ pub fn storage<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js
       Function::new(
          ctx.clone(),
          move |ctx: Ctx<'js>, key: String, value: Value<'js>| {
-            write.set(key, value)?;
-            persist(&ctx, &write, &file)
+            let previous = write.get::<_, Value<'js>>(key.as_str())?;
+            let existed = write.contains_key(key.as_str())?;
+            write.set(key.as_str(), value)?;
+            if let Err(err) = persist(&ctx, &write, &file) {
+               if existed {
+                  write.set(key.as_str(), previous)?;
+               } else {
+                  write.remove(key.as_str())?;
+               }
+               return Err(err);
+            }
+            Ok(())
          },
       )?,
    )?;
@@ -76,8 +75,16 @@ pub fn storage<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js
    storage.set(
       "delete",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, key: String| {
-         write.remove(key)?;
-         persist(&ctx, &write, &file)
+         if !write.contains_key(key.as_str())? {
+            return Ok(());
+         }
+         let previous = write.get::<_, Value<'js>>(key.as_str())?;
+         write.remove(key.as_str())?;
+         if let Err(err) = persist(&ctx, &write, &file) {
+            write.set(key.as_str(), previous)?;
+            return Err(err);
+         }
+         Ok(())
       })?,
    )?;
    storage.set(
@@ -87,6 +94,15 @@ pub fn storage<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js
       })?,
    )?;
    Ok(storage)
+}
+
+fn persist<'js>(ctx: &Ctx<'js>, store: &Object<'js>, path: &Path) -> rquickjs::Result<()> {
+   let json = ctx
+      .json_stringify(store.clone())?
+      .ok_or_else(|| Exception::throw_type(ctx, "storage must serialize to JSON"))?
+      .to_string()?;
+   atomic_file::write_if_changed(path, json.as_bytes())
+      .map_err(|err| throw(ctx, &io_error(path)(err)))
 }
 
 /// `phoenix.stores`, read-only SQL over Phoenix's cache.

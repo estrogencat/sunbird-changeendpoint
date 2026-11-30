@@ -25,6 +25,10 @@ use std::{
       MutexGuard,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
    thread,
    time::Duration,
@@ -53,6 +57,8 @@ const MAX_BODY: usize = 4 << 20;
 const MAX_EVENTS_LOG: usize = 256;
 
 static SHELL: Mutex<Shell> = Mutex::new(Shell::Off);
+/// Trace producers read this on every event, so keep the disabled path lock-free.
+static ENABLED: AtomicBool = AtomicBool::new(false);
 
 static EVENTS: Ring = Ring::new(MAX_EVENTS_LOG);
 
@@ -170,7 +176,7 @@ fn shell() -> MutexGuard<'static, Shell> {
 
 #[must_use]
 pub fn enabled() -> bool {
-   matches!(*shell(), Shell::Armed | Shell::Listening(_))
+   ENABLED.load(Ordering::Relaxed)
 }
 
 /// Flips the switch without starting a listener.
@@ -182,6 +188,7 @@ pub fn set_flag(on: bool) {
       (false, Shell::Off | Shell::Armed) => Shell::Off,
       (false, Shell::Listening(addr) | Shell::Stopping(addr)) => Shell::Stopping(*addr),
    };
+   ENABLED.store(on, Ordering::Relaxed);
    drop(state);
    if !on {
       crate::traffic::clear();
@@ -348,6 +355,7 @@ pub fn ensure_started() {
          let mut state = shell();
          if matches!(*state, Shell::Stopping(_)) {
             *state = Shell::Off;
+            ENABLED.store(false, Ordering::Relaxed);
             break;
          }
          drop(state);
@@ -637,6 +645,7 @@ fn dispatch(req: &Request) -> Reply {
             Err(message) => err("500 Internal Server Error", &message),
          }
       },
+      ("POST", "/complete") => complete(body),
       ("GET", "/events") => EVENTS.recent(query, 50),
       ("GET", "/http") => crate::traffic::list(),
       _ if method == "GET" && path.starts_with("/http/") => {
@@ -670,12 +679,35 @@ fn dispatch(req: &Request) -> Reply {
             "endpoints: GET /status, GET /plugins, POST /plugins/reload-all, GET|PUT|DELETE \
              /plugins/<name>, POST /plugins/<name>/{{reload,enable,disable,setting,press}}, GET \
              /catalog, POST /catalog/{{refresh,install}}, GET /update, POST \
-             /update/{{check,apply}}, POST /eval, GET /logs, GET /events[?match=&limit=], GET \
+             /update/{{check,apply}}, POST /eval, POST /complete, GET /logs, GET /events[?match=&limit=], GET \
              /http[/<id>], POST /clear{routes}"
          );
          err("404 Not Found", &help)
       },
    }
+}
+
+/// The property names of `body`, a dotted path like `phoenix.discord` (the
+/// globals when empty), as a JSON array for the console's completions. It
+/// runs on every keystroke, so it stays out of the log and takes nothing but
+/// a plain path.
+fn complete(body: &[u8]) -> Reply {
+   let path = std::str::from_utf8(body).unwrap_or_default().trim();
+   let name = |part: &str| {
+      part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$')
+         && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+   };
+   if !path.is_empty() && !path.split('.').all(name) {
+      return err("400 Bad Request", "completions take a dotted path");
+   }
+   let base = if path.is_empty() { "globalThis" } else { path };
+   let code = format!(
+      "(() => {{ const names = new Set(); for (let at = {base}; at != null; at =        Object.getPrototypeOf(at)) for (const name of Object.getOwnPropertyNames(at))        names.add(name); return JSON.stringify([...names]); }})()"
+   );
+   let names = crate::engine()
+      .and_then(|engine| engine.evaluate(&code).ok())
+      .unwrap_or_else(|| "[]".to_owned());
+   ("200 OK", "application/json", names.into_bytes())
 }
 
 #[derive(Serialize)]

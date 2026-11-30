@@ -6,11 +6,15 @@
 use std::collections::HashMap;
 
 use pokedex::{
-   bytecode::Operand,
+   bytecode::{
+      Operand,
+      ReferenceKind,
+   },
    checksum::Checksums,
    dex::{
       Dex,
       Method,
+      Name,
    },
 };
 
@@ -27,6 +31,78 @@ const CONST_STRING: u8 = 0x1A;
 const CONST_STRING_JUMBO: u8 = 0x1B;
 const FILLED_NEW_ARRAY: u8 = 0x24;
 const FILLED_NEW_ARRAY_RANGE: u8 = 0x25;
+
+/// The host's text face lookup and the caches it fills, by name.
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct FontResolver {
+   pub class:       String,
+   pub lookup:      String,
+   pub cache:       String,
+   pub bytes_cache: String,
+}
+
+pub fn font_resolver(data: Vec<u8>) -> Result<Option<FontResolver>, Error> {
+   const FAMILY: &str = "(ILjava/lang/String;)Ljava/lang/String;";
+   const TYPEFACE: &str =
+      "(Landroid/content/Context;Ljava/lang/String;IZ)Landroid/graphics/Typeface;";
+   const BYTES: &str = "(ILandroid/content/Context;Ljava/lang/String;)[B";
+   const SGET_OBJECT: u8 = 0x62;
+   const CACHE: &str = "Ljava/util/concurrent/ConcurrentHashMap;";
+
+   let dex = Dex::parse(data).map_err(Error::Parse)?;
+   let classes = loading(&dex, |s| s == "Sakura-Normal")?;
+   let [anchor] = classes.as_slice() else {
+      return Ok(None);
+   };
+   let class = anchor.class();
+   let Some(lookup) = dex
+      .methods()
+      .find(|m| m.class() == class && m.prototype() == FAMILY)
+   else {
+      return Ok(None);
+   };
+   let field = |prototype: &str, kind: fn(&str) -> bool| {
+      let Some(method) = dex
+         .methods()
+         .find(|m| m.class() == class && m.prototype() == prototype)
+      else {
+         return Ok(None);
+      };
+      let Some(instructions) = method.instructions().map_err(Error::Parse)? else {
+         return Ok(None);
+      };
+      Ok::<_, Error>(instructions.iter().find_map(|instruction| {
+         if instruction.opcode() != SGET_OBJECT {
+            return None;
+         }
+         let [_, Operand::Reference(ReferenceKind::Field, index)] = instruction.operands() else {
+            return None;
+         };
+         match dex.name(ReferenceKind::Field, *index) {
+            Some(Name::Field(field)) if field.class == class && kind(field.field_type) => {
+               Some(field)
+            },
+            _ => None,
+         }
+      }))
+   };
+   // The resolver reads the Typeface cache before the cache of per-font locks.
+   let Some(cache) = field(TYPEFACE, |ty| ty == CACHE)? else {
+      return Ok(None);
+   };
+   let Some(bytes_cache) = field(BYTES, |ty| ty == CACHE)? else {
+      return Ok(None);
+   };
+   Ok(Some(FontResolver {
+      class:       class
+         .trim_start_matches('L')
+         .trim_end_matches(';')
+         .replace('/', "."),
+      lookup:      lookup.name().to_owned(),
+      cache:       cache.name.to_owned(),
+      bytes_cache: bytes_cache.name.to_owned(),
+   }))
+}
 
 /// The methods whose code loads a string `wanted` accepts.
 fn loading(dex: &Dex, wanted: impl Fn(&str) -> bool) -> Result<Vec<Method<'_>>, Error> {

@@ -66,7 +66,7 @@ pub fn pick() {
 }
 
 /// Waits for the user to pick a file and reads it.
-fn pick_file() -> Picked {
+pub fn pick_file() -> Picked {
    let failed = |err: host::CallError| err.to_string();
    // Without `extensions` the picker takes any type, since pickers often file
    // `.js` under an unexpected MIME type.

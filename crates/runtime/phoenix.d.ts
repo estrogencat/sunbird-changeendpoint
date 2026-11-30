@@ -977,7 +977,8 @@ declare namespace Phoenix {
       })
     /// Text shown masked, and replaced with `[redacted]` in the plugin's log lines.
     | (SpecBase & { type: "secret"; default?: string; onChange?(value: string): void })
-    /// One of a fixed list, shown as rows with a checkmark. Defaults to the first option.
+    /// One of a fixed list, shown as rows with a checkmark. Defaults to the first option. The
+    /// plugin may assign the setting another option to move the checkmark, which skips `onChange`.
     | (SpecBase & {
         type: "select";
         options: readonly { value: string; label?: string }[];
@@ -999,7 +1000,9 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" } ? never : K]: SettingValue<S[K]>;
+  } & {
+    -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
   };
 
   interface Settings {
@@ -1357,12 +1360,13 @@ declare namespace Phoenix {
 
   /// An SVG icon: its shape is filled with `color` (32-bit ARGB), whatever fills the source has.
   /// Android and iOS draw no SVG and show the image at `uri` (PNG, WebP or a `data:` URI) as it is,
-  /// so it carries its own color there.
-  interface RenderedIcon {
-    svg: string;
-    color?: number;
-    uri?: string;
-  }
+  /// so it carries its own color there. `frames` (up to 60) animates it in place of `svg`, each shown
+  /// for `frameMs` (default 100) in a loop: Desktop Phoenix plays them in channel decorations and
+  /// shows whichever frame is due when it draws one elsewhere.
+  type RenderedIcon = { color?: number; uri?: string } & (
+    | { svg: string }
+    | { frames: string[]; frameMs?: number }
+  );
 
   /// Text a `render` returns: plain, colored (32-bit ARGB), or nothing. Under a message's content,
   /// `tint` also colors the message's author and text (32-bit ARGB); `text` may then be empty.
@@ -1425,6 +1429,31 @@ declare namespace Phoenix {
     | { type: "button"; label: string; danger?: boolean; onPress(): void }
     /// Buttons side by side.
     | { type: "buttons"; buttons: ProfileAction[] };
+
+  interface UserPanel {
+    /// One line each unless broken with `\n`; text past the panel's width is cut, so wrap
+    /// long text yourself.
+    title: string;
+    subtitle?: string;
+    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end`
+    /// under its ends, like a song's elapsed and total time.
+    progress?: { value: number; start?: string; end?: string };
+    buttons?: UserPanelButton[];
+  }
+
+  interface UserPanelButton {
+    label: string;
+    /// SVG source, drawn in Discord's icon color in place of `label`.
+    icon?: string;
+    /// Draws the icon in the theme's accent color, like a toggle that is on.
+    active?: boolean;
+    onPress(): void;
+  }
+
+  interface UserPanelHandle {
+    (): void;
+    update(panel: UserPanel | null): void;
+  }
 
   /// A drawable in Phoenix's resources, like `res://ic_mana_puzzle_piece_plus`.
   type Icon = string;
@@ -1508,9 +1537,19 @@ declare namespace Phoenix {
       priority?: number;
       render(ctx: { userId: string }): Rendered;
     }): Remover;
+    /// Text or icons before a channel's name in the channel list, drawn on Desktop Phoenix on
+    /// Windows and doing nothing elsewhere. It runs once per channel, and the result is kept
+    /// until `update(channelId)`.
+    addChannelDecoration?(options: {
+      priority?: number;
+      /// `"start"` (the default) draws before the name, `"end"` at the row's right end.
+      side?: "start" | "end";
+      render(ctx: { channelId: string }): Rendered;
+    }): Remover;
     /// Icons right after the author's name in message headers. Absent on runtimes from before it.
-    /// Only `icons` are drawn. Like `addMemberDecoration`, it runs once per author and the result
-    /// is kept until `update(userId)`.
+    /// Only `icons` are drawn, except on Desktop Phoenix for Windows and x86-64 Linux, which draw
+    /// `text` in `color` for a result without icons. Like `addMemberDecoration`, it runs once per
+    /// author and the result is kept until `update(userId)`.
     addMessageHeaderDecoration?(options: {
       priority?: number;
       render(ctx: { userId: string }): Rendered;
@@ -1527,6 +1566,10 @@ declare namespace Phoenix {
       /// server the pointer stopped on from one it swept past (not from one it then left).
       isLatest?(guildId: string): boolean;
     };
+    /// A button under Home in the server list, labeled `label`. Desktop only, absent on runtimes
+    /// from before it, and a no-op where the server list could not be hooked. `update` changes the
+    /// label (only `label` is read).
+    addServerListButton?(options: { label: string; onPress(): void }): ButtonRemover;
     /// A row in the message long-press menu, above Delete. The menu closes on press.
     addMessageAction(options: {
       label: string;
@@ -1588,6 +1631,11 @@ declare namespace Phoenix {
     /// guild AFK move and disconnect (`"guildAfk"`) until the returned function runs. Desktop
     /// only.
     disableCallIdle?(timer: "dmCall" | "guildAfk"): Remover;
+    /// Lets avatars opened in the media viewer be copied and saved, with the viewer's menu and
+    /// buttons, the way attachments are, until the returned function runs. It applies to the
+    /// avatars opened from then on. Desktop only, absent on runtimes from before it, and a no-op
+    /// where the viewer could not be hooked.
+    unlockAvatarViewer?(): Remover;
     /// Collapses the channel sidebar to the server rail until the returned function runs, the
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
@@ -1603,6 +1651,11 @@ declare namespace Phoenix {
     /// Lets you sign in to more than five accounts at once, until the returned function runs.
     /// Available on Windows Desktop Phoenix builds with a recognized account switcher.
     liftAccountLimit?(): Remover;
+    /// Keeps the current channel open after forwarding a message to one channel or user, the
+    /// way forwarding to several does, until the returned function runs. Discord shows its
+    /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a
+    /// recognized forward dialog.
+    stayAfterForward?(): Remover;
     /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
     /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
     /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS
@@ -1656,6 +1709,20 @@ declare namespace Phoenix {
     /// mobile; no-op on desktop). Absent on runtimes from before it. Call the returned function
     /// to re-enable haptics.
     disableHaptics?(): Remover;
+    /// Open Android's file picker and save a TTF or OTF for this plugin. Resolves false on cancel.
+    importFont?(): Promise<boolean>;
+    /// Puts the imported font or Android's own face in place of Discord's UI font (gg sans), or
+    /// leaves Discord's with "discord". Text drawn from then on uses it; text already on screen
+    /// changes once Discord restarts, so a switch back to "discord" applies only then. The import
+    /// stays saved, so "imported" can be picked again later. Resolves true once applied.
+    setDefaultFont?(selection: "discord" | "system" | "imported"): Promise<boolean>;
+    /// Relaunches Discord (Android only), and throws if it could not.
+    restart?(): void;
+    /// A panel above the account row at the foot of the channel list: `title` over `subtitle`,
+    /// then `buttons` spread across its width. Draw it anew with `update`, or pass `null` to
+    /// hide it until the next `update`. Only Desktop Phoenix draws it; elsewhere it does
+    /// nothing.
+    addUserPanel(panel: UserPanel): UserPanelHandle;
     /// Copies `text` to the device clipboard.
     copy(text: string): void;
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for

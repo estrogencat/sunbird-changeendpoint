@@ -9,6 +9,7 @@ mod debug;
 mod discord;
 #[cfg(target_os = "android")] mod discord_update;
 #[cfg(target_os = "android")] mod fetch;
+#[cfg(target_os = "android")] mod fonts;
 #[cfg(target_os = "ios")] mod foundation;
 mod host;
 #[cfg(target_os = "android")] mod install;

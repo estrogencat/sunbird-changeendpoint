@@ -1,8 +1,6 @@
 const fonts = phoenix.fonts;
 
-if (!fonts?.supported()) {
-  phoenix.log.info("font-changer: this Discord build's fonts can't be changed");
-} else {
+if (fonts?.supported()) {
   const installed = fonts.list?.();
   type Slot = "main" | "mono";
   const picked = (slot: Slot) => phoenix.storage.get<string>(slot) ?? "";
@@ -54,4 +52,67 @@ if (!fonts?.supported()) {
   });
 
   apply();
+} else {
+  const { setDefaultFont, importFont, restart } = phoenix.ui;
+  if (setDefaultFont && importFont) {
+    type Face = "discord" | "system" | "imported";
+    const showError = (error: unknown) => {
+      phoenix.log.warn(String(error));
+      phoenix.ui.toast(String(error));
+    };
+    // The face actually applied, which the checkmark goes back to when a pick fails.
+    let applied: Face = "discord";
+    // Text already on screen keeps its font until Discord restarts.
+    const offerRestart = async () => {
+      const picked = await phoenix.ui.choose({
+        title: "Restart Discord?",
+        message: "Restart to use the new font everywhere.",
+        options: ["Restart", "Later"],
+      });
+      if (picked === 0) restart?.();
+    };
+    const select = async (face: Face, live = true) => {
+      try {
+        await setDefaultFont(face);
+        applied = face;
+        if (live) await offerRestart();
+      } catch (error) {
+        settings.font = applied;
+        showError(error);
+      }
+    };
+    const importAndApply = async () => {
+      try {
+        if (!(await importFont())) return;
+        settings.font = "imported";
+        await select("imported");
+      } catch (error) {
+        showError(error);
+      }
+    };
+    const settings = phoenix.settings.define({
+      font: {
+        type: "select",
+        title: "Font",
+        description: "Discord’s default text on Android.",
+        options: [
+          { value: "discord", label: "Discord" },
+          { value: "system", label: "System" },
+          { value: "imported", label: "Imported font" },
+        ],
+        default: "discord",
+        onChange: (face) => void select(face as Face),
+      },
+      import: {
+        type: "button",
+        title: "Import font",
+        description: "Choose a TTF or OTF file and use it.",
+        onPress: () => void importAndApply(),
+      },
+    });
+    const saved = settings.font;
+    if (saved !== "discord") void phoenix.sleep(0).then(() => select(saved, false));
+  } else {
+    phoenix.log.info("font-changer: this Discord build's fonts can't be changed");
+  }
 }

@@ -20,12 +20,18 @@ pub mod counts;
 #[cfg(desktop_locators)]
 pub mod dismiss_stack;
 #[cfg(desktop_locators)]
+pub mod forward;
+#[cfg(desktop_locators)]
+pub mod media_viewer;
+#[cfg(desktop_locators)]
 pub mod message;
 pub mod menu;
 #[cfg(desktop_locators)]
+pub mod rail;
+#[cfg(desktop_locators)]
 pub mod ready;
 #[cfg(desktop_locators)]
-pub mod rail;
+pub mod server_rail;
 #[cfg(desktop_locators)]
 pub mod server_tooltip;
 #[cfg(desktop_locators)]
@@ -34,6 +40,10 @@ pub mod spotify;
 pub mod staff;
 #[cfg(desktop_locators)]
 pub mod sticker;
+#[cfg(desktop_locators)]
+pub mod user_panel;
+#[cfg(desktop_locators)]
+pub mod video;
 
 #[cfg(desktop_locators)]
 pub mod gpui;
@@ -137,6 +147,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "stay after forward",
+      families: DESKTOP,
+      run:      |ix| forward::stay_after_forward(ix).map(|patch| format!("{patch:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "sticker send",
       families: DESKTOP,
       run:      |ix| sticker::sticker_send(ix).and_then(|func| hookable(ix, func)),
@@ -187,6 +203,19 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          emoji_check(ix)
             .map(|check| format!("{:#x}, intention +{:#x}", check.func, check.intention))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "video fallbacks",
+      families: DESKTOP,
+      // Only Linux builds have the playback allowlist.
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Elf {
+            video::video_fallbacks(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("not a Linux build".to_owned())
+         }
       },
    },
    #[cfg(desktop_locators)]
@@ -348,7 +377,7 @@ pub const LOCATORS: &[Locator] = &[
       name:     "server rail",
       families: DESKTOP,
       run:      |ix| {
-         let found = rail::rail(ix)?;
+         let found = server_rail::rail(ix)?;
          Ok(format!(
             "render {}, mark folder {:#x}, entries +{:#x}, items +{:#x} by {:#x}, id +{:#x}",
             hookable(ix, found.render)?,
@@ -389,6 +418,20 @@ pub const LOCATORS: &[Locator] = &[
       name:     "account overflow",
       families: DESKTOP,
       run:      |ix| hookable(ix, accounts::account_overflow(ix)?),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "user panel",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = user_panel::user_panels(ix)?;
+         hookable(ix, found.render).map(|render| {
+            format!(
+               "render {render}, wrap call {:#x} to {:#x}",
+               found.wrap, found.wrapper
+            )
+         })
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -455,6 +498,45 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "avatar viewer",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = media_viewer::avatar_viewer(ix)?;
+         Ok(format!(
+            "build {}, items +{:#x}, hide options +{:#x}, copy +{:#x}, save +{:#x}",
+            hookable(ix, found.build)?,
+            found.items,
+            found.hide_options,
+            found.copy,
+            found.save
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server list entry",
+      families: DESKTOP,
+      run:      |ix| {
+         hookable(ix, rail::item(ix)?)
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server list heights",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = rail::list(ix)?;
+         Ok(format!(
+            "render {}, list at self+{:#x} (borrow +{:#x}), remeasure {:#x}",
+            hookable(ix, found.render)?,
+            found.field,
+            found.borrow,
+            found.remeasure
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "server tooltip",
       families: DESKTOP,
       run:      |ix| {
@@ -481,6 +563,31 @@ pub const LOCATORS: &[Locator] = &[
             hookable(ix, found.covered)?,
             found.rail
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "channel row",
+      families: DESKTOP,
+      run:      |ix| {
+         match channel::channel_row(ix) {
+            Ok(row) => {
+               Ok(format!(
+                  "{} (label call {:#x}, channel [{}+{:#x}], label +{:#x}, {})",
+                  hookable(ix, row.func)?,
+                  row.site,
+                  row.frame,
+                  row.channel,
+                  row.label,
+                  row.args.map_or_else(
+                     || "no window".to_owned(),
+                     |args| format!("window +{:#x}, app +{:#x}", args.window, args.app)
+                  )
+               ))
+            },
+            Err(err) if err == channel::WINDOWS_ONLY => Ok(err),
+            Err(err) => Err(err),
+         }
       },
    },
    #[cfg(any(target_arch = "x86_64", target_os = "macos"))]
@@ -641,19 +748,29 @@ pub(crate) fn arm64_b(site: usize, target: usize) -> Found<u32> {
    Ok(B | offset)
 }
 
-/// [`crate::desktop::linux_primary_display`] for Linux arm64, read through
-/// the typed index.
+/// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
+/// it in the `Platform` vtable.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct LinuxPrimaryDisplay {
+   pub primary_display: usize,
+   pub displays:        usize,
+}
+
+/// Locates [`LinuxPrimaryDisplay`] on Linux arm64 and x86-64.
 ///
 /// `primary_display(&self) -> Option<Rc<dyn PlatformDisplay>>` borrows the
 /// platform's `RefCell` and matches its client: `ldr f, [x0, #borrow]; mov x,
 /// #i64::MAX; cmp; b.hs; ldr k, [x0, #client]; add f, f, #1; str f, [x0,
-/// #borrow]; cmp k, #2; b.ne`. It returns in registers, never touching `x8`,
-/// and sits in the `Platform` vtable right after `displays`.
+/// #borrow]; cmp k, #2; b.ne` (x86 compares the client in place). It returns
+/// in registers, never touching `x8` on arm64, and sits in the `Platform`
+/// vtable right after `displays`.
 #[cfg(desktop_locators)]
-pub fn linux_primary_display(ix: &Index<'_>) -> Found<crate::desktop::LinuxPrimaryDisplay> {
+pub fn linux_primary_display(ix: &Index<'_>) -> Found<LinuxPrimaryDisplay> {
    const HEAD: usize = 16;
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
    let slot = ix.isa.slot().ok_or("no return slot register")?;
+   let displays_this = ix.isa.slot_arg(0).ok_or("no first argument register")?;
    let found = ix
       .heads(HEAD, |head| borrows_and_matches(head, this, slot).is_some())
       .iter()
@@ -678,9 +795,9 @@ pub fn linux_primary_display(ix: &Index<'_>) -> Found<crate::desktop::LinuxPrima
          let displays = code_at(at - 8)?;
          let displays_fn = ix.func(displays).ok()?;
          let returns_vec = returns_empty_vec(&displays_fn.steps(), slot);
-         let same_cell =
-            borrow_checks(&displays_fn.head(HEAD), this).any(|(_, _, offset)| offset == borrow);
-         (returns_vec && same_cell).then_some(crate::desktop::LinuxPrimaryDisplay {
+         let same_cell = borrow_checks(&displays_fn.head(HEAD), displays_this)
+            .any(|(_, _, offset)| offset == borrow);
+         (returns_vec && same_cell).then_some(LinuxPrimaryDisplay {
             primary_display: func.start,
             displays,
          })
@@ -689,13 +806,30 @@ pub fn linux_primary_display(ix: &Index<'_>) -> Found<crate::desktop::LinuxPrima
    crate::one("Linux primary_display", &found)
 }
 
-/// Whether `steps` store an empty `Vec` of 8-aligned items through `slot`:
-/// `mov w, #8; str xzr, [slot, #16]; stp xzr, w, [slot]`, in any order.
+/// Whether `steps` store an empty `Vec` of 8-aligned items through `slot` or
+/// a copy of it: `mov w, #8; str xzr, [slot, #16]; stp xzr, w, [slot]` on
+/// arm64, three immediate stores of 0, 8 and 0 on x86, in any order.
 #[cfg(desktop_locators)]
 fn returns_empty_vec(steps: &[Step], slot: Reg) -> bool {
    const ZERO: Reg = 31;
-   steps.windows(3).any(|window| {
+   let holders = steps.iter().fold(1u32 << slot, |holders, step| {
+      match step.op {
+         Op::Move { dst, src } if holders & (1 << src) != 0 => holders | 1 << dst,
+         _ => holders,
+      }
+   });
+   let held = |base: Reg| holders & (1 << base) != 0;
+   let stores = |window: &[Step], at: isize, value: u64| {
       window.iter().any(|step| {
+         matches!(step.op, Op::Store { value: stored, base, offset, size: 8 }
+         if held(base) && offset == at && match stored {
+            crate::index::Value::Imm(imm) => imm == value,
+            crate::index::Value::Reg(reg) => value == 0 && reg == ZERO,
+         })
+      })
+   };
+   steps.windows(3).any(|window| {
+      let pair = window.iter().any(|step| {
          let Op::StorePair {
             values: [ZERO, ptr],
             base,
@@ -705,15 +839,18 @@ fn returns_empty_vec(steps: &[Step], slot: Reg) -> bool {
          else {
             return false;
          };
-         base == slot && window.iter().any(|set| matches!(set.op, Op::Imm { reg, value: 8 } if reg == ptr))
-      }) && window.iter().any(|step| {
-         matches!(step.op, Op::Store { value: crate::index::Value::Reg(ZERO), base, offset: 16, size: 8 } if base == slot)
-      })
+         held(base)
+            && window
+               .iter()
+               .any(|set| matches!(set.op, Op::Imm { reg, value: 8 } if reg == ptr))
+      });
+      (pair || stores(window, 0, 0) && stores(window, 8, 8)) && stores(window, 16, 0)
    })
 }
 
 /// The `RefCell` borrow flags `head` checks at `this`: `(step, flag register,
-/// offset)` for each `ldr flag, [this, #offset]` compared with `i64::MAX`.
+/// offset)` for each `ldr flag, [this, #offset]` next to an `i64::MAX` it is
+/// compared with, loaded after the flag on arm64 and before it on x86.
 #[cfg(desktop_locators)]
 fn borrow_checks(head: &[Step], this: Reg) -> impl Iterator<Item = (usize, Reg, isize)> + '_ {
    head.iter().enumerate().filter_map(move |(at, step)| {
@@ -726,21 +863,22 @@ fn borrow_checks(head: &[Step], this: Reg) -> impl Iterator<Item = (usize, Reg, 
       else {
          return None;
       };
-      let checked = head[at + 1..]
+      let checked = head[at.saturating_sub(2)..head.len().min(at + 3)]
          .iter()
-         .take(2)
-         .any(|next| matches!(next.op, Op::Imm { value, .. } if value == i64::MAX.cast_unsigned()));
+         .any(|near| matches!(near.op, Op::Imm { value, .. } if value == i64::MAX.cast_unsigned()));
       (base == this && checked).then_some((at, flag, offset))
    })
 }
 
 /// The borrow flag's offset when `head` borrows a `RefCell` at `this` and
-/// compares the word after the flag with 2, without reading a return slot.
+/// compares the word after the flag with 2, without reading a return slot
+/// other than `this`.
 #[cfg(desktop_locators)]
 fn borrows_and_matches(head: &[Step], this: Reg, slot: Reg) -> Option<isize> {
-   if head
-      .iter()
-      .any(|step| matches!(step.op, Op::Move { src, .. } if src == slot))
+   if slot != this
+      && head
+         .iter()
+         .any(|step| matches!(step.op, Op::Move { src, .. } if src == slot))
    {
       return None;
    }
@@ -768,23 +906,42 @@ fn borrows_and_matches(head: &[Step], this: Reg, slot: Reg) -> Option<isize> {
          rest[i + 1..]
             .iter()
             .any(|next| matches!(next.op, Op::Cmp { reg, value: 2 } if reg == kind))
+      }) || rest.iter().any(|next| {
+         matches!(next.op, Op::CmpMem { base, offset, value: 2, .. } if base == this && offset == client_at)
       });
       (increments && stores && compares).then_some(borrow)
    })
 }
 
-/// [`crate::desktop::wayland_frame`] for Linux arm64, read through the typed
-/// index.
+/// GPUI's Wayland frame scheduling, which [`wayland_frame`] locates.
 ///
-/// Both functions take the 5-word `WaylandWindow` (`state`, `callbacks`,
-/// `status`, `ping`, `requested`). `frame` opens `ldr s, [x0, #0x10]; mov m,
-/// #1; strb m, [s, #0x10]` and loads the state and callbacks from the first
-/// two words, then reads `force_render` with its first byte load off the
-/// state. `request_frame` moves `status` from idle 7 to requested 5 and tail
-/// calls `Ping::ping(&self.ping)`.
+/// Each `WaylandWindow` is `{state, callbacks, status, ping, requested}`:
+/// `status` an `Rc<Cell<u8>>` (7 idle, 5 requested, 1 in flight, 2 again),
+/// `ping` the calloop `Ping` whose callback calls [`Self::frame`] on every
+/// requested window, and `requested` an `Rc<Cell<Option<Instant>>>`.
 #[cfg(desktop_locators)]
-pub fn wayland_frame(ix: &Index<'_>) -> Found<crate::desktop::WaylandFrame> {
-   const HEAD: usize = 16;
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct WaylandFrame {
+   /// `WaylandWindowStatePtr::frame(&window, requested, force)`, which hands
+   /// the window's `request_frame` callback `state + force_render` as its
+   /// `force_render`.
+   pub frame:        usize,
+   pub force_render: usize,
+   /// calloop's `Ping::ping(&ping)`, safe from any thread.
+   pub ping:         usize,
+}
+
+/// Locates [`WaylandFrame`] on Linux arm64 and x86-64.
+///
+/// Both functions take the 5-word `WaylandWindow`. `frame` opens `ldr s, [x0,
+/// #0x10]; mov m, #1; strb m, [s, #0x10]` (an immediate store on x86) and
+/// loads the state and callbacks from the first two words, then reads
+/// `force_render` with its first byte load off the state. `request_frame`
+/// moves `status` from idle 7 to requested 5 and tail calls
+/// `Ping::ping(&self.ping)`, through a GOT slot on x86.
+#[cfg(desktop_locators)]
+pub fn wayland_frame(ix: &Index<'_>) -> Found<WaylandFrame> {
+   const HEAD: usize = 24;
    const STATUS: isize = 0x10;
    const REQUEST_MOST: usize = 0x80;
    let this = ix.isa.arg(0).ok_or("no first argument register")?;
@@ -801,18 +958,9 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<crate::desktop::WaylandFrame> {
          }
       })
    };
-   let marks_in_flight = |head: &[Step]| {
-      loads(head, STATUS).is_some_and(|status| {
-         head.iter().any(|step| {
-            matches!(step.op, Op::Store { value: crate::index::Value::Reg(value), base, offset: STATUS, size: 1 }
-               if base == status
-                  && head.iter().any(|set| matches!(set.op, Op::Imm { reg, value: 1 } if reg == value)))
-         })
-      })
-   };
    let frame = ix
       .heads(HEAD, |head| {
-         marks_in_flight(head) && loads(head, 0).is_some() && loads(head, 8).is_some()
+         marks_in_flight(head, this) && loads(head, 0).is_some() && loads(head, 8).is_some()
       })
       .one("Wayland frame")?;
    let head = frame.head(HEAD * 2);
@@ -820,7 +968,7 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<crate::desktop::WaylandFrame> {
    let force_render =
       force_render(ix, &head, this, state).ok_or("Wayland frame force_render did not decode")?;
    let requests = ix
-      .heads(4, |head| {
+      .heads(8, |head| {
          loads(head, STATUS).is_some_and(|status| {
             head.iter().any(|step| {
                matches!(step.op, Op::Load { base, offset: STATUS, size: 1, .. } if base == status)
@@ -831,9 +979,18 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<crate::desktop::WaylandFrame> {
       .iter()
       .filter_map(|func| {
          let steps = func.steps();
-         let requested = steps
-            .iter()
-            .any(|step| matches!(step.op, Op::Imm { value: 5, .. }));
+         let requested = steps.iter().any(|step| {
+            matches!(
+               step.op,
+               Op::Imm { value: 5, .. }
+                  | Op::Store {
+                     value: crate::index::Value::Imm(5),
+                     offset: STATUS,
+                     size: 1,
+                     ..
+                  }
+            )
+         });
          let (last, body) = steps.split_last()?;
          let Op::Jump(ping) = last.op else {
             return None;
@@ -842,11 +999,54 @@ pub fn wayland_frame(ix: &Index<'_>) -> Found<crate::desktop::WaylandFrame> {
       })
       .collect::<Vec<_>>();
    let ping = crate::one("Wayland request_frame", &requests)?;
-   Ok(crate::desktop::WaylandFrame {
+   Ok(WaylandFrame {
       frame: frame.start,
       force_render,
       ping,
    })
+}
+
+/// Whether `head` loads `status` from `this + 0x10` and then stores 1 to its
+/// cell, as `frame` does to mark its window in flight.
+#[cfg(desktop_locators)]
+fn marks_in_flight(head: &[Step], this: Reg) -> bool {
+   const STATUS: isize = 0x10;
+   head
+      .iter()
+      .enumerate()
+      .find_map(|(at, step)| {
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset: STATUS,
+               size: 8,
+            } if base == this => Some((at, reg)),
+            _ => None,
+         }
+      })
+      .is_some_and(|(at, status)| {
+         head[at + 1..].iter().any(|step| {
+            let Op::Store {
+               value,
+               base,
+               offset: STATUS,
+               size: 1,
+            } = step.op
+            else {
+               return false;
+            };
+            base == status
+               && match value {
+                  crate::index::Value::Imm(imm) => imm == 1,
+                  crate::index::Value::Reg(value) => {
+                     head
+                        .iter()
+                        .any(|set| matches!(set.op, Op::Imm { reg, value: 1 } if reg == value))
+                  },
+               }
+         })
+      })
 }
 
 /// `force_render`'s offset in the window state: `frame`'s first byte load off
@@ -897,31 +1097,32 @@ fn force_render(ix: &Index<'_>, head: &[Step], this: Reg, state: Reg) -> Option<
 }
 
 /// Whether `body` leaves `&self.ping` (`self + 0x18`) in the first argument:
-/// the last write to it is that offset off a copy of the receiver, calls
+/// the offset taken off a copy of the receiver and moved there, calls
 /// clobbering the caller-saved registers.
 #[cfg(desktop_locators)]
 fn passes_ping(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
    const PING: isize = 0x18;
    let caller_saved = ix.isa.caller_saved();
    let mut receiver = 1u32 << this;
-   let mut passes = false;
+   let mut ping = 0u32;
    for step in body {
       match step.op {
          Op::Offset {
             reg,
             base,
             offset: PING,
-         } if reg == this && receiver & (1 << base) != 0 => {
+         } if receiver & (1 << base) != 0 => {
             receiver &= !(1 << reg);
-            passes = true;
+            ping |= 1 << reg;
          },
          Op::Move { dst, src } => {
-            if receiver & (1 << src) != 0 {
-               receiver |= 1 << dst;
-            } else {
-               receiver &= !(1 << dst);
+            for held in [&mut receiver, &mut ping] {
+               if *held & (1 << src) != 0 {
+                  *held |= 1 << dst;
+               } else {
+                  *held &= !(1 << dst);
+               }
             }
-            passes &= dst != this;
          },
          op => {
             let clobbered = if matches!(op, Op::Call(_)) {
@@ -930,11 +1131,11 @@ fn passes_ping(ix: &Index<'_>, body: &[Step], this: Reg) -> bool {
                step.writes
             };
             receiver &= !clobbered;
-            passes &= clobbered & (1 << this) == 0;
+            ping &= !clobbered;
          },
       }
    }
-   passes
+   ping & (1 << this) != 0
 }
 
 /// `libdiscord_media::fetch`, the function that enters its tracing span.

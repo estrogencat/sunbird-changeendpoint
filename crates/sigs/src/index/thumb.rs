@@ -86,29 +86,71 @@ pub fn decode(image: &Image<'_>, code: &[u8], start: usize) -> Vec<Step> {
       }
       constants.step = steps.len();
       let mut writeback = None;
-      let (op, native) = if wide {
+      let (op, native, written) = if wide {
          let hw2 = u32::from(halves[index + 1]);
          (
             wide_op(image, hw1, hw2, pc, &mut constants, &mut writeback),
             hw1 << 16 | hw2,
+            wide_writes(hw1, hw2),
          )
       } else {
          (
             narrow_op(image, hw1, pc, &mut constants, &mut writeback),
             hw1,
+            narrow_writes(hw1),
          )
+      };
+      let by_op = match op {
+         Op::Imm { reg, .. } | Op::Addr { reg, .. } | Op::Load { reg, .. } => 1 << reg,
+         Op::Move { dst, .. } => 1 << dst,
+         Op::LoadPair { regs, .. } => 1 << regs[0] | 1 << regs[1],
+         Op::Offset { reg, .. } if reg != SP => 1 << reg,
+         _ => 0,
       };
       steps.push(Step {
          at,
          len: if wide { 4 } else { 2 },
          op,
          writeback,
-         writes: 0,
+         writes: (written | by_op) & !(1 << SP | 1 << 15),
          native: Native::Thumb(native),
       });
       index += if wide { 2 } else { 1 };
    }
    steps
+}
+
+/// The registers a 16-bit instruction writes outside its [`Op`]: arithmetic,
+/// shifts, extends, literal loads and `ldm`/`pop` lists.
+const fn narrow_writes(hw: u32) -> u32 {
+   let rd = match hw {
+      ..0x2000 | 0xB200..0xB300 | 0xBA00..0xBB00 => hw & 7,
+      0x2000..0x2800 | 0x3000..0x4000 | 0x4800..0x5000 | 0xA000..0xB000 => (hw >> 8) & 7,
+      // `tst`, `cmp` and `cmn` write only flags.
+      0x4000..0x4400 if !matches!((hw >> 6) & 0xF, 8 | 10 | 11) => hw & 7,
+      0x4400..0x4500 => ((hw >> 4) & 8) | (hw & 7),
+      0xBC00..0xBE00 | 0xC800..0xD000 => return hw & 0xFF,
+      _ => return 0,
+   };
+   1 << rd
+}
+
+/// The registers a 32-bit instruction writes outside its [`Op`]:
+/// data-processing, multiplies, literal loads and `ldm`/`pop` lists. An `rd`
+/// of 15 is a compare and writes only flags.
+const fn wide_writes(hw1: u32, hw2: u32) -> u32 {
+   let rd = (hw2 >> 8) & 0xF;
+   match hw1 {
+      _ if hw1 & 0xF800 == 0xF000 && hw2 & 0x8000 == 0 => 1 << rd,
+      _ if hw1 & 0xFE00 == 0xEA00 => 1 << rd,
+      _ if hw1 & 0xFF00 == 0xFA00 && hw2 & 0xF000 == 0xF000 => 1 << rd,
+      _ if hw1 & 0xFF80 == 0xFB00 => 1 << rd,
+      // Long multiplies write `RdLo` too, which divides leave as 15.
+      _ if hw1 & 0xFF80 == 0xFB80 => 1 << rd | 1 << (hw2 >> 12),
+      _ if hw1 & 0xFF7F == 0xF85F => 1 << (hw2 >> 12),
+      _ if hw1 & 0xFE50 == 0xE810 => hw2,
+      _ => 0,
+   }
 }
 
 #[allow(
@@ -344,6 +386,14 @@ fn wide_op(
       },
       _ if hw1 & 0xFBEF == 0xF04F && hw2 & 0x8000 == 0 => {
          let value = expand(imm12);
+         constants.set(rd, value);
+         Op::Imm {
+            reg:   rd as Reg,
+            value: u64::from(value),
+         }
+      },
+      _ if hw1 & 0xFBEF == 0xF06F && hw2 & 0x8000 == 0 => {
+         let value = !expand(imm12);
          constants.set(rd, value);
          Op::Imm {
             reg:   rd as Reg,

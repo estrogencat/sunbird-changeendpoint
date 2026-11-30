@@ -15,6 +15,7 @@ mod bytes;
 mod dex;
 pub mod frida;
 mod host;
+mod icon_aliases;
 pub mod ios;
 pub mod manifest;
 mod sign;
@@ -34,6 +35,7 @@ use std::{
    str::FromStr,
 };
 
+pub use dex::FontResolver;
 use flate2::read::GzDecoder;
 use phoenix_sigs::{
    PLUGIN_BUNDLE,
@@ -49,6 +51,44 @@ use crate::zip::{
    Record,
 };
 
+const FONT_RESOLVER: &str = "assets/sunbird/font-resolver-v1.json";
+
+/// Finds the Android text renderer's Java font caches in the installed APK.
+pub fn font_resolver(apk: &[u8]) -> Result<Option<FontResolver>, Error> {
+   let records = zip::read(apk)?;
+   if let Some(record) = records.iter().find(|record| record.name == FONT_RESOLVER)
+      && let Ok(bytes) = record.entry(apk).data()
+      && let Ok(resolver) = serde_json::from_slice(&bytes)
+   {
+      return Ok(Some(resolver));
+   }
+   scan_font_resolver(apk, &records)
+}
+
+fn scan_font_resolver(apk: &[u8], records: &[Record]) -> Result<Option<FontResolver>, Error> {
+   for record in records.iter().filter(|record| is_dex(&record.name)) {
+      if let Some(resolver) = dex::font_resolver(record.entry(apk).data()?.into_owned())? {
+         return Ok(Some(resolver));
+      }
+   }
+   Ok(None)
+}
+
+fn add_font_resolver(
+   apk: &[u8],
+   records: &[Record],
+   out: &mut Vec<Entry<'_>>,
+) -> Result<(), Error> {
+   // The same DEX files go into the signed APK, so the runtime can read the
+   // resolver directly instead of discovering it at launch.
+   if let Ok(Some(resolver)) = scan_font_resolver(apk, records)
+      && let Ok(bytes) = serde_json::to_vec(&resolver)
+   {
+      out.push(Entry::stored(FONT_RESOLVER.to_owned(), bytes)?);
+   }
+   Ok(())
+}
+
 /// The numbers Phoenix's host name table gives `names` in `apk`.
 ///
 /// `apk` is the base APK or one merged from the splits, and a name the build
@@ -56,17 +96,20 @@ use crate::zip::{
 /// which a Discord build can renumber.
 pub fn host_names(apk: &[u8], names: &[&str]) -> Result<Vec<Option<u16>>, Error> {
    let mut numbers = vec![None; names.len()];
-   for record in zip::read(apk)? {
-      let is_dex = record
-         .name
-         .strip_prefix("classes")
-         .and_then(|rest| rest.strip_suffix(".dex"))
-         .is_some();
-      if is_dex {
-         dex::host_numbers(record.entry(apk).data()?.into_owned(), names, &mut numbers)?;
-      }
+   for record in zip::read(apk)?
+      .into_iter()
+      .filter(|record| is_dex(&record.name))
+   {
+      dex::host_numbers(record.entry(apk).data()?.into_owned(), names, &mut numbers)?;
    }
    Ok(numbers)
+}
+
+fn is_dex(name: &str) -> bool {
+   name
+      .strip_prefix("classes")
+      .and_then(|rest| rest.strip_suffix(".dex"))
+      .is_some()
 }
 
 /// The package, versionCode and text label in `apk`'s manifest.
@@ -343,14 +386,17 @@ fn patch_split<'a>(
          progress.host.push(patched.machine);
          replaced[index] = Some(owned);
       } else if !progress.dex
-         && name
-            .strip_prefix("classes")
-            .and_then(|rest| rest.strip_suffix(".dex"))
-            .is_some()
+         && is_dex(name)
          && let Some(data) = dex::patch(record.entry(apk).data()?.into_owned())?
       {
          log(&format!("{name}: launcher returns true"));
          progress.dex = true;
+         replaced[index] = Some(Some(data));
+      } else if prepared.bundle.is_some()
+         && name == icon_aliases::PATH
+         && let Some(data) = icon_aliases::restore(&record.entry(apk).data()?)
+      {
+         log("resources: restored missing plugin icon aliases");
          replaced[index] = Some(Some(data));
       }
    }
@@ -358,7 +404,7 @@ fn patch_split<'a>(
    let apk: &'a [u8] = apk;
    let mut out = Vec::with_capacity(records.len() + 8);
    for (record, replacement) in records.iter().zip(replaced) {
-      if is_stale(&record.name) {
+      if is_stale(&record.name) || record.name == FONT_RESOLVER {
          continue;
       }
       out.push(match replacement {
@@ -366,6 +412,10 @@ fn patch_split<'a>(
          Some(None) => Entry::stored(record.name.clone(), &apk[record.data.clone()])?,
          Some(Some(data)) => Entry::stored(record.name.clone(), data)?,
       });
+   }
+
+   if prepared.bundle.is_some() {
+      add_font_resolver(apk, &records, &mut out)?;
    }
 
    let names = records

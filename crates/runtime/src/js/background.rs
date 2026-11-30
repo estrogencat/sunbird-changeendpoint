@@ -64,8 +64,9 @@ impl Engine {
                }
                response_object(&ctx, &response).map(|object| Ok(object.into_value()))
             },
+            Settlement::Bool(Ok(value)) => Ok(Ok(Value::new_bool(ctx.clone(), value))),
             Settlement::Int(Ok(number)) => Ok(Ok(Value::new_int(ctx.clone(), number))),
-            Settlement::Int(Err(err)) => Ok(Err(err)),
+            Settlement::Bool(Err(err)) | Settlement::Int(Err(err)) => Ok(Err(err)),
             Settlement::Text(Ok(text)) => {
                rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
             },
@@ -102,6 +103,7 @@ impl Engine {
 
 /// What a worker thread hands back to settle a promise with.
 pub enum Settlement {
+   Bool(Result<bool, String>),
    Fetch(Result<fetch::Response, fetch::FetchError>),
    Discord(Result<fetch::Response, discord::DiscordError>),
    Text(Result<String, discord::DiscordError>),

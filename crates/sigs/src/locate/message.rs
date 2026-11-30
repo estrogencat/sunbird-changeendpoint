@@ -11,6 +11,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      flow,
    },
 };
 
@@ -176,26 +177,17 @@ fn rc_deref(ix: &Index<'_>, steps: &[Step]) -> Option<(usize, usize)> {
 pub struct MessageBody {
    pub func:       usize,
    pub message_id: usize,
-   pub colors:     BodyColors,
-}
-
-/// Where the body builder reads its text colors from the config.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum BodyColors {
    /// `&config.row_colors`, a block of `u32` colors.
-   Block(usize),
-   /// Each color's offset, picked as immediates three at a time by the
-   /// message's state.
-   Picks(Vec<usize>),
+   pub row_colors: usize,
 }
 
 /// The function `render_row` calls that loads the `message-edited-` template.
 ///
-/// Its head loads the id off the first argument, then either takes the
-/// colors' address off the second or picks color offsets as runs of three
-/// immediates.
+/// Its head loads the id off the first argument, and the colors' address is
+/// taken off the second, or a copy of it reloaded from the stack.
 pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    const HEAD: usize = 0x60;
+   const BLOCK: usize = 0x100;
    const COLORS: Range<u64> = 0x100..0x400;
    let (message, config) = (
       ix.isa.arg(0).ok_or("no first argument register")?,
@@ -230,43 +222,27 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       })
       .ok_or("message body id load not found")?;
 
-   let mut picks = head
-      .windows(3)
-      .filter_map(|run| {
-         let values = run
-            .iter()
-            .map(|step| {
-               match step.op {
-                  Op::Imm { value, .. } if COLORS.contains(&value) => usize::try_from(value).ok(),
-                  _ => None,
-               }
-            })
-            .collect::<Option<Vec<_>>>()?;
-         Some(values)
-      })
-      .flatten()
-      .collect::<Vec<_>>();
-   picks.sort_unstable();
-   picks.dedup();
-   let block = head.iter().find_map(|step| {
-      match step.op {
-         Op::Offset { base, offset, .. } if base == config => {
-            u64::try_from(offset)
+   let flat = func.flat_steps();
+   let mut row_colors = None;
+   flow::follow(
+      ix.isa,
+      &flat[..flat.len().min(BLOCK)],
+      config,
+      |step, holds| {
+         if let Op::Offset { base, offset, .. } = step.op
+            && row_colors.is_none()
+            && holds(base)
+         {
+            row_colors = u64::try_from(offset)
                .ok()
                .filter(|offset| COLORS.contains(offset))
-               .and_then(|offset| usize::try_from(offset).ok())
-         },
-         _ => None,
-      }
-   });
-   let colors = match (picks.len(), block) {
-      (6.., _) => BodyColors::Picks(picks),
-      (_, Some(block)) => BodyColors::Block(block),
-      _ => return Err(format!("message body colors don't decode: {picks:x?}")),
-   };
+               .and_then(|offset| usize::try_from(offset).ok());
+         }
+      },
+   );
    Ok(MessageBody {
       func: func.start,
       message_id,
-      colors,
+      row_colors: row_colors.ok_or("message body colors not found")?,
    })
 }

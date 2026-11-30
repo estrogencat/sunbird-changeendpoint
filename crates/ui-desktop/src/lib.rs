@@ -175,6 +175,11 @@ trait DesktopHost {
    fn set_autostart(_enabled: bool) -> Result<(), Error> {
       Err(Error::Unsupported)
    }
+
+   /// Makes `discord://` links start Discord through [`Self::launcher`].
+   fn claim_links() -> Result<(), Error> {
+      Err(Error::Unsupported)
+   }
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -307,6 +312,11 @@ pub fn launcher() -> Option<PathBuf> {
 /// Adds or removes the OS entry that starts Sunbird's launcher at login.
 pub fn set_autostart(enabled: bool) -> Result<(), Error> {
    Os::set_autostart(enabled)
+}
+
+/// Makes `discord://` links open Discord with Sunbird.
+pub fn claim_links() -> Result<(), Error> {
+   Os::claim_links()
 }
 
 /// Shows a short desktop toast / notification message.

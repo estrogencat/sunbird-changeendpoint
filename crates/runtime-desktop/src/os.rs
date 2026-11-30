@@ -142,13 +142,21 @@ mod windows {
 #[cfg(target_os = "linux")]
 mod linux {
    use std::{
+      ffi::{
+         CStr,
+         c_char,
+         c_void,
+      },
+      ptr::NonNull,
       sync::{
          Mutex,
          OnceLock,
          PoisonError,
          atomic::{
+            AtomicPtr,
             AtomicU8,
             AtomicU64,
+            AtomicUsize,
             Ordering,
          },
       },
@@ -156,6 +164,7 @@ mod linux {
    };
 
    use phoenix_hook::{
+      Inline,
       image::Image,
       x86,
    };
@@ -300,6 +309,133 @@ mod linux {
       }
    }
 
+   /// A Rust `&str` as Discord passes it.
+   #[repr(C)]
+   struct Str {
+      ptr: *const u8,
+      len: usize,
+   }
+
+   impl Str {
+      /// # Safety
+      ///
+      /// `self` is a live `&str`.
+      unsafe fn is(&self, text: &[u8]) -> bool {
+         // SAFETY: forwarded from the caller.
+         self.len == text.len() && unsafe { std::slice::from_raw_parts(self.ptr, self.len) } == text
+      }
+   }
+
+   /// `<[(&str, &str)]>::contains(table, &(plugin, element))`.
+   type ContainsFn = unsafe extern "C" fn(*const [Str; 2], usize, usize) -> bool;
+
+   static FALLBACK_TABLE: AtomicUsize = AtomicUsize::new(0);
+   static CONTAINS: OnceLock<ContainsFn> = OnceLock::new();
+
+   /// Adds `GStreamer`'s `avdec_h264` to the software decoders Linux playback
+   /// allows (`vp8dec`, `vp9dec`, `dav1ddec`), which only take H.264 when no
+   /// hardware decoder does. Linux arm64 builds pin no `OpenH264` binary, so
+   /// without it H.264 never plays on machines without a hardware decoder.
+   fn allow_avdec_h264(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let found = crate::located::get("locate::video_fallbacks", || {
+         phoenix_sigs::locate::video::video_fallbacks(ix)
+      });
+      let found = match found {
+         Ok(found) => found,
+         Err(err) => {
+            log::warn!("desktop video: {err}, avdec_h264 stays refused");
+            return;
+         },
+      };
+      FALLBACK_TABLE.store(found.table, Ordering::Release);
+      // SAFETY: from `prepare`, before Discord's threads run, so `CONTAINS` is
+      // set before the detour's first call; the detour keeps `contains`' ABI.
+      let Some(trampoline) = (unsafe {
+         crate::hook::<ContainsFn>(
+            image,
+            found.contains,
+            contains_detour as *const () as usize,
+            "desktop video",
+         )
+      }) else {
+         return;
+      };
+      let _ = CONTAINS.set(trampoline);
+      log::info!("desktop video: avdec_h264 allowed @ {:#x}", found.contains);
+   }
+
+   unsafe extern "C" fn contains_detour(key: *const [Str; 2], table: usize, len: usize) -> bool {
+      if table == FALLBACK_TABLE.load(Ordering::Acquire) {
+         // SAFETY: Discord passes a live `(&str, &str)`.
+         let [plugin, element] = unsafe { &*key };
+         // SAFETY: as above.
+         if unsafe { plugin.is(b"libav") && element.is(b"avdec_h264") } {
+            return true;
+         }
+      }
+      let Some(contains) = CONTAINS.get() else {
+         return false;
+      };
+      // SAFETY: the trampoline runs `contains` with Discord's own arguments.
+      unsafe { contains(key, table, len) }
+   }
+
+   /// `gst_caps_from_string(text)`.
+   type CapsFromStringFn = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+
+   static CAPS_FROM_STRING: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+   /// Lets the zero-copy video sink take frames in system memory as well, so
+   /// a stream only a software fallback decodes negotiates instead of
+   /// playbin skipping the decoder as incompatible with the sink. Hardware
+   /// decoders still take the DMA-BUF caps, which come first.
+   fn offer_system_frames() {
+      // SAFETY: a NUL-terminated name; Discord plays video through the same
+      // library, so this only loads it earlier.
+      let lib = unsafe { libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW) };
+      if lib.is_null() {
+         log::info!("desktop video: no libgstreamer, zero-copy caps stay");
+         return;
+      }
+      // SAFETY: a live handle and a NUL-terminated name.
+      let target = NonNull::new(unsafe { libc::dlsym(lib, c"gst_caps_from_string".as_ptr()) });
+      let detour = NonNull::new((caps_from_string_detour as *const ()).cast_mut().cast());
+      let (Some(target), Some(detour)) = (target, detour) else {
+         log::warn!("desktop video: libgstreamer has no gst_caps_from_string");
+         return;
+      };
+      // SAFETY: from `prepare`, before Discord's threads run; the detour has
+      // the target's C signature and reads the original from the slot sunhook
+      // fills before the jump.
+      match unsafe { Inline::attach_into(target, detour, &CAPS_FROM_STRING) } {
+         Ok(_) => log::info!("desktop video: zero-copy sink also takes system memory"),
+         Err(err) => log::warn!("desktop video: {err}"),
+      }
+   }
+
+   unsafe extern "C" fn caps_from_string_detour(text: *const c_char) -> *mut c_void {
+      const ZERO_COPY: &[u8] = b"video/x-raw(memory:DMABuf),format=DMA_DRM,";
+      const SYSTEM: &[u8] = b";video/x-raw,format=(string){NV12,I420}";
+      // SAFETY: sunhook stores the original before the jump goes in.
+      let original = unsafe {
+         std::mem::transmute::<*mut c_void, CapsFromStringFn>(
+            CAPS_FROM_STRING.load(Ordering::Acquire),
+         )
+      };
+      if !text.is_null() {
+         // SAFETY: GStreamer takes a NUL-terminated string.
+         let caps = unsafe { CStr::from_ptr(text) }.to_bytes();
+         if caps.starts_with(ZERO_COPY) {
+            let both = [caps, SYSTEM, b"\0"].concat();
+            // SAFETY: `both` is NUL-terminated and outlives the call, which
+            // copies what it parses.
+            return unsafe { original(both.as_ptr().cast()) };
+         }
+      }
+      // SAFETY: Discord's own argument.
+      unsafe { original(text) }
+   }
+
    /// `Option<Rc<dyn PlatformDisplay>>`, `ptr` 0 for `None`.
    #[repr(C)]
    #[derive(Clone, Copy)]
@@ -379,15 +515,9 @@ mod linux {
    }
 
    fn install_primary_display(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let found = if crate::X86_CODE {
-         crate::located::get("desktop::linux_primary_display", || {
-            desktop::linux_primary_display(image)
-         })
-      } else {
-         crate::located::get("locate::linux_primary_display", || {
-            phoenix_sigs::locate::linux_primary_display(ix)
-         })
-      };
+      let found = crate::located::get("locate::linux_primary_display", || {
+         phoenix_sigs::locate::linux_primary_display(ix)
+      });
       let found = match found {
          Ok(found) => found,
          Err(err) => {
@@ -436,14 +566,12 @@ mod linux {
    impl DesktopOs for Linux {
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          skip_va_scaler(image);
+         allow_avdec_h264(image, ix);
+         offer_system_frames();
          install_primary_display(image, ix);
-         let found = if crate::X86_CODE {
-            crate::located::get("desktop::wayland_frame", || desktop::wayland_frame(image))
-         } else {
-            crate::located::get("locate::wayland_frame", || {
-               phoenix_sigs::locate::wayland_frame(ix)
-            })
-         };
+         let found = crate::located::get("locate::wayland_frame", || {
+            phoenix_sigs::locate::wayland_frame(ix)
+         });
          let found = match found {
             Ok(found) => found,
             Err(err) => {

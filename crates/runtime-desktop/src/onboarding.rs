@@ -19,6 +19,8 @@ use std::{
    },
 };
 
+use phoenix_runtime::discord;
+
 use crate::{
    config::{
       self,
@@ -32,7 +34,7 @@ use crate::{
    },
 };
 
-/// How long Discord's window may take to draw its first frame after start.
+/// How long Discord's window may take to draw its first frame after sign-in.
 const WINDOW_WAIT: Duration = Duration::from_secs(12);
 /// How long an opened modal may take to reach a frame.
 const RENDER_WAIT: Duration = Duration::from_secs(5);
@@ -49,8 +51,12 @@ pub fn start() {
 
 fn run() {
    // Without the overlay hook the macOS panel fallback draws it, and nothing
-   // would ever mark the window seen.
+   // would ever mark the window seen. The sign-in screen draws no workspace,
+   // so the window wait starts once Discord has a session.
    if modal::hooked() {
+      while !discord::signed_in() {
+         thread::sleep(Duration::from_millis(250));
+      }
       let deadline = Instant::now() + WINDOW_WAIT;
       while !modal::window_seen() && Instant::now() < deadline {
          thread::sleep(Duration::from_millis(100));

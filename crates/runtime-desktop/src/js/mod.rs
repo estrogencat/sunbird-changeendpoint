@@ -23,6 +23,7 @@ use crate::{
    accessories,
    account_limit,
    account_pings,
+   avatar_viewer,
    call_idle::{
       self,
       Timer,
@@ -35,6 +36,7 @@ use crate::{
    },
    double_click,
    emoji,
+   forward,
    js::{
       commands::Registered,
       ui::{
@@ -68,6 +70,8 @@ pub struct Desktop<'js> {
    pub headers:          RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addServerTooltip` callbacks.
    pub server_tooltips:  RefCell<Vec<DesktopMember<'js>>>,
+   /// `phoenix.ui.addChannelDecoration` callbacks.
+   pub channels:         RefCell<Vec<DesktopMember<'js>>>,
    /// `phoenix.ui.addMessageAction` callbacks.
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
@@ -91,18 +95,28 @@ pub struct Desktop<'js> {
    pub account_pings:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.liftAccountLimit` holds by id and plugin.
    pub account_limit:    RefCell<Vec<(u64, String)>>,
+   /// `phoenix.ui.stayAfterForward` holds by id and plugin.
+   pub forward_stays:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.spotify` holds by id, plugin and tweak.
    pub spotify:          RefCell<Vec<(u64, String, Tweak)>>,
    /// `phoenix.ui.addHeaderButton` handlers by id and plugin.
    pub header_buttons:   RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addComposerButton` presses by id and plugin.
    pub composer_buttons: RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.ui.addServerListButton` presses by id and plugin.
+   pub rail_buttons:     RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.ui.addShortcut` handlers by id and plugin.
    pub shortcuts:        RefCell<Vec<(u64, String, Shortcut, Function<'js>)>>,
    /// `phoenix.ui.hideCount` holds by id and plugin.
    pub hidden_counts:    RefCell<Vec<(u64, String, Count)>>,
    /// `phoenix.ui.disableCallIdle` holds by id and plugin.
    pub idle_off:         RefCell<Vec<(u64, String, Timer)>>,
+   /// `phoenix.ui.addUserPanel` panels by id and plugin.
+   pub user_panels:      RefCell<Vec<(u64, String)>>,
+   /// The presses of those panels' buttons.
+   pub user_panel_buttons: RefCell<Vec<ui::UserPanelPress<'js>>>,
+   /// `phoenix.ui.unlockAvatarViewer` holds by id and plugin.
+   pub avatar_unlocks:   RefCell<Vec<(u64, String)>>,
    /// `phoenix.commands.register` commands by lowercase name.
    pub commands:         RefCell<HashMap<String, Registered<'js>>>,
 }
@@ -113,6 +127,7 @@ impl<'js> Desktop<'js> {
       match place {
          Place::Members => &self.members,
          Place::Headers => &self.headers,
+         Place::Channels => &self.channels,
       }
    }
 }
@@ -169,9 +184,11 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
 
 /// Drops the accessories, member decorations, server tooltip lines, context
 /// menu actions, open page callbacks, banners, emoji pick handlers, hidden
-/// counts, call idle holds, sidebar collapses, Read All buttons, account pings,
-/// account limit lifts, header and composer buttons and shortcuts `name`
-/// registered and redraws Discord without them.
+/// counts, call idle holds, avatar viewer unlocks, sidebar collapses, Read All
+/// buttons, account pings, account limit lifts, forward stays, header, composer
+/// and server list buttons and shortcuts `name` registered and redraws Discord
+/// without them.
+#[expect(clippy::too_many_lines, reason = "one cleanup per kind of registration")]
 pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return;
@@ -188,7 +205,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    unload_server_tooltips(&registry, name);
 
-   for place in [Place::Members, Place::Headers] {
+   for place in [Place::Members, Place::Headers, Place::Channels] {
       let mut decorations = registry.decorations(place).borrow_mut();
       let before = decorations.len();
       decorations.retain(|entry| entry.plugin != name);
@@ -241,6 +258,14 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
 
    release_rail_holds(&registry, name);
 
+   registry.forward_stays.borrow_mut().retain(|(_, plugin)| {
+      let held = plugin == name;
+      if held {
+         forward::release();
+      }
+      !held
+   });
+
    registry.spotify.borrow_mut().retain(|&(_, ref plugin, tweak)| {
       let held = plugin == name;
       if held {
@@ -261,6 +286,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       });
 
    ui::unload_composer_buttons(&registry, name);
+   ui::unload_rail_buttons(&registry, name);
 
    registry
       .shortcuts
@@ -280,6 +306,12 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    let mut off = registry.idle_off.borrow_mut();
    off.retain(|(_, plugin, _)| plugin != name);
    call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
+
+   ui::unload_user_panels(&registry, name);
+
+   let mut unlocks = registry.avatar_unlocks.borrow_mut();
+   unlocks.retain(|(_, plugin)| plugin != name);
+   avatar_viewer::unlock(!unlocks.is_empty());
 
    commands::unload(&registry, name);
    fonts::unload(name);

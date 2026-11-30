@@ -15,6 +15,7 @@ pub use servers_tab::{
 };
 
 use std::{
+   cell::Cell,
    collections::HashSet,
    ffi::c_void,
    mem::MaybeUninit,
@@ -72,9 +73,14 @@ pub struct SharedString {
 }
 
 impl SharedString {
+   /// `Static(&'static str)` discriminant.
+   pub const STATIC: u8 = 0x18;
+   /// `Arc<str>` discriminant.
+   pub const ARC: u8 = 0x19;
+
    pub const fn from_static(s: &'static str) -> Self {
       Self {
-         tag:  0x18,
+         tag:  Self::STATIC,
          _pad: [0; 7],
          ptr:  s.as_ptr(),
          len:  s.len(),
@@ -99,7 +105,7 @@ impl SharedString {
          ptr::copy_nonoverlapping(s.as_ptr(), inner.add(16), s.len());
       }
       Self {
-         tag:  0x19,
+         tag:  Self::ARC,
          _pad: [0; 7],
          ptr:  inner.cast_const(),
          len:  s.len(),
@@ -278,14 +284,14 @@ unsafe fn element_press(
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
-   _app: *mut u8,
+   app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase == crate::modal::PHASE_BUBBLE
          && crate::modal::hovered(hitbox, window)
          && let Some(action) = lookup_action((data as u64).wrapping_sub(1))
       {
-         run(action);
+         run(action, window.cast_mut().cast(), app.cast());
          crate::modal::force_redraw();
       }
    });
@@ -313,6 +319,8 @@ type ActionRowFn = unsafe extern "C" fn(
 ) -> *mut RawDiv;
 /// Discord's `alloc_or_oom(align: usize, size: usize) -> *mut u8`.
 type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
+#[cfg(windows)]
+type StyleDefaultFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 
 struct GpuiSymbols {
    caller_loc:       *const c_void,
@@ -334,6 +342,8 @@ struct GpuiSymbols {
    button_new:       ButtonNewFn,
    action_row:       ActionRowFn,
    alloc_or_oom:     AllocOrOomFn,
+   #[cfg(windows)]
+   hover_style:      Option<(usize, StyleDefaultFn)>,
    layout:           GpuiLayout,
 }
 
@@ -385,7 +395,7 @@ enum CatalogGroup {
 impl Default for UiState {
    fn default() -> Self {
       Self {
-         tab:                 Tab::Plugins,
+         tab:                 Tab::General,
          filter:              PluginFilter::All,
          filter_open:         false,
          catalog_filter:      None,
@@ -415,6 +425,7 @@ enum Action {
    ToggleAutoUpdate,
    ReloadAll,
    OpenDevTools,
+   JoinServer,
    CheckUpdates,
    ApplyUpdates,
    RefreshCatalog,
@@ -489,8 +500,8 @@ unsafe fn switch_callback(
 unsafe extern "C" fn button_callback(
    self_ptr: *const u64,
    _event: *const c_void,
-   _window: *mut c_void,
-   _app: *mut c_void,
+   window: *mut c_void,
+   app: *mut c_void,
 ) {
    if self_ptr.is_null() {
       return;
@@ -500,13 +511,15 @@ unsafe extern "C" fn button_callback(
       // Fn>`.
       let id = unsafe { *self_ptr };
       if let Some(action) = lookup_action(id) {
-         run(action);
+         run(action, window, app);
       }
    });
 }
 
-/// Runs a pressed button's or element's action.
-fn run(action: Action) {
+/// Runs a pressed button's or element's action. `window` and `app` are the
+/// live GPUI handles from the callback; actions that do not open a page or
+/// touch GPUI pass null for both.
+fn run(action: Action, window: *mut c_void, app: *mut c_void) {
    let _ = std::panic::catch_unwind(move || {
       match action {
          Action::SetTab(tab) => {
@@ -531,9 +544,14 @@ fn run(action: Action) {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.catalog_filter_open = !ui.catalog_filter_open;
          },
-         Action::OpenPlugin(name) => open_plugin_page(&name),
+         Action::OpenPlugin(name) => open_plugin_page(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
+         Action::JoinServer => {
+            if let Err(err) = phoenix_ui_desktop::open_url(SERVER_INVITE) {
+               log::warn!("sunbird: open invite: {err}");
+            }
+         },
          Action::CheckUpdates => update::check_now(),
          Action::ApplyUpdates => update::apply(),
          Action::RefreshCatalog => update::fetch_catalog(),
@@ -613,6 +631,20 @@ pub fn locate(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> boo
    } else {
       arm64_builders(image, ix)
    };
+   #[cfg(windows)]
+   let hover_style = found.as_ref().ok().and_then(|(gpui, layout, _)| {
+      match crate::located::get("gpui::hover_style", || locate::gpui::hover_style(ix, gpui, layout)) {
+         Ok(hover) => {
+            // SAFETY: the locator found the constructor with its Win64 return slot first.
+            let init = unsafe { std::mem::transmute::<usize, StyleDefaultFn>(hover.default) };
+            Some((hover.slot, init))
+         },
+         Err(err) => {
+            log::warn!("desktop gpui: {err}, leaving hover styling off");
+            None
+         },
+      }
+   });
    let (
       desktop::Gpui {
          caller_loc,
@@ -666,6 +698,8 @@ pub fn locate(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) -> boo
          button_new:       std::mem::transmute::<usize, ButtonNewFn>(button_new),
          action_row:       std::mem::transmute::<usize, ActionRowFn>(action_row),
          alloc_or_oom:     std::mem::transmute::<usize, AllocOrOomFn>(alloc_or_oom),
+         #[cfg(windows)]
+         hover_style,
          layout:           found_layout,
       }
    };
@@ -1145,6 +1179,39 @@ pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
    }
 }
 
+/// Sets a fresh `Div`'s native hover background and gives GPUI a stable ID
+/// to store hover state against. Without the ID, pointer motion won't redraw it.
+#[cfg(windows)]
+#[expect(clippy::cast_ptr_alignment, reason = "the slot uses unaligned reads and writes")]
+pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
+   let Some(sym) = SYMBOLS.get() else { return };
+   let Some((slot, init)) = sym.hover_style else { return };
+   if !crate::modal::set_div_id(div, id) {
+      return;
+   }
+   // SAFETY: the live Div owns its Interactivity box. The locator bounds the
+   // hover slot in that allocation and resolves the initializer for a
+   // StyleRefinement of this size. The host owns and drops the fresh box.
+   unsafe {
+      let inter = div
+         .as_mut_ptr()
+         .add(sym.layout.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      if inter.is_null() {
+         return;
+      }
+      let slot = inter.add(slot).cast::<*mut u8>();
+      if !slot.read_unaligned().is_null() {
+         return;
+      }
+      let hover = (sym.alloc_or_oom)(8, sym.layout.style.bytes);
+      init(hover);
+      Style { ptr: hover, at: &sym.layout.style }.solid_background(color);
+      slot.write_unaligned(hover);
+   }
+}
+
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {
    let sym = SYMBOLS.get()?;
    Some(Builder { sym }.v_stack(gap_px))
@@ -1583,8 +1650,25 @@ fn accessory_muted() -> [f32; 4] {
 pub struct Piece {
    pub text:  String,
    pub color: Option<u32>,
-   /// Asset paths from [`crate::icons::register`], each with its own color.
-   pub icons: Vec<(&'static str, Option<u32>)>,
+   pub icons: Vec<Icon>,
+}
+
+/// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
+/// per frame shown `frame_ms` apart (one for a still icon), in `color`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Icon {
+   pub frames:   Arc<[&'static str]>,
+   pub frame_ms: u32,
+   pub color:    Option<u32>,
+}
+
+impl Icon {
+   /// The frame to draw now.
+   pub fn path(&self) -> &'static str {
+      let at = now_ms() / u64::from(self.frame_ms.max(1));
+      let len = self.frames.len() as u64;
+      usize::try_from(at % len.max(1)).map_or(self.frames[0], |idx| self.frames[idx])
+   }
 }
 
 /// GPUI's `Svg` builders and layout, resolved by [`locate_svg`].
@@ -1727,13 +1811,16 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
          let mut icons = b.h_row(2.0, false);
-         for &(path, color) in &piece.icons {
+         for icon in &piece.icons {
+            if icon.frames.len() > 1 {
+               DREW_ANIMATED.set(true);
+            }
             let mut icon = svg_icon(
                b,
                svg,
-               path,
+               icon.path(),
                gpui_px(font_px + 3.0),
-               color.map_or(hsla, argb_to_hsla),
+               icon.color.map_or(hsla, argb_to_hsla),
             );
             b.push_any(&mut icons, &mut icon);
          }
@@ -1745,6 +1832,24 @@ fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Opti
       }
    }
    row
+}
+
+thread_local! {
+   /// Whether an animated icon was drawn since [`take_animation_drawn`] last
+   /// asked.
+   static DREW_ANIMATED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn now_ms() -> u64 {
+   static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+   u64::try_from(EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis())
+      .unwrap_or(u64::MAX)
+}
+
+/// Whether an animated icon was drawn since the last call, so the render that
+/// drew it asks GPUI for the next frame.
+pub fn take_animation_drawn() -> bool {
+   DREW_ANIMATED.replace(false)
 }
 
 /// Adds `pieces` as one more child of a `Div` Discord built by value, like the
@@ -1815,6 +1920,49 @@ pub fn wrap_with_rows(
    true
 }
 
+/// Replaces the `AnyElement` at `slot` with a row of `start` pieces, it, and
+/// `end` pieces pushed to the far end of the space it sits in, `gap` pixels
+/// apart.
+pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], gap: f32) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   if slot.is_null() || sym.div_push_any.is_none() || sym.str_into_any.is_none() {
+      return false;
+   }
+   let b = Builder { sym };
+   let mut row = b.h_row(gap, false);
+   if !start.is_empty() {
+      row = b.push_div(row, inline_row(&b, start, 13.0));
+   }
+   // SAFETY: takes the element out of `slot`, which is written back before
+   // returning whatever happens.
+   let mut original = unsafe { ptr::read(slot) };
+   if !b.push_any(&mut row, &mut original) {
+      // SAFETY: puts the untouched element back.
+      unsafe { ptr::write(slot, original) };
+      return false;
+   }
+   if !end.is_empty() {
+      const OVERFLOW_HIDDEN: u8 = 2;
+      // A long name gives way and clips instead of running under the end
+      // pieces, which keep their width.
+      b.style_div(&mut row, |s| {
+         s.length(s.at.min_size[0], gpui_px(0.0));
+         s.float(s.at.flex_shrink, 1.0);
+         s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
+      });
+      let mut tail = inline_row(&b, end, 13.0);
+      b.style_div(&mut tail, |s| s.float(s.at.flex_shrink, 0.0));
+      let mut spread = b.h_row(gap, true);
+      b.style_div(&mut spread, |s| s.length(s.at.size[0], W_FULL));
+      spread = b.push_div(spread, row);
+      row = b.push_div(spread, tail);
+   }
+   b.write_any(row, slot);
+   true
+}
+
 // ---------------------------------------------------------------------------
 // Sunbird Categorized Native GPUI Settings Page
 // ---------------------------------------------------------------------------
@@ -1840,6 +1988,8 @@ const DESKTOP_FULL: &[&str] = &[
    "desktop-themes",
    "fakenitro",
    "member-count",
+   "read-all",
+   "view-icons",
 ];
 
 const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
@@ -1942,6 +2092,14 @@ pub fn render_sunbird_page(
    let mut tab_bar = b.h_row(8.0, false);
    tab_bar = b.push_button(
       tab_bar,
+      "sunbird-tab-general",
+      "General & Updates",
+      variant_for(Tab::General),
+      BtnSize::Small,
+      Action::SetTab(Tab::General),
+   );
+   tab_bar = b.push_button(
+      tab_bar,
       "sunbird-tab-plugins",
       &format!("Plugins ({})", plugins.len()),
       variant_for(Tab::Plugins),
@@ -1966,14 +2124,6 @@ pub fn render_sunbird_page(
          Action::SetTab(Tab::Servers),
       );
    }
-   tab_bar = b.push_button(
-      tab_bar,
-      "sunbird-tab-general",
-      "General & Updates",
-      variant_for(Tab::General),
-      BtnSize::Small,
-      Action::SetTab(Tab::General),
-   );
    root = b.push_div(root, tab_bar);
    root = b.push_div(root, b.divider());
 
@@ -2464,9 +2614,10 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
 /// it.
 static PLUGIN_PAGE: Mutex<Option<u64>> = Mutex::new(None);
 
-fn open_plugin_page(name: &str) {
+fn open_plugin_page(name: &str, window: *mut c_void, app: *mut c_void) {
    crate::modal::refill_page_fields();
    if let Some(spec) = plugin_page(name) {
+      crate::modal::prime_page(&spec, app, window);
       *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
          Some(crate::modal::open_page(spec));
    }
@@ -2543,8 +2694,10 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
    let mut actions = Vec::new();
    let owned = plugin.name.clone();
    actions.push(page_button("Edit Code", false, move || {
-      run(Action::EditPluginCode(owned.clone()));
+      // Edit Code does not touch the GPUI window or app context.
+      run(Action::EditPluginCode(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
    }));
+
    if plugin.state.is_on() && plugin.installed {
       let owned = plugin.name.clone();
       actions.push(page_button("Reload", false, move || {
@@ -2552,6 +2705,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
          refresh_plugin_page(&owned);
       }));
    }
+
    if !plugin.state.is_on() && plugin.installed {
       let owned = plugin.name.clone();
       actions.push(ModalButton {
@@ -2559,7 +2713,8 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
          danger:   true,
          primary:  false,
          on_press: Arc::new(move || {
-            run(Action::UninstallPlugin(owned.clone()));
+            // Removing a plugin does not touch the GPUI window or app context.
+            run(Action::UninstallPlugin(owned.clone()), std::ptr::null_mut(), std::ptr::null_mut());
             let page = *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(id) = page {
                crate::modal::close_page(id);
@@ -2567,6 +2722,7 @@ fn plugin_page(name: &str) -> Option<PageModalSpec> {
          }),
       });
    }
+
    sections.push(ModalSection::Buttons {
       title:   None,
       buttons: actions,
@@ -2809,7 +2965,22 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
          upd_act,
       ),
    );
+   upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
    b.push_div(root, upd_card)
+}
+
+const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+
+fn server_row(b: &Builder) -> RawDiv {
+   b.action_row(
+      "sunbird-join-server",
+      "Sunbird Discord Server",
+      "Get help, report bugs, and follow new releases.",
+      "Join Server",
+      BtnVariant::Secondary,
+      BtnSize::Medium,
+      Action::JoinServer,
+   )
 }
 
 fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {

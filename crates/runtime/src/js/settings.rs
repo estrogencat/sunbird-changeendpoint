@@ -225,6 +225,42 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
    })
 }
 
+/// A plugin picking select `key`'s option itself, as when what it applied
+/// differs from what the user tapped. It saves and redraws the setting without
+/// running `onChange`.
+fn choose(ctx: &Ctx<'_>, plugin: &str, key: &str, value: String) -> rquickjs::Result<()> {
+   let registry = ctx
+      .userdata::<Registry<'_>>()
+      .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
+   let known = registry.defined.borrow().get(plugin).is_some_and(|list| {
+      list.iter().any(|definition| {
+         definition.key == key
+            && matches!(&definition.kind, Kind::Select { options, .. }
+               if options.iter().any(|choice| choice.value == value))
+      })
+   });
+   if !known {
+      return Err(Exception::throw_type(
+         ctx,
+         &format!("setting {key}: {value:?} is not one of its options"),
+      ));
+   }
+   registry
+      .chosen
+      .borrow_mut()
+      .entry(plugin.to_owned())
+      .or_default()
+      .insert(key.to_owned(), Chosen::Text(value));
+   // Saving takes the engine, which this call holds until the plugin returns.
+   std::thread::spawn(|| {
+      if let Some(engine) = crate::engine() {
+         engine.save_choices();
+      }
+      crate::refresh_settings();
+   });
+   Ok(())
+}
+
 /// Records `schema` as the plugin's settings and returns an object with one
 /// getter per non-button key that reads the user's current choice.
 fn define<'js>(
@@ -239,7 +275,9 @@ fn define<'js>(
       definitions.push(Definition {
          title: spec.get("title")?,
          description: spec.get("description")?,
-         multiline: spec.get::<_, Option<bool>>("multiline")?.unwrap_or_default(),
+         multiline: spec
+            .get::<_, Option<bool>>("multiline")?
+            .unwrap_or_default(),
          on_change: spec.get("onChange")?,
          kind,
          key,
@@ -251,7 +289,7 @@ fn define<'js>(
       if matches!(definition.kind, Kind::Button(_)) {
          continue;
       }
-      let (plugin, key) = (plugin.to_owned(), definition.key.clone());
+      let (owner, key) = (plugin.to_owned(), definition.key.clone());
       let read = move |ctx: Ctx<'js>| -> rquickjs::Result<Value<'js>> {
          let registry = ctx
             .userdata::<Registry<'js>>()
@@ -259,12 +297,12 @@ fn define<'js>(
          let defined = registry.defined.borrow();
          let chosen = registry.chosen.borrow();
          let Some(definition) = defined
-            .get(&plugin)
+            .get(&owner)
             .and_then(|list| list.iter().find(|definition| definition.key == key))
          else {
             return Ok(Value::new_undefined(ctx.clone()));
          };
-         let picked = chosen.get(&plugin).and_then(|values| values.get(&key));
+         let picked = chosen.get(&owner).and_then(|values| values.get(&key));
          match definition.kind.current(picked) {
             Control::Switch(on) => on.into_js(&ctx),
             Control::Text(text) | Control::Secret(text) => text.into_js(&ctx),
@@ -273,10 +311,19 @@ fn define<'js>(
             Control::Button => Ok(Value::new_undefined(ctx.clone())),
          }
       };
-      values.prop(
-         definition.key.as_str(),
-         Accessor::new_get(read).enumerable(),
-      )?;
+      if matches!(definition.kind, Kind::Select { .. }) {
+         let (plugin, key) = (plugin.to_owned(), definition.key.clone());
+         let write = move |ctx: Ctx<'js>, value: String| choose(&ctx, &plugin, &key, value);
+         values.prop(
+            definition.key.as_str(),
+            Accessor::new(read, write).enumerable(),
+         )?;
+      } else {
+         values.prop(
+            definition.key.as_str(),
+            Accessor::new_get(read).enumerable(),
+         )?;
+      }
    }
    ctx.userdata::<Registry<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?

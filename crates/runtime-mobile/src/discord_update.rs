@@ -30,6 +30,7 @@ use patcher::{
    PackageName,
    Payload,
    Runtime,
+   frida,
    manifest::Info,
    zip,
 };
@@ -472,7 +473,9 @@ fn update(build: &Build) -> Result<(), String> {
 
 /// The libraries the installed APK carries beside the loader that Discord's
 /// own ABI split lacks, like `ShadowHook`'s probe, so the update keeps them.
-/// The loader and the plugin bundle are made anew.
+/// The loader and the plugin bundle are made anew. The site's Frida gadget
+/// stays behind, since its script still bundles the plugins it was patched
+/// with.
 fn carried(abi: &[u8]) -> Result<Vec<Library>, String> {
    let base = crate::host::base_apk().map_err(|err| err.to_string())?;
    // An install from separate splits keeps its libraries in the ABI split
@@ -497,6 +500,10 @@ fn carried(abi: &[u8]) -> Result<Vec<Library>, String> {
             continue;
          };
          if name == LOADER || name == PLUGIN_BUNDLE || shipped.contains(&record.name) {
+            continue;
+         }
+         if frida::FILES.contains(&name) {
+            log::info!("discord update: leaving out the Frida gadget's {name}");
             continue;
          }
          let data = record

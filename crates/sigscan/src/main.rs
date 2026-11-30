@@ -368,29 +368,8 @@ fn check(
          report("notification gate", desktop::notification_gate(image).map(at));
          if abi == x86::Abi::SysV {
             report(
-               "wayland frame",
-               desktop::wayland_frame(image).map(|found| {
-                  format!(
-                     "{} (force_render +{:#x}, ping {})",
-                     at(found.frame),
-                     found.force_render,
-                     at(found.ping)
-                  )
-               }),
-            );
-            report(
                "va scaler lookup",
                desktop::va_scaler_lookup(image).map(|skip| at(skip.at)),
-            );
-            report(
-               "linux primary display",
-               desktop::linux_primary_display(image).map(|found| {
-                  format!(
-                     "{} (displays {})",
-                     at(found.primary_display),
-                     at(found.displays)
-                  )
-               }),
             );
          }
          report(
@@ -466,6 +445,17 @@ fn check(
                .map(|l| format!("{:x?}", l.style))
                .map_err(|_| "needs the layouts".to_owned()),
          );
+         if abi == x86::Abi::Win64 {
+            report(
+               "hover style",
+               gpui.as_ref()
+                  .ok()
+                  .zip(layouts.as_ref().ok())
+                  .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
+                  .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
+                  .map(|hover| format!("slot +{:#x}, initializer {}", hover.slot, at(hover.default))),
+            );
+         }
          report(
             "member row",
             desktop::member_row(image).map(|row| {
@@ -576,27 +566,60 @@ fn check(
                })
                .map_err(Clone::clone),
          );
+         let header = row
+            .as_ref()
+            .map_err(|_| "needs the message row".to_owned())
+            .and_then(|row| locate::message::message_body(ix, row.func))
+            .and_then(|body| desktop::message_header(image, body.func));
          report(
             "message header",
-            row.as_ref()
-               .map_err(|_| "needs the message row".to_owned())
-               .and_then(|row| locate::message::message_body(ix, row.func))
-               .and_then(|body| desktop::message_header(image, body.func))
-               .map(|header| {
-                  let sites = header
-                     .sites
-                     .iter()
-                     .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
-                     .collect::<Vec<_>>()
-                     .join(", ");
+            header.as_ref().map_err(Clone::clone).map(|header| {
+               let sites = header
+                  .sites
+                  .iter()
+                  .map(|site| format!("{} [{}+{:#x}]", at(site.site), header.frame, site.slot))
+                  .collect::<Vec<_>>()
+                  .join(", ");
+               format!(
+                  "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} (color \
+                   +{:#x})",
+                  at(header.child_node),
+                  at(header.svg.new),
+                  at(header.svg.push),
+                  header.svg.size,
+                  header.svg.color
+               )
+            }),
+         );
+         report(
+            "header text",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| desktop::node_text(image, header))
+               .map(|text| {
                   format!(
-                     "name calls {sites}; child_node {}, svg_new {}, push_svg {}, leaf {:#x} \
-                      (color +{:#x})",
-                     at(header.child_node),
-                     at(header.svg.new),
-                     at(header.svg.push),
-                     header.svg.size,
-                     header.svg.color
+                     "node_new {}, text_color {}, push_text {}",
+                     at(text.new),
+                     at(text.color),
+                     at(text.push)
+                  )
+               }),
+         );
+         report(
+            "header name style",
+            header
+               .as_ref()
+               .map_err(|_| "needs the message header".to_owned())
+               .and_then(|header| desktop::name_style(image, header))
+               .map(|style| {
+                  format!(
+                     "typography {} style {:#x}, scale {}, line_height {} {}px",
+                     at(style.typography),
+                     style.style,
+                     at(style.scale),
+                     at(style.line_height),
+                     style.height
                   )
                }),
          );
@@ -808,14 +831,6 @@ fn check(
                "va scaler",
                phoenix_sigs::macos::va_scaler_lookup(image).map(|skip| at(skip.at)),
             );
-            report(
-               "wayland frame",
-               phoenix_sigs::locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
-            );
-            report(
-               "primary display",
-               phoenix_sigs::locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
-            );
          }
       },
       Machine::Aarch64 if macho => {
@@ -844,6 +859,16 @@ fn check(
          );
       },
       Machine::Aarch64 | Machine::Arm => {},
+   }
+   if family == Family::Desktop && !macho && image.pdata.is_none() {
+      report(
+         "wayland frame",
+         locate::wayland_frame(ix).map(|found| format!("{found:x?}")),
+      );
+      report(
+         "primary display",
+         locate::linux_primary_display(ix).map(|found| format!("{found:x?}")),
+      );
    }
    for locator in LOCATORS
       .iter()

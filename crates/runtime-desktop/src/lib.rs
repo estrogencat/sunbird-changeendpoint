@@ -10,34 +10,38 @@ mod account_pings;
 mod account_switch;
 mod attachments;
 mod audio;
+mod avatar_viewer;
 mod badges;
+mod cache;
 mod call_idle;
 mod channel_icons;
 mod channel_order;
+mod channels;
 mod client_commands;
 mod commands;
 mod composer;
 mod config;
 mod context_menu;
 mod counts;
-mod discord;
 mod discord_version;
+mod discord;
 mod discover;
 mod double_click;
 mod emoji;
 mod endpoints;
 mod fetch;
+mod forward;
 mod gateway_send;
 mod gifs;
-mod gpui;
 mod gpui_font;
 mod gpui_theme;
+mod gpui;
 mod headers;
 mod health;
 mod icons;
 mod js;
-mod login_form;
 mod located;
+mod login_form;
 pub mod mana_theme;
 mod members;
 mod message;
@@ -54,6 +58,8 @@ mod recovery;
 #[cfg(windows)]
 mod restart;
 mod servers;
+mod rows;
+mod server_list;
 mod server_tooltip;
 mod settings;
 mod shortcuts;
@@ -64,6 +70,7 @@ mod sticker;
 mod toolbar;
 mod tweaks;
 mod upload_limit;
+mod user_panel;
 
 use std::{
    ffi::c_void,
@@ -229,7 +236,7 @@ static PREPARED: Mutex<Option<(Image<'static>, &'static GatewayRegistry)>> = Mut
 /// reading the gateway registry and HTTP vtables once started, so hooks swapped
 /// later from [`start`]'s thread never run. [`start`] picks up what this
 /// hooked.
-#[expect(clippy::too_many_lines, reason = "one line per feature")]
+#[expect(clippy::too_many_lines, reason = "one line per feature, in install order")]
 pub fn prepare(home: &Path) -> Result<(), Error> {
    use health::{
       critical,
@@ -281,6 +288,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("members", || members::install(&image));
+   feature("channels", || channels::install(&image, &ix));
    if let Some(header) = header {
       feature("headers", || headers::install(&image, header));
       feature("message", || message::install(&image));
@@ -290,11 +298,15 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    }
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
+   feature("server_list", || server_list::install(&image, &ix));
+   feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    feature("icons", || icons::install(&image));
    feature("composer", || composer::install(&image));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("user_panel", || user_panel::install(&image, &ix));
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
+   feature("forward", || forward::install(&ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("read_all", || read_all::install(&image, &ix));
    feature("account_pings", || account_pings::install(&image, &ix));
@@ -637,6 +649,10 @@ impl Platform for Desktop {
       );
       phoenix_ui_desktop::notify("Sunbird ready", Some(&ready_body));
       std::thread::spawn(discord_version::check);
+      match phoenix_ui_desktop::claim_links() {
+         Ok(()) | Err(phoenix_ui_desktop::Error::Unsupported) => {},
+         Err(err) => log::info!("discord links stay with Discord: {err}"),
+      }
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {

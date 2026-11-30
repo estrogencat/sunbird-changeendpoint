@@ -74,13 +74,14 @@ fi
 if [ -z "$discord" ]; then
    # The newest AppImage wins when an older download is still around.
    discord=$(ls -t "$PWD"/*[Dd]iscord*.AppImage "$HOME"/Applications/*[Dd]iscord*.AppImage \
-      "$HOME"/Downloads/*[Dd]iscord*.AppImage "$HOME"/Desktop/*[Dd]iscord*.AppImage \
+      "$HOME"/AppImages/*[Dd]iscord*.AppImage "$HOME"/Downloads/*[Dd]iscord*.AppImage \
+      "$HOME"/Desktop/*[Dd]iscord*.AppImage \
       2>/dev/null | head -n 1 || true)
 fi
 if [ -z "$discord" ]; then
    cat >&2 <<EOF
 Couldn't find Discord Phoenix. Looked for discord-phoenix on PATH and for a
-Discord AppImage in $PWD, ~/Applications, ~/Downloads and ~/Desktop.
+Discord AppImage in $PWD, ~/Applications, ~/AppImages, ~/Downloads and ~/Desktop.
 
 Download Discord Phoenix's AppImage, then run this again with its path:
   $script /path/to/discord-desktop.AppImage

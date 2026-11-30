@@ -34,6 +34,12 @@ pub enum Insn {
       imm:  usize,
       wide: bool,
    },
+   /// `cmp rn, rm`, `subs xzr/wzr, rn, rm` with no shift.
+   CmpReg {
+      rn:   Reg,
+      rm:   Reg,
+      wide: bool,
+   },
    /// `ldr`/`ldrb`/`ldrh` with an unsigned scaled offset: `size` bytes at
    /// `[rn, #offset]`.
    Load {
@@ -202,6 +208,14 @@ pub fn decode(word: u32, pc: usize) -> Insn {
          Insn::CmpImm {
             rn,
             imm: imm << (12 * shift),
+            wide,
+         }
+      },
+      // subs (shifted register, unshifted) to the zero register: cmp.
+      _ if word & 0x7FE0_FC00 == 0x6B00_0000 && rd == 31 => {
+         Insn::CmpReg {
+            rn,
+            rm: ((word >> 16) & 0x1F) as Reg,
             wide,
          }
       },
@@ -401,6 +415,7 @@ fn format_insn(word: u32, pc: usize) -> String {
       Insn::Adr { rd, target } => format!("adr {}, {target:#x}", x(rd, true)),
       Insn::AddImm { rd, rn, imm } => format!("add {}, {}, #{imm:#x}", sp(rd), sp(rn)),
       Insn::CmpImm { rn, imm, wide } => format!("cmp {}, #{imm:#x}", x(rn, wide)),
+      Insn::CmpReg { rn, rm, wide } => format!("cmp {}, {}", x(rn, wide), x(rm, wide)),
       Insn::Load {
          rt,
          rn,

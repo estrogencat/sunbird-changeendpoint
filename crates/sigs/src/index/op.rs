@@ -250,7 +250,7 @@ pub struct Step {
    pub writeback: Option<(Reg, isize)>,
    /// Every general-purpose register the instruction writes, a bit per
    /// [`Reg`], whatever `op` it lowered to. The stack pointer's moves are in
-   /// `writeback` or `op` instead, and Thumb-2 leaves this empty.
+   /// `writeback` or `op` instead.
    pub writes:    u32,
    pub native:    Native,
 }

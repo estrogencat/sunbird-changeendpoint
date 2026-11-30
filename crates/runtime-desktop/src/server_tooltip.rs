@@ -33,6 +33,10 @@ use phoenix_sigs::locate::server_tooltip;
 
 use crate::{
    accessories::invalidate_discord_windows,
+   cache::{
+      BoundedCache,
+      batch,
+   },
    gpui::{
       self,
       Piece,
@@ -89,7 +93,8 @@ struct Drawn {
    burst: u64,
 }
 /// What the plugins returned per server.
-static CACHE: LazyLock<RwLock<HashMap<u64, Entry>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+static CACHE: LazyLock<RwLock<BoundedCache<Entry>>> =
+   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
 static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 /// Held while the worker starts, so two threads never start one each.
 static STARTING: Mutex<()> = Mutex::new(());
@@ -97,10 +102,6 @@ static STARTING: Mutex<()> = Mutex::new(());
 static WARNED: AtomicBool = AtomicBool::new(false);
 /// Bumped whenever the cache is dropped, so rows rendered before are not kept.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
-/// How many times `update(guild)` stored rows, per server, so the worker never
-/// keeps a render it started before one over the newer rows.
-static UPDATES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
-
 /// Hooks the tooltip's render, before Discord's threads run.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::supports_accessories() {
@@ -172,8 +173,19 @@ fn drawn(guild: u64) {
    let mut drawn = DRAWN.lock().unwrap_or_else(PoisonError::into_inner);
    if drawn.len() >= MAX_DRAWN && !drawn.contains_key(&guild) {
       drawn.retain(|_, at| now.saturating_sub(at.last) <= 60_000);
+      if drawn.len() >= MAX_DRAWN
+         && let Some(oldest) = drawn
+            .iter()
+            .min_by_key(|(_, at)| at.last)
+            .map(|(&id, _)| id)
+      {
+         drawn.remove(&oldest);
+      }
    }
-   let entry = drawn.entry(guild).or_insert(Drawn { last: 0, burst: now });
+   let entry = drawn.entry(guild).or_insert(Drawn {
+      last:  0,
+      burst: now,
+   });
    if now.saturating_sub(entry.last) > BURST_GAP_MS {
       entry.burst = now;
    }
@@ -203,16 +215,6 @@ pub fn set_rendered(guild: u64, rows: Rows, generation: u64) {
    store(guild, rows, generation, None);
 }
 
-/// How many times `update(guild)` stored rows for `guild`.
-fn updates(guild: u64) -> u64 {
-   UPDATES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(&guild)
-      .copied()
-      .unwrap_or_default()
-}
-
 /// Keeps what the plugins returned for `guild`, rendered at `generation`, and
 /// repaints when it changed the tooltip on screen. Rows rendered before the
 /// cache was dropped are not kept, so the next lookup asks again, and neither
@@ -221,20 +223,12 @@ fn updates(guild: u64) -> u64 {
 /// updates them all at once.
 fn store(guild: u64, rows: Rows, generation: u64, seen: Option<u64>) {
    let changed = CACHE.write().is_ok_and(|mut cache| {
-      let mut updates = UPDATES.lock().unwrap_or_else(PoisonError::into_inner);
-      if GENERATION.load(Ordering::Acquire) != generation {
+      if GENERATION.load(Ordering::Acquire) != generation
+         || seen.is_some_and(|seen| cache.revision(guild) != Some(seen))
+      {
          return false;
       }
-      match seen {
-         Some(seen) if updates.get(&guild).copied().unwrap_or_default() != seen => return false,
-         Some(_) => {},
-         None => *updates.entry(guild).or_default() += 1,
-      }
-      drop(updates);
-      if cache.len() > MAX_CACHE_ENTRIES {
-         cache.clear();
-      }
-      let same = matches!(cache.get(&guild), Some(Entry::Ready(old)) if same_rows(old, &rows));
+      let same = matches!(cache.get(guild), Some(Entry::Ready(old)) if same_rows(old, &rows));
       cache.insert(guild, Entry::Ready(rows));
       !same
    });
@@ -282,18 +276,14 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
 /// Renders each server asked for, the ones asked for meanwhile in one batch.
 fn render_requests(rx: &mpsc::Receiver<u64>) {
    while let Ok(guild) = rx.recv() {
-      let mut batch = vec![guild];
-      while let Ok(more) = rx.try_recv() {
-         if !batch.contains(&more) {
-            batch.push(more);
-         }
-      }
-      for guild in batch {
+      for guild in batch(guild, rx) {
          if ACTIVE.load(Ordering::Acquire) == 0 {
             break;
          }
          let generation = generation();
-         let seen = updates(guild);
+         let Some(seen) = CACHE.read().ok().and_then(|cache| cache.revision(guild)) else {
+            continue;
+         };
          let rows = phoenix_runtime::engine()
             .map_or_default(|engine| crate::js::ui::render_server_tooltip(&engine, guild));
          store(guild, rows, generation, Some(seen));
@@ -306,7 +296,7 @@ fn render_requests(rx: &mpsc::Receiver<u64>) {
 /// the pointer moves to while the cached rows draw at once.
 fn lookup(guild: u64, opened: bool) -> Option<Rows> {
    if let Ok(cache) = CACHE.read()
-      && let Some(entry) = cache.get(&guild)
+      && let Some(entry) = cache.get(guild)
    {
       if opened && matches!(entry, Entry::Ready(_)) {
          let _ = worker().map(|tx| tx.send(guild));
@@ -317,7 +307,7 @@ fn lookup(guild: u64, opened: bool) -> Option<Rows> {
       };
    }
    let ask = CACHE.write().is_ok_and(|mut cache| {
-      if cache.contains_key(&guild) {
+      if cache.contains_key(guild) {
          return false;
       }
       cache.insert(guild, Entry::Pending);
@@ -325,8 +315,10 @@ fn lookup(guild: u64, opened: bool) -> Option<Rows> {
    });
    if ask && worker().is_none_or(|tx| tx.send(guild).is_err()) {
       // Nothing renders it, so a later lookup asks again.
-      if let Ok(mut cache) = CACHE.write() {
-         cache.remove(&guild);
+      if let Ok(mut cache) = CACHE.write()
+         && matches!(cache.get(guild), Some(Entry::Pending))
+      {
+         cache.remove(guild);
       }
    }
    None

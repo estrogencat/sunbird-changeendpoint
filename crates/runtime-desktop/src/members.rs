@@ -7,7 +7,6 @@
 //! row are pointed at a detour that adds plugin decorations right after it.
 
 use std::{
-   collections::HashMap,
    ffi::c_void,
    sync::{
       LazyLock,
@@ -28,6 +27,10 @@ use crate::{
    accessories::{
       RenderedAccessory,
       invalidate_discord_windows,
+   },
+   cache::{
+      BoundedCache,
+      batch,
    },
    gpui,
 };
@@ -51,6 +54,8 @@ pub enum Place {
    Members,
    /// After authors' names in message headers.
    Headers,
+   /// Before channel names in the channel list, keyed by channel id.
+   Channels,
 }
 
 impl Place {
@@ -58,6 +63,7 @@ impl Place {
       match self {
          Self::Members => &MEMBERS,
          Self::Headers => &HEADERS,
+         Self::Channels => &CHANNELS,
       }
    }
 }
@@ -67,19 +73,20 @@ impl Place {
 pub struct Decorations {
    place:  Place,
    active: AtomicUsize,
-   cache:  LazyLock<RwLock<HashMap<u64, CacheEntry>>>,
+   cache:  LazyLock<RwLock<BoundedCache<CacheEntry>>>,
    worker: OnceLock<mpsc::Sender<u64>>,
 }
 
 pub static MEMBERS: Decorations = Decorations::new(Place::Members);
 pub static HEADERS: Decorations = Decorations::new(Place::Headers);
+pub static CHANNELS: Decorations = Decorations::new(Place::Channels);
 
 impl Decorations {
    const fn new(place: Place) -> Self {
       Self {
          place,
          active: AtomicUsize::new(0),
-         cache: LazyLock::new(|| RwLock::new(HashMap::new())),
+         cache: LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES))),
          worker: OnceLock::new(),
       }
    }
@@ -101,19 +108,26 @@ impl Decorations {
       }
    }
 
-   /// Stores what the decorations drew for `user_id` and repaints when it
-   /// changed.
+   /// Stores what the decorations drew for `user_id` (a channel id for
+   /// [`Place::Channels`]) and repaints when it changed.
    pub fn set_rendered(&self, user_id: u64, mut items: Vec<RenderedAccessory>) {
       items.sort_by_key(|a| a.priority);
       let changed = self.cache.write().is_ok_and(|mut map| {
-         if map.len() > MAX_CACHE_ENTRIES {
-            map.clear();
-         }
-         let same = matches!(map.get(&user_id), Some(CacheEntry::Ready(old)) if *old == items);
+         let same = matches!(map.get(user_id), Some(CacheEntry::Ready(old)) if *old == items);
          map.insert(user_id, CacheEntry::Ready(items));
          !same
       });
       if changed {
+         self.redraw();
+      }
+   }
+
+   /// Repaints for a change, which for channels can wait on the frames the
+   /// channel list draws anyway.
+   fn redraw(&self) {
+      if matches!(self.place, Place::Channels) {
+         crate::channels::redraw_soon();
+      } else {
          invalidate_discord_windows();
       }
    }
@@ -124,25 +138,37 @@ impl Decorations {
          let name = match self.place {
             Place::Members => "sunbird-members",
             Place::Headers => "sunbird-headers",
+            Place::Channels => "sunbird-channels",
          };
          let _ = std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
                while let Ok(id) = rx.recv() {
-                  let mut batch = vec![id];
-                  while let Ok(more) = rx.try_recv() {
-                     if !batch.contains(&more) {
-                        batch.push(more);
-                     }
-                  }
-                  for uid in batch {
+                  for uid in batch(id, &rx) {
                      if self.active.load(Ordering::Acquire) == 0 {
                         break;
                      }
-                     let items = phoenix_runtime::engine().map_or_default(|engine| {
+                     let Some(revision) = self.cache.read().ok().and_then(|map| {
+                        if matches!(map.get(uid), Some(CacheEntry::Pending)) {
+                           map.revision(uid)
+                        } else {
+                           None
+                        }
+                     }) else {
+                        continue;
+                     };
+                     let mut items = phoenix_runtime::engine().map_or_default(|engine| {
                         crate::js::ui::render_decorations(&engine, self.place, uid)
                      });
-                     self.set_rendered(uid, items);
+                     items.sort_by_key(|a| a.priority);
+                     let drawn = !items.is_empty();
+                     let published = self.cache.write().is_ok_and(|mut map| {
+                        map.replace_at(uid, revision, CacheEntry::Ready(items))
+                           .is_some()
+                     });
+                     if published && drawn {
+                        self.redraw();
+                     }
                   }
                }
             });
@@ -153,7 +179,7 @@ impl Decorations {
    /// What the decorations drew for `user_id`, queueing them when unknown.
    pub fn lookup(&'static self, user_id: u64) -> Option<Vec<RenderedAccessory>> {
       if let Ok(map) = self.cache.read()
-         && let Some(entry) = map.get(&user_id)
+         && let Some(entry) = map.get(user_id)
       {
          return match entry {
             CacheEntry::Ready(items) if !items.is_empty() => Some(items.clone()),
@@ -161,11 +187,8 @@ impl Decorations {
          };
       }
       let queue = self.cache.write().is_ok_and(|mut map| {
-         if map.contains_key(&user_id) {
+         if map.contains_key(user_id) {
             return false;
-         }
-         if map.len() > MAX_CACHE_ENTRIES {
-            map.clear();
          }
          map.insert(user_id, CacheEntry::Pending);
          true

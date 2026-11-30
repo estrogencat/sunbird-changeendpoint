@@ -40,10 +40,13 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::highlight::{
-   self,
-   JsonKind,
-   Kind,
+use phoenix_runtime::{
+   highlight::{
+      self,
+      JsonKind,
+      Kind,
+   },
+   js::At,
 };
 use phoenix_sigs::desktop::{
    self,
@@ -235,8 +238,57 @@ struct CodeEditorModal {
    plugin:       String,
    pending_init: Option<String>,
    status:       FieldStatus,
+   /// Where the last save stopped, drawn under the status.
+   excerpt:      Option<Excerpt>,
+   /// The code drawn read-only in color, or `None` while it is edited, shared
+   /// since every frame's snapshot holds it.
+   preview:      Option<Arc<CodeLines>>,
    /// The page it opened over, which comes back when it closes.
    under:        Option<(u64, PageModalSpec)>,
+}
+
+/// The lines around where a plugin's code failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Excerpt {
+   /// The first line's number, counted from 1.
+   first: usize,
+   text:  String,
+   /// The failing line and column, marked with a caret.
+   caret: Option<(usize, usize)>,
+}
+
+impl Excerpt {
+   /// Lines shown before and after the failing one.
+   const AROUND: usize = 2;
+
+   fn of(code: &str, at: At) -> Option<Self> {
+      let lines: Vec<&str> = code
+         .split('\n')
+         .map(|line| line.trim_end_matches('\r'))
+         .collect();
+      let (first, last, caret) = match at {
+         At::Line { line, column } => {
+            let first = line.saturating_sub(Self::AROUND).max(1);
+            (
+               first,
+               (line + Self::AROUND).min(lines.len()),
+               Some((line, column)),
+            )
+         },
+         // A missing `}` shows at the end, so show the last lines that hold
+         // code.
+         At::End => {
+            let last = lines.iter().rposition(|line| !line.trim().is_empty())? + 1;
+            (last.saturating_sub(Self::AROUND).max(1), last, None)
+         },
+         At::Nowhere => return None,
+      };
+      Some(Self {
+         first,
+         text: lines.get(first - 1..last)?.join("\n"),
+         caret,
+      })
+   }
 }
 
 #[derive(Clone)]
@@ -346,12 +398,6 @@ struct RawEntity {
 }
 const _: () = assert!(size_of::<RawEntity>() == layout::ENTITY);
 
-#[repr(C, align(8))]
-struct RawContext {
-   app:  *mut c_void,
-   weak: RawEntity,
-}
-
 #[repr(C)]
 struct RawVecAny {
    cap: usize,
@@ -380,20 +426,16 @@ type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) 
 type CxNewFieldFn =
    unsafe extern "C" fn(*mut RawEntity, *mut c_void, *mut c_void) -> *mut RawEntity;
 type EntityMapGetFn = unsafe extern "C" fn(*mut c_void, u32, u32) -> *mut c_void;
-type EntityDowngradeFn = unsafe extern "C" fn(*mut RawEntity, *const RawEntity) -> *mut RawEntity;
-type WeakDropFn = unsafe extern "C" fn(*mut c_void);
 type TextGetFn =
    unsafe extern "C" fn(*mut SharedString, *const c_void, *const c_void) -> *mut SharedString;
-type SetValueFn = unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_void, *mut c_void);
-type UpdateEntityDynFn = unsafe extern "C" fn(
-   *mut c_void,
-   *const RawEntity,
-   *const u8,
-   usize,
-   *mut c_void,
-   *const RcFnVtbl,
-);
-type ArcDropSlowFn = unsafe extern "C" fn(*mut *const u8);
+/// `Arc<str>` layout for `Arc::drop_slow`: data pointer then payload length.
+#[repr(C)]
+struct RawArcStr {
+   ptr: *const u8,
+   len: usize,
+}
+
+type ArcDropSlowFn = unsafe extern "C" fn(*mut RawArcStr);
 type TextInputNewFn =
    unsafe extern "C" fn(*mut RawTextInput, *const RawEntity) -> *mut RawTextInput;
 type TextInputIntoAnyFn =
@@ -467,11 +509,7 @@ struct TextFieldSymbols {
    cx_new_single:       CxNewFieldFn,
    cx_new_multiline:    CxNewFieldFn,
    entity_map_get:      EntityMapGetFn,
-   entity_downgrade:    EntityDowngradeFn,
-   weak_drop:           WeakDropFn,
    text_get:            TextGetFn,
-   set_value:           SetValueFn,
-   update_entity_dyn:   UpdateEntityDynFn,
    arc_drop_slow:       ArcDropSlowFn,
    text_input_new:      TextInputNewFn,
    text_input_into_any: TextInputIntoAnyFn,
@@ -753,6 +791,8 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
                None
             },
             status:       ed.status.clone(),
+            excerpt:      ed.excerpt.clone(),
+            preview:      ed.preview.clone(),
             under:        None,
          })
       },
@@ -801,6 +841,23 @@ impl Drop for ActiveGuard {
 
 fn active_modal() -> ActiveGuard {
    ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Has GPUI render the view rendering now again next frame, as its own
+/// animations do. Does nothing where `animation_frame` was not located.
+///
+/// # Safety
+///
+/// Called on the UI thread inside a render, with that render's live `window`
+/// and `app`.
+pub unsafe fn request_animation_frame(window: *mut c_void, app: *mut c_void) {
+   if let Some(&anim_frame) = ANIMATION_FRAME.get()
+      && !window.is_null()
+      && !app.is_null()
+   {
+      // SAFETY: forwarded from the caller.
+      unsafe { anim_frame(window, app) };
+   }
 }
 
 fn schedule_next_frame(window: *mut c_void, app: *mut c_void) {
@@ -883,6 +940,9 @@ struct PageFieldState {
    entity: RawEntity,
    seen:   String,
    refill: bool,
+   /// The value written into the field's pending slot, kept until the field
+   /// displays it so the first read can tell the write from a user edit.
+   written: Option<String>,
 }
 
 /// Page text boxes by section id, kept while Discord runs.
@@ -898,6 +958,71 @@ pub fn refill_page_fields() {
       .values_mut()
    {
       field.refill = true;
+   }
+}
+
+/// Ensures page field `id` has an entity, returning it.
+fn ensure_page_field(
+   app: *mut c_void,
+   window: *mut c_void,
+   id: &str,
+   multiline: bool,
+) -> Option<RawEntity> {
+   let existing = PAGE_FIELDS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(id)
+      .map(|field| field.entity);
+   if let Some(entity) = existing {
+      return Some(entity);
+   }
+   // SAFETY: called from a GPUI callback with live `app` and `window`.
+   let entity = unsafe { new_field_entity(app, window, multiline, "") }?;
+   {
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      fields.entry(id.to_owned()).or_insert(PageFieldState {
+         entity,
+         seen: String::new(),
+         refill: true,
+         written: None,
+      });
+   }
+   Some(entity)
+}
+
+/// Writes every page field's `initial` value before the page opens.
+pub fn prime_page(spec: &PageModalSpec, app: *mut c_void, window: *mut c_void) {
+   if app.is_null() || window.is_null() {
+      return;
+   }
+   let Some(tf) = FIELD_SYM.get() else {
+      log::warn!("desktop modal: field symbols unavailable; plugin page fields stay empty");
+      return;
+   };
+   for section in &spec.sections {
+      let ModalSection::Field {
+         id,
+         initial,
+         multiline,
+         ..
+      } = section
+      else {
+         continue;
+      };
+      let Some(entity) = ensure_page_field(app, window, id, *multiline) else {
+         continue;
+      };
+      // SAFETY: a GPUI callback on the main thread, outside any render, with
+      // live `app` and `window`.
+      let field = unsafe { field_ptr(app, &entity) };
+      // SAFETY: `field` is the live `FieldState` behind `entity`.
+      if unsafe { write_field_pending(tf, field, initial) } {
+         let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+         if let Some(field) = fields.get_mut(id) {
+            field.refill = false;
+            field.written = Some(initial.to_owned());
+         }
+      }
    }
 }
 
@@ -946,6 +1071,7 @@ enum ModalAction {
    Switch(Arc<dyn Fn(bool) + Send + Sync>),
    SaveCode(String),
    CopyCode,
+   TogglePreview,
    SubmitInstallUrl,
 }
 
@@ -1263,68 +1389,6 @@ pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtb
    true
 }
 
-#[repr(C)]
-struct SetValueEnv {
-   entity:   *const RawEntity,
-   text_ptr: *const u8,
-   text_len: usize,
-   tf:       *const TextFieldSymbols,
-}
-
-static SET_VALUE_VTBL: RcFnVtbl = RcFnVtbl {
-   drop_in_place: ptr::null(),
-   size:          size_of::<SetValueEnv>(),
-   align:         align_of::<SetValueEnv>(),
-   call_once:     set_value_trampoline as *const c_void,
-   call_mut:      set_value_trampoline as *const c_void,
-   call:          set_value_trampoline as *const c_void,
-   extra:         ptr::null(),
-};
-
-unsafe extern "C" fn set_value_trampoline(
-   env: *mut SetValueEnv,
-   field: *mut c_void,
-   _any_vtbl: *const c_void,
-   app: *mut c_void,
-) {
-   if env.is_null() || field.is_null() || app.is_null() {
-      return;
-   }
-   let _ = std::panic::catch_unwind(|| {
-      // SAFETY: called synchronously from `App::update_entity_dyn` on the GPUI
-      // main thread with valid `env`, leased `field`, and `app`.
-      unsafe {
-         let env_ref = &*env;
-         let tf = &*env_ref.tf;
-         let mut ctx = MaybeUninit::<RawContext>::uninit();
-         let ctx_ptr = ctx.as_mut_ptr();
-         (*ctx_ptr).app = app;
-         (tf.entity_downgrade)(&raw mut (*ctx_ptr).weak, env_ref.entity);
-         let mut ctx = ctx.assume_init();
-         // Discord passes a non-null dangling pointer (`1`) for empty slices.
-         let ptr = if env_ref.text_len == 0 {
-            ptr::dangling()
-         } else {
-            env_ref.text_ptr
-         };
-         (tf.set_value)(
-            field,
-            ptr,
-            env_ref.text_len,
-            ptr::null_mut(),
-            (&raw mut ctx).cast::<c_void>(),
-         );
-         // `weak_drop` takes the `Weak` inside the `WeakEntity`, as Discord's
-         // own `cx.new` drops its context.
-         let weak_slot = (&raw mut ctx.weak)
-            .cast::<u8>()
-            .add(tf.layout.weak_ptr)
-            .cast::<c_void>();
-         (tf.weak_drop)(weak_slot);
-      }
-   });
-}
-
 /// `Modal::on_close` invokes `Fn::call(&self, window, cx)` — 3 arguments, no
 /// click event argument.
 unsafe extern "C" fn modal_close_callback(
@@ -1395,16 +1459,9 @@ unsafe extern "C" fn modal_button_callback(
                set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
                return;
             };
-            match phoenix_runtime::save_source(&plugin, code) {
-               Ok(()) => {
-                  close_active();
-                  phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
-               },
-               Err(err) => {
-                  set_editor_status(FieldStatus::Failed(format!("Save failed: {err}")));
-               },
-            }
+            save_code(&plugin, &code);
          },
+         ModalAction::TogglePreview => toggle_preview(app),
          ModalAction::SubmitInstallUrl => {
             let target = match active_modal().active.as_ref() {
                Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
@@ -1691,6 +1748,8 @@ pub fn open_code_editor(plugin: String, initial_source: String) {
       plugin,
       pending_init: Some(initial_source),
       status: FieldStatus::Idle,
+      excerpt: None,
+      preview: None,
       under,
    }));
 }
@@ -1804,12 +1863,69 @@ fn close_active() {
 }
 
 fn set_editor_status(status: FieldStatus) {
+   set_editor_failure(status, None);
+}
+
+fn set_editor_failure(status: FieldStatus, excerpt: Option<Excerpt>) {
    let mut guard = active_modal();
    if let Some(ActiveModal::CodeEditor(ed)) = guard.active.as_mut() {
       ed.status = status;
+      ed.excerpt = excerpt;
    }
    drop(guard);
    force_redraw();
+}
+
+/// Shows the code being edited read-only in color, or goes back to editing
+/// it. The field keeps its text in between.
+fn toggle_preview(app: *mut c_void) {
+   let previewing = matches!(
+      active_modal().active.as_ref(),
+      Some(ActiveModal::CodeEditor(ed)) if ed.preview.is_some()
+   );
+   let preview = if previewing {
+      None
+   } else {
+      let Some(code) = read_code_field(app) else {
+         set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
+         return;
+      };
+      Some(Arc::new(CodeLines::of(&code)))
+   };
+   let mut guard = active_modal();
+   if let Some(ActiveModal::CodeEditor(ed)) = guard.active.as_mut() {
+      ed.preview = preview;
+   }
+   drop(guard);
+   force_redraw();
+}
+
+/// Parses `code` before it replaces `plugin`'s, so a typo shows where it is
+/// without reloading anything, then saves and reloads it.
+fn save_code(plugin: &str, code: &str) {
+   let saved = phoenix_runtime::installer::check(plugin, code)
+      .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
+   let err = match saved {
+      Ok(()) => {
+         close_active();
+         phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
+         return;
+      },
+      Err(err) => err,
+   };
+   let (message, excerpt) = match err {
+      phoenix_runtime::Error::PluginSyntax { error, .. } => {
+         (format!("Not saved: {error}"), Excerpt::of(code, error.at))
+      },
+      phoenix_runtime::Error::PluginStart { error, .. } => {
+         (
+            format!("Not saved, it failed to start: {error}"),
+            Excerpt::of(code, error.at),
+         )
+      },
+      other => (format!("Save failed: {other}"), None),
+   };
+   set_editor_failure(FieldStatus::Failed(message), excerpt);
 }
 
 fn set_install_status(status: FieldStatus) {
@@ -1936,7 +2052,6 @@ pub fn install(image: &Image<'static>) {
          let wrapped = (|| -> Result<TextFieldSymbols, &'static str> {
             let cx_new_single = sret_wrap(tf.cx_new_single)?;
             let cx_new_multiline = sret_wrap(tf.cx_new_multiline)?;
-            let entity_downgrade = sret_wrap(tf.entity_downgrade)?;
             let text_get = sret_wrap(tf.text_get)?;
             let text_input_new = sret_wrap(tf.text_input_new)?;
             let text_input_into_any = sret_wrap(tf.text_input_into_any)?;
@@ -1950,15 +2065,7 @@ pub fn install(image: &Image<'static>) {
                   entity_map_get:      std::mem::transmute::<usize, EntityMapGetFn>(
                      tf.entity_map_get,
                   ),
-                  entity_downgrade:    std::mem::transmute::<usize, EntityDowngradeFn>(
-                     entity_downgrade,
-                  ),
-                  weak_drop:           std::mem::transmute::<usize, WeakDropFn>(tf.weak_drop),
                   text_get:            std::mem::transmute::<usize, TextGetFn>(text_get),
-                  set_value:           std::mem::transmute::<usize, SetValueFn>(tf.set_value),
-                  update_entity_dyn:   std::mem::transmute::<usize, UpdateEntityDynFn>(
-                     tf.update_entity_dyn,
-                  ),
                   arc_drop_slow:       std::mem::transmute::<usize, ArcDropSlowFn>(
                      tf.arc_drop_slow,
                   ),
@@ -2132,6 +2239,104 @@ unsafe fn ensure_field_entity(
    Some(ent)
 }
 
+/// The live `FieldState` behind `entity`, or null.
+unsafe fn field_ptr(app: *mut c_void, entity: &RawEntity) -> *mut c_void {
+   let Some(tf) = FIELD_SYM.get() else {
+      return ptr::null_mut();
+   };
+   if app.is_null() {
+      return ptr::null_mut();
+   }
+   // SAFETY: `app` is live and the entity id came from it.
+   unsafe {
+      (tf.entity_map_get)(
+         app.cast::<u8>()
+            .add(tf.layout.app_entities)
+            .cast::<c_void>(),
+         entity.id_lo,
+         entity.id_hi,
+      )
+   }
+}
+
+/// Whether the field still has a pending value waiting to be displayed.
+unsafe fn field_has_pending(tf: &TextFieldSymbols, field: *mut c_void) -> bool {
+   if field.is_null() || field as usize == 1 {
+      return false;
+   }
+   // SAFETY: `field` is a live `FieldState` and `pending_value` is in bounds;
+   // its tag byte at offset 0 is initialized, with `0xff` for `None`.
+   let tag = unsafe {
+      field
+         .cast::<u8>()
+         .add(tf.layout.pending_value)
+         .read_unaligned()
+   };
+   tag != 0xff
+}
+
+/// Writes `text` into the field's pending-value slot, which its `TextInput`
+/// applies. Returns false when the entity has no live field.
+unsafe fn write_field_pending(tf: &TextFieldSymbols, field: *mut c_void, text: &str) -> bool {
+   if field.is_null() || field as usize == 1 {
+      return false;
+   }
+   // SAFETY: `field` is a live `FieldState` and `pending_value` is in bounds.
+   #[expect(clippy::cast_ptr_alignment, reason = "a `FieldState` slot is word aligned")]
+   let slot = unsafe { field.cast::<u8>().add(tf.layout.pending_value) }.cast::<SharedString>();
+   // SAFETY: `slot` is a live `Option<SharedString>`; `0xff` marks `None`,
+   // and its tag byte at offset 0 is always initialized.
+   let previous_tag = unsafe { slot.cast::<u8>().read_unaligned() };
+   let previous = if previous_tag == 0xff {
+      None
+   } else {
+      // SAFETY: a non-`0xff` tag means `Some(SharedString)`, a fully
+      // initialized value, so reading the complete `SharedString` is sound.
+      Some(unsafe { slot.read_unaligned() })
+   };
+   // SAFETY: writing the new value into the same slot.
+   unsafe { slot.write_unaligned(SharedString::from_str(text)) };
+   if let Some(previous) = previous {
+      // SAFETY: `previous` is the value just replaced.
+      unsafe { release_shared_string(tf, previous) };
+   }
+   true
+}
+
+/// Drops a heap-backed `SharedString` read out of a field slot.
+#[expect(
+   clippy::needless_pass_by_value,
+   reason = "consuming `ss` prevents use after its heap payload is released"
+)]
+unsafe fn release_shared_string(tf: &TextFieldSymbols, ss: SharedString) {
+   if ss.tag != SharedString::ARC || ss.ptr.is_null() {
+      return;
+   }
+   if !(ss.ptr as usize).is_multiple_of(std::mem::align_of::<AtomicUsize>()) {
+      log::warn!("desktop modal: misaligned Arc header, skipping release");
+      return;
+   }
+   #[expect(clippy::cast_ptr_alignment, reason = "an `Arc` header is word aligned")]
+   // SAFETY: a heap `SharedString`'s `ptr` is its `ArcInner`, whose first word
+   // is the strong count, and the alignment check above established it.
+   let strong = unsafe { &*ss.ptr.cast::<AtomicUsize>() };
+   if strong.fetch_sub(1, Ordering::Release) == 1 {
+      std::sync::atomic::fence(Ordering::Acquire);
+      // `Arc<str>` is `ArcInner<str>` pointer then payload length; `SharedString`
+      // stores the same `ptr`/`len` pair after its tag, but `arc_drop_slow`
+      // takes `&mut Arc<str>`, so pass a contiguous `RawArcStr`.
+      let mut arc = RawArcStr {
+         ptr: ss.ptr,
+         len: ss.len,
+      };
+      // SAFETY: `fetch_sub` dropped the last strong reference and the acquire
+      // fence pairs with other releases; `arc_drop_slow` is `Arc<str>::drop_slow`,
+      // `arc` holds a live `Arc<str>` layout for this final drop, and
+      // `arc_drop_slow` frees the allocation exactly once.
+      unsafe { (tf.arc_drop_slow)(&raw mut arc) };
+   }
+}
+
 /// A new single-line or multi-line `Entity<FieldState>` showing
 /// `placeholder` while empty.
 unsafe fn new_field_entity(
@@ -2161,7 +2366,7 @@ unsafe fn new_field_entity(
          ent.id_lo,
          ent.id_hi,
       );
-      if !field.is_null() {
+      if !field.is_null() && field as usize != 1 {
          for slot in tf.layout.placeholders {
             field
                .cast::<u8>()
@@ -2175,76 +2380,54 @@ unsafe fn new_field_entity(
    Some(ent)
 }
 
-unsafe fn set_field_text(app: *mut c_void, entity: &RawEntity, text: &str) {
-   let Some(tf) = FIELD_SYM.get() else {
-      return;
-   };
-   if app.is_null() {
-      return;
-   }
-   let mut env = SetValueEnv {
-      entity:   ptr::from_ref(entity),
-      text_ptr: text.as_ptr(),
-      text_len: text.len(),
-      tf:       ptr::from_ref(tf),
-   };
-   // SAFETY: `update_entity_dyn` leases `FieldState`, calls
-   // `set_value_trampoline` synchronously on this stack frame, ends the lease,
-   // and flushes effects.
-   unsafe {
-      (tf.update_entity_dyn)(
-         app,
-         ptr::from_ref(entity),
-         b"FieldState".as_ptr(),
-         10,
-         (&raw mut env).cast::<c_void>(),
-         &raw const SET_VALUE_VTBL,
-      );
-   }
-}
-
 unsafe fn read_field_text(app: *mut c_void, entity: &RawEntity) -> Option<String> {
    let tf = FIELD_SYM.get()?;
    if app.is_null() {
       return None;
    }
-   // SAFETY: invoked synchronously from a GPUI button callback with live `app`.
-   unsafe {
-      let field = (tf.entity_map_get)(
+   // SAFETY: called on the GPUI main thread with a live `app`, and `entity`
+   // is an `Entity<FieldState>` still mapped in `app`'s entity map; null or
+   // sentinel `field` results are rejected before `field` is used.
+   let field = unsafe {
+      (tf.entity_map_get)(
          app.cast::<u8>()
             .add(tf.layout.app_entities)
             .cast::<c_void>(),
          entity.id_lo,
          entity.id_hi,
-      );
-      if field.is_null() {
-         return None;
-      }
-      let mut ss = MaybeUninit::<SharedString>::uninit();
-      (tf.text_get)(ss.as_mut_ptr(), field, app);
-      let mut ss = ss.assume_init();
-      let result = decode_shared_string(&ss);
-      if ss.tag >= 0x19 && !ss.ptr.is_null() {
-         #[expect(clippy::cast_ptr_alignment, reason = "an `Arc` header is word aligned")]
-         let strong = &*ss.ptr.cast::<AtomicUsize>();
-         if strong.fetch_sub(1, Ordering::Release) == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
-            (tf.arc_drop_slow)(&raw mut ss.ptr);
-         }
-      }
-      Some(result)
+      )
+   };
+   if field.is_null() || field as usize == 1 {
+      return None;
    }
+   // SAFETY: `field` is from `entity_map_get` on this live app, is used only
+   // for this UI-thread call, is a live `FieldState`, and null/sentinel results
+   // were rejected; `text_get` writes an initialised `SharedString`.
+   let mut ss = MaybeUninit::<SharedString>::uninit();
+   unsafe { (tf.text_get)(ss.as_mut_ptr(), field, app) };
+   // SAFETY: `text_get` returned normally, so `ss` is initialised.
+   let ss = unsafe { ss.assume_init() };
+
+   // SAFETY: `ss` is a live `SharedString`; `decode_shared_string` returns an
+   // owned copy, so `result` does not borrow `ss`.
+   let result = unsafe { decode_shared_string(&ss) };
+
+   // SAFETY: `read_field_text` owns `ss`, `ss` is not used afterward, and
+   // `release_shared_string` is called once and consumes it.
+   unsafe { release_shared_string(tf, ss) };
+
+   Some(result)
 }
 
 unsafe fn decode_shared_string(ss: &SharedString) -> String {
    let tag = ss.tag;
-   if tag <= 0x17 {
+   if tag < SharedString::STATIC {
       // SAFETY: inline bytes live at offsets `1..=tag` inside `SharedString`.
       let bytes =
          unsafe { slice::from_raw_parts(ptr::from_ref(ss).cast::<u8>().add(1), usize::from(tag)) };
       return String::from_utf8_lossy(bytes).into_owned();
    }
-   if tag == 0x18 {
+   if tag == SharedString::STATIC {
       if ss.ptr.is_null() || ss.len == 0 {
          return String::new();
       }
@@ -2252,7 +2435,7 @@ unsafe fn decode_shared_string(ss: &SharedString) -> String {
       let bytes = unsafe { slice::from_raw_parts(ss.ptr, ss.len) };
       return String::from_utf8_lossy(bytes).into_owned();
    }
-   if tag == 0x19 {
+   if tag == SharedString::ARC {
       if ss.ptr.is_null() || ss.len == 0 {
          return String::new();
       }
@@ -2480,6 +2663,16 @@ fn div_with_id(msym: &ModalSymbols, mut div: RawDiv, id: &str) -> RawDiv {
    out
 }
 
+/// Assigns a stable GPUI element ID so it can keep interaction state across frames.
+#[cfg(windows)]
+pub fn set_div_id(div: &mut RawDiv, id: &str) -> bool {
+   let Some(symbols) = MODAL_SYM.get() else {
+      return false;
+   };
+   *div = div_with_id(symbols, std::mem::replace(div, RawDiv::zeroed()), id);
+   true
+}
+
 fn make_modal_button(
    id: &str,
    label: &str,
@@ -2566,20 +2759,31 @@ fn coalesce<'a>(tokens: impl Iterator<Item = (u32, &'a str)>) -> Vec<(u32, Strin
    spans
 }
 
-fn build_code_box(
-   msym: &ModalSymbols,
-   box_id: &str,
-   text: &str,
-   monospace: bool,
-   do_highlight: bool,
-) -> Option<RawDiv> {
+/// The plain text color and the syntax palette for code, light or dark with
+/// Discord's theme.
+fn code_colors() -> (u32, &'static SyntaxColors) {
    let pal = crate::mana_theme::sunbird_palette();
-   let plain = crate::mana_theme::color_to_argb(pal.text);
    let syntax = if pal.bg_code.relative_luminance() > 0.35 {
       &SYNTAX_LIGHT
    } else {
       &SYNTAX_DARK
    };
+   (crate::mana_theme::color_to_argb(pal.text), syntax)
+}
+
+const fn js_color(kind: Kind, syntax: &SyntaxColors, plain: u32) -> u32 {
+   match kind {
+      Kind::Keyword => syntax.keyword,
+      Kind::String => syntax.string,
+      Kind::Number => syntax.number,
+      Kind::Comment => syntax.comment,
+      Kind::Plain => plain,
+   }
+}
+
+/// The rounded, scrolling box code sections draw in.
+fn code_frame(msym: &ModalSymbols, box_id: &str, monospace: bool) -> Option<RawDiv> {
+   let pal = crate::mana_theme::sunbird_palette();
    let mut box_div = gpui::v_stack(1.0)?;
    box_div = div_with_id(msym, box_div, box_id);
    gpui::style_div(&mut box_div, |s| {
@@ -2597,6 +2801,18 @@ fn build_code_box(
          set_mono_font(s, 12.5, 18.0);
       }
    });
+   Some(box_div)
+}
+
+fn build_code_box(
+   msym: &ModalSymbols,
+   box_id: &str,
+   text: &str,
+   monospace: bool,
+   do_highlight: bool,
+) -> Option<RawDiv> {
+   let (plain, syntax) = code_colors();
+   let mut box_div = code_frame(msym, box_id, monospace)?;
 
    let is_json = do_highlight && highlight::looks_like_json(text);
    for (idx, line) in text.split('\n').enumerate() {
@@ -2629,16 +2845,11 @@ fn build_code_box(
                (color, tok)
             }))
          } else {
-            coalesce(highlight::js(line).into_iter().map(|(kind, tok)| {
-               let color = match kind {
-                  Kind::Keyword => syntax.keyword,
-                  Kind::String => syntax.string,
-                  Kind::Number => syntax.number,
-                  Kind::Comment => syntax.comment,
-                  Kind::Plain => plain,
-               };
-               (color, tok)
-            }))
+            coalesce(
+               highlight::js(line)
+                  .into_iter()
+                  .map(|(kind, tok)| (js_color(kind, syntax, plain), tok)),
+            )
          };
          for (color, text) in &spans {
             if let Some(span) = mono_span(text, *color) {
@@ -2652,6 +2863,110 @@ fn build_code_box(
          }
       } else if let Some(div) = plain_text_div(line, Some(plain), 13.0) {
          box_div = gpui::push_div(box_div, div);
+      }
+   }
+   Some(box_div)
+}
+
+/// What a tab stands for in drawn code, which has no tab stops.
+const TAB: &str = "    ";
+
+/// Code split into lines of JavaScript tokens, once, since a preview draws
+/// anew every frame and tokenizing the whole plugin each time slows it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeLines {
+   /// Each line as written, for placing the caret.
+   text:   Vec<String>,
+   /// Each line's tokens, tabs drawn as [`TAB`], neighbors of a kind joined.
+   tokens: Vec<Vec<(Kind, String)>>,
+}
+
+impl CodeLines {
+   /// The whole text is tokenized at once, so a comment or template string
+   /// spanning lines keeps its color.
+   fn of(code: &str) -> Self {
+      let code = code.replace("\r\n", "\n");
+      let mut tokens: Vec<Vec<(Kind, String)>> = vec![Vec::new()];
+      for (kind, token) in highlight::js(&code) {
+         for (idx, piece) in token.split('\n').enumerate() {
+            if idx > 0 {
+               tokens.push(Vec::new());
+            }
+            let Some(line) = tokens.last_mut().filter(|_| !piece.is_empty()) else {
+               continue;
+            };
+            let piece = piece.replace('\t', TAB);
+            match line.last_mut() {
+               Some((last, text)) if *last == kind => text.push_str(&piece),
+               _ => line.push((kind, piece)),
+            }
+         }
+      }
+      Self {
+         text: code.split('\n').map(str::to_owned).collect(),
+         tokens,
+      }
+   }
+}
+
+/// Where a caret under `column` of `line` goes, counting tabs as [`TAB`].
+fn caret_indent(line: &str, column: usize) -> usize {
+   line
+      .chars()
+      .take(column.saturating_sub(1))
+      .map(|c| if c == '\t' { TAB.len() } else { 1 })
+      .sum()
+}
+
+/// Plugin `code` numbered from line `first` and colored as JavaScript, with a
+/// caret under `caret`'s line and column.
+fn numbered_code_box(
+   msym: &ModalSymbols,
+   box_id: &str,
+   first: usize,
+   code: &CodeLines,
+   caret: Option<(usize, usize)>,
+) -> Option<RawDiv> {
+   let (plain, syntax) = code_colors();
+   let mut box_div = code_frame(msym, box_id, true)?;
+   let width = (first + code.tokens.len()).saturating_sub(1).to_string().len();
+   for (idx, spans) in code.tokens.iter().enumerate() {
+      let number = first + idx;
+      let failing = caret.filter(|&(line, _)| line == number);
+      let Some(mut row) = gpui::h_row(0.0, false) else {
+         continue;
+      };
+      gpui::style_div(&mut row, |s| {
+         s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
+         s.set(s.at.flex_wrap, FLEX_NOWRAP);
+      });
+      let gutter_color = if failing.is_some() {
+         col_error()
+      } else {
+         col_muted()
+      };
+      if let Some(gutter) = mono_span(&format!("{number:>width$}  "), gutter_color) {
+         row = gpui::push_div(row, gutter);
+      }
+      if idx < MAX_HIGHLIGHT_LINES {
+         for (kind, text) in spans {
+            if let Some(span) = mono_span(text, js_color(*kind, syntax, plain)) {
+               row = gpui::push_div(row, span);
+            }
+         }
+      } else {
+         let text: String = spans.iter().map(|(_, text)| text.as_str()).collect();
+         if let Some(span) = mono_span(&text, plain) {
+            row = gpui::push_div(row, span);
+         }
+      }
+      box_div = gpui::push_div(box_div, row);
+      if let Some((_, column)) = failing {
+         let line = code.text.get(idx).map_or("", String::as_str);
+         let pad = width + 2 + caret_indent(line, column);
+         if let Some(mark) = mono_span(&format!("{:pad$}^", ""), col_error()) {
+            box_div = gpui::push_div(box_div, mark);
+         }
       }
    }
    Some(box_div)
@@ -2830,53 +3145,119 @@ unsafe fn page_field(
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
-   let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
-   if !fields.contains_key(id) {
-      // SAFETY: as this function's.
-      let entity = unsafe { new_field_entity(app, window, multiline, "") }?;
-      fields.insert(id.to_owned(), PageFieldState {
-         entity,
-         seen: String::new(),
-         refill: true,
-      });
-   }
-   let field = fields.get_mut(id)?;
-   if field.refill {
+
+   ensure_page_field(app, window, id, multiline)?;
+
+   let (entity, refill) = {
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      let field = fields.get_mut(id)?;
+      let refill = field.refill;
+      if refill {
+         field.refill = false;
+      }
+      let entity = field.entity;
+      drop(fields);
+      (entity, refill)
+   };
+
+   if refill {
       // SAFETY: `app` is live and the field's entity is not leased mid-render.
-      unsafe { set_field_text(app, &field.entity, initial) };
-      initial.clone_into(&mut field.seen);
-      field.refill = false;
+      let field = unsafe { field_ptr(app, &entity) };
+      // SAFETY: `field` is the live `FieldState` behind `entity`.
+      let written = unsafe { write_field_pending(tf, field, initial) };
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(field) = fields.get_mut(id) {
+         if written {
+            field.written = Some(initial.to_owned());
+         } else {
+            field.refill = true;
+         }
+      }
+      drop(fields);
+      // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
+      // app, and `multiline` matches the field's section shape.
+      return Some(unsafe { page_text_input(tf, entity, multiline) });
    }
+
+   // SAFETY: `app` is live and `entity` is mapped in its entity map.
+   let field = unsafe { field_ptr(app, &entity) };
+   // SAFETY: `field` is the live `FieldState` behind `entity`, if any.
+   if unsafe { field_has_pending(tf, field) } {
+      // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
+      // app, and `multiline` matches the field's section shape.
+      return Some(unsafe { page_text_input(tf, entity, multiline) });
+   }
+
    // SAFETY: as above.
-   let text = unsafe { read_field_text(app, &field.entity) }.unwrap_or_default();
-   if text != field.seen {
-      field.seen.clone_from(&text);
+   let Some(text) = (unsafe { read_field_text(app, &entity) }) else {
+      log::warn!("page field {id}: native text read failed");
+      // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
+      // app, and `multiline` matches the field's section shape.
+      return Some(unsafe { page_text_input(tf, entity, multiline) });
+   };
+
+   let changed = {
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some(field) = fields.get_mut(id) else {
+         // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
+         // app, and `multiline` matches the field's section shape.
+         return Some(unsafe { page_text_input(tf, entity, multiline) });
+      };
+      let changed = if let Some(written) = field.written.take() {
+         let changed = text != written;
+         field.seen.clone_from(&text);
+         changed
+      } else {
+         let changed = text != field.seen;
+         if changed {
+            field.seen.clone_from(&text);
+         }
+         changed
+      };
+      drop(fields);
+      changed
+   };
+
+   if changed {
       let on_change = Arc::clone(on_change);
       std::thread::spawn(move || on_change(text));
    }
-   let entity = field.entity;
-   drop(fields);
-   // SAFETY: builds a hosted `TextInput`, or a `TextArea` of
-   // [`SETTING_ROWS`] rows, from `&Entity<FieldState>` in a buffer that fits
-   // it, and moves it into an `AnyElement`.
-   let element = unsafe {
-      let mut any = MaybeUninit::<RawAnyElement>::uninit();
-      if multiline {
-         let mut ta = RawTextArea::zeroed();
-         (tf.text_area_new)(&raw mut ta, &raw const entity);
-         if let Some(rows) = tf.layout.text_area_rows {
-            ta.put(rows, [1u8, SETTING_ROWS]);
-            ta.put(rows + 2, [1u8, SETTING_ROWS]);
-         }
-         (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta);
-      } else {
-         let mut ti = RawTextInput::zeroed();
-         (tf.text_input_new)(&raw mut ti, &raw const entity);
-         (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
+
+   // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,
+   // and `multiline` matches the field's section shape.
+   Some(unsafe { page_text_input(tf, entity, multiline) })
+}
+
+unsafe fn page_text_input(
+   tf: &TextFieldSymbols,
+   entity: RawEntity,
+   multiline: bool,
+) -> RawAnyElement {
+   let mut any = MaybeUninit::<RawAnyElement>::uninit();
+   if multiline {
+      let mut ta = RawTextArea::zeroed();
+      // SAFETY: `entity` is a live handle and `ta` is a zeroed local the
+      // constructor writes an initialised `RawTextArea` into.
+      unsafe { (tf.text_area_new)(&raw mut ta, &raw const entity) };
+      if let Some(rows) = tf.layout.text_area_rows {
+         ta.put(rows, [1u8, SETTING_ROWS]);
+         ta.put(rows + 2, [1u8, SETTING_ROWS]);
       }
-      any.assume_init()
-   };
-   Some(element)
+      // SAFETY: constructor initialized `ta`; `text_area_into_any` initializes
+      // all of `any` before it is read.
+      unsafe { (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta) };
+   } else {
+      let mut ti = RawTextInput::zeroed();
+      // SAFETY: `entity` is a live handle and `ti` is a zeroed local the
+      // constructor writes an initialised `RawTextInput` into.
+      unsafe { (tf.text_input_new)(&raw mut ti, &raw const entity) };
+      // SAFETY: constructor initialized `ti`; `text_input_into_any` initializes
+      // all of `any` before it is read.
+      unsafe { (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti) };
+   }
+   // SAFETY: the matching `*_into_any` call initialized all of `any` before it
+   // is read; whichever branch ran wrote a `RawAnyElement`.
+   unsafe { any.assume_init() }
 }
 
 #[expect(
@@ -2932,7 +3313,22 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             {
                *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), st);
             }
-            if let Some(tf) = FIELD_SYM.get()
+            if let Some(excerpt) = &ed.excerpt
+               && let Some(lines) = numbered_code_box(
+                  msym,
+                  "sunbird-edit-excerpt",
+                  excerpt.first,
+                  &CodeLines::of(&excerpt.text),
+                  excerpt.caret,
+               )
+            {
+               *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), lines);
+            }
+            if let Some(code) = &ed.preview {
+               if let Some(view) = numbered_code_box(msym, "sunbird-edit-preview", 1, code, None) {
+                  *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), view);
+               }
+            } else if let Some(tf) = FIELD_SYM.get()
                && let Some(ent) = unsafe {
                   ensure_field_entity(
                      app,
@@ -2943,7 +3339,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                }
             {
                if let Some(init) = &ed.pending_init {
-                  unsafe { set_field_text(app, &ent, init) };
+                  // SAFETY: `app` is live and `ent` is its field.
+                  let field = unsafe { field_ptr(app, &ent) };
+                  // SAFETY: `field` is the live `FieldState` behind `ent`.
+                  unsafe { write_field_pending(tf, field, init) };
                }
                // SAFETY: constructs hosted `TextArea` from
                // `&Entity<FieldState>` in a buffer that fits it and converts to
@@ -2998,6 +3397,19 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             footer.push(btn);
          }
          if let Some(btn) = make_modal_button(
+            "sunbird-edit-preview",
+            if ed.preview.is_some() {
+               "Edit"
+            } else {
+               "Preview"
+            },
+            BtnVariant::Secondary,
+            BtnSize::Medium,
+            ModalAction::TogglePreview,
+         ) {
+            footer.push(btn);
+         }
+         if let Some(btn) = make_modal_button(
             "sunbird-edit-save",
             "Save & Reload",
             BtnVariant::Primary,
@@ -3033,7 +3445,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                }
             {
                if let Some(init) = &inst.pending_init {
-                  unsafe { set_field_text(app, &ent, init) };
+                  // SAFETY: `app` is live and `ent` is its field.
+                  let field = unsafe { field_ptr(app, &ent) };
+                  // SAFETY: `field` is the live `FieldState` behind `ent`.
+                  unsafe { write_field_pending(tf, field, init) };
                }
                // SAFETY: constructs hosted `TextInput` from `&Entity<FieldState>`
                // in a buffer that fits it and converts to `AnyElement`.
@@ -3193,5 +3608,58 @@ mod tests {
          (4, "12".to_owned()),
          (3, ",".to_owned()),
       ]);
+   }
+
+   const CODE: &str = "// @name p\n\"use strict\";\nconst a = 1;\nconst b = ;\nphoenix.log(a);\n\n";
+
+   #[test]
+   fn an_excerpt_holds_the_lines_around_the_error() {
+      let excerpt = super::Excerpt::of(CODE, super::At::Line {
+         line:   4,
+         column: 11,
+      })
+      .unwrap();
+      assert_eq!(excerpt.first, 2);
+      assert_eq!(
+         excerpt.text,
+         "\"use strict\";\nconst a = 1;\nconst b = ;\nphoenix.log(a);\n"
+      );
+      assert_eq!(excerpt.caret, Some((4, 11)));
+      let top = super::Excerpt::of(CODE, super::At::Line {
+         line:   1,
+         column: 1,
+      })
+      .unwrap();
+      assert_eq!((top.first, top.text.lines().count()), (1, 3));
+   }
+
+   #[test]
+   fn an_excerpt_at_the_end_shows_the_last_code() {
+      let excerpt = super::Excerpt::of(CODE, super::At::End).unwrap();
+      assert_eq!(excerpt.first, 3);
+      assert_eq!(excerpt.text, "const a = 1;\nconst b = ;\nphoenix.log(a);");
+      assert_eq!(excerpt.caret, None);
+      assert_eq!(super::Excerpt::of(CODE, super::At::Nowhere), None);
+   }
+
+   #[test]
+   fn code_lines_keep_a_comment_across_lines() {
+      use phoenix_runtime::highlight::Kind::{
+         Comment,
+         Plain,
+      };
+      let code = super::CodeLines::of("a /* x\ny */ b\r\n\tc");
+      assert_eq!(code.tokens, vec![
+         vec![(Plain, "a ".to_owned()), (Comment, "/* x".to_owned())],
+         vec![(Comment, "y */".to_owned()), (Plain, " b".to_owned())],
+         vec![(Plain, "    c".to_owned())],
+      ]);
+      assert_eq!(code.text, ["a /* x", "y */ b", "\tc"]);
+   }
+
+   #[test]
+   fn the_caret_counts_tabs_as_drawn() {
+      assert_eq!(super::caret_indent("\tconst b = ;", 12), 14);
+      assert_eq!(super::caret_indent("x", 1), 0);
    }
 }

@@ -24,7 +24,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::{
    index::Index,
-   locate::rail::{
+   locate::server_rail::{
       self,
       Rail,
    },
@@ -88,7 +88,7 @@ const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 /// Hooks the rail's render from [`crate::prepare`], before Discord's threads
 /// run.
 pub fn install(image: &Image<'static>, ix: &Index<'_>) {
-   let found = match rail::rail(ix) {
+   let found = match server_rail::rail(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("read all: {err}, the button stays off");

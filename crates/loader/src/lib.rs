@@ -558,6 +558,9 @@ fn logging() {
    if log::set_logger(Box::leak(Box::new(logger))).is_ok() {
       log::set_max_level(log::LevelFilter::Info);
    }
+   // The default hook writes to stderr, which Android discards, so a worker
+   // thread would die with no trace.
+   std::panic::set_hook(Box::new(|info| log::error!("{info}")));
 }
 
 #[cfg(not(any(target_os = "android", target_vendor = "apple")))]

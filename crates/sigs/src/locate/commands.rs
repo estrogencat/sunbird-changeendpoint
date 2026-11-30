@@ -116,7 +116,7 @@ fn entries(ix: &Index<'_>, name: &[u8]) -> Vec<usize> {
 /// The store function `entry`'s future calls with the client.
 fn store_call(ix: &Index<'_>, entry: usize) -> Option<usize> {
    let entry = ix.function(entry)?;
-   let steps = entry.steps();
+   let steps = entry.flat_steps();
    // The args are copied in first and the client stored right after them.
    let length = copy_length(ix)?;
    let args = steps.iter().find_map(|step| {
@@ -125,9 +125,22 @@ fn store_call(ix: &Index<'_>, entry: usize) -> Option<usize> {
          _ => None,
       }
    })?;
-   let stores_client = steps
-      .iter()
-      .any(|step| matches!(step.op, Op::Store { offset, size: 8, .. } if offset == args));
+   let stores_client = steps.iter().any(|step| {
+      let Op::Store {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+      else {
+         return false;
+      };
+      offset == args
+         || steps.iter().any(|copy| {
+            matches!(copy.op, Op::Offset { base: from, offset: start, .. }
+               if from == base && start + args == offset)
+         })
+   });
    if !stores_client {
       return None;
    }
@@ -160,7 +173,7 @@ fn client_call(ix: &Index<'_>, poll: &Func<'_>, client: isize) -> Option<usize> 
    let (first, second) = (ix.isa.arg(0)?, ix.isa.slot_arg(0)?);
    let mut holds = [false; 32];
    let mut at_target: HashMap<usize, [bool; 32]> = HashMap::new();
-   for step in &poll.steps() {
+   for step in &poll.flat_steps() {
       if let Some(taken) = at_target.get(&step.at) {
          for (held, taken) in holds.iter_mut().zip(taken) {
             *held |= taken;

@@ -45,6 +45,8 @@ const METHOD: Class = class!(java::lang::reflect::Method);
 
 const FLAG_GRANT_READ_URI_PERMISSION: i32 = 0x0000_0001;
 const FLAG_ACTIVITY_NEW_TASK: i32 = 0x1000_0000;
+const PACKAGE_MANAGER: Class = class!(android::content::pm::PackageManager);
+const COMPONENT_NAME: Class = class!(android::content::ComponentName);
 
 /// The app's real `files` directory from `Application.getFilesDir()`, which
 /// matches Android's `FileProvider` `<files-path>` root on both internal
@@ -214,12 +216,118 @@ pub fn open_in_app(url: &str) -> Result<(), String> {
    }
 }
 
+/// Starts Discord's launcher activity in a fresh task and ends this process,
+/// so Discord comes back as if relaunched. Returns only when that fails.
+pub fn restart() -> Result<(), String> {
+   let env = jvm::env().ok_or("no JNI env")?;
+   // SAFETY: `env` is this thread's, and every reference made here is local
+   // to the frame popped below. Each call's exception is checked before its
+   // result is used.
+   unsafe {
+      if jni!(env, PushLocalFrame, 16) != 0 {
+         return Err(failure(env, "out of local references"));
+      }
+      let result = application(env).and_then(|app| {
+         let app_class = jni!(env, GetObjectClass, app);
+         let package_name = method(env, app_class, c"getPackageName", signature!(() -> STRING))?;
+         let package = checked(
+            env,
+            jni!(env, CallObjectMethodA, app, package_name, ptr::null()),
+            "no package name",
+         )?;
+         let get_manager = method(
+            env,
+            app_class,
+            c"getPackageManager",
+            signature!(() -> PACKAGE_MANAGER),
+         )?;
+         let manager = checked(
+            env,
+            jni!(env, CallObjectMethodA, app, get_manager, ptr::null()),
+            "no package manager",
+         )?;
+         let launch_intent = method(
+            env,
+            PACKAGE_MANAGER.find(env)?,
+            c"getLaunchIntentForPackage",
+            signature!((STRING) -> INTENT),
+         )?;
+         let launch = checked(
+            env,
+            jni!(
+               env,
+               CallObjectMethodA,
+               manager,
+               launch_intent,
+               [jvalue { l: package }].as_ptr()
+            ),
+            "Discord has no launcher activity",
+         )?;
+         let intent_class = INTENT.find(env)?;
+         let get_component = method(
+            env,
+            intent_class,
+            c"getComponent",
+            signature!(() -> COMPONENT_NAME),
+         )?;
+         let component = checked(
+            env,
+            jni!(env, CallObjectMethodA, launch, get_component, ptr::null()),
+            "the launcher activity has no component",
+         )?;
+         // A new task that clears the old one, as Android's own relaunch does.
+         let make_restart = jvm::static_method(
+            env,
+            intent_class,
+            c"makeRestartActivityTask",
+            signature!((COMPONENT_NAME) -> INTENT),
+         )?;
+         let intent = checked(
+            env,
+            jni!(
+               env,
+               CallStaticObjectMethodA,
+               intent_class,
+               make_restart,
+               [jvalue { l: component }].as_ptr()
+            ),
+            "could not make the restart Intent",
+         )?;
+         let start = method(
+            env,
+            app_class,
+            c"startActivity",
+            signature!((INTENT) -> void),
+         )?;
+         jni!(
+            env,
+            CallVoidMethodA,
+            app,
+            start,
+            [jvalue { l: intent }].as_ptr()
+         );
+         if jni!(env, ExceptionCheck) {
+            return Err(failure(env, "Discord did not restart"));
+         }
+         Ok(())
+      });
+      jni!(env, PopLocalFrame, ptr::null_mut());
+      result?;
+   }
+   // The activity manager already holds the start request and launches a new
+   // process once this one is gone. SIGKILL skips Discord's own teardown, which
+   // could hang or report a crash.
+   // SAFETY: signals this process only.
+   unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+   Ok(())
+}
+
 /// The app's `Application`.
 ///
 /// # Safety
 ///
 /// `env` is the current thread's `JNIEnv`, inside a local frame.
-unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
+pub unsafe fn application(env: *mut JNIEnv) -> Result<jobject, String> {
    // SAFETY: forwarded from `open`.
    unsafe {
       let thread = ACTIVITY_THREAD.find(env)?;

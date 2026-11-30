@@ -194,6 +194,8 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
       imms.remove(&reg);
    };
    for step in steps {
+      sret.retain(|&reg| step.writes & 1 << reg == 0);
+      imms.retain(|&reg, _| step.writes & 1 << reg == 0);
       match step.op {
          Op::Imm { reg, value } => {
             sret.remove(&reg);

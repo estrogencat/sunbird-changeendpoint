@@ -133,6 +133,7 @@
   .row.note { color: var(--faint); font-style: italic; }
 
   footer {
+    position: relative;
     display: flex;
     align-items: flex-start;
     gap: 10px;
@@ -154,6 +155,27 @@
   }
   #prompt::placeholder { color: var(--faint); }
   #prompt:focus-visible { outline: none; }
+  .complete {
+    position: absolute;
+    bottom: calc(100% - 4px);
+    left: 30px;
+    z-index: 5;
+    min-width: 220px;
+    max-width: min(480px, calc(100% - 44px));
+    max-height: 240px;
+    overflow-y: auto;
+    margin: 0;
+    padding: 4px;
+    list-style: none;
+    background: var(--panel);
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+    box-shadow: 0 8px 24px #0006;
+    font: 12px/1.6 var(--mono);
+  }
+  .complete li { padding: 2px 8px; border-radius: 4px; color: var(--soft); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .complete li b { color: var(--text); font-weight: 600; }
+  .complete li[aria-selected="true"] { background: var(--accent-soft); color: var(--text); }
   footer small { color: var(--faint); font-size: 11px; padding-top: 4px; white-space: nowrap; }
   kbd { font: 10px/1 var(--mono); padding: 2px 4px; border-radius: 3px; background: var(--raised); box-shadow: inset 0 -1px 0 var(--line-strong); }
 
@@ -414,7 +436,8 @@
   <span aria-hidden="true">›</span>
   <textarea id="prompt" rows="1" spellcheck="false" aria-label="JavaScript to run in the plugin runtime"
     placeholder="Run JavaScript in the plugin runtime, like Object.keys(phoenix) or await phoenix.sleep(100)"></textarea>
-  <small><kbd>Enter</kbd> run · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>↑</kbd><kbd>↓</kbd> history</small>
+  <ul class="complete hidden" id="complete" role="listbox" aria-label="Completions"></ul>
+  <small><kbd>Tab</kbd> complete · <kbd>Enter</kbd> run · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>↑</kbd><kbd>↓</kbd> history</small>
 </footer>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -635,6 +658,8 @@ async function run() {
   at = past.length;
   try { localStorage.setItem('sunbird.past', JSON.stringify(past)); } catch {}
   prompt.value = '';
+  hideCompletions();
+  names.clear();
   grow();
   await evaluate(code);
 }
@@ -674,6 +699,7 @@ function grow() {
 
 prompt.addEventListener('input', grow);
 prompt.addEventListener('keydown', (event) => {
+  if (completeKey(event)) return;
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     run();
@@ -692,6 +718,107 @@ prompt.addEventListener('keydown', (event) => {
     grow();
   }
 });
+
+// Completions for the dotted path before the cursor, like `phoenix.discord.co`,
+// from the runtime's own objects. Names are cached per path until the next run,
+// which can add globals.
+const list = $('complete');
+const names = new Map();
+let shown = [];
+let chosen = 0;
+let typing = 0;
+
+function wordAtCursor() {
+  const before = prompt.value.slice(0, prompt.selectionStart);
+  const match = /(?:([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\.)?([A-Za-z_$][\w$]*)?$/.exec(before);
+  const start = before.length - match[0].length;
+  // After `)`, `]` or a digit the object isn't a plain path.
+  if (/[\w$.)\]]$/.test(before.slice(0, start))) return null;
+  return { base: match[1] ?? '', partial: match[2] ?? '', end: before.length };
+}
+
+async function suggest(forced = false) {
+  const word = wordAtCursor();
+  if (!word || (!forced && !word.base && !word.partial)) return hideCompletions();
+  if (!names.has(word.base)) {
+    names.set(word.base, api('/complete', { method: 'POST', body: word.base }).then(JSON.parse).catch(() => []));
+  }
+  const all = await names.get(word.base);
+  const now = wordAtCursor();
+  if (!now || now.base !== word.base || now.partial !== word.partial) return;
+  const lower = word.partial.toLowerCase();
+  shown = all
+    .filter((name) => name.toLowerCase().startsWith(lower) && name !== word.partial && !/^\d/.test(name))
+    .sort((a, b) => (a.startsWith('_') - b.startsWith('_')) || a.localeCompare(b))
+    .slice(0, 100);
+  if (!shown.length) return hideCompletions();
+  chosen = 0;
+  list.replaceChildren(...shown.map((name, index) => {
+    const item = document.createElement('li');
+    item.setAttribute('role', 'option');
+    const head = document.createElement('b');
+    head.textContent = name.slice(0, word.partial.length);
+    item.append(head, name.slice(word.partial.length));
+    item.onmousedown = (event) => {
+      event.preventDefault();
+      accept(index);
+    };
+    return item;
+  }));
+  list.classList.remove('hidden');
+  mark();
+}
+
+function mark() {
+  [...list.children].forEach((item, index) => item.setAttribute('aria-selected', String(index === chosen)));
+  list.children[chosen]?.scrollIntoView({ block: 'nearest' });
+}
+
+function hideCompletions() {
+  shown = [];
+  list.classList.add('hidden');
+}
+
+function accept(index) {
+  const word = wordAtCursor();
+  const name = shown[index];
+  hideCompletions();
+  if (!word || !name) return;
+  prompt.setRangeText(name, word.end - word.partial.length, word.end, 'end');
+  grow();
+}
+
+// Keys the open list takes before the prompt's own: Tab and Enter accept,
+// the arrows move, Escape closes. Ctrl+Space opens it anywhere.
+function completeKey(event) {
+  if (event.key === ' ' && event.ctrlKey) {
+    event.preventDefault();
+    suggest(true);
+    return true;
+  }
+  if (!shown.length) return false;
+  const moves = { ArrowDown: 1, ArrowUp: -1 };
+  if (event.key in moves) {
+    chosen = (chosen + moves[event.key] + shown.length) % shown.length;
+    mark();
+  } else if (event.key === 'Tab' || (event.key === 'Enter' && !event.shiftKey)) {
+    accept(chosen);
+  } else if (event.key === 'Escape') {
+    hideCompletions();
+  } else {
+    return false;
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  return true;
+}
+
+prompt.addEventListener('input', () => {
+  clearTimeout(typing);
+  typing = setTimeout(suggest, 60);
+});
+prompt.addEventListener('blur', hideCompletions);
+prompt.addEventListener('click', hideCompletions);
 
 for (const button of document.querySelectorAll('#levels button')) {
   button.onclick = () => {

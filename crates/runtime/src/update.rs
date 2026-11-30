@@ -12,6 +12,10 @@ use std::{
       BTreeSet,
    },
    fs,
+   io::{
+      self,
+      ErrorKind,
+   },
    path::Path,
    sync::{
       Mutex,
@@ -23,6 +27,7 @@ use std::{
 
 use crate::{
    Notice,
+   atomic_file,
    permissions::{
       Permission,
       Permissions,
@@ -621,7 +626,12 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
       return vec!["runtime not started".to_owned()];
    };
    let dir = state.home.join(STAGED);
-   let _ = fs::remove_dir_all(&dir);
+   if let Err(err) = fs::remove_dir_all(&dir)
+      && err.kind() != ErrorKind::NotFound
+   {
+      log::error!("resetting staged plugins: {}: {err}", dir.display());
+      return vec![format!("reset {}: {err}", dir.display())];
+   }
    if let Err(err) = fs::create_dir_all(&dir) {
       log::error!("staging plugins: {}: {err}", dir.display());
       return vec![format!("create {}: {err}", dir.display())];
@@ -631,7 +641,8 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
       let staged =
          download_plugin(name, update.plugin_crcs.get(name).copied()).and_then(|source| {
             same_reach(name, &source)?;
-            fs::write(dir.join(format!("{name}.js")), source).map_err(|err| err.to_string())
+            atomic_file::replace(&dir.join(format!("{name}.js")), source.as_bytes())
+               .map_err(|err| err.to_string())
          });
       match staged {
          Ok(()) => log::info!("staged plugin {name} for {version}"),
@@ -641,38 +652,84 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
          },
       }
    }
-   if let Err(err) = fs::write(dir.join(STAGED_FOR), version) {
+   if let Err(err) = atomic_file::replace(&dir.join(STAGED_FOR), version.as_bytes()) {
       log::error!("staging plugins: {err}");
       failed.push(format!("write stage marker: {err}"));
    }
    failed
 }
 
+/// A local edit or uninstall supersedes a staged update, including one
+/// retained after a failed startup adoption.
+pub fn discard_staged(home: &Path, name: &str) -> Result<(), crate::Error> {
+   let path = home.join(STAGED).join(format!("{name}.js"));
+   match fs::remove_file(&path) {
+      Ok(()) => Ok(()),
+      Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+      Err(err) => Err(crate::io_error(&path)(err)),
+   }
+}
+
 /// Moves the plugins staged for this loader, or an older one, into `plugins`.
 /// Plugins staged for a newer loader, whose install was not finished, wait.
 pub fn adopt_staged(home: &Path, plugins: &Path) {
    let dir = home.join(STAGED);
-   let Ok(version) = fs::read_to_string(dir.join(STAGED_FOR)) else {
-      return;
+   let version = match fs::read_to_string(dir.join(STAGED_FOR)) {
+      Ok(version) => version,
+      Err(err) if err.kind() == ErrorKind::NotFound => return,
+      Err(err) => {
+         log::error!("reading staged plugin version: {err}");
+         return;
+      },
    };
-   if version.trim() > VERSION {
+   let version = version.trim();
+   if version.is_empty() || version > VERSION {
       return;
    }
    if let Err(err) = fs::create_dir_all(plugins) {
       log::error!("staged plugins: {}: {err}", plugins.display());
       return;
    }
-   for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+   let entries = match fs::read_dir(&dir) {
+      Ok(entries) => entries,
+      Err(err) => {
+         log::error!("reading staged plugins: {err}");
+         return;
+      },
+   };
+   let mut failed = false;
+   for entry in entries {
+      let entry = match entry {
+         Ok(entry) => entry,
+         Err(err) => {
+            log::error!("reading staged plugin: {err}");
+            failed = true;
+            continue;
+         },
+      };
       let path = entry.path();
-      if path.extension().is_some_and(|extension| extension == "js")
-         && let Some(name) = path.file_name()
-         && let Err(err) = fs::rename(&path, plugins.join(name))
-      {
+      if path.extension().is_none_or(|extension| extension != "js") {
+         continue;
+      }
+      let moved = entry.file_type().and_then(|kind| {
+         if !kind.is_file() {
+            return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
+         }
+         fs::rename(&path, plugins.join(entry.file_name()))
+      });
+      if let Err(err) = moved {
+         failed = true;
          log::error!("staged plugin {}: {err}", path.display());
       }
    }
-   let _ = fs::remove_dir_all(&dir);
-   log::info!("moved in the plugins staged for {}", version.trim());
+   if failed {
+      log::warn!("some plugins staged for {version} could not be moved, keeping them for retry");
+      return;
+   }
+   match fs::remove_dir_all(&dir) {
+      Ok(()) => log::info!("moved in the plugins staged for {version}"),
+      Err(err) => log::error!("cleaning up staged plugins: {err}"),
+   }
 }
 
 #[cfg(test)]
@@ -690,6 +747,74 @@ mod tests {
          plugins:       Vec::new(),
          plugin_crcs:   BTreeMap::new(),
       }
+   }
+
+   fn stage_dir() -> std::path::PathBuf {
+      let stamp = std::time::SystemTime::now()
+         .duration_since(std::time::UNIX_EPOCH)
+         .unwrap()
+         .as_nanos();
+      let home = std::env::temp_dir().join(format!("sunbird-stage-{}-{stamp}", std::process::id()));
+      fs::create_dir_all(home.join(STAGED)).unwrap();
+      home
+   }
+
+   #[test]
+   fn adoption_keeps_failed_files_and_retries_them() {
+      let home = stage_dir();
+      let stage = home.join(STAGED);
+      let plugins = home.join("plugins");
+      fs::create_dir_all(plugins.join("blocked.js")).unwrap();
+      fs::write(stage.join(STAGED_FOR), VERSION).unwrap();
+      atomic_file::replace(&stage.join("good.js"), b"good").unwrap();
+      atomic_file::replace(&stage.join("blocked.js"), b"blocked").unwrap();
+      fs::write(stage.join("partial.pending"), b"partial").unwrap();
+      adopt_staged(&home, &plugins);
+      assert_eq!(fs::read(plugins.join("good.js")).unwrap(), b"good");
+      assert_eq!(fs::read(stage.join("blocked.js")).unwrap(), b"blocked");
+      assert!(stage.join(STAGED_FOR).exists());
+      assert!(!plugins.join("partial.pending").exists());
+      fs::remove_dir(plugins.join("blocked.js")).unwrap();
+      adopt_staged(&home, &plugins);
+      assert_eq!(fs::read(plugins.join("blocked.js")).unwrap(), b"blocked");
+      assert!(!stage.exists());
+      fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn local_changes_discard_only_the_superseded_update() {
+      let home = stage_dir();
+      let stage = home.join(STAGED);
+      let plugins = home.join("plugins");
+      fs::create_dir_all(&plugins).unwrap();
+      fs::write(plugins.join("edited.js"), b"local").unwrap();
+      atomic_file::replace(&stage.join("edited.js"), b"older").unwrap();
+      atomic_file::replace(&stage.join("other.js"), b"update").unwrap();
+      atomic_file::replace(&stage.join(STAGED_FOR), VERSION.as_bytes()).unwrap();
+      discard_staged(&home, "edited").unwrap();
+      discard_staged(&home, "edited").unwrap();
+      adopt_staged(&home, &plugins);
+      assert_eq!(fs::read(plugins.join("edited.js")).unwrap(), b"local");
+      assert_eq!(fs::read(plugins.join("other.js")).unwrap(), b"update");
+      fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn adoption_waits_for_a_complete_compatible_stage() {
+      let home = stage_dir();
+      let stage = home.join(STAGED);
+      let plugins = home.join("plugins");
+      atomic_file::replace(&stage.join("good.js"), b"good").unwrap();
+      adopt_staged(&home, &plugins);
+      assert!(!plugins.exists());
+      fs::write(stage.join(STAGED_FOR), "").unwrap();
+      adopt_staged(&home, &plugins);
+      assert!(!plugins.exists());
+      fs::write(stage.join(STAGED_FOR), format!("{VERSION}z")).unwrap();
+      adopt_staged(&home, &plugins);
+      assert!(!plugins.exists());
+      assert!(stage.join("good.js").exists());
+      fs::remove_dir_all(home).unwrap();
    }
 
    #[test]
