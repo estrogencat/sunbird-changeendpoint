@@ -1640,10 +1640,6 @@ declare namespace Phoenix {
     /// way Discord's member list toggle hides members. The width the user dragged it to comes
     /// back on restore. Available on Desktop Phoenix builds with a recognized sidebar.
     collapseChannels?(): Remover;
-    /// Shows a "Read All" button at the top of the server list until the returned function runs.
-    /// Pressing it marks every server on the list read, like Mark As Read on a folder. Available on
-    /// Windows and Linux Desktop Phoenix builds with a recognized server list.
-    addReadAllButton?(): Remover;
     /// Shows how many pings each signed-in account has next to it in the account switcher, until
     /// the returned function runs. Available on Windows Desktop Phoenix builds with a recognized
     /// account switcher.

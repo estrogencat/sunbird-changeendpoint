@@ -46,7 +46,6 @@ use crate::{
       },
    },
    members::Place,
-   read_all,
    server_tooltip,
    shortcuts,
    sidebar,
@@ -89,8 +88,6 @@ pub struct Desktop<'js> {
    pub hides:            RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.collapseChannels` holds by id and plugin.
    pub collapses:        RefCell<Vec<(u64, String)>>,
-   /// `phoenix.ui.addReadAllButton` holds by id and plugin.
-   pub read_all:         RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.showAccountPings` holds by id and plugin.
    pub account_pings:    RefCell<Vec<(u64, String)>>,
    /// `phoenix.ui.liftAccountLimit` holds by id and plugin.
@@ -137,20 +134,13 @@ unsafe impl<'js> JsLifetime<'js> for Desktop<'js> {
    type Changed<'to> = Desktop<'to>;
 }
 
-/// Lets go of the sidebar collapses, Read All buttons, account pings and
-/// account limit lifts `name` holds.
+/// Lets go of the sidebar collapses, account pings and account limit lifts
+/// `name` holds.
 fn release_rail_holds(registry: &Desktop<'_>, name: &str) {
    registry.collapses.borrow_mut().retain(|(_, plugin)| {
       let held = plugin == name;
       if held {
          sidebar::collapse(false);
-      }
-      !held
-   });
-   registry.read_all.borrow_mut().retain(|(_, plugin)| {
-      let held = plugin == name;
-      if held {
-         read_all::show(false);
       }
       !held
    });
@@ -184,8 +174,8 @@ fn unload_server_tooltips(registry: &Desktop<'_>, name: &str) {
 
 /// Drops the accessories, member decorations, server tooltip lines, context
 /// menu actions, open page callbacks, banners, emoji pick handlers, hidden
-/// counts, call idle holds, avatar viewer unlocks, sidebar collapses, Read All
-/// buttons, account pings, account limit lifts, forward stays, header, composer
+/// counts, call idle holds, avatar viewer unlocks, sidebar collapses, account
+/// pings, account limit lifts, forward stays, header, composer
 /// and server list buttons and shortcuts `name` registered and redraws Discord
 /// without them.
 #[expect(clippy::too_many_lines, reason = "one cleanup per kind of registration")]

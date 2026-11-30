@@ -31,8 +31,6 @@ pub mod rail;
 #[cfg(desktop_locators)]
 pub mod ready;
 #[cfg(desktop_locators)]
-pub mod server_rail;
-#[cfg(desktop_locators)]
 pub mod server_tooltip;
 #[cfg(desktop_locators)]
 pub mod settings;
@@ -370,23 +368,6 @@ pub const LOCATORS: &[Locator] = &[
                found.sibling
             )
          })
-      },
-   },
-   #[cfg(target_arch = "x86_64")]
-   Locator {
-      name:     "server rail",
-      families: DESKTOP,
-      run:      |ix| {
-         let found = server_rail::rail(ix)?;
-         Ok(format!(
-            "render {}, mark folder {:#x}, entries +{:#x}, items +{:#x} by {:#x}, id +{:#x}",
-            hookable(ix, found.render)?,
-            found.mark_folder,
-            found.entries,
-            found.items,
-            found.item_size,
-            found.server_id
-         ))
       },
    },
    #[cfg(target_arch = "x86_64")]

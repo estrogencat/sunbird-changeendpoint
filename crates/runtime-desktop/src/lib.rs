@@ -51,7 +51,6 @@ mod net_refresh;
 mod notices;
 mod onboarding;
 mod os;
-mod read_all;
 mod ready;
 mod recovery;
 #[cfg(windows)] mod relay;
@@ -308,7 +307,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("forward", || forward::install(&ix));
    feature("toolbar", || toolbar::install(&image, &ix));
-   feature("read_all", || read_all::install(&image, &ix));
    feature("account_pings", || account_pings::install(&image, &ix));
    feature("account_limit", || account_limit::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));

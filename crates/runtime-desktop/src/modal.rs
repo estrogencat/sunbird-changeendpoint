@@ -2488,9 +2488,8 @@ unsafe extern "C" fn overlay_render_detour(
    // SAFETY: always render Discord's own overlay stack first.
    let out = unsafe { orig(sret, workspace, arg3, window, cx) };
    WINDOW_SEEN.store(true, Ordering::Release);
-   // SAFETY: `cx` is null or the `Context<Workspace>` drawing `window`.
-   unsafe { crate::read_all::note_workspace(window, cx) };
-   // SAFETY: as above, a `Context` opens with `&mut App`.
+   // SAFETY: `cx` is null or the `Context<Workspace>` drawing `window`, and a
+   // `Context` opens with `&mut App`.
    unsafe { crate::account_pings::note_app(cx) };
    push_modal(sret, window, cx);
    // Banners go here even while Settings is open and draws its own copy over

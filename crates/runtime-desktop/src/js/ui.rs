@@ -96,7 +96,6 @@ use crate::{
       self,
       Notice,
    },
-   read_all,
    server_list,
    server_tooltip,
    shortcuts,
@@ -1398,34 +1397,6 @@ fn collapse_channels<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Func
    })
 }
 
-/// `phoenix.ui.addReadAllButton`: the button shows while any plugin holds it.
-fn add_read_all_button<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_READ_ALL: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !read_all::show(true) {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_READ_ALL.fetch_add(1, Ordering::Relaxed);
-   registry
-      .read_all
-      .borrow_mut()
-      .push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut holds = registry.read_all.borrow_mut();
-      let before = holds.len();
-      holds.retain(|(held, _)| *held != hold);
-      if holds.len() != before {
-         read_all::show(false);
-      }
-   })
-}
-
 /// `phoenix.ui.showAccountPings`: the pings show while any plugin holds them.
 fn show_account_pings<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
    static NEXT_ACCOUNT_PINGS: AtomicU64 = AtomicU64::new(1);
@@ -2477,15 +2448,6 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          "collapseChannels",
          Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
             collapse_channels(&ctx, &collapse_owner)
-         })?,
-      )?;
-   }
-   if read_all::ready() {
-      let read_all_owner = plugin.to_owned();
-      ui.set(
-         "addReadAllButton",
-         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-            add_read_all_button(&ctx, &read_all_owner)
          })?,
       )?;
    }
