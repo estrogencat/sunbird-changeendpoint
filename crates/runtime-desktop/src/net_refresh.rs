@@ -1,8 +1,13 @@
-//! Tells Phoenix the network went down and came back when its window returns
-//! after a long time away. Connections that died quietly while idle otherwise
-//! keep every new image waiting until a restart, and only going offline and
-//! back makes Phoenix drop them: it checks its adapters on each notification
-//! and ignores one that leaves it online.
+//! Tells Phoenix the network went down and came back while its window is away
+//! for a long time. Connections that died quietly while idle otherwise keep
+//! every new image waiting until a restart, and only going offline and back
+//! makes Phoenix drop them: it checks its adapters on each notification and
+//! ignores one that leaves it online.
+//!
+//! It happens in the background, since images asked for in those seconds fail
+//! and Phoenix never asks for them again, and the channel on screen asks for
+//! its images the moment the window returns. Returning only refreshes when the
+//! background missed it, as after sleep.
 
 use std::{
    ffi::c_void,
@@ -29,7 +34,8 @@ type RegisterFn = unsafe extern "system" fn(
 type CancelFn = unsafe extern "system" fn(handle: *mut c_void) -> u32;
 type ConnectionFn = unsafe extern "C" fn() -> u8;
 
-/// How long the window stays in the background before coming back refreshes.
+/// How long the window stays in the background before connections refresh,
+/// and how often they refresh while it stays there.
 const AWAY: Duration = Duration::from_mins(20);
 const POLL: Duration = Duration::from_secs(5);
 /// `MibParameterNotification`, the kind a changed interface reports.
@@ -163,21 +169,26 @@ unsafe extern "system" fn cancel_detour(handle: *mut c_void) -> u32 {
 
 fn watch_foreground() {
    let mut away_since: Option<Instant> = None;
+   let mut refreshed = Instant::now();
    loop {
       std::thread::sleep(POLL);
-      if !in_front() {
-         away_since.get_or_insert_with(Instant::now);
-         continue;
-      }
-      if let Some(since) = away_since.take()
+      let front = in_front();
+      let since = if front {
+         away_since.take()
+      } else {
+         Some(*away_since.get_or_insert_with(Instant::now))
+      };
+      if let Some(since) = since
          && since.elapsed() >= AWAY
+         && refreshed.elapsed() >= AWAY
       {
-         refresh(since.elapsed());
+         refresh(since.elapsed(), front);
+         refreshed = Instant::now();
       }
    }
 }
 
-fn refresh(away: Duration) {
+fn refresh(away: Duration, front: bool) {
    let Some(&callback) = CALLBACK.get() else {
       return;
    };
@@ -188,7 +199,8 @@ fn refresh(away: Duration) {
       return;
    };
    log::info!(
-      "net refresh: back after {} min, refreshing connections",
+      "net refresh: {} {} min, refreshing connections",
+      if front { "back after" } else { "away for" },
       away.as_secs() / 60
    );
    // SAFETY: `callback` is the function Phoenix registered with this live
