@@ -3,6 +3,8 @@
 
 #[cfg(desktop_locators)]
 pub mod accounts;
+#[cfg(target_arch = "x86_64")]
+pub mod build_expiry;
 #[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
@@ -399,6 +401,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "account overflow",
       families: DESKTOP,
       run:      |ix| hookable(ix, accounts::account_overflow(ix)?),
+   },
+   #[cfg(target_arch = "x86_64")]
+   Locator {
+      name:     "build expiry",
+      families: DESKTOP,
+      run:      |ix| hookable(ix, build_expiry::build_expiry(ix)?),
    },
    #[cfg(desktop_locators)]
    Locator {

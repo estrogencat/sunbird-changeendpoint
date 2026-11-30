@@ -10,6 +10,7 @@ mod account_pings;
 mod account_switch;
 mod attachments;
 mod audio;
+mod build_expiry;
 mod avatar_viewer;
 mod badges;
 mod cache;
@@ -309,6 +310,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("account_pings", || account_pings::install(&image, &ix));
    feature("account_limit", || account_limit::install(&image, &ix));
+   feature("build_expiry", || build_expiry::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));

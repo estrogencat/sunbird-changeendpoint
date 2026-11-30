@@ -1647,6 +1647,10 @@ declare namespace Phoenix {
     /// Lets you sign in to more than five accounts at once, until the returned function runs.
     /// Available on Windows Desktop Phoenix builds with a recognized account switcher.
     liftAccountLimit?(): Remover;
+    /// Keeps a Phoenix test build from expiring until the returned function runs, hiding the
+    /// "This build expires" banner and the expired screen. Available on Windows Desktop Phoenix
+    /// builds with a recognized build expiry.
+    ignoreBuildExpiry?(): Remover;
     /// Keeps the current channel open after forwarding a message to one channel or user, the
     /// way forwarding to several does, until the returned function runs. Discord shows its
     /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a

@@ -60,6 +60,7 @@ use crate::{
    account_limit,
    account_pings,
    avatar_viewer,
+   build_expiry,
    call_idle::{
       self,
       Timer,
@@ -1454,6 +1455,35 @@ fn lift_account_limit<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Fun
    })
 }
 
+/// `phoenix.ui.ignoreBuildExpiry`: expiry stays ignored while any plugin holds
+/// it.
+fn ignore_build_expiry<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
+   static NEXT_BUILD_EXPIRY: AtomicU64 = AtomicU64::new(1);
+
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !build_expiry::ignore(true) {
+      return noop_handle(ctx);
+   }
+   let hold = NEXT_BUILD_EXPIRY.fetch_add(1, Ordering::Relaxed);
+   registry
+      .build_expiry
+      .borrow_mut()
+      .push((hold, plugin.to_owned()));
+   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+         return;
+      };
+      let mut holds = registry.build_expiry.borrow_mut();
+      let before = holds.len();
+      holds.retain(|(held, _)| *held != hold);
+      if holds.len() != before {
+         build_expiry::ignore(false);
+      }
+   })
+}
+
 /// `phoenix.ui.stayAfterForward`: forwarding to one destination stays in the
 /// current channel while any plugin holds it.
 fn stay_after_forward<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
@@ -2466,6 +2496,15 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          "liftAccountLimit",
          Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
             lift_account_limit(&ctx, &account_limit_owner)
+         })?,
+      )?;
+   }
+   if build_expiry::ready() {
+      let build_expiry_owner = plugin.to_owned();
+      ui.set(
+         "ignoreBuildExpiry",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+            ignore_build_expiry(&ctx, &build_expiry_owner)
          })?,
       )?;
    }
