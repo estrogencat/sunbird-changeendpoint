@@ -7,6 +7,10 @@ use std::sync::{
    Mutex,
    OnceLock,
    PoisonError,
+   atomic::{
+      AtomicBool,
+      Ordering,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -68,14 +72,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-/// Runs plugin hooks on the payload's READY and points the payload at their
-/// JSON, parsed from the raw text.
+/// Runs plugin hooks on the payload's READY, leaving Phoenix its own text.
+///
+/// Phoenix split this READY into entries borrowing its text before the
+/// handler, and checks each server against the text it gets. Handing it a
+/// rewritten text fails those checks, and it drops the session and connects
+/// again, over and over. Changes plugins make here are left out.
 ///
 /// # Safety
 ///
 /// `payload` is the live payload Phoenix passes the handler, laid out as
 /// `session` read from the handler's code.
 unsafe fn rewrite(payload: *mut u8, session: &ReadySession) {
+   static SKIPPED: AtomicBool = AtomicBool::new(false);
    let Some(event) = gateway::event("READY") else {
       return;
    };
@@ -83,18 +92,10 @@ unsafe fn rewrite(payload: *mut u8, session: &ReadySession) {
       return;
    }
    // SAFETY: the handler reads the raw `&str` at these offsets of the payload.
-   let (raw, raw_len, kind) = unsafe {
-      (
-         payload.add(session.raw).cast::<[u8; 8]>(),
-         payload.add(session.raw_len).cast::<[u8; 8]>(),
-         payload.add(session.kind),
-      )
-   };
-   // SAFETY: as above.
    let (ptr, len) = unsafe {
       (
-         usize::from_ne_bytes(raw.read()),
-         usize::from_ne_bytes(raw_len.read()),
+         usize::from_ne_bytes(payload.add(session.raw).cast::<[u8; 8]>().read()),
+         usize::from_ne_bytes(payload.add(session.raw_len).cast::<[u8; 8]>().read()),
       )
    };
    if ptr == 0 {
@@ -106,20 +107,12 @@ unsafe fn rewrite(payload: *mut u8, session: &ReadySession) {
    let Ok(text) = std::str::from_utf8(bytes) else {
       return;
    };
-   let Some(json) = gateway::intercept(event, text) else {
-      return;
-   };
-   // SAFETY: the payload is Phoenix's own, read just above, and the new text
-   // stays alive in `REWRITTEN`.
-   unsafe {
-      raw.write((json.as_ptr() as usize).to_ne_bytes());
-      raw_len.write(json.len().to_ne_bytes());
-      // The gateway's split of READY into top-level entries borrows the old
-      // text, and the handler frees its buffer the same way for either kind.
-      *kind = session.raw_kind;
+   if gateway::intercept(event, text).is_some() && !SKIPPED.swap(true, Ordering::Relaxed) {
+      log::info!(
+         "ready: plugin changes to a {} KB READY are left out, Phoenix split it already",
+         len / 1024
+      );
    }
-   log::info!("ready: READY rewritten ({} KB)", len / 1024);
-   *REWRITTEN.lock().unwrap_or_else(PoisonError::into_inner) = Some(json);
 }
 
 /// The JSON plugin hooks made of READY's `text`, if any hook it.
