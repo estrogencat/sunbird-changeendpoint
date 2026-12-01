@@ -376,10 +376,12 @@ fn from_server(shared: &Arc<Shared>) {
    }
 }
 
+/// The first beat waits an interval too: Spacebar closes with 4003 on anything
+/// but an identify until its identify finishes, which on a rejoin outlasts the
+/// hello.
 fn beat(shared: &Shared, generation: &AtomicU64, mine: u64, interval: Duration) {
    let step = Duration::from_millis(250);
    loop {
-      shared.to_server(3, &json!(now_ms()));
       let mut waited = Duration::ZERO;
       while waited < interval {
          thread::sleep(step);
@@ -388,6 +390,7 @@ fn beat(shared: &Shared, generation: &AtomicU64, mine: u64, interval: Duration) 
             return;
          }
       }
+      shared.to_server(3, &json!(now_ms()));
    }
 }
 
