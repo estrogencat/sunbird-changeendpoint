@@ -349,7 +349,10 @@ mod windows {
    const SELF_UPDATED: &str = "SUNBIRD_SELF_UPDATED";
 
    pub fn run() -> misstep::Result<()> {
-      let local = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unset")?);
+      let local = env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map(PathBuf::from)
+         .context("LOCALAPPDATA is unset")?;
       let home = local.join("Sunbird");
       let self_updated = env::var_os(SELF_UPDATED).is_some();
       // SAFETY: the launcher is single-threaded. Removed so Discord and the

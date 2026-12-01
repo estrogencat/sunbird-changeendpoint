@@ -17,6 +17,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::IconSpec;
 use phoenix_sigs::desktop;
 
 use crate::gpui;
@@ -68,6 +69,20 @@ pub fn register(svg: &str) -> Option<&'static str> {
    Some(path)
 }
 
+/// The asset path GPUI's `svg()` draws `icon` from: a plugin's SVG source
+/// filed by [`register`], or one of Discord's own `icons/<Name>.svg` Mana
+/// icons. URL icons have none.
+pub fn path(icon: &IconSpec) -> Option<&'static str> {
+   match icon {
+      IconSpec::Svg(svg) => register(svg),
+      IconSpec::Mana(name) => {
+         let name = crate::context_menu::mana_name(name)?;
+         ready().then(|| gpui::intern_str(&format!("icons/{name}.svg")))
+      },
+      IconSpec::Url(_) => None,
+   }
+}
+
 fn fnv1a(bytes: &[u8]) -> u64 {
    bytes.iter().fold(0xCBF2_9CE4_8422_2325, |hash, &byte| {
       (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
@@ -76,10 +91,11 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 
 /// Hooks Discord's asset loader during [`crate::prepare`], once
 /// [`gpui::locate_svg`] found the `Svg` builders.
-pub fn install(image: &Image<'static>) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    if !gpui::svg_ready() {
       return;
    }
+   gpui::locate_img(ix);
    let found = if crate::X86_CODE {
       crate::located::get("desktop::asset_load", || desktop::asset_load(image))
    } else {

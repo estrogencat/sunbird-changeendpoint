@@ -295,6 +295,9 @@ pub mod layout {
    /// Bytes reserved for a `gpui::Svg`: its `Interactivity`, paths and
    /// transformation.
    pub const SVG_CAP: usize = 0x800;
+   /// Bytes reserved for a `gpui::Img`: its `Interactivity`, source and
+   /// image style.
+   pub const IMG_CAP: usize = 0x800;
    /// `gpui::AnyElement`, a boxed element and its vtable.
    pub const ANY_ELEMENT: usize = 0x20;
    /// `gpui::Entity<T>`: id, `Weak` and `TypeId`.
@@ -1283,6 +1286,10 @@ pub struct StyleOffsets {
    pub background:      usize,
    pub border_color:    usize,
    pub overflow_x:      usize,
+   /// `Option<bool>`: a box scrolling one axis keeps the other axis's wheel
+   /// for its parents. Builds from before it may not print.
+   pub restrict_scroll: Option<usize>,
+   pub overflow_y:      usize,
    pub position:        usize,
    pub flex_wrap:       usize,
    pub display:         usize,
@@ -1297,6 +1304,7 @@ pub struct StyleOffsets {
    pub gap:             [usize; 2],
    pub size:            [usize; 2],
    pub min_size:        [usize; 2],
+   pub max_size:        [usize; 2],
 }
 
 /// `gpui::Div`: its size, `SmallVec<[AnyElement; 2]>` children, and boxed
@@ -1405,6 +1413,7 @@ fn style_offsets(image: &Image<'_>, bytes: usize) -> Found<StyleOffsets> {
 
 /// [`StyleOffsets`] from `StyleRefinement`'s fields by name, as either
 /// architecture's `Debug` reader returns them, checked against its size.
+#[expect(clippy::too_many_lines, reason = "one line per StyleRefinement field")]
 pub(crate) fn style_from_fields(
    fields: &HashMap<String, usize>,
    bytes: usize,
@@ -1442,6 +1451,8 @@ pub(crate) fn style_from_fields(
       background: get("background")?,
       border_color: get("border_color")?,
       overflow_x: get("overflow.x")?,
+      restrict_scroll: fields.get("restrict_scroll_to_axis").copied(),
+      overflow_y: get("overflow.y")?,
       position: get("position")?,
       flex_wrap: get("flex_wrap")?,
       display: get("display")?,
@@ -1460,6 +1471,7 @@ pub(crate) fn style_from_fields(
       gap: axes("gap")?,
       size: axes("size")?,
       min_size: axes("min_size")?,
+      max_size: axes("max_size")?,
    };
    // The widest value the runtime writes into each field: `Option<Hsla>` is
    // 20 bytes, `Option<Background>` 0x48, a `SharedString` 24, a length 8.
@@ -1475,6 +1487,8 @@ pub(crate) fn style_from_fields(
       (style.background, 0x48),
       (style.border_color, 20),
       (style.overflow_x, 1),
+      (style.restrict_scroll.unwrap_or_default(), 1),
+      (style.overflow_y, 1),
       (style.position, 1),
       (style.flex_wrap, 1),
       (style.display, 1),
@@ -1490,6 +1504,7 @@ pub(crate) fn style_from_fields(
       &style.gap,
       &style.size,
       &style.min_size,
+      &style.max_size,
    ]
    .into_iter()
    .flatten()
@@ -3312,7 +3327,6 @@ pub struct Modal {
    pub modal_child_div:          usize,
    pub modal_footer_button:      usize,
    pub div_id:                   usize,
-   pub window_validation_offset: usize,
    pub dismiss:                  Dismiss,
    pub layout:                   ModalLayout,
 }
@@ -3501,11 +3515,6 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
       return Err("Div::id element_id offset check failed".to_owned());
    }
 
-   let window_validation_offset = match abi {
-      Abi::Win64 => window_validation(image)?,
-      Abi::SysV => 0,
-   };
-
    Ok(Modal {
       overlay_render,
       vec_push_any,
@@ -3514,7 +3523,6 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
       modal_child_div,
       modal_footer_button,
       div_id,
-      window_validation_offset,
       dismiss: backdrop_dismiss(image, overlay_render, overlay_end, div)?,
       layout: ModalLayout {
          size: modal_size,
@@ -3577,23 +3585,6 @@ pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
       })
       .collect::<Vec<_>>();
    one("VA scaler lookup", &skips)
-}
-
-/// GPUI's `Zed::Window` `WndProc` checks `wParam == *(rc + disp32)` for
-/// `WM_USER+5` (`0x405`, `WM_GPUI_FORCE_UPDATE_WINDOW`), a Win32 message.
-fn window_validation(image: &Image<'_>) -> Found<usize> {
-   const VALIDATION_PAT: Pattern = Pattern::new(
-      "8D 83 FF FB FF FF 83 F8 13 0F 87 ?? ?? ?? ?? B9 ?? ?? ?? ?? 0F A3 C1 0F 83 ?? ?? ?? ?? 4C \
-       3B B2",
-   );
-   let val_hit = one("GPUI window validation check", &image.scan(VALIDATION_PAT))?;
-   let offset = imm32(image, val_hit + 32).ok_or("GPUI window validation offset did not decode")?;
-   if !(0x400..=0x4000).contains(&offset) {
-      return Err(format!(
-         "GPUI window validation offset out of range ({offset:#x})"
-      ));
-   }
-   Ok(offset)
 }
 
 /// The best of `ranked` (`(count, value)`, sorted down) if it beats the
@@ -4718,82 +4709,6 @@ pub fn animation_frame(image: &Image<'_>) -> Found<usize> {
             .is_some_and(|(start, end)| end.saturating_sub(start) <= 260)
       },
    )
-}
-
-/// `serde_json::to_value::<Message>`, which Phoenix runs to store a message,
-/// and `drop_in_place::<serde_json::Value>`, which frees what it returns.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
-pub struct MessageJson {
-   /// `fn(out: *mut Result<Value, Error>, message: *const Message)`.
-   pub to_value:   usize,
-   /// `fn(value: *mut Value)`.
-   pub drop_value: usize,
-}
-
-/// Locates [`MessageJson`].
-///
-/// `to_value` is the one function that loads `"mention_everyone"` whose first
-/// string is the struct name `Message` and whose next are the fields `id`,
-/// `channel_id` and `guild_id`, with a `type` key and no `kind` (another
-/// `Message` model's). The drop glue reads `Value`'s tag from the niche in its
-/// first word (`5` for an object), and drops an object's index table of
-/// 8-byte slots aligned to 16; every copy of it is the same function.
-pub fn message_json(image: &Image<'_>) -> Found<MessageJson> {
-   const DECODE: Pattern = Pattern::new(
-      "48 8B ?? 48 B9 00 00 00 00 00 00 00 80 48 31 C1 48 85 C0 B8 05 00 00 00 48 0F 48 C1 48 83 \
-       F8 03",
-   );
-   let leas = lea_index(image);
-   let mut funcs: Vec<(usize, usize)> = image
-      .find_bytes(b"mention_everyone")
-      .into_iter()
-      .flat_map(|name| leas.sites(name))
-      .filter_map(|site| image.function_bounds(site))
-      .collect();
-   funcs.sort_unstable();
-   funcs.dedup();
-   let starts = |s: &[u8], prefix: &[u8]| s.starts_with(prefix);
-   let found: Vec<usize> = funcs
-      .into_iter()
-      .filter(|&(start, end)| {
-         let Some(code) = image.read(start, end - start) else {
-            return false;
-         };
-         let strings: Vec<&[u8]> = rip_leas(code, start)
-            .filter_map(|(_, target)| image.read(target, 16))
-            .collect();
-         let [first, id, channel, guild, ..] = strings.as_slice() else {
-            return false;
-         };
-         starts(first, b"Message")
-            && starts(id, b"id")
-            && starts(channel, b"channel_id")
-            && starts(guild, b"guild_id")
-            && strings.iter().any(|s| starts(s, b"type"))
-            && !strings.iter().any(|s| starts(s, b"kind"))
-      })
-      .map(|(start, _)| start)
-      .collect();
-   let to_value = one("Message to_value", &found)?;
-
-   let table_drop: &[u8] = match Abi::of(image) {
-      Abi::Win64 => &[0x41, 0xB8, 8, 0, 0, 0, 0x41, 0xB9, 0x10, 0, 0, 0],
-      Abi::SysV => &[0xBA, 8, 0, 0, 0, 0xB9, 0x10, 0, 0, 0],
-   };
-   let drop_value = image
-      .scan(DECODE)
-      .into_iter()
-      .find_map(|hit| {
-         let start = image.function_containing(hit)?;
-         let tail = image.read(hit, 0xA0)?;
-         (hit - start < 0x30 && tail.windows(table_drop.len()).any(|w| w == table_drop))
-            .then_some(start)
-      })
-      .ok_or("serde_json::Value drop glue not found")?;
-   Ok(MessageJson {
-      to_value,
-      drop_value,
-   })
 }
 
 /// Each `lea r64, [rip + disp32]` in `code` mapped at `addr`, as (instruction,

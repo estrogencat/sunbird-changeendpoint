@@ -53,30 +53,26 @@ use rquickjs::{
 };
 
 use crate::{
+   account_limit,
+   account_pings,
    accessories::{
       self,
       RenderedAccessory,
    },
-   account_limit,
-   account_pings,
-   avatar_viewer,
-   build_expiry,
-   call_idle::{
-      self,
-      Timer,
-   },
+   call_idle::Timer,
    composer,
    context_menu::{
       self,
       ActionMeta,
    },
-   counts::{
-      self,
-      Count,
-   },
+   counts::Count,
    double_click,
    emoji,
    forward,
+   holds::{
+      self,
+      Hold,
+   },
    icons,
    js::{
       Desktop,
@@ -153,6 +149,7 @@ impl DesktopAction<'_> {
          priority:    self.priority,
          has_visible: self.visible.is_some(),
          parent:      self.parent,
+         owner:       context_menu::Owner::Js,
       }
    }
 }
@@ -1346,202 +1343,41 @@ fn profile_sections<'js>(
 
 /// `phoenix.ui.hide`. Desktop knows one id, the composer's gift button.
 fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_HIDE: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if id != "composer.gift" || !composer::hide_gift(true) {
+   if id != "composer.gift" {
       return noop_handle(ctx);
    }
-   let hold = NEXT_HIDE.fetch_add(1, Ordering::Relaxed);
-   registry.hides.borrow_mut().push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut hides = registry.hides.borrow_mut();
-      let before = hides.len();
-      hides.retain(|(held, _)| *held != hold);
-      if hides.len() != before {
-         composer::hide_gift(false);
-      }
-   })
+   hold_handle(ctx, plugin, Hold::HiddenGift)
+}
+
+/// A remover for `hold`, or one that does nothing where this build lacks it.
+fn hold_handle<'js>(ctx: &Ctx<'js>, plugin: &str, hold: Hold) -> rquickjs::Result<Function<'js>> {
+   let Some(id) = holds::take(plugin, hold) else {
+      return noop_handle(ctx);
+   };
+   Function::new(ctx.clone(), move || holds::release(id))
 }
 
 /// `phoenix.ui.collapseChannels`: the channel sidebar stays collapsed while
 /// any plugin holds it.
 fn collapse_channels<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_COLLAPSE: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !sidebar::collapse(true) {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_COLLAPSE.fetch_add(1, Ordering::Relaxed);
-   registry
-      .collapses
-      .borrow_mut()
-      .push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut collapses = registry.collapses.borrow_mut();
-      let before = collapses.len();
-      collapses.retain(|(held, _)| *held != hold);
-      if collapses.len() != before {
-         sidebar::collapse(false);
-      }
-   })
+   hold_handle(ctx, plugin, Hold::CollapsedChannels)
 }
 
 /// `phoenix.ui.showAccountPings`: the pings show while any plugin holds them.
 fn show_account_pings<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_ACCOUNT_PINGS: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !account_pings::show(true) {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_ACCOUNT_PINGS.fetch_add(1, Ordering::Relaxed);
-   registry
-      .account_pings
-      .borrow_mut()
-      .push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut holds = registry.account_pings.borrow_mut();
-      let before = holds.len();
-      holds.retain(|(held, _)| *held != hold);
-      if holds.len() != before {
-         account_pings::show(false);
-      }
-   })
+   hold_handle(ctx, plugin, Hold::AccountPings)
 }
 
 /// `phoenix.ui.liftAccountLimit`: the limit stays lifted while any plugin holds
 /// it.
 fn lift_account_limit<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_ACCOUNT_LIMIT: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !account_limit::lift(true) {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_ACCOUNT_LIMIT.fetch_add(1, Ordering::Relaxed);
-   registry
-      .account_limit
-      .borrow_mut()
-      .push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut holds = registry.account_limit.borrow_mut();
-      let before = holds.len();
-      holds.retain(|(held, _)| *held != hold);
-      if holds.len() != before {
-         account_limit::lift(false);
-      }
-   })
-}
-
-/// `phoenix.ui.ignoreBuildExpiry`: expiry stays ignored while any plugin holds
-/// it.
-fn ignore_build_expiry<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_BUILD_EXPIRY: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !build_expiry::ignore(true) {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_BUILD_EXPIRY.fetch_add(1, Ordering::Relaxed);
-   registry
-      .build_expiry
-      .borrow_mut()
-      .push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut holds = registry.build_expiry.borrow_mut();
-      let before = holds.len();
-      holds.retain(|(held, _)| *held != hold);
-      if holds.len() != before {
-         build_expiry::ignore(false);
-      }
-   })
+   hold_handle(ctx, plugin, Hold::AccountLimit)
 }
 
 /// `phoenix.ui.stayAfterForward`: forwarding to one destination stays in the
 /// current channel while any plugin holds it.
 fn stay_after_forward<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_STAY: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !forward::acquire() {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_STAY.fetch_add(1, Ordering::Relaxed);
-   registry
-      .forward_stays
-      .borrow_mut()
-      .push((hold, plugin.to_owned()));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut stays = registry.forward_stays.borrow_mut();
-      let before = stays.len();
-      stays.retain(|(held, _)| *held != hold);
-      if stays.len() != before {
-         forward::release();
-      }
-   })
-}
-
-fn hold_spotify<'js>(
-   ctx: &Ctx<'js>,
-   plugin: &str,
-   tweak: Tweak,
-) -> rquickjs::Result<Function<'js>> {
-   static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !spotify::acquire(tweak) {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_HOLD.fetch_add(1, Ordering::Relaxed);
-   registry
-      .spotify
-      .borrow_mut()
-      .push((hold, plugin.to_owned(), tweak));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut holds = registry.spotify.borrow_mut();
-      let before = holds.len();
-      holds.retain(|&(held, ..)| held != hold);
-      if holds.len() != before {
-         spotify::release(tweak);
-      }
-   })
+   hold_handle(ctx, plugin, Hold::StayAfterForward)
 }
 
 fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>> {
@@ -1555,7 +1391,7 @@ fn spotify_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<
          object.set(
             name,
             Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-               hold_spotify(&ctx, &owner, tweak)
+               hold_handle(&ctx, &owner, Hold::Spotify(tweak))
             })?,
          )?;
       }
@@ -1831,6 +1667,46 @@ fn hide_panel(registry: &Desktop<'_>, id: u64) {
 
 /// `phoenix.ui.addUserPanel`: a panel above the account row until the
 /// returned remover runs, which `update` redraws (or hides, given `null`).
+/// `{ before, after, hidden }`, the rows drawn around a view and whether the
+/// view itself is.
+fn view_spec(patch: &Object<'_>) -> crate::views::Spec {
+   let pieces = |key: &str| {
+      patch
+         .get::<_, Value<'_>>(key)
+         .ok()
+         .and_then(|value| parse_rendered(&value, 0))
+         .map_or_default(|rendered| vec![rendered.piece()])
+   };
+   crate::views::Spec {
+      before: pieces("before"),
+      after:  pieces("after"),
+      hidden: patch
+         .get::<_, Option<bool>>("hidden")
+         .ok()
+         .flatten()
+         .unwrap_or(false),
+   }
+}
+
+fn patch_view<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   name: &str,
+   patch: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let id = crate::views::add(plugin, name, view_spec(patch))
+      .map_err(|err| Exception::throw_message(ctx, &format!("patchView: {err}")))?;
+   let owner = plugin.to_owned();
+   let remove = Function::new(ctx.clone(), move || crate::views::remove(Some(id), &owner))?;
+   remove.set(
+      "update",
+      Function::new(ctx.clone(), move |patch: Object<'js>| {
+         crate::views::update(id, view_spec(&patch));
+      })?,
+   )?;
+   Ok(remove)
+}
+
 fn add_user_panel<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
@@ -2400,13 +2276,27 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
-   let unlock_owner = plugin.to_owned();
+   let view_owner = plugin.to_owned();
    ui.set(
-      "unlockAvatarViewer",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-         unlock_avatar_viewer(&ctx, &unlock_owner)
-      })?,
+      "patchView",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, name: String, patch: Object<'js>| {
+            patch_view(&ctx, &view_owner, &name, &patch)
+         },
+      )?,
    )?;
+
+   for (name, hold) in [
+      ("unlockAvatarViewer", Hold::AvatarViewer),
+      ("unlockStreamQuality", Hold::StreamQuality),
+   ] {
+      let owner = plugin.to_owned();
+      ui.set(
+         name,
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>| hold_handle(&ctx, &owner, hold))?,
+      )?;
+   }
 
    let owner = plugin.to_owned();
    ui.set(
@@ -2496,15 +2386,6 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
          "liftAccountLimit",
          Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
             lift_account_limit(&ctx, &account_limit_owner)
-         })?,
-      )?;
-   }
-   if build_expiry::ready() {
-      let build_expiry_owner = plugin.to_owned();
-      ui.set(
-         "ignoreBuildExpiry",
-         Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-            ignore_build_expiry(&ctx, &build_expiry_owner)
          })?,
       )?;
    }
@@ -2686,7 +2567,7 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
       let commanded = ctx
          .userdata::<Desktop<'_>>()
          .is_some_and(|registry| !registry.commands.borrow().is_empty());
-      if !hooked && !commanded {
+      if !hooked && !commanded && !phoenix_runtime::wasm_intercepts_sends() {
          return RequestAction::Pass;
       }
       let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -2708,7 +2589,9 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          Outcome::Nothing => return RequestAction::Drop,
          Outcome::Send(text) => text,
       };
-      let Some(value) = intercept_text(&ctx, channel_id, value) else {
+      let Some(value) = intercept_text(&ctx, channel_id, value)
+         .and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
+      else {
          return RequestAction::Drop;
       };
       if value == original {
@@ -2853,29 +2736,13 @@ pub fn pick_sticker(engine: &Engine, sticker_id: u64, channel_id: u64) -> bool {
 
 /// `phoenix.ui.hideCount`, until the returned remover runs.
 fn hide_count<'js>(ctx: &Ctx<'js>, plugin: &str, name: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_HIDE: AtomicU64 = AtomicU64::new(1);
-
    let count = name.parse::<Count>().map_err(|()| {
       Exception::throw_type(
          ctx,
          &format!("unknown count {name:?}, expected \"friendRequests\" or \"messageRequests\""),
       )
    })?;
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   let hold = NEXT_HIDE.fetch_add(1, Ordering::Relaxed);
-   let mut hidden = registry.hidden_counts.borrow_mut();
-   hidden.push((hold, plugin.to_owned(), count));
-   counts::hide(hidden.iter().map(|&(.., count)| count));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut hidden = registry.hidden_counts.borrow_mut();
-      hidden.retain(|&(held, ..)| held != hold);
-      counts::hide(hidden.iter().map(|&(.., count)| count));
-   })
+   hold_handle(ctx, plugin, Hold::HiddenCount(count))
 }
 
 /// `phoenix.ui.disableCallIdle`, until the returned remover runs.
@@ -2884,54 +2751,13 @@ fn disable_call_idle<'js>(
    plugin: &str,
    name: &str,
 ) -> rquickjs::Result<Function<'js>> {
-   static NEXT_HOLD: AtomicU64 = AtomicU64::new(1);
-
    let timer = name.parse::<Timer>().map_err(|()| {
       Exception::throw_type(
          ctx,
          &format!("unknown call idle timer {name:?}, expected \"dmCall\" or \"guildAfk\""),
       )
    })?;
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   let hold = NEXT_HOLD.fetch_add(1, Ordering::Relaxed);
-   let mut off = registry.idle_off.borrow_mut();
-   off.push((hold, plugin.to_owned(), timer));
-   call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut off = registry.idle_off.borrow_mut();
-      off.retain(|&(held, ..)| held != hold);
-      call_idle::turn_off(off.iter().map(|&(.., timer)| timer));
-   })
-}
-
-/// `phoenix.ui.unlockAvatarViewer`: avatars open with copy and save while any
-/// plugin holds it. Where the viewer was not hooked, the handle does nothing.
-fn unlock_avatar_viewer<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Function<'js>> {
-   static NEXT_UNLOCK: AtomicU64 = AtomicU64::new(1);
-
-   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-      return noop_handle(ctx);
-   };
-   if !avatar_viewer::ready() {
-      return noop_handle(ctx);
-   }
-   let hold = NEXT_UNLOCK.fetch_add(1, Ordering::Relaxed);
-   let mut unlocks = registry.avatar_unlocks.borrow_mut();
-   unlocks.push((hold, plugin.to_owned()));
-   avatar_viewer::unlock(true);
-   Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
-      let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
-         return;
-      };
-      let mut unlocks = registry.avatar_unlocks.borrow_mut();
-      unlocks.retain(|&(held, _)| held != hold);
-      avatar_viewer::unlock(!unlocks.is_empty());
-   })
+   hold_handle(ctx, plugin, Hold::CallIdleOff(timer))
 }
 
 pub fn on_send<'js>(

@@ -1180,7 +1180,7 @@ pub unsafe fn observe(
    let mut code = stub(observer, ctx);
    // The stub ends in `jmp [rip]` on an aligned word that sunhook fills with
    // the original's entry before the function jumps to the stub.
-   while (code.len() + JMP_RIP) % 8 != 0 {
+   while !(code.len() + JMP_RIP).is_multiple_of(8) {
       code.push(0x90);
    }
    code.extend(absolute_jump(0));
@@ -1400,13 +1400,11 @@ mod tests {
    #[cfg(windows)]
    #[test]
    fn stub_decodes_as_written() {
-      let stub = stub(ignore, 7, 0x1000);
-      // The jump's 8-byte target is data.
-      let code = &stub[..stub.len() - 8];
-      let text = disasm(code, 0, 64)
-         .into_iter()
-         .map(|line| line.text)
-         .collect::<Vec<_>>();
+      // `observe` adds the `jmp [rip]` slot and its padding, so this is the
+      // stub's own bytes and every one of them has to decode.
+      let stub = stub(ignore, 7);
+      let lines = disasm(&stub, 0, 64);
+      let text = lines.iter().map(|line| line.text.clone()).collect::<Vec<_>>();
       assert_eq!(text[..6], [
          "push rcx",
          "push rdx",
@@ -1418,24 +1416,15 @@ mod tests {
       assert!(text.contains(&"lea rdx,[rsp+68h]".to_owned()));
       assert!(text.contains(&"mov rcx,7".to_owned()));
       assert!(text.contains(&"call rax".to_owned()));
-      assert_eq!(text[text.len() - 6..text.len() - 1], [
+      // Win64 hands the observer its shadow space, so `rsp` comes back before
+      // the argument registers do.
+      assert_eq!(text[text.len() - 5..], [
          "add rsp,68h",
          "pop r9",
          "pop r8",
          "pop rdx",
          "pop rcx"
       ]);
-      assert!(
-         text
-            .last()
-            .is_some_and(|last| last.starts_with("jmp qword ptr"))
-      );
-      assert_eq!(
-         code.len(),
-         disasm(code, 0, 64)
-            .iter()
-            .map(|line| line.len)
-            .sum::<usize>()
-      );
+      assert_eq!(stub.len(), lines.iter().map(|line| line.len).sum::<usize>());
    }
 }

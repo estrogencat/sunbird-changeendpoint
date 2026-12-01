@@ -29,6 +29,12 @@ pub trait DesktopOs {
    /// Copies `len` bytes of this process's memory at `addr`, or the readable
    /// start of them. Unmapped memory gives `None` instead of a fault.
    fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>>;
+
+   /// The OS and its version, for `/debug`.
+   fn system() -> String;
+
+   /// Whether the primary mouse button is down right now, where the OS says.
+   fn primary_held() -> Option<bool>;
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -66,6 +72,27 @@ mod windows {
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
    }
 
+   #[repr(C)]
+   struct OsVersionInfo {
+      size:     u32,
+      major:    u32,
+      minor:    u32,
+      build:    u32,
+      platform: u32,
+      service:  [u16; 128],
+   }
+
+   #[link(name = "ntdll")]
+   unsafe extern "system" {
+      fn RtlGetVersion(info: *mut OsVersionInfo) -> i32;
+   }
+
+   #[link(name = "user32")]
+   unsafe extern "system" {
+      fn GetAsyncKeyState(key: i32) -> i16;
+      fn GetSystemMetrics(index: i32) -> i32;
+   }
+
    pub struct Windows;
 
    impl DesktopOs for Windows {
@@ -88,6 +115,34 @@ mod windows {
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
+      }
+
+      /// `RtlGetVersion`, which reports the real version where
+      /// `GetVersionEx` answers per the exe's manifest.
+      fn system() -> String {
+         let mut info = OsVersionInfo {
+            size:     u32::try_from(size_of::<OsVersionInfo>()).unwrap_or_default(),
+            major:    0,
+            minor:    0,
+            build:    0,
+            platform: 0,
+            service:  [0; 128],
+         };
+         // SAFETY: `info` is an `OSVERSIONINFOW` with its size filled in.
+         unsafe { RtlGetVersion(&raw mut info) };
+         format!("Windows {}.{}.{}", info.major, info.minor, info.build)
+      }
+
+      /// The physical button the primary one is, `VK_RBUTTON` when swapped.
+      /// `GetKeyState` would miss a release outside Discord's windows, which
+      /// never reaches its thread.
+      fn primary_held() -> Option<bool> {
+         const SM_SWAPBUTTON: i32 = 23;
+         // SAFETY: no preconditions.
+         let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+         // SAFETY: no preconditions.
+         let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
+         Some(state < 0)
       }
    }
 
@@ -632,6 +687,26 @@ mod linux {
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
       }
+
+      /// The distribution's `PRETTY_NAME` and the kernel release.
+      fn system() -> String {
+         let distro = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|release| {
+               release.lines().find_map(|line| {
+                  line
+                     .strip_prefix("PRETTY_NAME=")
+                     .map(|name| name.trim_matches('"').to_owned())
+               })
+            })
+            .unwrap_or_else(|| "Linux".to_owned());
+         let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+         format!("{distro}, kernel {}", kernel.trim())
+      }
+
+      fn primary_held() -> Option<bool> {
+         None
+      }
    }
 }
 
@@ -708,6 +783,30 @@ mod macos {
 
       fn read_memory(addr: usize, len: usize) -> Option<Vec<u8>> {
          x86::read_memory(addr, len)
+      }
+
+      /// `kern.osproductversion`, like `13.5`.
+      fn system() -> String {
+         let mut buf = [0u8; 32];
+         let mut len = buf.len();
+         // SAFETY: the name is NUL-terminated and `buf` holds `len` bytes.
+         let ok = unsafe {
+            libc::sysctlbyname(
+               c"kern.osproductversion".as_ptr(),
+               buf.as_mut_ptr().cast(),
+               &raw mut len,
+               std::ptr::null_mut(),
+               0,
+            )
+         } == 0;
+         let version = buf.get(..len).filter(|_| ok).map(|bytes| {
+            String::from_utf8_lossy(bytes).trim_end_matches('\0').to_owned()
+         });
+         format!("macOS {}", version.unwrap_or_default())
+      }
+
+      fn primary_held() -> Option<bool> {
+         None
       }
    }
 }

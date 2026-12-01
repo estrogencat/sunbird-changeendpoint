@@ -100,7 +100,7 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
 /// `APPDIR`.
 #[cfg(target_os = "linux")]
-fn installed() -> Option<String> {
+pub fn installed() -> Option<String> {
    let dir = std::env::var_os("APPDIR")?;
    std::fs::read_dir(dir)
       .ok()?
@@ -120,7 +120,7 @@ fn installed() -> Option<String> {
 
 /// The exe's file version, from its version resource.
 #[cfg(windows)]
-fn installed() -> Option<String> {
+pub fn installed() -> Option<String> {
    use std::{
       ffi::c_void,
       os::windows::ffi::OsStrExt,
@@ -191,7 +191,7 @@ fn installed() -> Option<String> {
 
 /// macOS lists no supported build yet.
 #[cfg(target_os = "macos")]
-const fn installed() -> Option<String> {
+pub const fn installed() -> Option<String> {
    None
 }
 

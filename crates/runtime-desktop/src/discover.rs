@@ -56,6 +56,7 @@ fn get<T: DeserializeOwned>(url: &str) -> Option<T> {
       method: "GET".to_owned(),
       headers: vec![("Accept".to_owned(), "application/json".to_owned())],
       body: None,
+      follow_redirects: true,
    })
    .ok()?;
    if !(200..300).contains(&response.status) {

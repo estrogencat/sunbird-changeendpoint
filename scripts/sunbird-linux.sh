@@ -164,12 +164,15 @@ done
 # A second Discord hands off to the running one and exits, so one running
 # without Sunbird is restarted with it.
 pids= sunbird=
-for p in /proc/[0-9]*; do
-   if [ "\$(readlink "\$p/exe" 2>/dev/null)" = "\$discord" ] ||
-      tr '\\0' '\\n' <"\$p/environ" 2>/dev/null | grep -qxF "APPIMAGE=\$discord"; then
-      pids="\$pids \${p#/proc/}"
-      grep -q libphoenix "\$p/maps" 2>/dev/null && sunbird=1
-   fi
+# Forking readlink, tr, and grep per process took seconds on a busy desktop.
+# awk reads each exe target literally from the first " -> ".
+exes=\$(QUOTING_STYLE=literal ls -l /proc/[0-9]*/exe 2>/dev/null | D=" -> \$discord" awk '
+   substr(\$0, index(\$0, " -> ")) == ENVIRON["D"] {
+      match(\$0, /\\/proc\\/[0-9]+\\/exe/); print substr(\$0, RSTART, RLENGTH - 4) }')
+envs=\$(grep -lxzF "APPIMAGE=\$discord" /proc/[0-9]*/environ 2>/dev/null | sed 's|/environ\$||')
+for p in \$(printf '%s\\n' \$exes \$envs | sort -u); do
+   pids="\$pids \${p#/proc/}"
+   grep -q libphoenix "\$p/maps" 2>/dev/null && sunbird=1
 done
 if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
    kill \$pids 2>/dev/null
@@ -204,6 +207,7 @@ Name=Sunbird
 Comment=Discord with Sunbird
 Exec="$home/sunbird"$exec_args %U
 Icon=discord
+StartupWMClass=com.discord.libdiscord
 Terminal=false
 Categories=Network;InstantMessaging;
 MimeType=x-scheme-handler/discord;

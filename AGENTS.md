@@ -12,7 +12,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 - Real accounts: never send account-mutating requests (friend adds, settings PATCHes, guild joins) to test something. Test `phoenix.discord` writes against paths that return 404, and never inject fake messages into real channels.
 - Signing: every APK from the patcher CLI, the site, or the in-app updater is signed with `crates/patcher/keys/` (linked by the runtime through patcher), v3 only, with the rotation proof from the old Valenced test key so builds install over each other without losing login. Never add the old private key; read `keys/README.md` before touching signing.
 - Plugin API lives in Rust: UI ops, patch targets, settings pages, stores, and HTTP live in the crates and reach plugins through `phoenix`. Plugins stay thin TypeScript with no JS prelude in the runtime.
-- Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files.
+- Typed boundaries: plugins get opaque handles (`phoenix.gateway.messageCreate`), not raw strings like `"MESSAGE_CREATE"`. Read event, prop, and handler lists live from the binary instead of hand-maintained list files. The one exception is `enum event` in `wit/gateway.wit`, the events whose payloads the SDK types. The host still checks each against the live registry when a plugin subscribes, and `subscribe-raw` reaches the rest by registry name.
 - No committed build output: `web/plugins/lib*.so` and `web/pkg/` are built by `scripts/site.nu`, plugin bundles by `web/tools/bundle-plugins.ts`. The Frida gadgets in `web/plugins/frida-*` are the one exception (kept for x86 WSA debugging).
 - Test on a device before pushing: a clean build proves nothing about the bridge.
 
@@ -40,6 +40,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 | `crates/wire` | Tagged values and bridge frames (`HostCall`, `DispatchEvent`). |
 | `crates/hook` | Image scanner, `swap_words`, and every inline hook through ShadowHook (`sunhook-sys`) on Android ARM, Windows and Linux x86-64, and macOS arm64. It runs in unique mode, so a second hook on one function (including `phoenix.native.hook`) is refused. |
 | `crates/sigs`, `crates/sigscan` | Gateway registry walk, handler ABI, and binary locators (`desktop.rs`, `mobile.rs`, `macos.rs`). `sigscan` dumps a library's registry, runs `check` (every locator for that platform, exit 1 on a miss), and looks up strings, refs, and disassembly. |
+| `wit/` | `sunbird:plugin` WIT package for wasm plugins. Each grant is an interface, and a plugin includes the `with-*` world for each grant it needs, so its component imports list its grants. |
 | `crates/patcher` | Patches and signs split APKs as a library and CLI (merged single APK or individually signed splits). |
 | `crates/patcher-web` | `crates/patcher` compiled to wasm for the site. |
 | `crates/stand-in*` | Fake gateway library and demo to test hooks without Discord. |
@@ -137,3 +138,17 @@ Debug builds (`cargo build -p phoenix-loader` without `--release`, about 90 s to
 
 **Gateway and UI**
 macOS keeps message, reaction, presence, and typing events in a flat table apart from the domain tables (in two copies, dispatching `MESSAGE_DELETE` through the second; `MESSAGE_CREATE` is also in it with a different handler than the domain table's unused one), so `registry.rs` swaps both copies and takes the flat table's handler. The settings sidebar calls its selected-page map (16 bytes, under sunhook's 20-byte jump) directly, so `settings.rs` rewrites that one `bl` while Sunbird is open. `phoenix.ui.addComposerButton` buttons draw ahead of the chat bar's own through a detour on its render (`composer.rs`). Command-Shift-C opens DevTools through an `NSEvent` local monitor while Discord is focused.
+
+### Windows Desktop
+
+**Injection and files**
+`sunbird.exe` (`crates/inject`) starts `Discord.exe` suspended with `CreateProcessW`, queues `LoadLibraryW(phoenix.dll)` as an APC on its main thread, and resumes it, so the loader runs before Discord's own code. Discord resolves its imports from System32 only, so planting a DLL beside it never works. The launcher, `phoenix.dll` and `version.txt` live in `%LOCALAPPDATA%\Sunbird`; plugins, `launcher.conf`, `locators.json` and `debug-shell-token` live in `%LOCALAPPDATA%\DiscordPhoenix\sunbird`, directly under Phoenix's `store/<account>/cache.sqlite`. `--uninstall` removes the shortcuts, the Run entry and `%LOCALAPPDATA%\Sunbird`, and never touches Discord. An empty `LOCALAPPDATA` counts as unset, so nothing is installed relative to the current directory.
+
+**Updates and restarts**
+Every launch fetches `version.json` through WinHTTP (the system TLS store and proxy, no bundled TLS, a 10 s deadline) and downloads `phoenix.dll` only when its `loader` version differs from `version.txt`, checking that the bytes are `MZ` with the loader's `phoenix-version:` marker. Both downloads are capped (`crates/inject/src/http.rs`), so a wrong site cannot fill the disk or the heap. The launcher rewrites itself the same way against `launcher_crcs["sunbird-windows-x86_64.exe"]`. A running launcher or mapped DLL is renamed aside to `.old`, never overwritten, and put back when the new file cannot take its place. GPUI's restart script is rewritten in memory (`restart.rs`) to start `SUNBIRD_RESTART_EXE` with `SUNBIRD_RESTART_ARGS` (plus `SUNBIRD_GATE_ONLY` in access-gate-only mode), and `recovery.rs` restarts through `sunbird.exe --wait-pid <pid>`.
+
+**UI and hooks**
+The tray is a hidden `SunbirdTrayWindow` with `Shell_NotifyIconW` (`crates/ui-desktop/src/windows.rs`). `Ctrl+Shift+C` and plugin shortcuts come from a `WH_GETMESSAGE` hook on Discord's window thread (`webview.rs`), which is why the thread that sets the hook parks instead of exiting: Windows drops a hook when its thread goes away. GPUI redraws are forced with `WM_GPUI_FORCE_UPDATE_WINDOW` to each visible `Zed::Window` (`os.rs`), since `InvalidateRect` alone waits for the next input. `ShellExecuteW`, message boxes and the file picker always run off Discord's UI thread, because they pump window messages and that re-enters GPUI.
+
+**What builds and tests it**
+The `windows` job in `.github/workflows/ci.yml` is the Windows x86-64 gate: clippy with `--all-targets -D warnings`, `cargo test` over the desktop crates, and a release build with `-C target-feature=+crt-static`. Windows-only code (`crates/inject`, `ui-desktop`'s Windows backend, `runtime-desktop`'s Windows arms, the hook stub test) compiles nowhere else, so a change that does not build on Windows shows up only in that job. `scripts/dev.ps1 -Test` stays the one-second subset.

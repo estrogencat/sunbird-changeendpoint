@@ -166,6 +166,7 @@ fn press(pressed: Press) {
          }
       },
       Press::Listed(index) => listed(index),
+      Press::CheckUpdates => check_updates(),
       Press::ApplyUpdate => {
          phoenix_runtime::update::apply();
       },
@@ -192,6 +193,13 @@ fn press(pressed: Press) {
       | Press::Measure
       | Press::Back => {},
    }
+}
+
+/// Sunbird's and its plugins' updates, and on Android Discord's.
+fn check_updates() {
+   phoenix_runtime::update::check_now();
+   #[cfg(target_os = "android")]
+   std::thread::spawn(crate::discord_update::check);
 }
 
 /// Flips a listed plugin's switch. An absent plugin installs, an installed one

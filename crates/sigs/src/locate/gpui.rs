@@ -15,6 +15,11 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
+      flow::{
+         self,
+         Val,
+      },
    },
 };
 
@@ -353,4 +358,156 @@ const fn pick_addr(op: Op) -> Option<usize> {
       Op::Addr { target, .. } => Some(target),
       _ => None,
    }
+}
+
+/// The field GPUI's `Zed::Window` `WndProc` checks `wParam` against, as
+/// `wParam == *(rc + disp32)`. Only Windows builds have the window procedure.
+///
+/// Its messages from `WM_USER+1`, `WM_GPUI_FORCE_UPDATE_WINDOW` (`0x405`) among
+/// them, share one check: `msg - 0x401`, bounded, picked out of a bit mask by
+/// `bt`, then `cmp wparam, [rc + disp32]`.
+pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Instruction,
+      Mnemonic,
+      OpKind,
+      Register,
+   };
+
+   const BIAS: isize = -0x401;
+   const FORCE_UPDATE: u64 = 0x405 - 0x401;
+   // The `bt` and the compare follow the bias within this many steps.
+   const REACH: usize = 8;
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Err("GPUI's window procedure is Windows only".to_owned());
+   }
+   let decode = |at: usize| -> Option<Instruction> {
+      let code = ix.image.read(at, 15)?;
+      let insn = Decoder::with_ip(64, code, at as u64, DecoderOptions::NONE).decode();
+      (!insn.is_invalid()).then_some(insn)
+   };
+   let gpr = |reg: Register| {
+      let full = reg.full_register();
+      full.is_gpr64().then(|| full.number())
+   };
+   let steps = window_proc(ix)?.steps();
+   let mut found = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Offset {
+         reg: index,
+         offset: BIAS,
+         ..
+      } = step.op
+      else {
+         continue;
+      };
+      let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
+      let Some(bt) = near
+         .iter()
+         .position(|step| matches!(step.native, Native::X86(Mnemonic::Bt)))
+      else {
+         continue;
+      };
+      let Some(bt_insn) = decode(near[bt].at) else {
+         continue;
+      };
+      let bound = near[..bt].iter().find_map(|step| {
+         match step.op {
+            Op::Cmp { reg, value } if reg == index => Some(value),
+            _ => None,
+         }
+      });
+      // `bt mask, index`, the mask's register loaded last before it.
+      let mask = near[..bt].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Imm { reg, value } if gpr(bt_insn.op0_register()) == Some(usize::from(reg)) => {
+               Some(value)
+            },
+            _ => None,
+         }
+      });
+      let (Some(bound), Some(mask)) = (bound, mask) else {
+         continue;
+      };
+      // Every bit of the mask is a message the bound lets through.
+      if gpr(bt_insn.op1_register()) != Some(usize::from(index))
+         || !(FORCE_UPDATE..64).contains(&bound)
+         || mask >> FORCE_UPDATE & 1 == 0
+         || mask >> bound > 1
+      {
+         continue;
+      }
+      // The first instruction past the `bt` and its branch.
+      let Some(check) = near[bt + 1..]
+         .iter()
+         .find(|step| !matches!(step.op, Op::Branch(_)))
+         .and_then(|step| decode(step.at))
+      else {
+         continue;
+      };
+      let base = check.memory_base();
+      if check.mnemonic() == Mnemonic::Cmp
+         && check.op_count() == 2
+         && check.op0_kind() == OpKind::Register
+         && gpr(check.op0_register()).is_some()
+         && check.op1_kind() == OpKind::Memory
+         && check.memory_size().size() == 8
+         && check.memory_index() == Register::None
+         && gpr(base).is_some()
+         && !matches!(base, Register::RSP | Register::RBP)
+      {
+         found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
+      }
+   }
+   let offset = crate::one("GPUI window validation check", &found)?;
+   if !(0x400..=0x4000).contains(&offset) {
+      return Err(format!(
+         "GPUI window validation offset out of range ({offset:#x})"
+      ));
+   }
+   Ok(offset)
+}
+
+/// The window procedure in GPUI's `WNDCLASSW { lpfnWndProc, ..,
+/// lpszClassName: w!("Zed::Window") }`, stored 0x38 bytes below the class
+/// name (`lpfnWndProc` at 8, `lpszClassName` at 0x40).
+fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
+   const PROC_BELOW_NAME: isize = 0x40 - 8;
+   let name = "Zed::Window\0"
+      .encode_utf16()
+      .flat_map(u16::to_le_bytes)
+      .collect::<Vec<u8>>();
+   let mut procs = Vec::new();
+   for hit in ix.text(&name) {
+      for func in ix.loaders(hit..hit + 1).iter() {
+         let mut stores = Vec::new();
+         flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+            if let Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 8,
+            } = step.op
+               && let Val::Stack(at) = regs[usize::from(base)]
+            {
+               stores.push((at + offset, regs[usize::from(value)]));
+            }
+         });
+         for &(slot, _) in stores.iter().filter(|&&(_, value)| value == Val::Addr(hit)) {
+            procs.extend(stores.iter().filter_map(|&(at, value)| {
+               match value {
+                  Val::Addr(proc) if at == slot - PROC_BELOW_NAME => {
+                     ix.function(proc).filter(|func| func.start == proc)
+                  },
+                  _ => None,
+               }
+            }));
+         }
+      }
+   }
+   procs.sort_unstable_by_key(|func| func.start);
+   procs.dedup_by_key(|func| func.start);
+   crate::one("Zed::Window WndProc", &procs)
 }

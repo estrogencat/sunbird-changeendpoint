@@ -11,14 +11,26 @@ use std::{
       OnceLock,
       RwLock,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
       mpsc,
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::js::Engine;
+use phoenix_runtime::{
+   Decoration,
+   Glyph,
+   Piece,
+   Rendered,
+};
 use phoenix_sigs::locate::{
    message,
    settings,
@@ -81,6 +93,27 @@ pub struct RenderedAccessory {
 }
 
 impl RenderedAccessory {
+   /// What a wasm decorator drew, with its icons registered for drawing.
+   pub fn from_wasm(rendered: &Rendered, end: bool) -> Self {
+      Self {
+         priority: rendered.priority,
+         text: rendered.text(),
+         color: rendered.color(),
+         tint: rendered.tint,
+         icons: rendered.icons().take(8).filter_map(icon_of).collect(),
+         end,
+      }
+   }
+
+   /// One piece of what a wasm decorator drew, with its icons registered.
+   pub fn piece_of(piece: &Piece) -> gpui::Piece {
+      gpui::Piece {
+         text:  piece.text.clone(),
+         color: piece.color,
+         icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+      }
+   }
+
    pub fn piece(&self) -> gpui::Piece {
       gpui::Piece {
          text:  self.text.clone(),
@@ -90,9 +123,29 @@ impl RenderedAccessory {
    }
 }
 
+/// `glyph`'s frames registered for drawing, or `None` when none is drawable.
+fn icon_of(glyph: &Glyph) -> Option<gpui::Icon> {
+   /// Frames an animated icon keeps, so one plugin cannot fill the icon store.
+   const MAX_FRAMES: usize = 60;
+   let frames = glyph
+      .frames
+      .iter()
+      .take(MAX_FRAMES)
+      .map(|svg| crate::icons::register(svg))
+      .collect::<Option<std::sync::Arc<[_]>>>()
+      .filter(|frames| !frames.is_empty())?;
+   Some(gpui::Icon {
+      frames,
+      frame_ms: glyph.frame_ms.clamp(16, 10_000),
+      color: glyph.color,
+   })
+}
+
 #[derive(PartialEq, Eq)]
 enum CacheEntry {
    Pending,
+   /// What JS plugins drew, shown while the worker asks wasm decorators.
+   Partial(Vec<RenderedAccessory>),
    Ready(Vec<RenderedAccessory>),
 }
 
@@ -106,11 +159,32 @@ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
 static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// JS plugins' `addMessageAccessory` registrations.
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any plugin draws message accessories.
 pub fn active() -> bool {
-   ACTIVE_COUNT.load(Ordering::Relaxed) > 0
+   ACTIVE_COUNT.load(Ordering::Relaxed) > 0 || wasm_active()
+}
+
+fn wasm_active() -> bool {
+   phoenix_runtime::wasm_decorates(Decoration::MessageContent)
+      || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+}
+
+/// Forgets what was drawn for `message_id`, or for every message, so wasm
+/// decorators are asked again.
+pub fn redecorate(message_id: Option<u64>) {
+   if active() {
+      ensure_worker();
+   }
+   if let Ok(mut map) = CACHE.write() {
+      match message_id {
+         Some(id) => map.remove(id),
+         None => map.clear(),
+      }
+   }
+   invalidate_discord_windows();
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
@@ -126,6 +200,7 @@ pub fn set_active_count(count: usize) {
 }
 
 pub fn clear_cache() {
+   SLOW.store(false, Ordering::Relaxed);
    if let Ok(mut map) = CACHE.write() {
       map.clear();
    }
@@ -139,16 +214,27 @@ pub fn begin_render(message_id: u64) -> Option<u64> {
 }
 
 /// Keep the synchronous result only if no promise already completed this
-/// render.
-fn publish(message_id: u64, mut items: Vec<RenderedAccessory>, revision: u64) -> bool {
-   items.sort_by_key(|a| a.priority);
-   CACHE.write().is_ok_and(|mut map| {
+/// render. JS results wait as `Partial` for the worker while wasm decorators
+/// are active, which adds the wasm results to them.
+fn publish(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
+   let wasm_after = wasm_active();
+   let changed = CACHE.write().is_ok_and(|mut map| {
       if !matches!(map.get(message_id), Some(CacheEntry::Pending)) {
          return false;
       }
-      let previous = map.replace_at(message_id, revision, CacheEntry::Ready(items));
+      let entry = settled(items, wasm_after);
+      let previous = map.replace_at(message_id, revision, entry);
       previous.is_some_and(|old| Some(&old) != map.get(message_id))
-   })
+   });
+   if changed && wasm_after {
+      let _ = ensure_worker().send(message_id);
+   }
+   changed
+}
+
+fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
+   items.sort_by_key(|a| a.priority);
+   if wasm_after { CacheEntry::Partial(items) } else { CacheEntry::Ready(items) }
 }
 
 pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
@@ -177,20 +263,38 @@ pub fn add_resolved(
       .read()
       .is_ok_and(|map| matches!(map.get(message_id), Some(CacheEntry::Pending)));
    let sync = if pending { sync() } else { Vec::new() };
+   let wasm_after = pending && wasm_active();
    let changed = CACHE.write().is_ok_and(|mut map| {
-      let mut items = match map.get(message_id) {
-         Some(CacheEntry::Ready(items)) => items.clone(),
-         Some(CacheEntry::Pending) => sync,
+      let (mut items, partial) = match map.get(message_id) {
+         Some(CacheEntry::Ready(items)) => (items.clone(), false),
+         Some(CacheEntry::Partial(items)) => (items.clone(), true),
+         Some(CacheEntry::Pending) => (sync, wasm_after),
          None => return false,
       };
       items.push(item);
-      items.sort_by_key(|a| a.priority);
-      map.replace_at(message_id, revision, CacheEntry::Ready(items))
+      map.replace_at(message_id, revision, settled(items, partial))
          .is_some()
    });
+   if changed && wasm_after {
+      let _ = ensure_worker().send(message_id);
+   }
    if changed {
       invalidate_discord_windows();
    }
+}
+
+/// Settles a `Pending` or `Partial` entry with what the worker drew, on top
+/// of the JS results a `Partial` holds by now.
+fn complete(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) -> bool {
+   CACHE.write().is_ok_and(|mut map| {
+      let items = match map.get(message_id) {
+         Some(CacheEntry::Pending) => items,
+         Some(CacheEntry::Partial(js)) => js.iter().cloned().chain(items).collect(),
+         _ => return false,
+      };
+      let previous = map.replace_at(message_id, revision, settled(items, false));
+      previous.is_some_and(|old| Some(&old) != map.get(message_id))
+   })
 }
 
 fn ensure_worker() -> &'static mpsc::Sender<u64> {
@@ -202,23 +306,36 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
             while let Ok(id) = rx.recv() {
                let mut any_visible = false;
                for mid in batch(id, &rx) {
-                  if ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+                  if !active() {
                      break;
                   }
-                  let Some(revision) = CACHE.read().ok().and_then(|map| {
-                     if matches!(map.get(mid), Some(CacheEntry::Pending)) {
-                        map.revision(mid)
-                     } else {
-                        None
-                     }
+                  let Some((revision, partial)) = CACHE.read().ok().and_then(|map| {
+                     let partial = match map.get(mid)? {
+                        CacheEntry::Pending => false,
+                        CacheEntry::Partial(_) => true,
+                        CacheEntry::Ready(_) => return None,
+                     };
+                     Some((map.revision(mid)?, partial))
                   }) else {
                      continue;
                   };
-                  let items = phoenix_runtime::engine().map_or_default(|engine| {
-                     crate::js::ui::render_accessories(&engine, mid, revision)
-                  });
+                  let mut items = if partial {
+                     Vec::new()
+                  } else {
+                     phoenix_runtime::engine().map_or_default(|engine| {
+                        crate::js::ui::render_accessories(&engine, mid, revision)
+                     })
+                  };
+                  // Desktop draws header accessories under the content, like JS ones.
+                  for decoration in [Decoration::MessageContent, Decoration::MessageHeader] {
+                     items.extend(
+                        phoenix_runtime::wasm_decorate(decoration, mid)
+                           .into_iter()
+                           .map(|rendered| RenderedAccessory::from_wasm(&rendered, false)),
+                     );
+                  }
                   let non_empty = !items.is_empty();
-                  if publish(mid, items, revision) {
+                  if complete(mid, items, revision) {
                      any_visible |= non_empty;
                   }
                }
@@ -232,34 +349,70 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
 }
 
 fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
-   if let Ok(map) = CACHE.read()
-      && let Some(entry) = map.get(message_id)
-   {
-      return match entry {
-         CacheEntry::Pending => None,
-         CacheEntry::Ready(items) if items.is_empty() => None,
-         CacheEntry::Ready(items) => Some(items.clone()),
-      };
+   let cached = || match CACHE.read().ok()?.get(message_id)? {
+      CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
+         Some(items.clone())
+      },
+      _ => None,
+   };
+   if CACHE.read().is_ok_and(|map| map.contains_key(message_id)) {
+      return cached();
    }
-   let should_queue = CACHE.write().is_ok_and(|mut map| {
+   let revision = CACHE.write().ok().and_then(|mut map| {
       if map.contains_key(message_id) {
-         return false;
+         return None;
       }
       map.insert(message_id, CacheEntry::Pending);
-      true
-   });
-   if should_queue {
+      map.revision(message_id)
+   })?;
+   let Some(items) = render_now(&SLOW, |engine| {
+      crate::js::ui::render_accessories(engine, message_id, revision)
+   }) else {
       let _ = ensure_worker().send(message_id);
+      return None;
+   };
+   // The body's tint was read earlier in this render, so a tint needs another.
+   let tinted = items.iter().any(|item| item.tint.is_some());
+   if publish(message_id, items, revision) && tinted {
+      invalidate_discord_windows();
    }
-   None
+   cached()
 }
+
+/// Whether message accessories took too long to render inline.
+static SLOW: AtomicBool = AtomicBool::new(false);
+
+/// Runs `render` on the calling render thread when the plugin engine is free,
+/// so the first frame shows what it draws without a forced redraw. `None`
+/// leaves it to a worker: when another thread holds the engine, or for good
+/// once one render takes over [`INLINE_BUDGET`] (until the plugins change).
+pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Option<T> {
+   if slow.load(Ordering::Relaxed) {
+      return None;
+   }
+   let engine = phoenix_runtime::try_engine()?;
+   let started = Instant::now();
+   let out = render(&engine);
+   drop(engine);
+   let took = started.elapsed();
+   if took > INLINE_BUDGET && !slow.swap(true, Ordering::Relaxed) {
+      log::warn!("desktop decorations: a render took {took:?}, rendering off the UI thread");
+   }
+   Some(out)
+}
+
+/// What one inline render may cost Discord's frame before renders move to
+/// workers.
+const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
 /// Fast read-only tint lookup for `build_body_detour` (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
 fn lookup_cached_tint(message_id: u64) -> Option<u32> {
    match CACHE.read().ok()?.get(message_id)? {
-      CacheEntry::Ready(items) => items.iter().rev().find_map(|item| item.tint),
+      CacheEntry::Ready(items) | CacheEntry::Partial(items) => {
+         items.iter().rev().find_map(|item| item.tint)
+      },
       CacheEntry::Pending => None,
    }
 }
@@ -272,10 +425,34 @@ pub const fn argb_to_rgba(argb: u32) -> u32 {
    ((argb & 0x00FF_FFFF) << 8) | a
 }
 
-/// Requests an immediate GPUI re-render on all visible Discord windows so
-/// updated message accessories appear right away.
+/// Re-renders the Discord windows so changed decorations show. A forced
+/// redraw rebuilds every view on Discord's main thread, and decorations land
+/// in bursts (87 a second while a member list loads), so requests share one
+/// redraw at most every 100 ms, the first drawn right away.
 pub fn invalidate_discord_windows() {
-   crate::modal::force_redraw();
+   const GAP: Duration = Duration::from_millis(100);
+   static PENDING: AtomicBool = AtomicBool::new(false);
+   static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+   if PENDING.swap(true, Ordering::AcqRel) {
+      return;
+   }
+   let worker = WORKER.get_or_init(|| {
+      let (tx, rx) = mpsc::channel::<()>();
+      let _ = std::thread::Builder::new()
+         .name("sunbird-redraw".to_owned())
+         .spawn(move || {
+            while rx.recv().is_ok() {
+               PENDING.store(false, Ordering::Release);
+               crate::modal::force_redraw();
+               std::thread::sleep(GAP);
+            }
+         });
+      tx
+   });
+   if worker.send(()).is_err() {
+      PENDING.store(false, Ordering::Release);
+      crate::modal::force_redraw();
+   }
 }
 
 /// The message id currently being rendered on this thread on macOS arm64.
@@ -400,7 +577,7 @@ unsafe extern "C" fn build_body_detour(
 /// `msg` and `config` are the live arguments `build` passes to the body
 /// builder.
 unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl FnOnce() -> R) -> R {
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 || msg.is_null() || config.is_null() {
+   if !active() || msg.is_null() || config.is_null() {
       return build();
    }
 
@@ -494,7 +671,7 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    }
    double_click::wrap_row(sret, message_id);
-   if ACTIVE_COUNT.load(Ordering::Relaxed) == 0 {
+   if !active() {
       return;
    }
 
@@ -623,10 +800,7 @@ mod tests {
 mod arm64 {
    use std::{
       ffi::c_void,
-      sync::{
-         OnceLock,
-         atomic::Ordering,
-      },
+      sync::OnceLock,
    };
 
    use phoenix_hook::image::Image;
@@ -636,8 +810,8 @@ mod arm64 {
    };
 
    use super::{
-      ACTIVE_COUNT,
       RawAnyElement,
+      active,
       decorate,
    };
 
@@ -800,7 +974,7 @@ mod arm64 {
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
       if valid {
-         if ACTIVE_COUNT.load(Ordering::Relaxed) > 0 {
+         if active() {
             decorate(&raw mut out, id);
          }
          crate::double_click::wrap_row(&raw mut out, id);

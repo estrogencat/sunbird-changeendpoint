@@ -25,6 +25,7 @@ use std::{
 };
 
 use patcher::{
+   Bundled,
    LOADER,
    Library,
    PackageName,
@@ -34,7 +35,10 @@ use patcher::{
    manifest::Info,
    zip,
 };
-use phoenix_runtime::fetch;
+use phoenix_runtime::{
+   Code,
+   fetch,
+};
 use phoenix_sigs::PLUGIN_BUNDLE;
 use sha2::{
    Digest,
@@ -303,6 +307,13 @@ fn newer() -> Result<Option<Build>, String> {
    Ok((build.version_code > installed.version_code).then_some(build))
 }
 
+/// The running Discord's version name and code, as its manifest says.
+pub fn running() -> Option<String> {
+   installed()
+      .ok()
+      .map(|info| format!("{} ({})", info.version_name, info.version_code))
+}
+
 /// What the running APK's manifest says.
 fn installed() -> Result<Info, String> {
    let base = crate::host::base_apk().map_err(|err| err.to_string())?;
@@ -434,7 +445,11 @@ fn update(build: &Build) -> Result<(), String> {
    let plugins = phoenix_runtime::plugins()
       .into_iter()
       .filter_map(|plugin| {
-         phoenix_runtime::bundled_source(&plugin.name).map(|source| (plugin.name, source))
+         let bundled = match phoenix_runtime::bundled(&plugin.name)? {
+            Code::Js(source) => Bundled::Js(source),
+            Code::Wasm(bytes) => Bundled::Wasm(bytes),
+         };
+         Some((plugin.name, bundled))
       })
       .collect();
    // `wanted` puts the ABI split second.
@@ -562,7 +577,7 @@ fn wanted(build: &Build) -> Result<Vec<String>, String> {
 }
 
 /// A system property, or `None` when unset.
-fn property(name: &CStr) -> Option<String> {
+pub fn property(name: &CStr) -> Option<String> {
    let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
    // SAFETY: `value` holds PROP_VALUE_MAX bytes, the most the call writes,
    // NUL included.

@@ -490,6 +490,14 @@ fn check(
          );
          report("asset loader", desktop::asset_load(image).map(at));
          report(
+            "img builders",
+            layouts
+               .as_ref()
+               .map_err(|_| "needs the layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
+         );
+         report(
             "icon names",
             desktop::icon_names(image).map(|names| format!("{} names", names.len())),
          );
@@ -520,14 +528,12 @@ fn check(
                })
                .map(|m| {
                   format!(
-                     "overlay={}, push={}, new={}, into_any={}, div_id={}, val=+{:#x}, \
-                      mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
+                     "overlay={}, push={}, new={}, into_any={}, div_id={}, mouse_down=+{:#x}, listener_push={}, is_hovered={}, propagate=+{:#x} {:x?}",
                      at(m.overlay_render),
                      at(m.vec_push_any),
                      at(m.modal_new),
                      at(m.modal_into_any),
                      at(m.div_id),
-                     m.window_validation_offset,
                      m.dismiss.mouse_down_listeners,
                      at(m.dismiss.listener_push),
                      at(m.dismiss.hitbox_is_hovered),
@@ -552,20 +558,6 @@ fn check(
             }),
          );
          report("composer gift", desktop::composer_gift(image).map(at));
-         let json = desktop::message_json(image);
-         report(
-            "message json",
-            json
-               .as_ref()
-               .map(|found| {
-                  format!(
-                     "to_value {}, drop {}",
-                     at(found.to_value),
-                     at(found.drop_value)
-                  )
-               })
-               .map_err(Clone::clone),
-         );
          let header = row
             .as_ref()
             .map_err(|_| "needs the message row".to_owned())
@@ -782,6 +774,14 @@ fn check(
          report(
             "asset loader",
             phoenix_sigs::macos::asset_load(image).map(at),
+         );
+         report(
+            "img builders",
+            gpui_layout
+               .as_ref()
+               .map_err(|_| "needs gpui layouts".to_owned())
+               .and_then(|l| locate::image::img_builders(ix, l.div.interactivity_size))
+               .map(|img| format!("{img:x?}")),
          );
          report(
             "mouse down",

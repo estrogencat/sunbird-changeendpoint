@@ -3,10 +3,10 @@
 
 #[cfg(desktop_locators)]
 pub mod accounts;
-#[cfg(target_arch = "x86_64")]
-pub mod build_expiry;
 #[cfg(desktop_locators)]
 pub mod call_idle;
+#[cfg(desktop_locators)]
+pub mod build_expiry;
 #[cfg(desktop_locators)]
 pub mod channel;
 #[cfg(desktop_locators)]
@@ -24,6 +24,8 @@ pub mod dismiss_stack;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
+pub mod image;
+#[cfg(desktop_locators)]
 pub mod media_viewer;
 #[cfg(desktop_locators)]
 pub mod message;
@@ -33,6 +35,10 @@ pub mod rail;
 #[cfg(desktop_locators)]
 pub mod ready;
 #[cfg(desktop_locators)]
+pub mod scroll;
+#[cfg(desktop_locators)]
+pub mod selectable;
+#[cfg(desktop_locators)]
 pub mod server_tooltip;
 #[cfg(desktop_locators)]
 pub mod settings;
@@ -41,9 +47,13 @@ pub mod staff;
 #[cfg(desktop_locators)]
 pub mod sticker;
 #[cfg(desktop_locators)]
+pub mod stream;
+#[cfg(desktop_locators)]
 pub mod user_panel;
 #[cfg(desktop_locators)]
 pub mod video;
+#[cfg(desktop_locators)]
+pub mod views;
 
 #[cfg(desktop_locators)]
 pub mod gpui;
@@ -118,6 +128,12 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| access_gate(ix).map(|func| format!("{func:?}")),
    },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "build expiry",
+      families: DESKTOP,
+      run:      |ix| build_expiry::state(ix).map(|found| format!("{found:x?}")),
+   },
    Locator {
       name:     "media fetch",
       families: DESKTOP,
@@ -162,6 +178,24 @@ pub const LOCATORS: &[Locator] = &[
       name:     "sticker gates",
       families: DESKTOP,
       run:      |ix| sticker::locked_gates(ix).map(|patches| format!("{patches:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "stream quality",
+      families: DESKTOP,
+      run:      |ix| {
+         stream::stream_quality(ix).and_then(|found| {
+            let hd = match found.hd {
+               stream::HdGate::Check(at) => format!("check {}", hookable(ix, at)?),
+               stream::HdGate::Feature(at) => format!("feature {}", hookable(ix, at)?),
+            };
+            let perks = hookable(ix, found.perks)?;
+            Ok(format!(
+               "hd {hd}, perks={perks}, mid=+{:#x}, high=+{:#x}",
+               found.stream_mid, found.stream_high
+            ))
+         })
+      },
    },
    Locator {
       name:     "menu submenu",
@@ -223,6 +257,69 @@ pub const LOCATORS: &[Locator] = &[
       name:     "message row",
       families: DESKTOP,
       run:      |ix| message::message_row(ix).map(|row| format!("{row:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message to_value",
+      families: DESKTOP,
+      // arm64 builds outline the drop glue past recognizing, and serialize
+      // through `macos::message_writer` instead.
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 serializes through the writer".to_owned())
+         } else {
+            message::message_json(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "scroll handle",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            scroll::scroll_handle(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "mouse move",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            scroll::mouse_move(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "selectable text",
+      families: DESKTOP,
+      // The layouts are read off x86-64 `movups` copies.
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            selectable::selectable(ix).map(|found| format!("{found:x?}"))
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "window validation",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.image.format == phoenix_hook::image::Format::Pe {
+            gpui::window_validation(ix).map(|offset| format!("+{offset:#x}"))
+         } else {
+            Ok("not a Windows build".to_owned())
+         }
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -402,11 +499,39 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| hookable(ix, accounts::account_overflow(ix)?),
    },
-   #[cfg(target_arch = "x86_64")]
+   #[cfg(desktop_locators)]
    Locator {
-      name:     "build expiry",
+      name:     "views",
       families: DESKTOP,
-      run:      |ix| hookable(ix, build_expiry::build_expiry(ix)?),
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("arm64 not supported yet".to_owned());
+         }
+         let found = views::views(ix)?;
+         let known = ["user_panel_view::PanelView", "pane::ChatPaneView"]
+            .iter()
+            .filter_map(|suffix| {
+               found
+                  .entries
+                  .iter()
+                  .find(|entry| entry.name.ends_with(suffix))
+                  .map(|entry| hookable(ix, entry.render).map(|at| format!("{suffix} {at}")))
+            })
+            .collect::<Found<Vec<String>>>()?;
+         Ok(format!(
+            "{} named ({} entities, {} checked), {} unnamed of {} calls, cached {:#x}, \
+             placeholder {:#x}, update {:#x}; {}",
+            found.entries.len(),
+            found.entries.iter().filter(|entry| entry.entity).count(),
+            found.checked,
+            found.unnamed.len(),
+            found.calls,
+            found.cached,
+            found.placeholder,
+            found.update,
+            known.join(", ")
+         ))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {

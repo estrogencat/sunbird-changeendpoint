@@ -22,6 +22,7 @@ use crate::servers::{self, Identity};
 type PerksFn = unsafe extern "C" fn(out: *mut u8, state: *mut c_void) -> *mut u8;
 
 static ORIGINAL: OnceLock<PerksFn> = OnceLock::new();
+static FUNC: AtomicUsize = AtomicUsize::new(0);
 static FIELD: AtomicUsize = AtomicUsize::new(0);
 /// The limit for the account on screen in bytes, 0 for Phoenix's own.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
@@ -56,13 +57,21 @@ pub fn install(image: &Image<'static>) {
    // SAFETY: the trampoline replays the prologue and jumps back into the
    // function.
    let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, PerksFn>(trampoline) });
+   FUNC.store(found.func, Ordering::Release);
    log::info!("upload limit: hooked @ {:#x}", found.func);
+}
+
+/// The perks function this hooked, which [`crate::stream`] then shares.
+pub fn hooked() -> Option<usize> {
+   Some(FUNC.load(Ordering::Acquire)).filter(|&func| func != 0)
 }
 
 unsafe extern "C" fn detour(out: *mut u8, state: *mut c_void) -> *mut u8 {
    let original = ORIGINAL.wait();
    // SAFETY: forwards both arguments to the original.
    let out = unsafe { original(out, state) };
+   // SAFETY: `out` is what the original just returned.
+   unsafe { crate::stream::mark(out) };
    if !STARTED.swap(true, Ordering::AcqRel) {
       let _ = std::thread::Builder::new()
          .name("sunbird-upload-limit".to_owned())
@@ -149,6 +158,7 @@ fn ask(api: &str) -> Option<u64> {
       method: "GET".to_owned(),
       headers: vec![("Accept".to_owned(), "application/json".to_owned())],
       body: None,
+      follow_redirects: true,
    })
    .ok()?;
    if !(200..300).contains(&response.status) {

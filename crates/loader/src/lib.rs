@@ -8,6 +8,8 @@
 //! loader lock. Plugins come from the bundle stored beside this library (when
 //! present) plus `$PHOENIX_HOME/plugins`.
 
+#[cfg(target_os = "android")] mod faults;
+
 use std::{
    env,
    panic::{
@@ -109,7 +111,8 @@ extern "C" fn init() {
 fn desktop() {
    logging();
    if env::var_os("SUNBIRD_GATE_ONLY").is_some() {
-      match panic::catch_unwind(AssertUnwindSafe(phoenix_runtime_desktop::open_gate_only)) {
+      let gate_only = || phoenix_runtime_desktop::open_gate_only(&home());
+      match panic::catch_unwind(AssertUnwindSafe(gate_only)) {
          Ok(Ok(())) => log::info!("SUNBIRD_GATE_ONLY: only the access gate is open"),
          Ok(Err(err)) => log::error!("phoenix could not open the access gate: {err}"),
          Err(_) => log::error!("phoenix panicked while opening the access gate"),
@@ -237,7 +240,9 @@ fn home() -> PathBuf {
    {
       // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
       // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA").map_or_else(env::temp_dir, PathBuf::from);
+      let base = env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .map_or_else(env::temp_dir, PathBuf::from);
       base.join("DiscordPhoenix").join("sunbird")
    }
 }
@@ -285,9 +290,19 @@ mod unix {
       path::Path,
    };
 
+   use base64::{
+      Engine,
+      prelude::BASE64_STANDARD,
+   };
    use misstep::ResultExt;
-   use phoenix_runtime::Plugin;
-   use phoenix_sigs::PLUGIN_BUNDLE;
+   use phoenix_runtime::{
+      Code,
+      Plugin,
+   };
+   use phoenix_sigs::{
+      PLUGIN_BUNDLE,
+      WASM_SUFFIX,
+   };
    use zip::{
       ZipArchive,
       result::ZipError,
@@ -340,11 +355,26 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins: BTreeMap<String, String> = serde_json::from_slice(&bytes)?;
-      Ok(plugins
+      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      plugins
          .into_iter()
-         .map(|(name, source)| Plugin { name, source })
-         .collect())
+         .map(|(key, text)| {
+            Ok(match key.strip_suffix(WASM_SUFFIX) {
+               Some(name) => {
+                  Plugin {
+                     name: name.to_owned(),
+                     code: Code::Wasm(BASE64_STANDARD.decode(text).context(key)?),
+                  }
+               },
+               None => {
+                  Plugin {
+                     name: key,
+                     code: Code::Js(text),
+                  }
+               },
+            })
+         })
+         .collect()
    }
 }
 
@@ -561,6 +591,7 @@ fn logging() {
    // The default hook writes to stderr, which Android discards, so a worker
    // thread would die with no trace.
    std::panic::set_hook(Box::new(|info| log::error!("{info}")));
+   faults::install();
 }
 
 #[cfg(not(any(target_os = "android", target_vendor = "apple")))]
