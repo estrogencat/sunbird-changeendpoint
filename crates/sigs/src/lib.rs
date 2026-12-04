@@ -8,18 +8,12 @@
 
 use std::ffi::c_void;
 
-#[cfg(desktop_locators)]
-pub mod desktop;
 #[cfg(feature = "file")] pub mod file;
-#[cfg(desktop_locators)]
-pub mod gateway_send;
-#[cfg(desktop_locators)]
-pub mod http;
 pub mod index;
+#[cfg(desktop_locators)]
+pub mod layout;
 pub mod ios;
 pub mod locate;
-#[cfg(desktop_locators)]
-pub mod macos;
 pub mod registry;
 
 /// What a locator found, or why this build does not match it.
@@ -35,6 +29,14 @@ fn one<T: Copy>(what: &str, found: &[T]) -> Found<T> {
       [only] => Ok(*only),
       _ => Err(format!("{what} matched {} times", found.len())),
    }
+}
+
+/// The one distinct value in `found`, or how many there were.
+#[cfg(desktop_locators)]
+fn only<T: Copy + Ord>(mut found: Vec<T>, what: &str) -> Found<T> {
+   found.sort_unstable();
+   found.dedup();
+   one(what, &found)
 }
 
 /// `flag_override: Option<_>` in the store state, as the byte offsets of its
@@ -56,13 +58,20 @@ pub struct StaffField {
 )))]
 pub const LIBRARIES: &[&str] = &["liblibdiscord_wasm_host.so", "libstand_in.so"];
 #[cfg(target_os = "linux")]
-pub const LIBRARIES: &[&str] = &["discord-phoenix", "libstand_in.so"];
+pub const LIBRARIES: &[&str] = &["discord-phoenix", "DiscordDevelopment", "libstand_in.so"];
 #[cfg(target_os = "ios")]
 pub const LIBRARIES: &[&str] = &["PhoenixFatClient"];
 #[cfg(target_os = "macos")]
-pub const LIBRARIES: &[&str] = &["Discord", "libstand_in.dylib"];
+pub const LIBRARIES: &[&str] = &["Discord", "Discord Development", "libstand_in.dylib"];
 #[cfg(target_os = "windows")]
-pub const LIBRARIES: &[&str] = &["Discord.exe", "stand_in.dll"];
+pub const LIBRARIES: &[&str] = &["Discord.exe", "DiscordDevelopment.exe", "stand_in.dll"];
+
+/// Desktop Phoenix's executable names. Package 2.0.2 renamed build 2498's
+/// to the "Discord Development" ones.
+#[cfg(target_os = "linux")]
+pub const CLIENTS: &[&str] = &["discord-phoenix", "DiscordDevelopment"];
+#[cfg(target_os = "macos")]
+pub const CLIENTS: &[&str] = &["Discord", "Discord Development"];
 
 /// What macOS Phoenix sets when it re-execs itself to apply its malloc
 /// settings.

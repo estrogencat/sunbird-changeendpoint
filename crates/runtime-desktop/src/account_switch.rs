@@ -5,7 +5,7 @@ use std::{
 };
 
 use phoenix_hook::{image::Image, x86};
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::sunbird;
 
 use crate::servers;
 
@@ -31,7 +31,7 @@ static KNOWN: Mutex<Option<HashMap<usize, servers::Identity>>> = Mutex::new(None
 static UNNAMED: Mutex<Option<usize>> = Mutex::new(None);
 
 pub fn install(image: &Image<'static>) {
-   let func = match desktop::account_switch(image) {
+   let func = match sunbird::account_switch(image) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("account switch: {err}, images follow history loads only");

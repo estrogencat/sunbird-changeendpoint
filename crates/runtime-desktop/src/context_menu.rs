@@ -36,15 +36,13 @@ use phoenix_runtime::{
    WasmAction,
    WasmTab,
 };
-use phoenix_sigs::desktop::{
-   self,
-   MenuLayout,
-   icon_names,
+use phoenix_sigs::{
    layout,
-};
-use phoenix_sigs::locate::menu::{
-   self,
-   SubmenuLayout,
+   locate::menu::{
+      MenuLayout,
+      SubmenuLayout,
+      icon_names,
+   },
 };
 
 use crate::{
@@ -486,7 +484,7 @@ fn legacy_icon(icon: &str) -> Option<u16> {
 
 /// Locates and hooks `MessageContextMenu` from `DllMain`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("desktop::icon_names", || icon_names(image)) {
+   match crate::located::get("menu::icon_names", || icon_names(image)) {
       Ok(names) => {
          let _ = ICON_NAMES.set(names);
       },
@@ -497,9 +495,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       arm64::install(image, ix);
       return;
    }
-   let menu = match crate::located::get("desktop::message_context_menu", || {
-      desktop::message_context_menu(image)
-   }) {
+   let menu = match crate::located::MESSAGE_CONTEXT_MENU.get(ix) {
       Ok(menu) => menu,
       Err(err) => {
          log::warn!("desktop context menu: {err}, skipping");
@@ -520,17 +516,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
 
-   // SAFETY: every address was validated by `desktop::message_context_menu`.
+   // SAFETY: every address was validated by `menu::message_context_menu`.
    let syms = unsafe {
       MenuSymbols {
          orig_build:        Some(orig_build),
-         msg_ptr_offset:    menu.msg_ptr_offset,
-         msg_id_offset:     menu.msg_id_offset,
-         channel_id_offset: menu.channel_id_offset,
+         msg_ptr_offset:    menu.message,
+         msg_id_offset:     menu.message_id_offset,
+         channel_id_offset: menu.message_channel_offset,
          props_new:         std::mem::transmute::<usize, PropsNewFn>(menu.props_new),
          with_id:           std::mem::transmute::<usize, WithIdFn>(menu.with_id),
          with_icon:         std::mem::transmute::<usize, WithIconFn>(menu.with_icon),
-         with_color:        Some(std::mem::transmute::<usize, WithColorFn>(menu.with_color)),
+         with_color:        menu
+            .with_color
+            .map(|func| std::mem::transmute::<usize, WithColorFn>(func)),
          vec_push:          std::mem::transmute::<usize, VecPushFn>(menu.vec_push),
          separator_tag:     Some(layout::MENU_ITEM_SEPARATOR_TAG),
          layout:            menu.layout,
@@ -547,9 +545,9 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       "desktop context menu: hooked MessageContextMenu @ {:#x} (msg +{:#x}, id +{:#x}, ch +{:#x}) \
        {:x?}",
       menu.build_fn,
-      menu.msg_ptr_offset,
-      menu.msg_id_offset,
-      menu.channel_id_offset,
+      menu.message,
+      menu.message_id_offset,
+      menu.message_channel_offset,
       menu.layout,
    );
 }
@@ -811,7 +809,8 @@ fn action_item(
 
 /// The layout plugin submenus copy, with [`SUBMENU_VTBL`] set up for it.
 fn submenu(ix: &crate::located::LazyIndex<'_>) -> Option<SubmenuLayout> {
-   let layout = crate::located::get("menu::submenu", || menu::submenu(ix))
+   let layout = crate::located::SUBMENU
+      .get(ix)
       .inspect_err(|err| log::warn!("desktop context menu: {err}, submenus show inline"))
       .ok()?;
    let build = build_submenu as *const () as usize;
@@ -915,7 +914,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
 }
 
 /// `MessageContextMenu` on macOS, arm64
-/// ([`phoenix_sigs::macos::message_context_menu`]).
+/// ([`phoenix_sigs::locate::menu::message_context_menu`]).
 ///
 /// The builder takes `x0` input, `x1` the context the item constructors take,
 /// `x2`..`x5` and `d0`, and returns `Vec<MenuItem>` through `x8`, which a
@@ -937,6 +936,7 @@ mod arm64 {
       Image,
       sret_caller,
    };
+
    use super::{
       ACTIVE_COUNT,
       MENU_SYMS,
@@ -970,7 +970,7 @@ mod arm64 {
    }
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let menu = match phoenix_sigs::macos::message_context_menu(image) {
+      let menu = match crate::located::MESSAGE_CONTEXT_MENU.get(ix) {
          Ok(menu) => menu,
          Err(err) => {
             log::warn!("desktop context menu: {err}, skipping");

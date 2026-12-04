@@ -10,6 +10,7 @@ use std::{
       BTreeMap,
       BTreeSet,
    },
+   fmt::Write as _,
    path::{
       Path,
       PathBuf,
@@ -51,6 +52,7 @@ pub mod js;
 pub mod local;
 pub mod permissions;
 mod platform;
+mod plugin_platform;
 pub mod remote;
 pub mod store;
 pub mod traffic;
@@ -58,7 +60,10 @@ pub mod update;
 pub mod wasm;
 
 pub use platform::{
+   Align,
+   BannerPicture,
    ButtonSpec,
+   ButtonStyle,
    ChoiceSpec,
    Decoration,
    Face,
@@ -71,26 +76,30 @@ pub use platform::{
    LookError,
    MountSlot,
    Notice,
-   Align,
-   ButtonStyle,
    PageEvent,
    PageKind,
    PageNode,
    PageSpec,
+   PanelButtonSpec,
+   PanelSpec,
    Picker,
    Piece,
-   Space,
-   TextStyle,
-   ThemeInfo,
    Platform,
+   ProgressSpec,
    Rendered,
    ShortcutSpec,
+   Space,
+   TapModifiers,
+   TextStyle,
+   ThemeInfo,
    Tweak,
    UiRefusal,
    WasmAction,
    WasmDecorator,
    WasmTab,
 };
+
+pub use plugin_platform::PluginPlatform;
 
 #[derive(Debug, flub::Error)]
 pub enum Error {
@@ -174,6 +183,23 @@ pub fn state() -> Option<&'static State> {
    STATE.get()
 }
 
+/// Whether the notice `name` has not been shown for `value` yet.
+///
+/// Records that it now is, so a notice shows once per value (once per
+/// supported Discord build, say). False when nothing can be recorded, so a
+/// notice never repeats on every start.
+#[must_use]
+pub fn first_time(name: &str, value: &str) -> bool {
+   let Some(state) = state() else {
+      return false;
+   };
+   let path = state.home.join(format!("{name}.shown"));
+   if std::fs::read_to_string(&path).is_ok_and(|shown| shown == value) {
+      return false;
+   }
+   atomic_file::replace(&path, value.as_bytes()).is_ok()
+}
+
 /// The platform [`start`] runs on.
 #[must_use]
 pub fn platform() -> Option<&'static dyn Platform> {
@@ -203,6 +229,8 @@ pub const WASM_MAGIC: &[u8] = b"\0asm";
 
 #[derive(Clone, Debug)]
 pub enum PluginState {
+   /// Preserve the user's switch if an update makes this plugin compatible again.
+   Unsupported { requested: bool },
    Off,
    On,
    /// On, and its last load threw.
@@ -210,20 +238,28 @@ pub enum PluginState {
 }
 
 impl PluginState {
-   const fn from_switch(on: bool) -> Self {
-      if on { Self::On } else { Self::Off }
+   const fn requested(&self) -> bool {
+      match self {
+         Self::Unsupported { requested } => *requested,
+         state => state.is_on(),
+      }
+   }
+
+   #[must_use]
+   pub const fn supported(&self) -> bool {
+      !matches!(self, Self::Unsupported { .. })
    }
 
    #[must_use]
    pub const fn is_on(&self) -> bool {
-      !matches!(self, Self::Off)
+      matches!(self, Self::On | Self::Failed(_))
    }
 
    #[must_use]
    pub fn error(&self) -> Option<&str> {
       match self {
          Self::Failed(error) => Some(error),
-         Self::Off | Self::On => None,
+         Self::Off | Self::On | Self::Unsupported { .. } => None,
       }
    }
 }
@@ -244,6 +280,7 @@ pub struct PluginInfo {
 /// The `// @key value` lines a bundle starts with.
 #[derive(Clone, Debug, Default)]
 pub struct Header {
+   pub platform:    PluginPlatform,
    pub description: Option<String>,
    pub version:     Option<String>,
    pub author:      Option<String>,
@@ -255,6 +292,18 @@ pub struct Header {
    pub min_sunbird: Option<String>,
 }
 
+impl Header {
+   fn initial_state(&self, requested: bool) -> PluginState {
+      if !self.platform.supported() {
+         PluginState::Unsupported { requested }
+      } else if requested {
+         PluginState::On
+      } else {
+         PluginState::Off
+      }
+   }
+}
+
 impl From<&str> for Header {
    fn from(source: &str) -> Self {
       let mut header = Self::default();
@@ -263,6 +312,10 @@ impl From<&str> for Header {
             "description" => header.description = Some(value.to_owned()),
             "version" => header.version = Some(value.to_owned()),
             "author" => header.author = Some(value.to_owned()),
+            "platform" => {
+               let targets = value.split(',').map(|target| target.trim().to_owned()).collect();
+               header.platform = PluginPlatform::AnyOf(targets);
+            },
             "enabled" => header.default_off = value == "false",
             "min-sunbird" => header.min_sunbird = Some(value.to_owned()),
             _ => {},
@@ -307,11 +360,41 @@ pub enum Control {
       options: Vec<Choice>,
       chosen:  String,
    },
+   /// Any number of options, in the order the plugin listed them.
+   Multi {
+      options: Vec<Choice>,
+      chosen:  Vec<String>,
+   },
    Number(f64),
    Button,
 }
 
-/// One option of a select setting.
+impl Control {
+   /// What picking option `option` sets, a select's value or a multiselect's
+   /// choices with that option toggled.
+   #[must_use]
+   pub fn pick(&self, option: usize) -> Option<Chosen> {
+      match self {
+         Self::Select { options, .. } => {
+            options
+               .get(option)
+               .map(|choice| Chosen::Text(choice.value.clone()))
+         },
+         Self::Multi { options, chosen } => {
+            let value = &options.get(option)?.value;
+            let next = options
+               .iter()
+               .filter(|choice| chosen.contains(&choice.value) != (choice.value == *value))
+               .map(|choice| choice.value.clone())
+               .collect();
+            Some(Chosen::List(next))
+         },
+         Self::Switch(_) | Self::Text(_) | Self::Secret(_) | Self::Number(_) | Self::Button => None,
+      }
+   }
+}
+
+/// One option of a select or multiselect setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
    pub value: String,
@@ -325,14 +408,17 @@ pub enum Chosen {
    Switch(bool),
    Number(f64),
    Text(String),
+   List(Vec<String>),
 }
 
 /// The engine when no other thread holds it, for callers that must not wait.
 pub fn try_engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
    STATE.get()?.js.try_lock().map_or_else(
-      |err| match err {
-         std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
-         std::sync::TryLockError::WouldBlock => None,
+      |err| {
+         match err {
+            std::sync::TryLockError::Poisoned(poisoned) => Some(poisoned.into_inner()),
+            std::sync::TryLockError::WouldBlock => None,
+         }
       },
       Some,
    )
@@ -348,33 +434,21 @@ pub fn engine() -> Option<std::sync::MutexGuard<'static, js::Engine>> {
    )
 }
 
-/// Runs matching `phoenix.discord.onRequest` hooks on an outgoing Discord API
-/// request.
-#[must_use]
-pub fn intercept_request(
-   matched: &[u64],
+/// Runs the matching wasm `on-request` hooks on what the JS hooks' `js`
+/// action left of an outgoing Discord API request.
+fn after_js_hooks(
+   js: discord::RequestAction,
+   wasm: &[u64],
    method: &str,
    path: &str,
    body: &[u8],
 ) -> discord::RequestAction {
-   let (wasm, matched) = matched
-      .iter()
-      .partition::<Vec<u64>, _>(|id| *id & wasm::OWNED != 0);
-   let js = if matched.is_empty() {
-      discord::RequestAction::Pass
-   } else {
-      engine().map_or(discord::RequestAction::Pass, |engine| {
-         engine.intercept_request(&matched, method, path, body)
-      })
-   };
    if !wasm.is_empty() {
       return match js {
          discord::RequestAction::Drop => discord::RequestAction::Drop,
-         discord::RequestAction::Pass => {
-            wasm::imports::intercept_request(&wasm, method, path, body)
-         },
+         discord::RequestAction::Pass => wasm::imports::intercept_request(wasm, method, path, body),
          discord::RequestAction::Replace(body) => {
-            match wasm::imports::intercept_request(&wasm, method, path, &body) {
+            match wasm::imports::intercept_request(wasm, method, path, &body) {
                discord::RequestAction::Pass => discord::RequestAction::Replace(body),
                other => other,
             }
@@ -425,6 +499,17 @@ pub fn intercept_response(
 /// The wasm host when it runs plugin `name`.
 fn wasm_owner(name: &str) -> Option<&'static wasm::Host> {
    wasm::host().filter(|host| host.owns(name))
+}
+
+/// `bytes` as lowercase hex.
+#[must_use]
+pub fn hex(bytes: &[u8]) -> String {
+   bytes
+      .iter()
+      .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+         let _ = write!(hex, "{byte:02x}");
+         hex
+      })
 }
 
 /// The CRC-32 of the code plugin `name` runs, its component or its JS source.
@@ -515,10 +600,11 @@ pub fn wasm_sticker_pick(sticker: u64, channel: Option<u64>) -> bool {
 }
 
 /// What the wasm plugins asking about double taps start on `message`, the
-/// message's JSON. Blocks on each plugin in turn.
+/// message's JSON. `None` modifiers means a touch gesture. Blocks on each
+/// plugin in turn.
 #[must_use]
-pub fn wasm_double_tap(message: &str) -> Option<Gesture> {
-   wasm::actions::double_tapped(message)
+pub fn wasm_double_tap(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
+   wasm::actions::double_tapped(message, modifiers)
 }
 
 /// Passes what the user did on wasm page `page` to the plugin that opened it.
@@ -622,14 +708,24 @@ pub fn evaluate_capture(code: &str) -> Result<String, String> {
 
 /// Turns a plugin on or off and remembers the choice across restarts.
 pub fn set_enabled(name: &str, enabled: bool) {
+   let _ = try_set_enabled(name, enabled);
+}
+
+#[derive(Debug, flub::Error)]
+pub enum ToggleError {
+   #[error("plugin not found")]
+   Missing,
+   #[error("Unsupported on this platform")]
+   Unsupported,
+}
+
+fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
    if let Some(host) = wasm_owner(name) {
-      host.set_enabled(name, enabled);
+      host.set_enabled(name, enabled)?;
       save_choices();
-      return;
+      return Ok(());
    }
-   if let Some(mut engine) = engine() {
-      engine.set_enabled(name, enabled);
-   }
+   engine().ok_or(ToggleError::Missing)?.set_enabled(name, enabled)
 }
 
 /// Sets one of a plugin's settings and remembers it across restarts.
@@ -730,7 +826,7 @@ pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
    let file = dir.join(format!("{name}.wasm"));
    let pending = dir.join(format!(".{name}.pending"));
    // A copy this host can't run leaves the running one in place.
-   host.check(name, &bytes).map_err(Error::Wasm)?;
+   let checked = host.check(name, &bytes).map_err(Error::Wasm)?;
    let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
    std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
    atomic_file::replace(&pending, &bytes).map_err(io_error(&pending))?;
@@ -739,10 +835,7 @@ pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
    if let Some(mut engine) = engine() {
       engine.hand_over(name);
    }
-   if let Err(err) = host.load(name, bytes, choices) {
-      let _ = std::fs::remove_file(&pending);
-      return Err(Error::Wasm(err));
-   }
+   host.load_checked(name, bytes, choices, checked, state.storage_path(name));
    std::fs::rename(&pending, &file).map_err(io_error(&file))?;
    let js = dir.join(format!("{name}.js"));
    if js.exists() {
@@ -832,7 +925,9 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
          return Ok(Uninstalled::Removed);
       };
       let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
-      host.load(name, bundled.to_vec(), choices).map_err(Error::Wasm)?;
+      host
+         .load(name, bundled.to_vec(), choices)
+         .map_err(Error::Wasm)?;
       return Ok(Uninstalled::RestoredBundled);
    }
    let file = state.plugins_dir().join(format!("{name}.js"));
@@ -864,16 +959,22 @@ pub fn reload_all() {
    }
 }
 
-/// The first loaded library named in [`LIBRARIES`].
+/// The first loaded library named in [`LIBRARIES`], else on Windows the
+/// process's executable.
 pub fn target() -> Result<Image<'static>, Error> {
    // SAFETY: the target is the host app's own library, which stays mapped for
    // the life of the process, and scans run before the host's threads touch its
    // data.
-   let images = unsafe { Image::loaded() };
-   images
-      .into_iter()
-      .find(|image| LIBRARIES.contains(&image.file_name()))
-      .ok_or(Error::NoTarget)
+   let mut images = unsafe { Image::loaded() };
+   let at = images
+      .iter()
+      .position(|image| LIBRARIES.contains(&image.file_name()));
+   // The launcher injects only into Phoenix, whose executable it reads from
+   // Discord's packaging file, so a name not listed yet is still the client.
+   // The executable is the first module listed.
+   #[cfg(windows)]
+   let at = at.or_else(|| (!images.is_empty()).then_some(0));
+   at.map(|at| images.swap_remove(at)).ok_or(Error::NoTarget)
 }
 
 /// Points the gateway registry's handlers at phoenix.
@@ -944,7 +1045,11 @@ pub fn start_hooked(
    let mut plugins = js::load_plugins(state, js)?;
    match wasm::start(&state.home) {
       Ok(host) => {
-         plugins.extend(host.load_installed(&state.plugins_dir(), &state.choices_path(), components));
+         plugins.extend(host.load_installed(
+            &state.plugins_dir(),
+            &state.choices_path(),
+            components,
+         ));
       },
       Err(err) => log::error!("wasm plugins are off: {err}"),
    }

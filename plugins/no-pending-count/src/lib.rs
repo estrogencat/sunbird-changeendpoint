@@ -12,7 +12,8 @@ struct Options {
    #[setting(
       key = "messageRequests",
       title = "Hide message requests count",
-      description = "On the Message Requests row, which still shows while there are requests",
+      description = "On the Home button and the Message Requests row, which still shows while \
+                     there are requests",
       default = true,
       tweak = HideMessageRequestCount
    )]
@@ -22,6 +23,7 @@ struct Options {
 struct NoPendingCount;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    settings: Options,
    grants: [],
    description: "Hides the badge counts of incoming friend requests and message requests (Desktop)",

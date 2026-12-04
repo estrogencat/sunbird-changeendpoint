@@ -4,9 +4,13 @@
 
 use std::collections::HashMap;
 
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
+
 use crate::{
    Found,
-   desktop::Gpui,
    index::{
       Func,
       Index,
@@ -30,17 +34,44 @@ const GLUE: usize = 32;
 /// How far into a merged literal blob a function's other keys sit.
 const BLOB: usize = 0x400;
 
-/// How many functions after `div_child_div` its `SharedString` sibling may sit.
-const NEIGHBOURS: usize = 6;
+/// Discord's own GPUI and Mana builders the settings page calls.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Gpui {
+   /// The `Location` `div_new` takes, a static in `.rdata`.
+   pub caller_loc:       usize,
+   pub div_new:          usize,
+   pub div_flex:         usize,
+   pub div_flex_col:     usize,
+   pub div_style_mut:    usize,
+   pub div_child_div:    usize,
+   pub div_child_button: usize,
+   pub div_into_any:     usize,
+   pub div_push_any:     Option<usize>,
+   pub str_into_any:     Option<usize>,
+   pub text_block:       usize,
+   pub switch_new:       usize,
+   pub switch_into_div:  usize,
+   pub button_new:       usize,
+   pub action_row:       usize,
+   pub alloc_or_oom:     usize,
+   /// Discord's `Switch` label, description and `on_change` setters, and a
+   /// `Button::on_click`, which the layouts are read from.
+   pub switch_label:     usize,
+   pub switch_desc:      usize,
+   pub switch_on_change: usize,
+   pub button_on_click:  usize,
+}
 
 /// The hover refinement box in `Interactivity` and its style initializer.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct HoverStyle {
    pub slot:    usize,
-   pub default: usize,
+   /// `StyleRefinement::default(out)`, which Linux builds and Windows builds
+   /// since 2.0 inline into `Interactivity::default` instead.
+   pub default: Option<usize>,
 }
 
-/// Finds the native hover refinement for Win64.
+/// Finds the native hover refinement on x86-64.
 ///
 /// `Interactivity::paint` registers a mouse-move listener if the hover box
 /// is present or the base style has a cursor. `Div::style_mut` identifies the
@@ -48,10 +79,10 @@ pub struct HoverStyle {
 pub fn hover_style(
    ix: &Index<'_>,
    gpui: &Gpui,
-   layout: &crate::desktop::GpuiLayout,
+   layout: &crate::locate::gpui_layout::GpuiLayout,
 ) -> Found<HoverStyle> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err("hover style needs Win64 code".to_owned());
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("hover style needs x86-64 code".to_owned());
    }
    let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
    let div = isize::try_from(layout.div.interactivity).map_err(|err| err.to_string())?;
@@ -72,7 +103,18 @@ pub fn hover_style(
       .source("div.rs")
       .iter()
       .flat_map(|func| {
-         func.steps()
+         // Build 2383 schedules a spill reload between the test and its
+         // branch; loads from the frame never set flags. macOS schedules a
+         // register move there, which never sets them either.
+         let steps = func.steps();
+         let frame = super::message::frame(ix, &steps);
+         steps
+            .into_iter()
+            .filter(|step| {
+               !matches!(step.op, Op::Load { base, .. } if frame.contains(&base))
+                  && !matches!(step.op, Op::Move { .. })
+            })
+            .collect::<Vec<_>>()
             .windows(6)
             .filter_map(|steps| hover_cursor_test(ix, steps, base, cursor))
             .collect::<Vec<_>>()
@@ -85,8 +127,10 @@ pub fn hover_style(
       return Err(format!("hover style boxes: {slots:x?}"));
    };
    let init = boxed_init(ix, gpui.div_new, layout.div.interactivity_size)?;
-   let default = boxed_init(ix, init, layout.style.bytes)?;
-   Ok(HoverStyle { slot: *slot, default })
+   Ok(HoverStyle {
+      slot:    *slot,
+      default: boxed_init(ix, init, layout.style.bytes).ok(),
+   })
 }
 
 fn hover_cursor_test(ix: &Index<'_>, steps: &[Step], style: isize, cursor: isize) -> Option<usize> {
@@ -145,7 +189,11 @@ fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
             return None;
          }
          let source = Op::Offset { reg: align?, base, offset };
-         let copy = next[init + 1..].iter().position(|step| matches!(step.op, Op::Call(_)))?;
+         // ELF builds call `memcpy` through an import slot the image leaves
+         // unresolved.
+         let copy = next[init + 1..].iter().position(|step| {
+            matches!(step.op, Op::Call(_)) || matches!(step.native, Native::X86(iced_x86::Mnemonic::Call))
+         })?;
          let setup = &next[init + 1..init + 1 + copy];
          (setup.iter().any(|step| step.op == source)
             && setup.iter().any(|step| step.op == args(copy_len, bytes as u64)))
@@ -156,7 +204,10 @@ fn boxed_init(ix: &Index<'_>, ctor: usize, bytes: usize) -> Found<usize> {
 }
 
 /// The function loading `needle`'s literal, the load's site, and the literal.
-fn anchored<'ix>(ix: &'ix Index<'ix>, needle: &[u8]) -> Found<(Func<'ix>, usize, usize)> {
+pub(crate) fn anchored<'ix>(
+   ix: &'ix Index<'ix>,
+   needle: &[u8],
+) -> Found<(Func<'ix>, usize, usize)> {
    let what = String::from_utf8_lossy(needle);
    let func = ix.literal(needle).one(&what)?;
    let hit = crate::one(&what, &ix.text(needle))?;
@@ -222,6 +273,7 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
       .iter()
       .filter(|&&(site, callee)| {
          ix.function(callee).is_some_and(|func| func.size() > GLUE)
+            && !ix.is_block_copy(callee)
             && !gap_loads(site).any(|target| (hit..hit + BLOB).contains(&target))
       })
       .map(|&(_, callee)| callee)
@@ -265,7 +317,9 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
    let action_row = after_btn[row_at];
    let button_on_click = *after_btn[..row_at]
       .iter()
-      .rfind(|&&callee| ix.function(callee).is_some_and(|func| func.size() > GLUE))
+      .rfind(|&&callee| {
+         ix.function(callee).is_some_and(|func| func.size() > GLUE) && !ix.is_block_copy(callee)
+      })
       .ok_or("Button::on_click not found before ActionRow")?;
    let div_into_any = *after_btn
       .get(row_at + 1)
@@ -307,7 +361,22 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
    };
 
    let child = ix.func(div_child_div)?;
-   let div_push_any = child.calls().get(1).copied();
+   // The children `SmallVec`'s push takes the parent's field as its first
+   // argument; the memcpy and `into_any_element` calls around it take frame
+   // slots or moved registers. Build 2383 copies the child first, so the
+   // push's position among the calls moved.
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   let steps = child.steps();
+   let frame = super::message::frame(ix, &steps);
+   let div_push_any = child.calls_at().into_iter().find_map(|(site, callee)| {
+      let set = steps
+         .iter()
+         .take_while(|step| step.at < site)
+         .filter(|step| step.writes & (1 << arg0) != 0)
+         .last()?;
+      matches!(set.op, Op::Offset { reg, base, offset } if reg == arg0 && !frame.contains(&base) && offset > 0)
+         .then_some(callee)
+   });
    let drops_string = |callee: usize| {
       ix.func(callee).is_ok_and(|func| {
          let steps = func.steps();
@@ -320,14 +389,32 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
          })
       })
    };
-   let str_into_any = std::iter::successors(Some(child), Func::next)
-      .take(NEIGHBOURS + 1)
-      .find_map(|func| {
-         func
-            .calls()
+   // `Div::child::<SharedString>` makes one call, a string-dropping
+   // `into_any_element`, before pushing onto the children list. Build 2383 on
+   // macOS no longer links it next to `div_child_div`.
+   let mut str_into_any = div_push_any
+      .into_iter()
+      .flat_map(|push| ix.call_sites(push))
+      .filter_map(|site| {
+         let before = ix
+            .function(site)?
+            .calls_at()
             .into_iter()
-            .find(|&callee| drops_string(callee))
-      });
+            .take_while(|&(at, _)| at < site)
+            .map(|(_, callee)| callee)
+            .collect::<Vec<usize>>();
+         match before[..] {
+            [callee] if drops_string(callee) => Some(callee),
+            _ => None,
+         }
+      })
+      .collect::<Vec<usize>>();
+   str_into_any.sort_unstable();
+   str_into_any.dedup();
+   let str_into_any = match str_into_any[..] {
+      [callee] => Some(callee),
+      _ => None,
+   };
 
    Ok(Gpui {
       caller_loc,
@@ -380,6 +467,9 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
    const FORCE_UPDATE: u64 = 0x405 - 0x401;
    // The `bt` and the compare follow the bias within this many steps.
    const REACH: usize = 8;
+   if ix.isa == Isa::Aarch64 && ix.image.format == Format::Pe {
+      return window_validation_arm64(ix);
+   }
    if ix.isa != (Isa::X86_64 { win64: true }) {
       return Err("GPUI's window procedure is Windows only".to_owned());
    }
@@ -439,10 +529,14 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
       {
          continue;
       }
-      // The first instruction past the `bt` and its branch.
+      // The first instruction past the `bt` and its branch, and past the
+      // reload of the window's state from the frame that build 2383 puts there.
       let Some(check) = near[bt + 1..]
          .iter()
-         .find(|step| !matches!(step.op, Op::Branch(_)))
+         .find(|step| {
+            !matches!(step.op, Op::Branch(_))
+               && !matches!(step.op, Op::Load { base, .. } if base == 4 || base == 5)
+         })
          .and_then(|step| decode(step.at))
       else {
          continue;
@@ -461,13 +555,69 @@ pub fn window_validation(ix: &Index<'_>) -> Found<usize> {
          found.push(usize::try_from(check.memory_displacement64()).unwrap_or(usize::MAX));
       }
    }
-   let offset = crate::one("GPUI window validation check", &found)?;
+   validation_offset(&found)
+}
+
+fn validation_offset(found: &[usize]) -> Found<usize> {
+   let offset = crate::one("GPUI window validation check", found)?;
    if !(0x400..=0x4000).contains(&offset) {
       return Err(format!(
          "GPUI window validation offset out of range ({offset:#x})"
       ));
    }
    Ok(offset)
+}
+
+/// [`window_validation`] on Windows arm64: `sub index, msg, #0x401`, the
+/// bound, `lsl bit, #1, index` tested against the mask, then `ldr field,
+/// [rc, #offset]` and `cmp wparam, field`.
+fn window_validation_arm64(ix: &Index<'_>) -> Found<usize> {
+   const FORCE_UPDATE: u64 = 0x405 - 0x401;
+   const REACH: usize = 10;
+   let steps = window_proc(ix)?.steps();
+   let mut found = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         continue;
+      };
+      if word & 0x7FFF_FC00 != 0x5110_0400 {
+         continue;
+      }
+      let index = (word & 0x1F) as Reg;
+      let near = &steps[at + 1..steps.len().min(at + 1 + REACH)];
+      let bounded = near.iter().any(|step| {
+         matches!(
+            step.op,
+            Op::Cmp { reg, value } if reg == index && (FORCE_UPDATE..64).contains(&value)
+         )
+      });
+      let Some(shift) = near.iter().position(|step| {
+         matches!(step.native, Native::Arm64(Insn::Other(word))
+            if word & 0x7FE0_FC00 == 0x1AC0_2000 && ((word >> 16) & 0x1F) as Reg == index)
+      }) else {
+         continue;
+      };
+      let check = near[shift + 1..].windows(2).find_map(|pair| {
+         let Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } = pair[0].op
+         else {
+            return None;
+         };
+         matches!(pair[1].native, Native::Arm64(Insn::CmpReg { rm, wide: true, .. }) if rm == reg)
+            .then_some((base, offset))
+      });
+      if let (true, Some((base, offset))) = (bounded, check)
+         && base != 31
+         && base != 29
+      {
+         found.push(usize::try_from(offset).unwrap_or(usize::MAX));
+      }
+   }
+   validation_offset(&found)
 }
 
 /// The window procedure in GPUI's `WNDCLASSW { lpfnWndProc, ..,
@@ -493,6 +643,19 @@ fn window_proc<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
                && let Val::Stack(at) = regs[usize::from(base)]
             {
                stores.push((at + offset, regs[usize::from(value)]));
+            }
+            // arm64 fills the class two fields at a time.
+            if let Op::StorePair {
+               values,
+               base,
+               offset,
+               size: 8,
+            } = step.op
+               && let Val::Stack(at) = regs[usize::from(base)]
+            {
+               for (field, value) in (0..).zip(values) {
+                  stores.push((at + offset + field * 8, regs[usize::from(value)]));
+               }
             }
          });
          for &(slot, _) in stores.iter().filter(|&&(_, value)| value == Val::Addr(hit)) {

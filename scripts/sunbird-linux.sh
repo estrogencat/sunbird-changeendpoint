@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Sunbird for Desktop Phoenix on Linux: a launcher that preloads the
 # loader into Discord, and a desktop entry for it. Discord's own files stay
-# untouched, so its updates never undo Sunbird.
+# untouched apart from its desktop entry, so its updates never undo Sunbird.
 #
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- /path/to/Discord.AppImage
@@ -17,17 +17,20 @@ set -eu
 site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/sunbird
-entry=$data/applications/sunbird.desktop
+# Discord rewrites this entry on every start while it has X-Discord-AppImage.
+entry=$data/applications/com.discord.libdiscord.desktop
+old_entry=$data/applications/sunbird.desktop
 gate_entry=$data/applications/sunbird-gate-only.desktop
 
 if [ "${1:-}" = --uninstall ]; then
    # The login entry Sunbird's settings add (`crates/ui-desktop/src/linux.rs`).
-   rm -rf "$home" "$entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
+   rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
    echo "Sunbird is uninstalled. Discord itself was not changed."
    exit 0
 fi
 
-no_runtime= launcher_only=
+no_runtime=''
+launcher_only=''
 while :; do
    case ${1:-} in
       --no-runtime | --gate-only) no_runtime=1 ;;
@@ -37,15 +40,15 @@ while :; do
    shift
 done
 # A refresh keeps the menu entry starting without the runtime if it did.
-if [ -n "$launcher_only" ] && grep -q '^Exec=.* --no-runtime' "$entry" 2>/dev/null; then
+if [ -n "$launcher_only" ] && grep -qs '^Exec=.* --no-runtime' "$entry" "$old_entry"; then
    no_runtime=1
 fi
 
 # What the site serves is loaded into Discord, so only https, or plain http to
 # this machine for testing.
 case $site in
-   https://*) proto==https ;;
-   http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*) proto==http ;;
+   https://*) proto='=https' ;;
+   http://127.0.0.1 | http://127.0.0.1[:/]* | http://localhost | http://localhost[:/]*) proto='=http' ;;
    *)
       echo "SUNBIRD_SITE must be https:// or a localhost server, not $site" >&2
       exit 1
@@ -69,7 +72,8 @@ if [ -n "$discord" ] && [ ! -f "$discord" ]; then
    exit 1
 fi
 if [ -z "$discord" ]; then
-   discord=$(command -v discord-phoenix 2>/dev/null || true)
+   # Package 2.0.2 renamed the executable.
+   discord=$({ command -v discord-phoenix || command -v DiscordDevelopment || true; } 2>/dev/null)
 fi
 if [ -z "$discord" ]; then
    # The newest AppImage wins when an older download is still around.
@@ -80,8 +84,9 @@ if [ -z "$discord" ]; then
 fi
 if [ -z "$discord" ]; then
    cat >&2 <<EOF
-Couldn't find Discord Phoenix. Looked for discord-phoenix on PATH and for a
-Discord AppImage in $PWD, ~/Applications, ~/AppImages, ~/Downloads and ~/Desktop.
+Couldn't find Discord Phoenix. Looked for discord-phoenix and DiscordDevelopment
+on PATH and for a Discord AppImage in $PWD, ~/Applications, ~/AppImages,
+~/Downloads and ~/Desktop.
 
 Download Discord Phoenix's AppImage, then run this again with its path:
   $script /path/to/discord-desktop.AppImage
@@ -104,6 +109,23 @@ case ${machine:-$(uname -m)} in
       exit 1
       ;;
 esac
+
+# NixOS has no /usr/lib for the AppImage's libraries (libxkbcommon and the
+# rest), so it only starts inside appimage-run's FHS environment. A wrapper
+# script already sets that up, and appimage-run refuses anything without the
+# AppImage magic ("AI" and a type at byte 8).
+runner=
+appimage_type=$(od -An -c -j8 -N3 "$discord" 2>/dev/null | tr -d ' ')
+if { [ -e /etc/NIXOS ] || grep -qx 'ID=nixos' /etc/os-release 2>/dev/null; } &&
+   { [ "$appimage_type" = 'AI002' ] || [ "$appimage_type" = 'AI001' ]; }; then
+   runner=$(command -v appimage-run 2>/dev/null || true)
+   if [ -z "$runner" ]; then
+      echo "On NixOS, Discord Phoenix's AppImage needs appimage-run. Add pkgs.appimage-run" >&2
+      echo "to your packages (or enable programs.appimage), then run this again." >&2
+      exit 1
+   fi
+   echo "Running it through $runner"
+fi
 
 # Single-quotes a value for the generated launcher.
 q() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
@@ -148,8 +170,12 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
 fi
 unset SUNBIRD_SELF_UPDATED
 if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
+   # A captive portal's page would otherwise replace the loader, and ld.so
+   # skips a preload it can't map, starting Discord without Sunbird.
+   want=\$(printf '%s\\n' "\$manifest" | sed -n "s/.*\"\$loader\": *\([0-9]*\).*/\1/p")
    tmp=\$(mktemp "\$home/libphoenix.so.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/\$loader"; then
+   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/\$loader" &&
+      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
       mv "\$tmp" "\$home/libphoenix.so"
       echo "\$version" >"\$home/version"
    else
@@ -157,6 +183,13 @@ if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)"
    fi
 fi
 [ "\${1:-}" = --update ] && exit 0
+# Without the loader Discord would only show its access gate.
+if [ ! -f "\$home/libphoenix.so" ]; then
+   msg="Sunbird hasn't been downloaded yet. Check your connection and open Sunbird again."
+   command -v notify-send >/dev/null 2>&1 && notify-send -a Sunbird Sunbird "\$msg"
+   echo "\$msg" >&2
+   exit 1
+fi
 while [ "\${1:-}" = --no-runtime ] || [ "\${1:-}" = --gate-only ]; do
    export SUNBIRD_GATE_ONLY=1
    shift
@@ -183,10 +216,13 @@ if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
       sleep 0.5
    done
 fi
-[ -f "\$home/libphoenix.so" ] &&
-   export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
-exec "\$discord" "\$@"
+export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 EOF
+if [ -n "$runner" ]; then
+   echo "exec $(q "$runner") \"\$discord\" \"\$@\"" >>"$home/sunbird.new"
+else
+   echo 'exec "$discord" "$@"' >>"$home/sunbird.new"
+fi
 chmod +x "$home/sunbird.new"
 mv -f "$home/sunbird.new" "$home/sunbird"
 # The launcher compares this with the site's installer to know when to
@@ -200,13 +236,14 @@ fi
 
 exec_args=
 [ -n "$no_runtime" ] && exec_args=" --no-runtime"
+rm -f "$old_entry"
 cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Sunbird
 Comment=Discord with Sunbird
 Exec="$home/sunbird"$exec_args %U
-Icon=discord
+Icon=com.discord.libdiscord
 StartupWMClass=com.discord.libdiscord
 Terminal=false
 Categories=Network;InstantMessaging;
@@ -219,7 +256,7 @@ Type=Application
 Name=Sunbird (access gate only)
 Comment=Discord past the access gate, without plugins
 Exec="$home/sunbird" --no-runtime %U
-Icon=discord
+Icon=com.discord.libdiscord
 Terminal=false
 Categories=Network;InstantMessaging;
 EOF

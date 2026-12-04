@@ -22,6 +22,7 @@ struct Options {
 struct DisableCallIdle;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    settings: Options,
    grants: [],
    description: "Stops Discord from leaving a DM call after 3 minutes alone and from moving or disconnecting idle members for server AFK (Desktop)",

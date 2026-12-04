@@ -172,6 +172,7 @@ async fn read_all() -> Result<(), String> {
 struct ReadAll;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [discord_write],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",

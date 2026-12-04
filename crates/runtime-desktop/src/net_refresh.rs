@@ -21,7 +21,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::sunbird;
 
 type Callback = unsafe extern "system" fn(context: *mut c_void, row: *mut c_void, kind: u32);
 type RegisterFn = unsafe extern "system" fn(
@@ -62,7 +62,7 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
 pub fn install(image: &Image<'static>) {
-   let found = desktop::network_watch(image);
+   let found = sunbird::network_watch(image);
    let found = match found {
       Ok(found) => found,
       Err(err) => {

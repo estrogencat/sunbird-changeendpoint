@@ -14,7 +14,6 @@ use std::{
       HashSet,
    },
    ffi::CStr,
-   fmt::Write as _,
    sync::{
       Mutex,
       MutexGuard,
@@ -38,6 +37,7 @@ use patcher::{
 use phoenix_runtime::{
    Code,
    fetch,
+   update::DISCORD_BUILDS,
 };
 use phoenix_sigs::PLUGIN_BUNDLE;
 use sha2::{
@@ -45,10 +45,6 @@ use sha2::{
    Sha256,
 };
 
-/// `web/discord.json` on main, where CI publishes the builds that passed, so a
-/// ready build needs no site release. A Cloudflare worker serves it, sparing
-/// phones raw.githubusercontent.com's rate limits.
-const BUILDS: &str = "https://update.sunbird.tools/discord.json";
 /// Under [`fetch::LIMIT`], which caps one response.
 const CHUNK: usize = 4 << 20;
 /// Mobile networks stall for longer than the read timeout mid-split, and a
@@ -261,7 +257,15 @@ pub fn check() {
       Ok(Some(build)) => {
          log::info!("discord update: {} is ready", build.version_code);
          let name = build.version_name.clone();
+         let first = phoenix_runtime::first_time(
+            "discord-build-notice",
+            &build.version_code.to_string(),
+         );
          set(State::Available(build));
+         // The Updater page keeps offering it after the banner's one showing.
+         if !first {
+            return;
+         }
          // A banner replaces the one showing, so this waits its turn.
          for _ in 0..60 {
             if !crate::patches::banners::busy() {
@@ -274,7 +278,8 @@ pub fn check() {
             Some(format!("{name}, checked for Sunbird. Tap to update")),
             Some("res://ic_mana_puzzle_piece_retry".to_owned()),
             Some(crate::ACCENT),
-            8000,
+            // Stays until tapped, since it shows once per build.
+            0,
             crate::patches::banners::BannerAction::OpenDiscordUpdate,
          );
       },
@@ -290,7 +295,7 @@ fn newer() -> Result<Option<Build>, String> {
    if cfg!(target_arch = "x86_64") {
       return Ok(None);
    }
-   let body = fetch::get(BUILDS).map_err(|err| err.to_string())?;
+   let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
    let builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
    let Some(build) = builds.android else {
@@ -634,13 +639,7 @@ fn download(build: &Build, name: &str, progress: &mut Progress) -> Result<Vec<u8
       progress.done += chunk.len();
       set(State::Running(build.clone(), progress.clone()));
    }
-   let found = hash
-      .finalize()
-      .iter()
-      .fold(String::with_capacity(64), |mut hex, byte| {
-         let _ = write!(hex, "{byte:02x}");
-         hex
-      });
+   let found = phoenix_runtime::hex(&hash.finalize());
    if found != split.sha256 {
       return Err(format!(
          "{} differs from the build Sunbird checked",

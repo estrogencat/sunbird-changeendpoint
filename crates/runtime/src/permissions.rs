@@ -251,6 +251,16 @@ pub fn url_hosts(url: &str) -> Option<BTreeSet<UrlHost>> {
    Some(readings(rest)).filter(|found| !found.is_empty())
 }
 
+/// Whether `url` starts `http://` or `https://`. Discord reads any other text
+/// it draws as an image as a path to one of its own assets.
+#[must_use]
+pub fn web_url(url: &str) -> bool {
+   ["http://", "https://"].iter().any(|scheme| {
+      url.get(..scheme.len())
+         .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   })
+}
+
 /// The first host name `url` reaches, for messages.
 #[must_use]
 pub fn url_host(url: &str) -> Option<String> {
@@ -292,6 +302,17 @@ fn trimmed(original: &str, url: &str) -> bool {
 pub struct Links(BTreeMap<String, BTreeSet<UrlHost>>);
 
 impl Links {
+   /// Links in the effective JSON value, excluding overwritten object members.
+   pub(crate) fn in_payload(text: &str) -> Self {
+      let mut links = Self::default();
+      if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+         && Strings(&mut links).deserialize(value).is_ok()
+      {
+         return links;
+      }
+      Self::default()
+   }
+
    #[must_use]
    pub fn scan(text: &str) -> Self {
       let mut links = Self::default();
@@ -446,7 +467,11 @@ impl Permissions {
    /// `res://ic_mana_id` and inline SVG paths load nothing.
    #[must_use]
    pub fn image(&self, uri: &str) -> bool {
-      let lower = uri.trim_start().to_ascii_lowercase();
+      // URL parsers drop tabs and newlines anywhere in a URL, so
+      // `h\nttps://` is still a web image, and its hosts are read from the
+      // same cleaned string.
+      let cleaned = uri.trim_start().replace(['\t', '\n', '\r'], "");
+      let lower = cleaned.to_ascii_lowercase();
       if !["http:", "https:", "//"]
          .iter()
          .any(|scheme| lower.starts_with(scheme))
@@ -454,7 +479,7 @@ impl Permissions {
          return true;
       }
       let mut links = Links::default();
-      links.plain(uri);
+      links.plain(&cleaned);
       !links.0.is_empty() && links.0.values().all(|found| self.refused(found).is_none())
    }
 
@@ -481,6 +506,13 @@ impl Permissions {
             || before.urls().any(|original| trimmed(original, url))
             || seen(url)
       })
+   }
+
+   /// Whether the plugin may point Discord at any host, so [`Self::added`]
+   /// never refuses it and its rewrites need no scan.
+   #[must_use]
+   pub fn points_anywhere(&self) -> bool {
+      self.allows(Permission::Http)
    }
 
    /// The first host a URL in `links` reaches that the plugin may not point
@@ -521,5 +553,49 @@ mod tests {
       assert!(!none.link("file:///C:/Windows/notepad.exe"));
       let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
       assert!(http.link("https://lens.google.com/uploadbyurl?url=x"));
+   }
+
+   #[test]
+   fn web_images_need_http_however_the_scheme_is_split() {
+      let none = Permissions::Declared(BTreeSet::new());
+      assert!(none.image("res://ic_mana_id"));
+      assert!(!none.image("https://example.org/cover.png"));
+      // URL parsers drop tabs and newlines anywhere in a URL.
+      assert!(!none.image("h\nttps://example.org/cover.png"));
+      assert!(!none.image("ht\ttp://example.org/cover.png"));
+      assert!(!none.image("/\r\n/example.org/cover.png"));
+      // The hosts are read from the same string the scheme is, so a Discord
+      // link later on doesn't vouch for a split one before it.
+      assert!(!none.image("h\nttps://example.org/cover.png#https://discord.com/"));
+      let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+      assert!(http.image("https://example.org/cover.png"));
+      assert!(http.image("h\nttps://example.org/cover.png"));
+   }
+
+   #[test]
+   fn a_plugin_that_points_anywhere_is_never_refused_a_link() {
+      let before = Links::scan(r#"{"content":"hi"}"#);
+      let after = Links::scan(
+         r#"{"content":"https://example.org/ https://exa%6dple.org/ https://[::1]/ http://x.y"}"#,
+      );
+      for declared in [vec![], vec![Permission::Http], vec![Permission::Hooks]] {
+         let permissions = Permissions::Declared(declared.into_iter().collect());
+         assert_eq!(
+            permissions.points_anywhere(),
+            permissions.added(&before, &after, |_| false).is_none(),
+            "{:?}",
+            permissions.declared()
+         );
+      }
+      assert!(Permissions::Console.points_anywhere());
+   }
+
+   #[test]
+   fn only_web_urls_count_as_pictures() {
+      assert!(web_url("https://example.com/a.png"));
+      assert!(web_url("HTTP://example.com/a.png"));
+      assert!(!web_url("//example.com/a.png"));
+      assert!(!web_url("images/folder.png"));
+      assert!(!web_url("http:"));
    }
 }

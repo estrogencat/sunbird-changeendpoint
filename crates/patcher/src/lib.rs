@@ -50,10 +50,13 @@ use phoenix_sigs::{
    },
 };
 
-use crate::zip::{
-   Entry,
-   Method,
-   Record,
+use crate::{
+   icon_aliases::Format,
+   zip::{
+      Entry,
+      Method,
+      Record,
+   },
 };
 
 const FONT_RESOLVER: &str = "assets/sunbird/font-resolver-v1.json";
@@ -72,26 +75,65 @@ pub fn font_resolver(apk: &[u8]) -> Result<Option<FontResolver>, Error> {
 
 fn scan_font_resolver(apk: &[u8], records: &[Record]) -> Result<Option<FontResolver>, Error> {
    for record in records.iter().filter(|record| is_dex(&record.name)) {
-      if let Some(resolver) = dex::font_resolver(record.entry(apk).data()?.into_owned())? {
+      let dex = dex::parse(record.entry(apk).data()?.into_owned())?;
+      if let Some(resolver) = dex::font_resolver(&dex)? {
          return Ok(Some(resolver));
       }
    }
    Ok(None)
 }
 
-fn add_font_resolver(
-   apk: &[u8],
-   records: &[Record],
-   out: &mut Vec<Entry<'_>>,
-) -> Result<(), Error> {
-   // The same DEX files go into the signed APK, so the runtime can read the
-   // resolver directly instead of discovering it at launch.
-   if let Ok(Some(resolver)) = scan_font_resolver(apk, records)
-      && let Ok(bytes) = serde_json::to_vec(&resolver)
-   {
-      out.push(Entry::stored(FONT_RESOLVER.to_owned(), bytes)?);
+/// Where one split's search for the font resolver stands. Any failure ends it
+/// without one, since the resolver is optional.
+enum FontSearch {
+   Looking,
+   Found(FontResolver),
+   Stopped,
+}
+
+impl FontSearch {
+   /// The resolver as an APK entry. The same DEX files go into the signed APK,
+   /// so the runtime can read it directly instead of discovering it at launch.
+   fn into_entry<'a>(self) -> Result<Option<Entry<'a>>, Error> {
+      if let Self::Found(resolver) = self
+         && let Ok(bytes) = serde_json::to_vec(&resolver)
+      {
+         return Ok(Some(Entry::stored(FONT_RESOLVER.to_owned(), bytes)?));
+      }
+      Ok(None)
    }
-   Ok(())
+}
+
+/// Inflates and parses one dex once for both searches: `font` and, unless
+/// `launcher_found`, the launcher, returned patched when this dex holds it.
+/// Only the launcher's failures fail the patch.
+fn patch_dex(
+   entry: &Entry<'_>,
+   launcher_found: bool,
+   font: &mut FontSearch,
+) -> Result<Option<Vec<u8>>, Error> {
+   if launcher_found && !matches!(font, FontSearch::Looking) {
+      return Ok(None);
+   }
+   let dex = match entry.data().and_then(|data| dex::parse(data.into_owned())) {
+      Ok(dex) => dex,
+      Err(_) if launcher_found => {
+         *font = FontSearch::Stopped;
+         return Ok(None);
+      },
+      Err(error) => return Err(error),
+   };
+   if matches!(font, FontSearch::Looking) {
+      *font = match dex::font_resolver(&dex) {
+         Ok(Some(resolver)) => FontSearch::Found(resolver),
+         Ok(None) => FontSearch::Looking,
+         Err(_) => FontSearch::Stopped,
+      };
+   }
+   if launcher_found {
+      return Ok(None);
+   }
+   dex::patch(dex)
 }
 
 /// The numbers Phoenix's host name table gives `names` in `apk`.
@@ -200,7 +242,7 @@ pub enum Bundled {
 }
 
 /// The [`PLUGIN_BUNDLE`] JSON for `plugins`.
-fn bundle(plugins: &BTreeMap<String, Bundled>) -> Result<Vec<u8>, Error> {
+pub(crate) fn bundle(plugins: &BTreeMap<String, Bundled>) -> Result<Vec<u8>, Error> {
    let entries = plugins
       .iter()
       .map(|(name, plugin)| {
@@ -387,6 +429,11 @@ fn patch_split<'a>(
    let records = zip::read(apk)?;
    let mut replaced: Vec<Option<Option<Vec<u8>>>> = vec![None; records.len()];
    let mut dirs = Vec::new();
+   let mut font = if prepared.bundle.is_some() {
+      FontSearch::Looking
+   } else {
+      FontSearch::Stopped
+   };
 
    for (index, record) in records.iter().enumerate() {
       if is_stale(&record.name) {
@@ -414,16 +461,15 @@ fn patch_split<'a>(
          dirs.push((dir.to_owned(), patched.machine));
          progress.host.push(patched.machine);
          replaced[index] = Some(owned);
-      } else if !progress.dex
-         && is_dex(name)
-         && let Some(data) = dex::patch(record.entry(apk).data()?.into_owned())?
+      } else if is_dex(name)
+         && let Some(data) = patch_dex(&record.entry(apk), progress.dex, &mut font)?
       {
          log(&format!("{name}: launcher returns true"));
          progress.dex = true;
          replaced[index] = Some(Some(data));
       } else if prepared.bundle.is_some()
          && name == icon_aliases::PATH
-         && let Some(data) = icon_aliases::restore(&record.entry(apk).data()?)
+         && let Some(data) = icon_aliases::restore(&record.entry(apk).data()?, Format::Android)
       {
          log("resources: restored missing plugin icon aliases");
          replaced[index] = Some(Some(data));
@@ -443,9 +489,7 @@ fn patch_split<'a>(
       });
    }
 
-   if prepared.bundle.is_some() {
-      add_font_resolver(apk, &records, &mut out)?;
-   }
+   out.extend(font.into_entry()?);
 
    let names = records
       .iter()
@@ -519,7 +563,7 @@ pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Er
          entries.push(Entry::stored(record.name, &loader.bytes[..])?);
          swapped = true;
       } else if record.name == icon_aliases::PATH
-         && let Some(data) = icon_aliases::restore(&entry.data()?)
+         && let Some(data) = icon_aliases::restore(&entry.data()?, Format::Android)
       {
          entries.push(Entry::stored(record.name, data)?);
       } else {

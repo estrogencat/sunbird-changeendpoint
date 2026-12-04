@@ -61,7 +61,7 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 
 /// The views of this build, from `prepare`.
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("views::views", || phoenix_sigs::locate::views::views(ix)) {
+   match crate::located::VIEWS.get(ix) {
       Ok(found) => {
          log::info!("views: {} named render entries", found.entries.len());
          let _ = FOUND.set(found.entries);

@@ -2,10 +2,11 @@
 //! (`phoenix.ui.addServerTooltip`).
 //!
 //! The detour on what draws the bottom of the tooltip, the voice channels and
-//! streams that [`server_tooltip::tooltip`] finds, puts the plugins' rows
-//! under it, or alone where the server has none. Each row is its pieces side
-//! by side: icons or colored text. Plugins render on a worker thread and what
-//! they return is kept per server, so the tooltip never waits on them.
+//! streams that [`phoenix_sigs::locate::server_tooltip::tooltip`] finds, puts
+//! the plugins' rows under it, or alone where the server has none. Each row is
+//! its pieces side by side: icons or colored text. Plugins render on a worker
+//! thread and what they return is kept per server, so the tooltip never waits
+//! on them.
 
 use std::{
    collections::HashMap,
@@ -29,7 +30,6 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::server_tooltip;
 
 use crate::{
    accessories::{
@@ -112,9 +112,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    // Without it, plugins' icons show as their text.
-   gpui::locate_svg(image);
-   let found = match crate::located::get("server_tooltip::tooltip", || server_tooltip::tooltip(ix))
-   {
+   gpui::locate_svg(ix);
+   let found = match crate::located::SERVER_TOOLTIP.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("server tooltip: {err}");

@@ -6,7 +6,8 @@ use sunbird::plugin::{
    ui::{
       Gesture,
       Mounted,
-      add_double_tap,
+      TapModifier,
+      add_double_tap_with_modifier,
    },
 };
 
@@ -26,6 +27,34 @@ struct Options {
       default = true
    )]
    edit_own: bool,
+   #[setting(
+      key = "modifier",
+      title = "Required modifier",
+      description = "Hold this key while double-clicking to reply or edit. Desktop only, Ctrl uses Command on macOS.",
+      default = Modifier::None
+   )]
+   modifier: Modifier,
+}
+
+#[derive(Clone, Copy, sunbird_sdk::Choice)]
+enum Modifier {
+   #[choice(value = "none", label = "None")]
+   None,
+   #[choice(value = "ctrl", label = "Ctrl")]
+   Ctrl,
+   #[choice(value = "shift", label = "Shift")]
+   Shift,
+}
+
+fn sync_taps(modifier: Modifier) -> Result<(), String> {
+   let required = match modifier {
+      Modifier::None => None,
+      Modifier::Ctrl => Some(TapModifier::Ctrl),
+      Modifier::Shift => Some(TapModifier::Shift),
+   };
+   let taps = add_double_tap_with_modifier(0, required).map_err(|err| err.name().to_owned())?;
+   TAPS.set(Some(taps));
+   Ok(())
 }
 
 thread_local! {
@@ -43,9 +72,15 @@ struct Taptap;
 )]
 impl Plugin for Taptap {
    async fn init() -> Result<(), String> {
-      let taps = add_double_tap(0).map_err(|err| err.name().to_owned())?;
-      TAPS.set(Some(taps));
-      Ok(())
+      sync_taps(Options::load().modifier)
+   }
+
+   async fn setting_changed(key: OptionsKey, options: Options) {
+      if matches!(key, OptionsKey::Modifier)
+         && let Err(err) = sync_taps(options.modifier)
+      {
+         sunbird::plugin::log::write(sunbird::plugin::log::Level::Error, &err);
+      }
    }
 
    fn double_tapped(_tag: u32, message: &Message) -> Option<Gesture> {

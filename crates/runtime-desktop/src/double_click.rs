@@ -28,6 +28,10 @@ use crate::{
       RcFnVtbl,
    },
    modal,
+   os::{
+      DesktopOs,
+      Os,
+   },
 };
 
 /// `gpui::MouseDownEvent`, measured on build 2233: `click_count` and the
@@ -91,13 +95,13 @@ fn active() -> bool {
 }
 
 /// The menu item a wasm plugin picks for a double click on `message`.
-fn wasm_item(message: u64) -> Option<String> {
+fn wasm_item(message: u64, modifiers: phoenix_runtime::TapModifiers) -> Option<String> {
    if !WASM_ACTIVE.load(Ordering::Acquire) {
       return None;
    }
    let json = crate::rows::json(message)
       .map_or_else(|| format!("{{\"id\":\"{message}\"}}"), |json| json.to_string());
-   let item = match phoenix_runtime::wasm_double_tap(&json)? {
+   let item = match phoenix_runtime::wasm_double_tap(&json, Some(modifiers))? {
       Gesture::Reply => "reply",
       Gesture::Edit => "edit",
    };
@@ -184,10 +188,7 @@ pub mod pane {
       },
    };
 
-   use phoenix_sigs::locate::chat::{
-      self,
-      PaneCommands,
-   };
+   use phoenix_sigs::locate::chat::PaneCommands;
 
    /// `WeakEntity<ChatPaneView>`: its id, ref counts and type.
    type Handle = [u8; HANDLE];
@@ -206,7 +207,7 @@ pub mod pane {
       LazyLock::new(|| Mutex::new(HashMap::new()));
 
    pub fn install(ix: &crate::located::LazyIndex<'_>) {
-      match crate::located::get("chat::pane_commands", || chat::pane_commands(ix)) {
+      match crate::located::PANE_COMMANDS.get(ix) {
          Ok(found) => {
             let _ = COMMANDS.set(found);
          },
@@ -313,9 +314,10 @@ unsafe fn row_press(
          return;
       }
       let message = data as u64;
+      let modifiers = Os::tap_modifiers();
       let Some(item) = phoenix_runtime::engine()
          .and_then(|engine| crate::js::ui::double_tap(&engine, message))
-         .or_else(|| wasm_item(message))
+         .or_else(|| wasm_item(message, modifiers))
       else {
          return;
       };

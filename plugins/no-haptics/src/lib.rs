@@ -19,6 +19,7 @@ thread_local! {
 struct NoHaptics;
 
 #[sunbird_sdk::plugin(
+   platform: "mobile",
    grants: [],
    description: "Disables haptic feedback and vibration across the app",
    version: "0.2.0",

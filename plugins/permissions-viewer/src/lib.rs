@@ -212,7 +212,7 @@ fn big(value: &Value) -> u64 {
 }
 
 fn big_optional(value: Option<Value>) -> u64 {
-   value.as_ref().map(|value| big(value)).unwrap_or(0)
+   value.as_ref().map(big).unwrap_or(0)
 }
 
 fn unpad(key: &str) -> u64 {
@@ -314,7 +314,7 @@ fn compute(
    let member_role_ids: HashSet<u64> = member
       .get("roles")
       .filter(|roles| roles.kind() == sunbird::plugin::json::Kind::Array)
-      .map(|roles| roles.items().iter().map(|id| big(id)).collect())
+      .map(|roles| roles.items().iter().map(big).collect())
       .unwrap_or_default();
 
    let mut roles: Vec<Role> = member_role_ids
@@ -481,11 +481,9 @@ fn compute(
 
 fn timeout(granted: &mut Granted) {
    granted.value &= (1 << VIEW_CHANNEL) | (1 << READ_MESSAGE_HISTORY);
-   for bit in granted.source.keys().copied().collect::<Vec<_>>() {
-      if granted.value & (1 << bit) == 0 {
-         granted.source.remove(&bit);
-      }
-   }
+   granted
+      .source
+      .retain(|bit, _| granted.value & (1 << bit) != 0);
 }
 
 struct Section {
@@ -773,12 +771,7 @@ fn profile_text(permissions: &Permissions) -> String {
    let shown = if names.is_empty() {
       EVERYONE.to_owned()
    } else {
-      let shown = names
-         .iter()
-         .take(3)
-         .cloned()
-         .collect::<Vec<_>>()
-         .join(" · ");
+      let shown = names[..names.len().min(3)].join(" · ");
       if names.len() > 3 {
          format!("{shown} · +{}", names.len() - 3)
       } else {

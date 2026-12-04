@@ -6,7 +6,7 @@ use std::{
    collections::HashMap,
 };
 
-use phoenix_runtime::update::ASSETS;
+use phoenix_runtime::update::DISCORD_BUILDS;
 
 use crate::notices::{
    self,
@@ -48,7 +48,16 @@ pub fn check() {
    };
    let (title, advice) = match compare(&installed, &supported) {
       Some(Ordering::Equal) => return,
-      Some(Ordering::Less) => ("Discord is older than Sunbird supports", "Update Discord."),
+      Some(Ordering::Less) => {
+         (
+            "Discord is older than Sunbird supports",
+            if cfg!(windows) {
+               "Update it from Sunbird's Updater tab in User Settings."
+            } else {
+               "Update Discord."
+            },
+         )
+      },
       Some(Ordering::Greater) => {
          (
             "Discord is newer than Sunbird supports",
@@ -63,6 +72,9 @@ pub fn check() {
       },
    };
    log::warn!("discord version: running {installed}, supported {supported}");
+   if !phoenix_runtime::first_time("discord-build-notice", &supported) {
+      return;
+   }
    let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
    // Stays until closed: a five second banner at startup goes unread.
    let notice = Notice {
@@ -72,6 +84,7 @@ pub fn check() {
       accent:    Some(WARNING),
       duration:  None,
       pressable: false,
+      picture:   None,
    };
    if notices::show(notice).is_none() {
       phoenix_ui_desktop::notify(title, Some(&body));
@@ -79,8 +92,7 @@ pub fn check() {
 }
 
 fn supported() -> Result<Option<String>, String> {
-   let body = phoenix_runtime::fetch::get(&format!("{ASSETS}discord.json"))
-      .map_err(|err| err.to_string())?;
+   let body = phoenix_runtime::fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
    let mut builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
    Ok(builds.desktop.remove(OS))
@@ -189,10 +201,29 @@ pub fn installed() -> Option<String> {
    })
 }
 
-/// macOS lists no supported build yet.
+/// Phoenix stores the release and build number separately in its app bundle.
 #[cfg(target_os = "macos")]
-pub const fn installed() -> Option<String> {
-   None
+pub fn installed() -> Option<String> {
+   #[derive(serde::Deserialize)]
+   struct Bundle {
+      #[serde(rename = "CFBundleShortVersionString")]
+      release: String,
+      #[serde(rename = "CFBundleVersion")]
+      build:   String,
+   }
+
+   let exe = std::env::current_exe().ok()?;
+   let plist = exe.parent()?.parent()?.join("Info.plist");
+   let output = std::process::Command::new("/usr/bin/plutil")
+      .args(["-convert", "json", "-o", "-", "--"])
+      .arg(plist)
+      .output()
+      .ok()?;
+   if !output.status.success() {
+      return None;
+   }
+   let bundle: Bundle = serde_json::from_slice(&output.stdout).ok()?;
+   Some(format!("{}.{}", bundle.release, bundle.build))
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ mod bridge;
 mod debug;
 mod discord;
 #[cfg(target_os = "android")] mod discord_update;
+#[cfg(target_os = "android")] mod favorite_media;
 #[cfg(target_os = "android")] mod fetch;
 #[cfg(target_os = "android")] mod fonts;
 #[cfg(target_os = "ios")] mod foundation;
@@ -98,8 +99,8 @@ use crate::patches::banners::{
 
 struct Mobile;
 
-/// The index the emoji and staff locators share, built by whichever runs first
-/// and freed once both have, since it holds tens of MB.
+/// The index the emoji, staff and viewer star locators share, built by
+/// whichever runs first and freed once all have, since it holds tens of MB.
 #[cfg(target_os = "android")]
 static INDEX: Mutex<(Option<Arc<Index<'static>>>, usize)> = Mutex::new((None, 0));
 
@@ -109,7 +110,7 @@ fn with_index<T>(
    image: &'static Image<'static>,
    locate: impl FnOnce(&Index<'static>) -> phoenix_sigs::Found<T>,
 ) -> phoenix_sigs::Found<T> {
-   const USERS: usize = 2;
+   const USERS: usize = 3;
    let index = {
       let mut shared = INDEX.lock().unwrap_or_else(PoisonError::into_inner);
       Arc::clone(
@@ -262,7 +263,14 @@ impl Platform for Mobile {
       let _ = picker::toast(message);
    }
 
-   fn banner(&self, _plugin: &str, title: &str, body: Option<&str>, sticky: bool) {
+   fn banner(
+      &self,
+      _plugin: &str,
+      title: &str,
+      body: Option<&str>,
+      sticky: bool,
+      _picture: Option<phoenix_runtime::BannerPicture<'_>>,
+   ) {
       patches::banners::show_banner(
          title.to_owned(),
          body.map(str::to_owned),
@@ -280,16 +288,23 @@ impl Platform for Mobile {
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       match tweak {
          Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
+         #[cfg(target_os = "android")]
+         Tweak::FavoriteMedia => favorite_media::take().map(Holding::Tweak),
+         #[cfg(not(target_os = "android"))]
+         Tweak::FavoriteMedia => Err(UiRefusal::NotOnThisPlatform),
          Tweak::HideFriendRequestCount
          | Tweak::HideMessageRequestCount
          | Tweak::KeepDmCalls
          | Tweak::NoAfkMove
          | Tweak::SaveAvatars
          | Tweak::CollapseChannels
+         | Tweak::ExpandProfileRoles
          | Tweak::StayAfterForward
+         | Tweak::QuickReactions(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
-         | Tweak::UnlockStreamQuality => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::UnlockStreamQuality
+         | Tweak::WheelLineHeight => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 
@@ -299,6 +314,8 @@ impl Platform for Mobile {
 
    fn let_go(&self, holding: Holding) {
       match holding {
+         #[cfg(target_os = "android")]
+         Holding::Tweak(id) if favorite_media::release(id) => {},
          Holding::Tweak(id) => bridge::enable_haptics(id),
          Holding::Hidden(id) => patches::hidden::unhide(id),
       }

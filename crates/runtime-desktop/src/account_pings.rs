@@ -176,7 +176,7 @@ unsafe extern "C" fn tag_detour(
       // SAFETY: `account` is the row's account the helper was handed.
       let text = std::panic::catch_unwind(|| unsafe { text(account, inline != 0) });
       if let Ok(Some(text)) = text
-         && let Some(ptr) = gpui::discord_alloc(text.len())
+         && let Some(ptr) = gpui::host_alloc(text.len().max(1), 1)
       {
          // SAFETY: `ptr` holds `text.len()` bytes from Discord's allocator,
          // which frees the `String` written to `out` as it frees its own.

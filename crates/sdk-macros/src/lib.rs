@@ -94,6 +94,8 @@ struct Manifest {
    #[serde(skip_serializing_if = "Option::is_none")]
    author:      Option<String>,
    #[serde(skip_serializing_if = "Option::is_none")]
+   platform:    Option<Vec<String>>,
+   #[serde(skip_serializing_if = "Option::is_none")]
    enabled:     Option<bool>,
    /// Shown on the site before installing.
    #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,6 +136,18 @@ impl Parse for Plugin {
             "description" => manifest.description = Some(input.parse::<LitStr>()?.value()),
             "version" => manifest.version = Some(input.parse::<LitStr>()?.value()),
             "author" => manifest.author = Some(input.parse::<LitStr>()?.value()),
+            "platform" => {
+               let values = if input.peek(syn::token::Bracket) {
+                  let content;
+                  bracketed!(content in input);
+                  Punctuated::<LitStr, Token![,]>::parse_terminated(&content)?
+                     .into_iter()
+                     .collect()
+               } else {
+                  vec![input.parse::<LitStr>()?]
+               };
+               manifest.platform = Some(values.iter().map(LitStr::value).collect());
+            },
             "min_sunbird" => manifest.min_sunbird = Some(input.parse::<LitStr>()?.value()),
             "warning" => manifest.warning = Some(input.parse::<LitStr>()?.value()),
             "enabled" => manifest.enabled = Some(input.parse::<LitBool>()?.value),
@@ -144,7 +158,7 @@ impl Parse for Plugin {
                return Err(syn::Error::new(
                   key.span(),
                   "expected tags, settings, grants, description, version, author, enabled, \
-                   warning, unlisted or min_sunbird",
+                   platform, warning, unlisted or min_sunbird",
                ));
             },
          }

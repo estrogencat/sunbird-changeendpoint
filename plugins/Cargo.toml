@@ -1,7 +1,9 @@
 [workspace]
 members  = [
+  "always-expand-roles",
   "anonymise-file-names",
   "blur-nsfw",
+  "call-timer",
   "clear-urls",
   "collapse-channels",
   "dearrow",
@@ -9,13 +11,17 @@ members  = [
   "disable-call-idle",
   "example",
   "fakenitro",
+  "favorite-anything",
   "fix-embeds",
   "font-changer",
   "global-badges",
   "hide-composer-buttons",
+  "keyword-notify",
   "member-count",
   "message-latency",
   "message-logger",
+  "more-quick-reactions",
+  "no-accidental-calls",
   "no-blocked-messages",
   "no-haptics",
   "no-pending-count",
@@ -28,7 +34,9 @@ members  = [
   "relationship-notifier",
   "reverse-image-search",
   "reviewdb",
+  "scroll-speed-fix",
   "send-and-forget",
+  "server-list-indicators",
   "show-timeout-duration",
   "silent-message-toggle",
   "silent-typing",
@@ -39,8 +47,10 @@ members  = [
   "translate",
   "typing-indicator",
   "unsuppress-embeds",
+  "valid-user",
   "view-icons",
   "view-raw",
+  "voice-download",
 ]
 resolver = "3"
 

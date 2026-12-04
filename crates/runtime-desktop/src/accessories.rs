@@ -52,9 +52,14 @@ use crate::{
 /// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
 const ROW_COLORS_MUTED_DELTA: usize = 0x34;
 
+/// Three arguments before build 2383 and six from it ([`settings::DeleteIds`]).
+/// Passing six to older builds only hands them registers and stack slots they
+/// never read.
 type OptimisticDeleteFn =
-   unsafe extern "C" fn(store: *mut c_void, args: *const *const u64, meta: *const c_void) -> u8;
+   unsafe extern "C" fn(store: *mut c_void, a1: u64, a2: u64, a3: u64, s0: u64, s1: u64) -> u8;
 
+/// Six arguments up to build 2383, which adds a seventh. Passing it to older
+/// builds only hands them a stack slot they never read.
 type BuildMessageBodyFn = unsafe extern "C" fn(
    msg: *const c_void,
    config: *mut c_void,
@@ -62,6 +67,7 @@ type BuildMessageBodyFn = unsafe extern "C" fn(
    a3: u64,
    s0: u64,
    s1: u64,
+   s2: u64,
 ) -> *mut c_void;
 
 type RenderRowFn = unsafe extern "C" fn(
@@ -151,7 +157,7 @@ enum CacheEntry {
 
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
 static ORIG_BUILD_BODY: OnceLock<BuildMessageBodyFn> = OnceLock::new();
-static ORIG_OPT_DELETE: [OnceLock<OptimisticDeleteFn>; MAX_DELETES] =
+static ORIG_OPT_DELETE: [OnceLock<(OptimisticDeleteFn, settings::DeleteIds)>; MAX_DELETES] =
    [const { OnceLock::new() }; MAX_DELETES];
 static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// `[row + ROW_RC] + ROW_VALUE` is the row's live `Message`.
@@ -159,6 +165,20 @@ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
 static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// Whether the hooked render returns an `AnyElement` that rows may be wrapped
+/// in. Wrapping any other element corrupts it
+/// ([`phoenix_sigs::locate::message::MessageRow::any_element`]).
+static WRAPS_ROWS: AtomicBool = AtomicBool::new(false);
+
+fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
+   if !row.any_element {
+      log::warn!(
+         "desktop accessories: this build's row render returns no AnyElement, so rows get no \
+          accessories or double clicks"
+      );
+   }
+   row.any_element
+}
 /// JS plugins' `addMessageAccessory` registrations.
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -405,10 +425,10 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 /// workers.
 const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
-/// Fast read-only tint lookup for `build_body_detour` (called inside
+/// Fast read-only tint lookup for the body and header detours (called inside
 /// `MessageRow::render`). Cache misses are queued right afterward by
 /// `render_row_detour`, which triggers a repaint.
-fn lookup_cached_tint(message_id: u64) -> Option<u32> {
+pub fn cached_tint(message_id: u64) -> Option<u32> {
    match CACHE.read().ok()?.get(message_id)? {
       CacheEntry::Ready(items) | CacheEntry::Partial(items) => {
          items.iter().rev().find_map(|item| item.tint)
@@ -455,10 +475,14 @@ pub fn invalidate_discord_windows() {
    }
 }
 
-/// The message id currently being rendered on this thread on macOS arm64.
-#[cfg(arm64_desktop)]
+std::thread_local! {
+   /// The message the render on this thread is drawing, read by header hooks.
+   static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The message id currently being rendered on this thread.
 pub fn current_rendering_message_id() -> u64 {
-   arm64::current_rendering_message_id()
+   RENDERING.with(std::cell::Cell::get)
 }
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
@@ -468,19 +492,22 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
 
-   if !crate::X86_CODE {
-      #[cfg(arm64_desktop)]
-      arm64::install(image, ix);
-      return;
-   }
-
-   let row = match crate::located::get("message::message_row", || message::message_row(ix)) {
+   let row = match crate::located::MESSAGE_ROW.get(ix) {
       Ok(row) => row,
       Err(err) => {
          log::warn!("desktop accessories: {err}, skipping");
          return;
       },
    };
+   WRAPS_ROWS.store(wraps_rows(&row), Ordering::Release);
+   if !crate::X86_CODE {
+      #[cfg(arm64_desktop)]
+      if arm64::install(image, row) {
+         install_body_tint(image, ix, row.func);
+      }
+      return;
+   }
+
    let render_row = row.func;
    MSG_ID_OFFSET.store(row.id, Ordering::Release);
    ROW_RC.store(row.rc, Ordering::Release);
@@ -535,8 +562,8 @@ fn install_body_tint(
    }
 
    // SAFETY: runs from `prepare` before Discord threads execute;
-   // `build_body_detour` matches `build_message_body`'s verified 6-argument
-   // ABI.
+   // `build_body_detour` forwards all of `build_message_body`'s arguments
+   // (six, or seven from build 2383).
    let Some(orig) = (unsafe {
       crate::hook::<BuildMessageBodyFn>(
          image,
@@ -561,12 +588,13 @@ unsafe extern "C" fn build_body_detour(
    a3: u64,
    s0: u64,
    s1: u64,
+   s2: u64,
 ) -> *mut c_void {
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
    // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1)) }
+   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
 }
 
 /// Runs `build` with the body text colors set to the tint of the message
@@ -586,7 +614,7 @@ unsafe fn tinting_body<R>(msg: *const c_void, config: *mut c_void, build: impl F
    // decoded from `build_message_body`'s own `message_id` read.
    let message_id = unsafe { ptr::read_unaligned(msg.cast::<u8>().add(msg_off).cast::<u64>()) };
    let Some(argb) = (message_id != 0)
-      .then(|| lookup_cached_tint(message_id))
+      .then(|| cached_tint(message_id))
       .flatten()
    else {
       return build();
@@ -629,10 +657,15 @@ unsafe extern "C" fn render_row_detour(
    let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
       return sret;
    };
-   if !row.is_null() {
+   let message_id = if row.is_null() {
+      0
+   } else {
       let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
-      // SAFETY: `row` is Discord's live `&MessageRow`, see below.
-      let message_id = unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() };
+      // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
+      // from its `message-content-{id}` formatting read.
+      unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() }
+   };
+   if !row.is_null() {
       double_click::pane::note(message_id, &[a2]);
       // SAFETY: the row holds its message's `Arc` at the decoded `ROW_RC`, the
       // message `ROW_VALUE` into it, alive while the row renders.
@@ -648,26 +681,22 @@ unsafe extern "C" fn render_row_detour(
          }
       }
    }
+   let prev = RENDERING.with(|slot| slot.replace(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe { orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6) };
+   RENDERING.with(|slot| slot.set(prev));
 
-   if row.is_null() || sret.is_null() {
-      return out;
+   if !sret.is_null() {
+      decorate(sret, message_id);
    }
-
-   let offset = MSG_ID_OFFSET.load(Ordering::Relaxed);
-   // SAFETY: `row` is Discord's live `&MessageRow` and `offset` was decoded
-   // from its `message-content-{id}` formatting read.
-   let message_id = unsafe { row.cast::<u8>().add(offset).cast::<u64>().read_unaligned() };
-   decorate(sret, message_id);
    out
 }
 
 /// Wraps the row `sret` rendered for `message_id` with the accessories
 /// plugins returned for it.
 fn decorate(sret: *mut RawAnyElement, message_id: u64) {
-   if message_id == 0 {
+   if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
    double_click::wrap_row(sret, message_id);
@@ -710,13 +739,13 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
    })
    .map(|found| {
          if crate::X86_CODE {
-            vec![found.sibling]
+            (vec![found.sibling], found.sibling_ids)
          } else {
-            found.deletes
+            (found.deletes, found.deletes_ids)
          }
       });
-   let funcs = match found {
-      Ok(funcs) => funcs,
+   let (funcs, ids) = match found {
+      Ok(found) => found,
       Err(err) => {
          log::warn!("desktop accessories: {err}, skipping optimistic delete hook");
          return;
@@ -724,7 +753,7 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
    };
    for (index, &func) in funcs.iter().take(MAX_DELETES).enumerate() {
       // SAFETY: runs from `prepare` before Discord threads execute; each
-      // detour matches the store delete's `(store, args, meta) -> bool` ABI.
+      // detour forwards every argument of the store delete, either form.
       let Some(orig) = (unsafe {
          crate::hook::<OptimisticDeleteFn>(
             image,
@@ -735,7 +764,7 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
       }) else {
          continue;
       };
-      let _ = ORIG_OPT_DELETE[index].set(orig);
+      let _ = ORIG_OPT_DELETE[index].set((orig, ids));
       log::info!("desktop accessories: hooked same-client optimistic delete @ {func:#x}");
    }
 }
@@ -750,31 +779,43 @@ const DETOURS: [OptimisticDeleteFn; MAX_DELETES] = [
 
 unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
    store: *mut c_void,
-   args: *const *const u64,
-   meta: *const c_void,
+   a1: u64,
+   a2: u64,
+   a3: u64,
+   s0: u64,
+   s1: u64,
 ) -> u8 {
-   if !args.is_null() {
-      // SAFETY: `args` points to `[&channel_id, &message_id]` in
-      // `Command::DeleteMessage`.
-      let (ch_ptr, msg_ptr) = unsafe { (ptr::read(args), ptr::read(args.add(1))) };
-      if !ch_ptr.is_null() && !msg_ptr.is_null() {
-         let (channel_id, message_id) = unsafe { (ptr::read(ch_ptr), ptr::read(msg_ptr)) };
-         if channel_id != 0
-            && message_id != 0
-            && std::panic::catch_unwind(|| {
-               phoenix_runtime::gateway::check_optimistic_delete(channel_id, message_id)
-            })
-            .unwrap_or(false)
-         {
-            return 0;
-         }
-      }
-   }
-   let Some(orig) = ORIG_OPT_DELETE[N].get().copied() else {
+   let Some(&(orig, ids)) = ORIG_OPT_DELETE[N].get() else {
       return 0;
    };
+   let (ch_ptr, msg_ptr) = match ids {
+      settings::DeleteIds::Array => {
+         let args = a1 as *const *const u64;
+         if args.is_null() {
+            (ptr::null(), ptr::null())
+         } else {
+            // SAFETY: `args` points to `[&channel_id, &message_id]` in
+            // `Command::DeleteMessage`.
+            unsafe { (ptr::read(args), ptr::read(args.add(1))) }
+         }
+      },
+      settings::DeleteIds::Args => (a3 as *const u64, s0 as *const u64),
+   };
+   if !ch_ptr.is_null() && !msg_ptr.is_null() {
+      // SAFETY: both point to the caller's live `u64` ids for this call.
+      let (channel_id, message_id) = unsafe { (ptr::read(ch_ptr), ptr::read(msg_ptr)) };
+      if channel_id != 0
+         && message_id != 0
+         && std::panic::catch_unwind(|| {
+            phoenix_runtime::gateway::check_optimistic_delete(channel_id, message_id)
+         })
+         .unwrap_or(false)
+      {
+         return 0;
+      }
+   }
    // SAFETY: forwards all arguments verbatim to the original optimistic delete.
-   unsafe { orig(store, args, meta) }
+   unsafe { orig(store, a1, a2, a3, s0, s1) }
 }
 
 #[cfg(test)]
@@ -804,14 +845,11 @@ mod arm64 {
    };
 
    use phoenix_hook::image::Image;
-   use phoenix_sigs::locate::message::{
-      self,
-      MessageRow,
-   };
+   use phoenix_sigs::locate::message::MessageRow;
 
    use super::{
+      RENDERING,
       RawAnyElement,
-      active,
       decorate,
    };
 
@@ -837,23 +875,8 @@ mod arm64 {
    static ORIG: OnceLock<RenderFn> = OnceLock::new();
    static ROW: OnceLock<MessageRow> = OnceLock::new();
 
-   std::thread_local! {
-      /// The message the render on this thread is drawing, read by header hooks.
-      static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-   }
-
-   pub fn current_rendering_message_id() -> u64 {
-      RENDERING.with(std::cell::Cell::get)
-   }
-
-   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let row = match crate::located::get("message::message_row", || message::message_row(ix)) {
-         Ok(row) => row,
-         Err(err) => {
-            log::warn!("desktop accessories: {err}, skipping");
-            return;
-         },
-      };
+   /// Hooks the row render, returning whether it did.
+   pub fn install(image: &Image<'static>, row: MessageRow) -> bool {
       // SAFETY: runs from `prepare` before Discord's threads; `detour` has the
       // render's arm64 signature.
       let Some(orig) = (unsafe {
@@ -864,12 +887,12 @@ mod arm64 {
             "desktop accessories: MessageRow hook failed",
          )
       }) else {
-         return;
+         return false;
       };
       let _ = ORIG.set(orig);
       let _ = ROW.set(row);
       log::info!("desktop accessories: hooked MessageRow render {row:x?}");
-      super::install_body_tint(image, ix, row.func);
+      true
    }
 
    type BodyFn =
@@ -974,10 +997,7 @@ mod arm64 {
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
       if valid {
-         if active() {
-            decorate(&raw mut out, id);
-         }
-         crate::double_click::wrap_row(&raw mut out, id);
+         decorate(&raw mut out, id);
       }
       out
    }

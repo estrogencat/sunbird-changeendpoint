@@ -4,7 +4,7 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 
 .EXAMPLE
 .\scripts\dev.ps1                     # Fast dev-fast Rust build + patch + install + launch
-.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-arm64.so + install
+.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-android-arm64.so + install
 .\scripts\dev.ps1 -SkipBuild          # Bundle plugins + patch + install (no Rust compile)
 .\scripts\dev.ps1 -HotReload taptap   # Bundle & hot-reload one plugin over ADB (<0.5s)
 .\scripts\dev.ps1 -Logs               # Print live logs from 127.0.0.1:4242
@@ -128,7 +128,9 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   $exe = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\Discord.exe"
+   # Package 2.0.2 renamed the executable; the newer one wins when both are there.
+   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe |
+      Sort-Object { $_.VersionInfo.FileVersionRaw }, Name | Select-Object -Last 1 -ExpandProperty FullName
    $sigscanArgs = @($exe)
    if ($Arg) { $sigscanArgs += $Arg }
    if ($Rest) { $sigscanArgs += $Rest }
@@ -216,7 +218,7 @@ if ($Desktop) {
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord -ErrorAction SilentlyContinue |
+         Get-Process Discord, DiscordDevelopment -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -like "*DiscordPhoenix*" } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500
@@ -272,8 +274,8 @@ try {
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       if ($Release) {
-         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so") -Force
-         Write-Host "Updated web/plugins/libphoenix-arm64.so"
+         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so") -Force
+         Write-Host "Updated web/plugins/libphoenix-android-arm64.so"
       }
    }
 
@@ -281,7 +283,7 @@ try {
    node web/tools/bundle-plugins.ts
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so" }
+   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so" }
    $plugins = (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
       Where-Object { $_.name -ne "example" } |
       ForEach-Object { Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' } | ForEach-Object { "--plugin"; $_.Path } }

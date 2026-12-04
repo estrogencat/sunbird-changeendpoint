@@ -529,6 +529,8 @@ pub fn start() {
       return;
    };
    emoji::install();
+   #[cfg(target_os = "android")]
+   crate::favorite_media::install();
    bridge::install(Box::new(PatchSink));
    // The chat header and message box are built once, before the first
    // gateway event would attach the bridge.

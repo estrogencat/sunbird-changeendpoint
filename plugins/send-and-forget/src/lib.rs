@@ -19,6 +19,7 @@ thread_local! {
 struct SendAndForget;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [],
    description: "Stays in the current channel after forwarding a message to one channel or DM (Desktop)",
    version: "0.2.0",

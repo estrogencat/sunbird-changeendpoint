@@ -723,6 +723,7 @@ struct Status<'a> {
 struct PluginJson<'a> {
    name:        &'a str,
    enabled:     bool,
+   supported:   bool,
    installed:   bool,
    error:       Option<&'a str>,
    version:     Option<&'a str>,
@@ -760,6 +761,10 @@ enum ControlJson<'a> {
       value:   &'a str,
       options: Vec<ChoiceJson<'a>>,
    },
+   Multiselect {
+      value:   &'a [String],
+      options: Vec<ChoiceJson<'a>>,
+   },
    Number {
       value: f64,
    },
@@ -777,6 +782,18 @@ struct SettingJson<'a> {
    control:     ControlJson<'a>,
 }
 
+fn choices_json(options: &[crate::Choice]) -> Vec<ChoiceJson<'_>> {
+   options
+      .iter()
+      .map(|choice| {
+         ChoiceJson {
+            value: &choice.value,
+            label: &choice.label,
+         }
+      })
+      .collect()
+}
+
 impl<'a> From<&'a Setting> for SettingJson<'a> {
    fn from(setting: &'a Setting) -> Self {
       let control = match &setting.control {
@@ -790,15 +807,13 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
          Control::Select { options, chosen } => {
             ControlJson::Select {
                value:   chosen,
-               options: options
-                  .iter()
-                  .map(|choice| {
-                     ChoiceJson {
-                        value: &choice.value,
-                        label: &choice.label,
-                     }
-                  })
-                  .collect(),
+               options: choices_json(options),
+            }
+         },
+         Control::Multi { options, chosen } => {
+            ControlJson::Multiselect {
+               value:   chosen,
+               options: choices_json(options),
             }
          },
          Control::Number(value) => ControlJson::Number { value: *value },
@@ -819,6 +834,7 @@ impl<'a> From<&'a PluginInfo> for PluginJson<'a> {
       Self {
          name:        &plugin.name,
          enabled:     plugin.state.is_on(),
+         supported:   plugin.state.supported(),
          installed:   plugin.installed,
          error:       plugin.state.error(),
          version:     plugin.header.version.as_deref(),
@@ -958,15 +974,21 @@ fn plugin_route(method: &str, rest: &str, body: &[u8]) -> Reply {
          crate::refresh_settings();
          ok_json(&Done::Reloaded(name))
       },
-      ("POST", Some("enable")) => {
-         crate::set_enabled(name, true);
+      ("POST", Some(action @ ("enable" | "disable"))) => {
+         let enabled = action == "enable";
+         if let Err(error) = crate::try_set_enabled(name, enabled) {
+            let status = match error {
+               crate::ToggleError::Missing => "404 Not Found",
+               crate::ToggleError::Unsupported => "409 Conflict",
+            };
+            return err(status, &error.to_string());
+         }
          crate::refresh_settings();
-         ok_json(&Done::Enabled(name))
-      },
-      ("POST", Some("disable")) => {
-         crate::set_enabled(name, false);
-         crate::refresh_settings();
-         ok_json(&Done::Disabled(name))
+         ok_json(&if enabled {
+            Done::Enabled(name)
+         } else {
+            Done::Disabled(name)
+         })
       },
       ("POST", Some("setting")) => {
          #[derive(Deserialize)]

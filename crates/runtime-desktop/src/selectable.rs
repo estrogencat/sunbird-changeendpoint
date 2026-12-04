@@ -37,9 +37,7 @@ static FOUND: OnceLock<Selectable> = OnceLock::new();
 static HANDLE: Mutex<Option<(u64, [usize; 2])>> = Mutex::new(None);
 
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   let found = crate::located::get("selectable::selectable", || {
-      phoenix_sigs::locate::selectable::selectable(ix)
-   });
+   let found = crate::located::SELECTABLE.get(ix);
    match found {
       Ok(found)
          if [found.text.size, found.scope.size, found.region_size]
@@ -119,7 +117,10 @@ pub fn region(child: RawAnyElement, page: u64, key: u64) -> RawAnyElement {
    // Discord's own constructor takes, on the UI thread that owns them;
    // `region_new` moves the scope in and `region_into_any` the region out.
    unsafe {
-      scope_base.cast::<RawAnyElement>().write_unaligned(child);
+      scope_base
+         .add(found.scope.child)
+         .cast::<RawAnyElement>()
+         .write_unaligned(child);
       scope_base
          .add(found.scope.handle)
          .cast::<[usize; 2]>()

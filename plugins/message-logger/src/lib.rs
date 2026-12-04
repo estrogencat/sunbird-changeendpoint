@@ -31,7 +31,6 @@ use sunbird::plugin::{
       current_user,
       defer,
       now,
-      running_on,
       sleep,
    },
    log::{
@@ -49,10 +48,7 @@ use sunbird::plugin::{
       SwitchSpec,
    },
    storage,
-   types::{
-      Platform,
-      Snowflake,
-   },
+   types::Snowflake,
    ui::{
       Decorator,
       Piece,
@@ -97,6 +93,13 @@ struct Options {
       default = true
    )]
    ignore_bots:          bool,
+   #[setting(
+      key = "ignoreSelf",
+      title = "Ignore my messages",
+      description = "Skip edits and deletes of messages you sent",
+      default = false
+   )]
+   ignore_self:          bool,
    #[setting(
       key = "ignoreUsers",
       title = "Ignored users",
@@ -183,9 +186,9 @@ struct Entry {
    channel:     Option<u64>,
    guild:       Option<u64>,
    author:      Option<u64>,
-   message:     Option<String>,
    #[json(default)]
-   repainted:   bool,
+   bot:         bool,
+   message:     Option<String>,
 }
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -198,15 +201,9 @@ struct SavedRow {
    channel:     Option<u64>,
    guild:       Option<u64>,
    author:      Option<u64>,
+   #[json(default)]
+   bot:         bool,
    message:     Option<String>,
-}
-
-#[derive(sunbird_sdk::ToJson)]
-struct Repainted {
-   id:         u64,
-   channel_id: Option<u64>,
-   #[json(skip_if_none)]
-   guild_id:   Option<u64>,
 }
 
 thread_local! {
@@ -241,44 +238,53 @@ impl State {
    }
 }
 
-fn is_desktop() -> bool {
-   matches!(
-      running_on(),
-      Platform::Windows | Platform::Linux | Platform::Macos
-   )
+fn excluded_id(list: &str, id: Option<u64>) -> bool {
+   id.is_some_and(|id| {
+      let id = id.to_string();
+      list.split(|c: char| c == ',' || c.is_ascii_whitespace())
+         .any(|value| value == id)
+   })
 }
 
-fn ids(text: &str) -> Vec<String> {
-   text
-      .split(|c: char| c == ',' || c.is_ascii_whitespace())
-      .filter(|part| !part.is_empty())
-      .map(String::from)
-      .collect()
+fn excluded(
+   options: &Options,
+   author: Option<u64>,
+   channel: Option<u64>,
+   guild: Option<u64>,
+   bot: bool,
+) -> bool {
+   (options.ignore_bots && bot)
+      || excluded_id(&options.ignore_users, author)
+      || excluded_id(&options.ignore_channels, channel)
+      || excluded_id(&options.ignore_guilds, guild)
 }
 
-fn ignored_place(author: Option<u64>, channel: Option<u64>, guild: Option<u64>) -> bool {
-   let options = Options::load();
-   let users = ids(&options.ignore_users);
-   let channels = ids(&options.ignore_channels);
-   let guilds = ids(&options.ignore_guilds);
-   (author.is_some_and(|id| users.contains(&id.to_string())))
-      || (channel.is_some_and(|id| channels.contains(&id.to_string())))
-      || (guild.is_some_and(|id| guilds.contains(&id.to_string())))
+/// Whether the ignore settings hide a kept entry, checked each time one is
+/// shown, restored or saved so turning a setting on applies to what is already
+/// kept. Under `ignoreSelf` an entry with no author stays, since it may be
+/// someone else's.
+fn excluded_entry(options: &Options, entry: &Entry, account: Option<u64>) -> bool {
+   (options.ignore_self && (account.is_none() || entry.author == account))
+      || excluded(options, entry.author, entry.channel, entry.guild, entry.bot)
 }
 
-fn ignored(message: &Message) -> bool {
-   let options = Options::load();
-   if message.flags().contains(MessageFlags::EPHEMERAL) {
-      return true;
-   }
-   if options.ignore_bots && message.author().is_some_and(|author| author.bot()) {
-      return true;
-   }
-   ignored_place(
-      message.author().and_then(|author| author.id()),
-      message.channel(),
-      message.guild(),
-   )
+fn ignored(options: &Options, message: &Message) -> bool {
+   let author = message.author();
+   message.flags().contains(MessageFlags::EPHEMERAL)
+      || excluded(
+         options,
+         author.as_ref().and_then(|author| author.id()),
+         message.channel(),
+         message.guild(),
+         author.is_some_and(|author| author.bot()),
+      )
+}
+
+/// Whether `ignoreSelf` skips `author`'s message. Until the account is known
+/// it skips every message rather than guess.
+fn own(options: &Options, author: Option<u64>, account: Option<u64>) -> bool {
+   options.ignore_self
+      && !matches!((author, account), (Some(author), Some(account)) if author != account)
 }
 
 const UNUSED_FIELDS: [&str; 14] = [
@@ -308,28 +314,60 @@ const UNUSED_AUTHOR_FIELDS: [&str; 5] = [
 
 /// A copy of the message without what a restore never draws. `message.json()`
 /// is the live payload, so the fields come off a parsed copy.
-fn slim_json(message: &Message) -> Option<String> {
-   let copy = sunbird::plugin::json::Value::parse(&message.json().to_text())?;
+fn slim_json(message: &Message, previous: Option<&str>) -> Option<String> {
+   use sunbird::plugin::json::Value;
+
+   let json = message.json();
+   let copy = if let Some(copy) = previous.and_then(Value::parse) {
+      // Gateway edits are partial. Keep the fields needed to restore the full message.
+      for (key, value) in json.entries() {
+         copy.set(&key, &value.to_text());
+      }
+      copy
+   } else {
+      Value::parse(&json.to_text())?
+   };
+   copy.get("timestamp")?.text()?;
+   let author = copy.get("author")?;
    for key in UNUSED_FIELDS {
       copy.remove(key);
    }
-   if let Some(author) = copy.get("author") {
-      for key in UNUSED_AUTHOR_FIELDS {
-         author.remove(key);
-      }
+   for key in UNUSED_AUTHOR_FIELDS {
+      author.remove(key);
    }
    Some(copy.to_text())
 }
 
-fn remember(message: &Message) {
-   let Some(id) = message.id() else {
-      return;
+fn edited_timestamp(snapshot: &str) -> Option<String> {
+   let ts = sunbird::plugin::json::Value::parse(snapshot)?
+      .get("edited_timestamp")?
+      .text()?;
+   if let Some(base) = ts.strip_suffix('Z') {
+      Some(format!("{base}+00:00"))
+   } else {
+      Some(ts)
+   }
+}
+
+fn remember(message: &Message) -> bool {
+   let (Some(id), Some(content), Some(snapshot)) =
+      (message.id(), message.content(), slim_json(message, None))
+   else {
+      return false;
    };
-   let Some(content) = message.content() else {
-      return;
-   };
+   let user = message.author();
+   let author = user.as_ref().and_then(|author| author.id());
+   let options = Options::load();
    STATE.with_borrow_mut(|state| {
+      if own(&options, author, state.account) {
+         return false;
+      }
       let entry = state.slot(id);
+      if let Some(existing) = entry.message.as_deref()
+         && (existing == snapshot || edited_timestamp(existing) > edited_timestamp(&snapshot))
+      {
+         return false;
+      }
       entry.content = content;
       entry.attachments = message
          .attachments()
@@ -343,12 +381,13 @@ fn remember(message: &Message) {
          .collect();
       entry.channel = message.channel().or(entry.channel);
       entry.guild = message.guild().or(entry.guild);
-      entry.author = message
-         .author()
-         .and_then(|author| author.id())
-         .or(entry.author);
-      entry.message = slim_json(message);
-   });
+      entry.author = author.or(entry.author);
+      if let Some(user) = user {
+         entry.bot = user.bot();
+      }
+      entry.message = Some(snapshot);
+      has_history(entry)
+   })
 }
 
 fn last_at(entry: &Entry) -> u64 {
@@ -364,6 +403,7 @@ fn has_history(entry: &Entry) -> bool {
 }
 
 fn save() {
+   read_account();
    let Some(account) = STATE.with_borrow(|state| state.account) else {
       return;
    };
@@ -376,7 +416,9 @@ fn save() {
       let mut rows = state
          .seen
          .iter()
-         .filter(|(_, entry)| has_history(entry) && last_at(entry) >= oldest_kept)
+         .filter(|(_, entry)| {
+            has_history(entry) && last_at(entry) >= oldest_kept && !excluded_entry(&options, entry, state.account)
+         })
          .map(|(id, entry)| {
             SavedRow {
                id:          id.to_owned(),
@@ -387,15 +429,13 @@ fn save() {
                channel:     entry.channel,
                guild:       entry.guild,
                author:      entry.author,
-               message:     if entry.deleted_at.is_some() {
-                  entry.message.clone()
-               } else {
-                  None
-               },
+               bot:         entry.bot,
+               message:     entry.message.clone(),
             }
          })
          .collect::<Vec<_>>();
-      rows.sort_by_key(last_at_row);
+      // Deleted messages need their saved copies to stay visible after restarting.
+      rows.sort_by_key(|row| (row.deleted_at.is_some(), last_at_row(row)));
       if rows.len() > SAVED_LIMIT {
          rows = rows.split_off(rows.len() - SAVED_LIMIT);
       }
@@ -481,12 +521,15 @@ fn bind(id: Option<u64>) {
          if !row.changes.iter().all(|change| change.at > 0) {
             continue;
          }
-         if ignored_place(row.author, row.channel, row.guild) {
+         let snapshot = row.message.as_deref().and_then(sunbird::plugin::json::Value::parse);
+         let bot = row.bot || snapshot.as_ref()
+            .and_then(|value| value.get("author")?.get("bot")?.boolean())
+            .unwrap_or(false);
+         if excluded(&options, row.author, row.channel, row.guild, bot) {
             continue;
          }
-         let message = row.message.filter(|message| {
-            sunbird::plugin::json::Value::parse(message)
-               .is_some_and(|value| value.get("id").and_then(|id| id.unsigned()) == Some(row.id))
+         let message = row.message.filter(|_| {
+            snapshot.is_some_and(|value| value.get("id").and_then(|id| id.unsigned()) == Some(row.id))
          });
          state.seen.insert(row.id, Entry {
             content: row.content,
@@ -496,8 +539,8 @@ fn bind(id: Option<u64>) {
             channel: row.channel,
             guild: row.guild,
             author: row.author,
+            bot,
             message,
-            repainted: false,
          });
       }
    });
@@ -505,6 +548,12 @@ fn bind(id: Option<u64>) {
 
 fn read_account() {
    bind(current_user());
+}
+
+fn ensure_account() {
+   if STATE.with_borrow(|state| state.account.is_none()) {
+      read_account();
+   }
 }
 
 fn clock(at: u64) -> String {
@@ -537,97 +586,38 @@ fn history_text(entry: &Entry) -> String {
       .join("\n")
 }
 
-fn is_deleted(id: u64) -> bool {
-   STATE.with_borrow(|state| {
-      state
-         .seen
-         .get(&id)
-         .is_some_and(|entry| entry.deleted_at.is_some())
-   })
-}
-
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let options = Options::load();
-   let entry = STATE.with_borrow_mut(|state| {
-      if let std::collections::hash_map::Entry::Vacant(entry) = state.seen.entry(id) {
-         if !is_desktop() {
-            return None;
-         }
-         if channel.is_some_and(|id| ids(&options.ignore_channels).contains(&id.to_string()))
-            || guild.is_some_and(|id| ids(&options.ignore_guilds).contains(&id.to_string()))
-         {
-            return None;
-         }
-         entry.insert(Entry {
-            content: String::new(),
-            attachments: Vec::new(),
-            changes: Vec::new(),
-            deleted_at: None,
-            channel,
-            guild,
-            author: None,
-            message: None,
-            repainted: false,
-         });
-         if state.seen.len() > LIMIT {
-            let oldest = state.seen.keys().next().copied();
-            if let Some(oldest) = oldest {
-               state.seen.remove(&oldest);
-            }
-         }
+   let history = STATE.with_borrow_mut(|state| {
+      let entry = state.seen.get_mut(&id)?;
+      let channel = channel.or(entry.channel);
+      let guild = guild.or(entry.guild);
+      if entry.author.is_none()
+         || own(&options, entry.author, state.account)
+         || excluded(&options, entry.author, channel, guild, entry.bot)
+      {
+         return None;
       }
-      state.seen.get_mut(&id).map(|entry| {
-         if entry.deleted_at.is_none() {
-            entry.deleted_at = Some(now());
-            true
-         } else {
-            false
-         }
-      })
+      entry.channel = channel;
+      entry.guild = guild;
+      entry.deleted_at.get_or_insert_with(now);
+      Some(!entry.changes.is_empty())
    });
-   let Some(changed) = entry else {
+   let Some(history) = history else {
       return false;
    };
-   if changed {
-      DELETED.with_borrow(|decorator| {
+   // Invalidation requests a redraw without queuing a synthetic gateway update.
+   DELETED.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(Some(id));
+      }
+   });
+   if history {
+      HISTORY.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
          }
       });
-      let has_changes = STATE.with_borrow(|state| {
-         state
-            .seen
-            .get(&id)
-            .is_some_and(|entry| !entry.changes.is_empty())
-      });
-      if has_changes {
-         HISTORY.with_borrow(|decorator| {
-            if let Some(decorator) = decorator.as_ref() {
-               decorator.invalidate(Some(id));
-            }
-         });
-      }
-   }
-   if is_desktop() && channel.is_some() {
-      let repainted = STATE.with_borrow_mut(|state| {
-         let entry = state.seen.get_mut(&id);
-         let Some(entry) = entry else {
-            return false;
-         };
-         if entry.repainted {
-            return false;
-         }
-         entry.repainted = true;
-         true
-      });
-      if repainted {
-         let payload = Repainted {
-            id,
-            channel_id: channel,
-            guild_id: guild,
-         };
-         let _ = enqueue(Event::MessageUpdate.name(), &payload.to_json());
-      }
    }
    true
 }
@@ -732,7 +722,7 @@ fn deleted_in(
             if entry.deleted_at.is_none() {
                return false;
             }
-            if entry.channel != Some(channel_id) {
+            if entry.channel != Some(channel_id) || excluded_entry(&options, entry, state.account) {
                return false;
             }
             if shown.contains(id) {
@@ -765,7 +755,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.3",
+   version: "0.4.5",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -815,12 +805,13 @@ impl Plugin for MessageLogger {
 
    fn rewrite(tag: Hook, payload: &Payload) -> exports::sunbird::plugin::rewrite_handler::Verdict {
       use exports::sunbird::plugin::rewrite_handler::Verdict;
+      ensure_account();
       match tag {
          Hook::Create => {
             let Some(message) = payload.message() else {
                return Verdict::Keep;
             };
-            if message.id().is_some() && message.content().is_some() && !ignored(&message) {
+            if !ignored(&Options::load(), &message) {
                remember(&message);
             }
             Verdict::Keep
@@ -838,10 +829,24 @@ impl Plugin for MessageLogger {
             let Some(content) = message.content() else {
                return Verdict::Keep;
             };
-            if ignored(&message) {
+            let options = Options::load();
+            if ignored(&options, &message) {
                return Verdict::Keep;
             }
-            let old = STATE.with_borrow(|state| state.seen.get(&id).cloned());
+            let author = message.author().and_then(|author| author.id());
+            let Some((old, author)) = STATE.with_borrow(|state| {
+               let old = state.seen.get(&id);
+               let author = author.or_else(|| old.and_then(|entry| entry.author));
+               (!own(&options, author, state.account)).then(|| (old.cloned(), author))
+            }) else {
+               return Verdict::Keep;
+            };
+            // `own` already passed above.
+            if old.as_ref().is_some_and(|entry| {
+               excluded(&options, entry.author, entry.channel, entry.guild, entry.bot)
+            }) {
+               return Verdict::Keep;
+            }
             let at = now();
             let mut removed = Vec::new();
             if let Some(old) = &old {
@@ -921,11 +926,11 @@ impl Plugin for MessageLogger {
                   .collect();
                entry.channel = Some(channel);
                entry.guild = message.guild().or(entry.guild);
-               entry.author = message
-                  .author()
-                  .and_then(|author| author.id())
-                  .or(entry.author);
-               entry.message = slim_json(&message);
+               entry.author = author;
+               if let Some(author) = message.author() {
+                  entry.bot = author.bot();
+               }
+               entry.message = slim_json(&message, entry.message.as_deref());
                entry.changes = changes.clone();
             });
             if old.is_some() {
@@ -941,19 +946,14 @@ impl Plugin for MessageLogger {
             Verdict::Keep
          },
          Hook::Delete => {
-            let Some(message) = payload.message() else {
-               return Verdict::Keep;
-            };
-            let Some(id) = message.id() else {
+            let Some(id) = payload.id() else {
                return Verdict::Keep;
             };
             if !Options::load().keep_deleted {
                return Verdict::Keep;
             }
-            if mark_deleted(id, message.channel(), message.guild()) {
+            if mark_deleted(id, payload.channel(), payload.guild()) {
                save();
-            }
-            if is_deleted(id) {
                Verdict::Drop
             } else {
                Verdict::Keep
@@ -1006,10 +1006,17 @@ impl Plugin for MessageLogger {
 
    fn render(tag: Hook, id: Snowflake) -> Option<Rendered> {
       bind(current_user());
-      let entry = STATE.with_borrow(|state| state.seen.get(&id).cloned())?;
+      let options = Options::load();
+      let entry = STATE.with_borrow(|state| {
+         state
+            .seen
+            .get(&id)
+            .filter(|entry| !excluded_entry(&options, entry, state.account))
+            .cloned()
+      })?;
       match tag {
          Hook::History => {
-            if !Options::load().keep_edits || entry.changes.is_empty() {
+            if !options.keep_edits || entry.changes.is_empty() {
                return None;
             }
             let text = history_text(&entry);
@@ -1047,42 +1054,32 @@ impl Plugin for MessageLogger {
       status: u16,
       body: &Body,
    ) -> Option<Response> {
+      ensure_account();
       match tag {
          Hook::MessagesGet => {
             if !(200..300).contains(&status) {
                return None;
             }
             let text = body.text()?;
-            let Some(list) = sunbird::plugin::json::Value::parse(&text) else {
-               return None;
-            };
+            let list = sunbird::plugin::json::Value::parse(&text)?;
             if list.kind() != sunbird::plugin::json::Kind::Array {
                return None;
             }
-            let items = list.items();
-            let page_len = items.len();
-            let mut page = Vec::new();
-            for item in items {
-               let Some(id) = item.get("id").and_then(|id| id.unsigned()) else {
-                  continue;
-               };
-               let Some(content) = item.get("content").and_then(|content| content.text()) else {
-                  continue;
-               };
-               let _ = (id, content);
-               page.push(item);
-               let Some(message) = body
-                  .messages()
-                  .into_iter()
-                  .find(|message| message.id() == Some(id))
-               else {
-                  continue;
-               };
-               if !ignored(&message) && !STATE.with_borrow(|state| state.seen.contains_key(&id)) {
-                  remember(&message);
+            let options = Options::load();
+            let mut refreshed = false;
+            for message in body.messages() {
+               if !ignored(&options, &message) {
+                  refreshed |= remember(&message);
                }
             }
-            if page.len() != page_len {
+            if refreshed {
+               save();
+            }
+            let page = list.items();
+            if page.iter().any(|item| {
+               item.get("id").and_then(|id| id.unsigned()).is_none()
+                  || item.get("content").and_then(|content| content.text()).is_none()
+            }) {
                return None;
             }
             let channel_id = request.channel.or_else(|| {
@@ -1117,15 +1114,13 @@ impl Plugin for MessageLogger {
                return None;
             }
             let message = STATE.with_borrow(|state| state.seen.get(&message_id).cloned())?;
-            if message.channel != Some(channel_id) {
+            if message.channel != Some(channel_id)
+               || message.message.is_none()
+               || !mark_deleted(message_id, Some(channel_id), message.guild)
+            {
                return None;
             }
-            // The gateway's MESSAGE_DELETE often lands first and marks it.
-            if mark_deleted(message_id, Some(channel_id), message.guild) {
-               save();
-            } else if !is_deleted(message_id) {
-               return None;
-            }
+            save();
             // Phoenix drops the message when it reads this 204, after the
             // handler returns, so the copy goes back once it has.
             defer(Hook::Restore.into(), message_id);
@@ -1140,14 +1135,25 @@ impl Plugin for MessageLogger {
          return;
       }
       sleep(RESTORE_DELAY_MS).await;
+      let options = Options::load();
+      if !options.keep_deleted {
+         return;
+      }
       let Some(restored) = STATE
-         .with_borrow(|state| state.seen.get(&id)?.message.clone())
+         .with_borrow(|state| {
+            let entry = state.seen.get(&id)?;
+            (!excluded_entry(&options, entry, state.account))
+               .then(|| entry.message.clone())
+               .flatten()
+         })
          .and_then(|message| sunbird::plugin::json::Value::parse(&message))
       else {
          return;
       };
       restored.set("nonce", "null");
-      let _ = enqueue(Event::MessageCreate.name(), &restored.to_text());
+      if enqueue(Event::MessageCreate.name(), &restored.to_text()).is_err() {
+         write(Level::Warn, "Could not restore a deleted message");
+      }
    }
 
    async fn setting_changed(key: OptionsKey, _settings: Options) {
@@ -1160,6 +1166,18 @@ impl Plugin for MessageLogger {
             }
          },
          OptionsKey::DaysToKeep => save(),
+         OptionsKey::IgnoreBots
+         | OptionsKey::IgnoreUsers
+         | OptionsKey::IgnoreChannels
+         | OptionsKey::IgnoreGuilds => {
+            for decorator in [&HISTORY, &DELETED] {
+               decorator.with_borrow(|decorator| {
+                  if let Some(decorator) = decorator.as_ref() {
+                     decorator.invalidate(None);
+                  }
+               });
+            }
+         },
          _ => {},
       }
    }
@@ -1208,6 +1226,15 @@ fn define_settings() {
          description: Some("Skip messages sent by bots".to_owned()),
          kind:        Kind::Switch(SwitchSpec {
             default: true,
+            holds:   None,
+         }),
+      },
+      Spec {
+         key:         "ignoreSelf".to_owned(),
+         title:       "Ignore my messages".to_owned(),
+         description: Some("Skip edits and deletes of messages you sent".to_owned()),
+         kind:        Kind::Switch(SwitchSpec {
+            default: false,
             holds:   None,
          }),
       },

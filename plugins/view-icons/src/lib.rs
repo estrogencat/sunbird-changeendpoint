@@ -23,6 +23,7 @@ thread_local! {
 struct ViewIcons;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [],
    description: "Lets you copy and save avatars opened in the media viewer (Desktop)",
    version: "1.1.0",

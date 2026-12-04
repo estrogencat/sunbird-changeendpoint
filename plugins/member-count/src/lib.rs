@@ -109,7 +109,7 @@ fn grouped(n: u64, separator: char) -> String {
    let digits = n.to_string();
    let mut out = String::new();
    for (index, digit) in digits.chars().enumerate() {
-      if index > 0 && (digits.len() - index) % 3 == 0 {
+      if index > 0 && (digits.len() - index).is_multiple_of(3) {
          out.push(separator);
       }
       out.push(digit);
@@ -234,6 +234,7 @@ async fn count(guild: u64) -> Result<(), String> {
 struct MemberCount;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    grants: [discord_write],
    description: "Shows how many members a server has, and how many are online, in its tooltip in the server list",
    version: "1.0.0",

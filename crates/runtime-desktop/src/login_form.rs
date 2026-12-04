@@ -1,7 +1,7 @@
 use std::{ffi::c_void, sync::OnceLock};
 
 use phoenix_hook::{image::Image, x86};
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::sunbird;
 
 use crate::{
    gpui::{self, RawAnyElement},
@@ -22,7 +22,7 @@ static ORIGINAL: OnceLock<LoginFormFn> = OnceLock::new();
 const CREDENTIALS: u64 = 0;
 
 pub fn install(image: &Image<'static>) {
-   let func = match desktop::login_form(image) {
+   let func = match sunbird::login_form(image) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("login form: {err}, no server picker");

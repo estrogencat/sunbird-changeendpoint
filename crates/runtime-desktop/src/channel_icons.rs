@@ -11,7 +11,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::sunbird;
 use serde_json::Value;
 
 /// The row kind that draws a group DM's own picture.
@@ -88,7 +88,7 @@ fn has_icon(id: u64) -> bool {
 }
 
 pub fn install(image: &Image<'static>) {
-   let found = desktop::channel_row_picture(image);
+   let found = sunbird::channel_row_picture(image);
    let found = match found {
       Ok(found) => found,
       Err(err) => {
@@ -131,7 +131,7 @@ fn hook(image: &Image<'static>, func: usize, detour: usize) -> Result<usize, Str
 }
 
 fn unmask(image: &Image<'static>) {
-   let hooked = desktop::picture_mask(image).and_then(|found| {
+   let hooked = sunbird::picture_mask(image).and_then(|found| {
       let mask = hook(image, found.mask, mask_detour as *const () as usize)?;
       let paint = hook(image, found.paint_image, paint_image_detour as *const () as usize)?;
       Ok((mask, paint))

@@ -51,6 +51,9 @@ use crate::{
    Holding,
    IconSpec,
    MountSlot,
+   PanelButtonSpec,
+   PanelSpec,
+   ProgressSpec,
    Setting,
    ShortcutSpec,
    Tweak,
@@ -63,6 +66,10 @@ use crate::{
    permissions::{
       Links,
       Permission,
+      Permissions,
+      UrlHost,
+      url_host,
+      web_url,
    },
    wasm::{
       Guest,
@@ -384,6 +391,8 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
       Chosen::Switch(on) => settings::Value::Switch(*on),
       Chosen::Number(number) => settings::Value::Number(*number),
       Chosen::Text(text) => settings::Value::Text(text.clone()),
+      // WIT has no multiselect, so a list here was saved by a JS plugin of the same name.
+      Chosen::List(_) => settings::Value::None,
    }
 }
 
@@ -458,7 +467,7 @@ impl settings::Host for Guest {
          Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
          Control::Select { chosen, .. } => settings::Value::Text(chosen),
          Control::Number(number) => settings::Value::Number(number),
-         Control::Button => settings::Value::None,
+         Control::Multi { .. } | Control::Button => settings::Value::None,
       }
    }
 }
@@ -708,23 +717,75 @@ fn hooks_for(event: EventId, rewrite: bool, json: &Json) -> Vec<(Weak<Session>, 
       .collect()
 }
 
-pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
+/// The links in the text the hooks so far accepted, once a check needed
+/// them, so each check scans only the text a hook proposes.
+#[derive(Default)]
+struct Vouched(Option<Links>);
+
+impl Vouched {
+   fn gateway_added(
+      &mut self,
+      permissions: &Permissions,
+      before: &str,
+      after: &str,
+   ) -> Option<UrlHost> {
+      self.added(permissions, || Links::in_payload(before), after)
+   }
+
+   /// The host `after` points Discord at that the plugin has no grant for and
+   /// the accepted text `before` did not hold. Keeps `after`'s links when it
+   /// passes.
+   fn added(
+      &mut self,
+      permissions: &Permissions,
+      before: impl FnOnce() -> Links,
+      after: &str,
+   ) -> Option<UrlHost> {
+      if permissions.points_anywhere() {
+         self.0 = None;
+         return None;
+      }
+      let vouched = self.0.get_or_insert_with(before);
+      let proposed = Links::scan(after);
+      let host = permissions.added(vouched, &proposed, |_| false);
+      if host.is_none() {
+         self.0 = Some(proposed);
+      }
+      host
+   }
+}
+
+/// A payload's tree, matching the text the event goes on with, so its
+/// observers reuse it.
+pub struct Parsed(Arc<Mutex<Doc>>);
+
+pub enum Rewritten {
+   Dropped,
+   Kept(Option<Parsed>),
+   Replaced(String, Option<Parsed>),
+}
+
+/// Runs the rewrite hooks for `event` on `json`. Each sees the tree the ones
+/// before it left, and an edit a hook may not make, or one a trap cut short,
+/// goes back to the last accepted text.
+#[must_use]
+pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
    if !hooked(event, true) {
-      return false;
+      return Rewritten::Kept(None);
    }
    let Ok(parsed) = serde_json::from_str::<Json>(json) else {
-      return false;
+      return Rewritten::Kept(None);
    };
    let hooks = hooks_for(event, true, &parsed);
-   if hooks.is_empty() {
-      return false;
-   }
    let current = Doc::shared(parsed);
+   let mut accepted = None::<String>;
+   let mut vouched = Vouched::default();
+   let mut edited = false;
    for (session, tag) in hooks {
       let Some(session) = session.upgrade() else {
          continue;
       };
-      let before = lock(&current).parsed.clone();
+      lock(&current).changed = false;
       let lease = Lease::new(&current, true);
       let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.rewrite.as_ref() else {
@@ -742,51 +803,114 @@ pub fn before(event: EventId, name: &str, json: &mut String) -> bool {
          verdict
       });
       lease.end();
-      match verdict {
-         Some(Verdict::Drop) => return true,
-         Some(Verdict::Keep) => {},
-         None => {
-            lock(&current).parsed = before;
-            continue;
-         },
+      if matches!(verdict, Some(Verdict::Drop)) {
+         return Rewritten::Dropped;
       }
-      let mut shared = lock(&current);
-      if shared.changed && refused(&session.shared, &before, &shared.parsed) {
-         shared.parsed = before;
+      let mut doc = lock(&current);
+      if !doc.changed {
+         continue;
       }
+      edited = true;
+      let before = accepted.as_deref().unwrap_or(json);
+      if verdict.is_some() {
+         match written(&doc.parsed) {
+            None => log::warn!("[{}] dropped a rewrite nested too deep", session.shared.name),
+            Some(text) => {
+               let Some(host) = vouched.gateway_added(&session.shared.permissions, before, &text)
+               else {
+                  accepted = Some(text);
+                  continue;
+               };
+               log::warn!("[{}] dropped a rewrite adding {host:?}", session.shared.name);
+            },
+         }
+      }
+      // The text came from this tree, or from Phoenix and parsed already.
+      let Ok(tree) = serde_json::from_str(before) else {
+         let Some(text) = accepted else {
+            return Rewritten::Kept(None);
+         };
+         return Rewritten::Replaced(text, None);
+      };
+      doc.parsed = tree;
    }
-   let shared = lock(&current);
-   if shared.changed {
-      *json = shared.parsed.to_string();
+   let parsed = Some(Parsed(Arc::clone(&current)));
+   match accepted {
+      Some(text) => Rewritten::Replaced(text, parsed),
+      // An edit that went back still sends the payload as the tree writes it.
+      None if edited => Rewritten::Replaced(lock(&current).parsed.to_string(), parsed),
+      None => Rewritten::Kept(parsed),
    }
-   false
 }
 
-/// Whether `after` points Discord at a host the plugin has no grant for.
-fn refused(plugin: &Shared, before: &Json, after: &Json) -> bool {
-   let (before, after) = (
-      Links::scan(&before.to_string()),
-      Links::scan(&after.to_string()),
-   );
-   let Some(host) = plugin.permissions.added(&before, &after, |_| false) else {
-      return false;
+/// `json` as text, like `to_string`, when `serde_json` can parse it back. It
+/// refuses 128 levels of nesting, and an edit can nest a subtree that parsed
+/// alone below one that brings it past that, while the next rollback has to
+/// parse the accepted text.
+fn written(json: &Json) -> Option<String> {
+   use std::io::{
+      self,
+      Write,
    };
-   log::warn!("[{}] dropped a rewrite adding {host:?}", plugin.name);
-   true
+
+   struct Nesting<'a> {
+      depth:   usize,
+      deepest: &'a mut usize,
+   }
+   impl Nesting<'_> {
+      fn open<W: ?Sized + Write>(&mut self, out: &mut W, mark: &[u8]) -> io::Result<()> {
+         self.depth += 1;
+         *self.deepest = (*self.deepest).max(self.depth);
+         out.write_all(mark)
+      }
+      fn close<W: ?Sized + Write>(&mut self, out: &mut W, mark: &[u8]) -> io::Result<()> {
+         self.depth -= 1;
+         out.write_all(mark)
+      }
+   }
+   impl serde_json::ser::Formatter for Nesting<'_> {
+      fn begin_array<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.open(out, b"[")
+      }
+      fn end_array<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.close(out, b"]")
+      }
+      fn begin_object<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.open(out, b"{")
+      }
+      fn end_object<W: ?Sized + Write>(&mut self, out: &mut W) -> io::Result<()> {
+         self.close(out, b"}")
+      }
+   }
+   let mut text = Vec::new();
+   let mut deepest = 0;
+   let nesting = Nesting {
+      depth:   0,
+      deepest: &mut deepest,
+   };
+   serde::Serialize::serialize(
+      json,
+      &mut serde_json::Serializer::with_formatter(&mut text, nesting),
+   )
+   .ok()?;
+   (deepest < 128).then_some(())?;
+   String::from_utf8(text).ok()
 }
 
-pub fn after(event: EventId, name: &str, json: &str) {
+/// Runs the observers of `json`, reusing the tree [`before`] left for it.
+pub fn after(event: EventId, name: &str, json: &str, parsed: Option<Parsed>) {
    if !hooked(event, false) {
       return;
    }
-   let Ok(parsed) = serde_json::from_str::<Json>(json) else {
-      return;
+   let current = if let Some(Parsed(current)) = parsed {
+      current
+   } else {
+      let Ok(parsed) = serde_json::from_str::<Json>(json) else {
+         return;
+      };
+      Doc::shared(parsed)
    };
-   let hooks = hooks_for(event, false, &parsed);
-   if hooks.is_empty() {
-      return;
-   }
-   let current = Doc::shared(parsed);
+   let hooks = hooks_for(event, false, &lock(&current).parsed);
    for (session, tag) in hooks {
       let Some(session) = session.upgrade() else {
          continue;
@@ -1130,18 +1254,33 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-/// A body as the guests see it: parsed when it is JSON, with its text.
-fn body_of(bytes: &[u8], writable: bool) -> (Lease, Body) {
-   let text = std::str::from_utf8(bytes).ok().map(str::to_owned);
-   let parsed = text
-      .as_deref()
+/// A body as a document the hooks share.
+#[derive(Clone)]
+struct BodyDoc {
+   doc:     Arc<Mutex<Doc>>,
+   /// Whether the body was JSON; when not, `doc` holds null.
+   is_json: bool,
+}
+
+/// `bytes` as a document.
+fn parse_body(bytes: &[u8]) -> BodyDoc {
+   let parsed = std::str::from_utf8(bytes)
+      .ok()
       .and_then(|text| serde_json::from_str::<Json>(text).ok());
-   let json = parsed.is_some();
-   let lease = Lease::new(&Doc::shared(parsed.unwrap_or(Json::Null)), writable);
+   BodyDoc {
+      is_json: parsed.is_some(),
+      doc:     Doc::shared(parsed.unwrap_or(Json::Null)),
+   }
+}
+
+/// A body as the guests see it: parsed when it is JSON, with its bytes.
+fn body_of(bytes: Arc<Vec<u8>>, writable: bool) -> (Lease, Body) {
+   let BodyDoc { doc, is_json } = parse_body(&bytes);
+   let lease = Lease::new(&doc, writable);
    let body = Body {
       root: lease.root(),
-      text,
-      json,
+      bytes,
+      json: is_json,
    };
    (lease, body)
 }
@@ -1186,7 +1325,7 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
          continue;
       };
       let request = endpoint::request(method_enum, path);
-      let (lease, body) = body_of(&current, true);
+      let (lease, body) = body_of(Arc::new(current.clone()), true);
       let verdict = session.blocking(async |accessor, exports| {
          let Some(handler) = exports.discord_write.as_ref() else {
             return Ok(RequestVerdict::Keep);
@@ -1225,6 +1364,45 @@ pub fn intercept_request(matched: &[u64], method: &str, path: &str, body: &[u8])
    }
 }
 
+/// A response as the hooks so far left it, parsed once for all of them.
+struct Draft {
+   status:  i32,
+   bytes:   Arc<Vec<u8>>,
+   /// `bytes` parsed, once a hook needed them.
+   doc:     Option<BodyDoc>,
+   vouched: Vouched,
+}
+
+impl Draft {
+   fn new(status: i32, body: Vec<u8>) -> Self {
+      Self {
+         status,
+         bytes: Arc::new(body),
+         doc: None,
+         vouched: Vouched::default(),
+      }
+   }
+
+   /// The document the next hook sees.
+   fn doc(&mut self, writes: bool) -> BodyDoc {
+      let body = self.doc.get_or_insert_with(|| parse_body(&self.bytes));
+      // Even a finished writer can retain a readable entity in its resource table.
+      if writes && Arc::get_mut(&mut body.doc).is_none() {
+         let snapshot = lock(&body.doc).parsed.clone();
+         body.doc = Doc::shared(snapshot);
+      }
+      body.clone()
+   }
+
+   fn added_host(&mut self, permissions: &Permissions, text: &str) -> Option<UrlHost> {
+      self.vouched.added(
+         permissions,
+         || Links::scan(&String::from_utf8_lossy(&self.bytes)),
+         text,
+      )
+   }
+}
+
 /// Runs the wasm response hooks among `matched`, in order, and returns the
 /// response the client sees.
 #[must_use]
@@ -1246,14 +1424,25 @@ pub fn intercept_response(
       .filter(|watch| matched.contains(&watch.id) && endpoint::is(&watch.endpoint, path))
       .map(|watch| (watch.session.clone(), watch.tag, watch.writes))
       .collect::<Vec<_>>();
-   let (mut status, mut body) = (status, body);
+   let mut draft = Draft::new(status, body);
    for (session, tag, writes) in watches {
       let Some(session) = session.upgrade() else {
          continue;
       };
       let request = endpoint::request(method_enum, path);
-      let code = u16::try_from(status).unwrap_or(0);
-      let (lease, view) = body_of(&body, writes);
+      let code = u16::try_from(draft.status).unwrap_or(0);
+      let BodyDoc { doc, is_json } = draft.doc(writes);
+      // Observers can't edit, so only a writer clears the mark, and an
+      // observer still reading doesn't hold up the next hook.
+      if writes {
+         lock(&doc).changed = false;
+      }
+      let lease = Lease::new(&doc, writes);
+      let view = Body {
+         root: lease.root(),
+         bytes: Arc::clone(&draft.bytes),
+         json: is_json,
+      };
       let held = lease.clone();
       let (tx, rx) = mpsc::channel::<Option<discord::Response>>();
       session.run(Box::new(move |accessor, exports| {
@@ -1286,26 +1475,43 @@ pub fn intercept_response(
       if !writes {
          continue;
       }
-      let Ok(replaced) = rx.recv_timeout(crate::discord::TIMEOUT) else {
-         lease.end();
+      let replaced = rx.recv_timeout(crate::discord::TIMEOUT);
+      // A handler that timed out may still run, and its edits stop here.
+      lease.end();
+      let Ok(replaced) = replaced else {
+         // It may still read the tree, or hold its lock, so the next writer
+         // gets one of its own without waiting on it.
+         draft.doc = None;
          continue;
       };
-      let (code, text) = if let Some(replaced) = replaced {
-         (i32::from(replaced.status), replaced.body)
-      } else {
-         let Some(text) = edited(&lease) else {
-            continue;
-         };
-         (status, text)
+      let changed = lock(&doc).changed;
+      let (new_status, text, kept) = match replaced {
+         Some(replaced) => (i32::from(replaced.status), replaced.body, false),
+         None if !changed => continue,
+         None => {
+            let Some(text) = written(&lock(&doc).parsed) else {
+               log::warn!("[{}] dropped a response rewrite nested too deep", session.shared.name);
+               draft.doc = None;
+               continue;
+            };
+            (draft.status, text, true)
+         },
       };
-      if adds_foreign(&session.shared, &body, &text) {
+      if draft.added_host(&session.shared.permissions, &text).is_some() {
          log::warn!("[{}] dropped a response rewrite adding a foreign host", session.shared.name);
+         if changed {
+            draft.doc = None;
+         }
          continue;
       }
-      status = code;
-      body = text.into_bytes();
+      if !kept {
+         draft.doc = None;
+      }
+      draft.status = new_status;
+      draft.bytes = Arc::new(text.into_bytes());
    }
-   (status, body)
+   let bytes = Arc::try_unwrap(draft.bytes).unwrap_or_else(|shared| (*shared).clone());
+   (draft.status, bytes)
 }
 
 impl From<crate::store::Cell> for stores::Cell {
@@ -1434,13 +1640,14 @@ static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
 
 pub struct Node(pub(crate) Arc<Mutex<NodeData>>);
 
-/// A mounted button, a held shortcut or an open page, which comes down when
-/// dropped.
+/// A mounted button, a held shortcut, an open page or a folder picture, which
+/// comes down when dropped.
 pub enum Mounted {
    Button(u64),
    Shortcut(u64),
    DoubleTap(u64),
    Page(u64),
+   FolderIcon(u64),
 }
 
 impl Mounted {
@@ -1466,11 +1673,16 @@ impl Drop for Mounted {
          },
          Self::DoubleTap(id) => actions::remove_tap(id),
          Self::Page(id) => pages::close(id),
+         Self::FolderIcon(id) => {
+            if let Some(platform) = crate::platform() {
+               platform.unmount(id);
+            }
+         },
       }
    }
 }
 
-/// A [`tweaks`] switch or hidden view a plugin holds.
+/// A `tweaks` switch or hidden view a plugin holds.
 pub struct Held(Holding);
 
 impl Drop for Held {
@@ -1600,6 +1812,142 @@ impl Guest {
          Some(uri) if !self.plugin.permissions.image(uri) => Err(ui::UiError::Refused),
          _ => Ok(()),
       }
+   }
+}
+
+/// A wasm user panel, and the platform ids its buttons hold until it is drawn
+/// anew.
+pub struct UserPanel {
+   id:      u64,
+   buttons: Vec<PanelButtonId>,
+}
+
+/// A user panel button's tag and the platform id its presses come back as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PanelButtonId {
+   tag: u32,
+   id:  u64,
+}
+
+impl Drop for UserPanel {
+   fn drop(&mut self) {
+      let mut mounts = lock(&MOUNTS);
+      for button in &self.buttons {
+         mounts.remove(&button.id);
+      }
+      drop(mounts);
+      if let Some(platform) = crate::platform() {
+         platform.remove_user_panel(self.id);
+      }
+   }
+}
+
+/// The platform id for each button tag in `tags`. A button keeps the id a
+/// button with its tag held in `held`, so a press on the frame still on
+/// screen means the same thing after a redraw; a tag new to the panel gets
+/// `fresh()`.
+fn button_ids(
+   tags: &[u32],
+   held: &[PanelButtonId],
+   mut fresh: impl FnMut() -> u64,
+) -> Vec<PanelButtonId> {
+   let mut spare = held.to_vec();
+   tags
+      .iter()
+      .map(|&tag| {
+         let kept = spare
+            .iter()
+            .position(|button| button.tag == tag)
+            .map(|at| spare.remove(at).id);
+         PanelButtonId {
+            tag,
+            id: kept.unwrap_or_else(&mut fresh),
+         }
+      })
+      .collect()
+}
+
+impl Guest {
+   /// `panel` as the platform draws it, its buttons with the ids in `ids`.
+   /// An image the plugin has no grant for is left out, and so is such an
+   /// icon, so its button shows its label.
+   fn panel_spec(&self, panel: ui::Panel, ids: &[PanelButtonId]) -> PanelSpec {
+      let buttons = panel
+         .buttons
+         .into_iter()
+         .zip(ids)
+         .map(|(button, &PanelButtonId { id, .. })| {
+            let icon = button
+               .icon
+               .filter(|icon| icon_uri(icon).is_none_or(|uri| self.plugin.permissions.image(uri)));
+            PanelButtonSpec {
+               id,
+               label: button.label,
+               icon: icon.map(IconSpec::from),
+               active: button.active,
+            }
+         })
+         .collect();
+      PanelSpec {
+         image: panel
+            .image
+            .filter(|uri| self.plugin.permissions.image(uri)),
+         title: panel.title,
+         subtitle: panel.subtitle,
+         progress: panel.progress.map(|progress| {
+            ProgressSpec {
+               value: progress.value.clamp(0.0, 1.0),
+               start: progress.start,
+               end:   progress.end,
+            }
+         }),
+         buttons,
+      }
+   }
+
+   /// Draws user panel `held` as `panel`, or hides it with `None`. Buttons
+   /// keep their ids across redraws by tag, and only ids no button holds any
+   /// more are let go.
+   fn show_user_panel(&mut self, held: &Resource<UserPanel>, panel: Option<ui::Panel>) {
+      let Ok(user_panel) = self.table.get(held) else {
+         return;
+      };
+      let (id, before) = (user_panel.id, user_panel.buttons.clone());
+      let tags = panel
+         .as_ref()
+         .map_or_default(|panel| panel.buttons.iter().map(|button| button.tag).collect::<Vec<_>>());
+      let ids = button_ids(&tags, &before, next_id);
+      let mut mounts = lock(&MOUNTS);
+      for &PanelButtonId { tag, id: button } in &ids {
+         mounts.insert(button, Mount {
+            session: self.session.clone(),
+            tag,
+         });
+      }
+      for button in &before {
+         if !ids.iter().any(|kept| kept.id == button.id) {
+            mounts.remove(&button.id);
+         }
+      }
+      drop(mounts);
+      let spec = panel.map(|panel| self.panel_spec(panel, &ids));
+      if let Ok(user_panel) = self.table.get_mut(held) {
+         user_panel.buttons = ids;
+      }
+      if let Some(platform) = crate::platform() {
+         platform.show_user_panel(id, spec.as_ref());
+      }
+   }
+}
+
+impl ui::HostUserPanel for Guest {
+   fn update(&mut self, held: Resource<UserPanel>, panel: Option<ui::Panel>) {
+      self.show_user_panel(&held, panel);
+   }
+
+   fn drop(&mut self, held: Resource<UserPanel>) -> wasmtime::Result<()> {
+      self.table.delete(held)?;
+      Ok(())
    }
 }
 
@@ -1743,6 +2091,7 @@ impl ui::Host for Guest {
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let slot = match slot.as_str() {
          "composer-actions" => MountSlot::ComposerActions,
+         "account-actions" => MountSlot::AccountActions,
          "header-actions" => MountSlot::HeaderActions,
          "server-list" => MountSlot::ServerList,
          "settings-page" => return Err(ui::UiError::NotOnThisPlatform),
@@ -1766,6 +2115,25 @@ impl ui::Host for Guest {
          .table
          .push(Mounted::Button(id))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
+   }
+
+   fn add_user_panel(
+      &mut self,
+      panel: Option<ui::Panel>,
+   ) -> Result<Resource<UserPanel>, ui::UiError> {
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .user_panels()
+         .map_err(refusal)?;
+      let held = self
+         .table
+         .push(UserPanel {
+            id:      next_id(),
+            buttons: Vec::new(),
+         })
+         .map_err(|_| ui::UiError::Failed)?;
+      self.show_user_panel(&held, panel);
+      Ok(held)
    }
 
    fn add_shortcut(
@@ -1801,11 +2169,41 @@ impl ui::Host for Guest {
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      self.add_double_tap_with_modifier(tag, None)
+   }
+
+   fn add_double_tap_with_modifier(
+      &mut self,
+      tag: u32,
+      modifier: Option<ui::TapModifier>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
       let id = next_id();
-      actions::add_tap(id, self.session.clone(), tag)?;
+      actions::add_tap(id, self.session.clone(), tag, modifier)?;
       self
          .table
          .push(Mounted::DoubleTap(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
+   fn set_folder_icon(
+      &mut self,
+      folder: u64,
+      url: String,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      if !web_url(&url) {
+         return Err(ui::UiError::Invalid);
+      }
+      if !self.plugin.permissions.image(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let id = next_id();
+      platform
+         .set_folder_icon(id, folder, &url)
+         .map_err(refusal)?;
+      self
+         .table
+         .push(Mounted::FolderIcon(id))
          .map_err(|_| ui::UiError::Failed)
    }
 
@@ -1871,7 +2269,33 @@ impl ui::Host for Guest {
 
    fn notify(&mut self, title: String, body: Option<String>, sticky: bool) {
       if let Some(platform) = crate::platform() {
-         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky);
+         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, None);
+      }
+   }
+
+   fn notify_picture(
+      &mut self,
+      title: String,
+      body: Option<String>,
+      sticky: bool,
+      url: String,
+      shape: ui::PictureShape,
+   ) {
+      let picture = if url.starts_with("https://") && self.plugin.permissions.image(&url) {
+         Some(crate::platform::BannerPicture {
+            url:   &url,
+            round: matches!(shape, ui::PictureShape::Circle),
+         })
+      } else {
+         log::warn!(
+            "[{}] notify: no picture from {}",
+            self.plugin.name,
+            url_host(&url).as_deref().unwrap_or("that URL")
+         );
+         None
+      };
+      if let Some(platform) = crate::platform() {
+         platform.banner(&self.plugin.name, &title, body.as_deref(), sticky, picture);
       }
    }
 
@@ -1923,4 +2347,147 @@ pub fn pressed(id: u64) {
          }
       })
    }));
+}
+
+#[cfg(test)]
+mod tests {
+   use std::sync::Arc;
+
+   use super::{
+      Draft,
+      Json,
+      Lease,
+      PanelButtonId,
+      Permissions,
+      Vouched,
+      button_ids,
+      written,
+   };
+
+   #[test]
+   fn a_response_writer_never_edits_the_tree_an_observer_reads() {
+      let mut draft = Draft::new(200, br#"{"content":"hi"}"#.to_vec());
+      let seen = draft.doc(false);
+      assert!(seen.is_json);
+      let second = draft.doc(false);
+      assert!(Arc::ptr_eq(&seen.doc, &second.doc), "observers share it");
+      let writer = draft.doc(true);
+      assert!(
+         !Arc::ptr_eq(&seen.doc, &writer.doc),
+         "a writer after them gets a copy"
+      );
+      let writer_ptr = Arc::as_ptr(&writer.doc);
+      drop(writer);
+      assert_eq!(
+         writer_ptr,
+         Arc::as_ptr(&draft.doc(true).doc),
+         "unretained writers share it"
+      );
+      let mut draft = Draft::new(200, b"not json".to_vec());
+      assert!(!draft.doc(true).is_json);
+   }
+
+   #[test]
+   fn a_finished_response_writer_keeps_its_snapshot() {
+      let mut draft = Draft::new(200, br#"{"content":"accepted"}"#.to_vec());
+      let first = Lease::new(&draft.doc(true).doc, true);
+      let retained = first.root();
+      first.end();
+      drop(first);
+
+      let next = Lease::new(&draft.doc(true).doc, true);
+      next
+         .root()
+         .edit(|object| {
+            object.insert("content".to_owned(), Json::from("pending"));
+         })
+         .expect("live writer");
+      assert_eq!(
+         retained.to_json().as_deref(),
+         Some(r#"{"content":"accepted"}"#)
+      );
+      assert_eq!(
+         next.root().to_json().as_deref(),
+         Some(r#"{"content":"pending"}"#)
+      );
+   }
+
+   #[test]
+   fn gateway_links_only_vouch_for_surviving_members() {
+      let before = r#"{"nested":{"value":"https://old.example","value":["https://kept.example"]}}"#;
+      let permissions = Permissions::Declared(std::collections::BTreeSet::new());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched
+            .gateway_added(&permissions, before, r#""https://old.example""#)
+            .is_some()
+      );
+      assert!(
+         vouched
+            .gateway_added(&permissions, before, r#""https://kept.example""#)
+            .is_none()
+      );
+   }
+
+   /// A refused rewrite goes back to the accepted text by parsing it, which
+   /// gives the hooks after it the tree that text was written from.
+   #[test]
+   fn a_tree_parses_back_from_its_text() {
+      let tree = serde_json::json!({
+         "big": u64::MAX,
+         "small": i64::MIN,
+         "float": 0.1,
+         "huge": 1e300,
+         "negative_zero": -0.0,
+         "text": "\u{0}\u{1f}\"\\/\u{2028}\u{1f600}",
+         "nested": [{"id": "1", "list": [], "map": {}}, null, true],
+      });
+      let back = serde_json::from_str::<Json>(&tree.to_string()).expect("JSON");
+      assert_eq!(back, tree);
+      assert_eq!(back.to_string(), tree.to_string());
+      assert_eq!(written(&tree), Some(tree.to_string()));
+   }
+
+   #[test]
+   fn the_depth_check_matches_serde_json() {
+      for depth in [126, 127] {
+         let text = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+         let tree = serde_json::from_str::<Json>(&text).expect("parses");
+         assert_eq!(written(&tree).as_deref(), Some(text.as_str()), "{depth} levels");
+      }
+      let mut tree = Json::Null;
+      for _ in 0..128 {
+         tree = Json::Array(vec![tree]);
+      }
+      let text = tree.to_string();
+      assert!(serde_json::from_str::<Json>(&text).is_err());
+      assert_eq!(written(&tree), None);
+   }
+
+   fn ids(pairs: &[(u32, u64)]) -> Vec<PanelButtonId> {
+      pairs.iter().map(|&(tag, id)| PanelButtonId { tag, id }).collect()
+   }
+
+   #[test]
+   fn buttons_keep_their_ids_across_redraws() {
+      let mut next = 100;
+      let mut fresh = || {
+         next += 1;
+         next
+      };
+      let held = button_ids(&[0, 1, 2, 3], &[], &mut fresh);
+      assert_eq!(held, ids(&[(0, 101), (1, 102), (2, 103), (3, 104)]));
+      // Redrawn the same, every button keeps its id.
+      assert_eq!(button_ids(&[0, 1, 2, 3], &held, &mut fresh), held);
+      // A button gone doesn't hand its id to the one after it.
+      assert_eq!(
+         button_ids(&[1, 2, 3], &held, &mut fresh),
+         ids(&[(1, 102), (2, 103), (3, 104)])
+      );
+      // A new tag gets a new id, and repeated tags each keep one.
+      assert_eq!(
+         button_ids(&[5, 0, 0], &ids(&[(0, 101), (0, 107)]), &mut fresh),
+         ids(&[(5, 105), (0, 101), (0, 107)])
+      );
+   }
 }

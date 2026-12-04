@@ -206,6 +206,7 @@ async fn select(face: Face, live: bool) {
 struct FontChanger;
 
 #[sunbird_sdk::plugin(
+   platform: ["android", "desktop"],
    grants: [],
    description: "Change Discord's fonts on desktop or import a font on Android",
    version: "0.2.0",

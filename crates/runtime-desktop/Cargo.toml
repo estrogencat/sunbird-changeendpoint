@@ -19,9 +19,12 @@ serde              = { workspace = true }
 serde_json         = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-aes-gcm           = { workspace = true }
-str0m             = { workspace = true }
-str0m-rust-crypto = { workspace = true }
+aes-gcm             = { workspace = true }
+brotli-decompressor = "5"
+sha2                = { default-features = false, version = "0.11" }
+str0m               = { workspace = true }
+str0m-rust-crypto   = { workspace = true }
+tar                 = { default-features = false, version = "0.4" }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = { workspace = true }

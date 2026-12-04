@@ -1,0 +1,707 @@
+//! Sunbird's own locators: server endpoints, voice, accounts, the settings
+//! sidebar's spare page, upload limits, the network watcher and channel row
+//! pictures.
+//!
+//! They read the image directly with a shared call and `lea` index, as the
+//! legacy desktop locators did.
+
+use std::{
+   collections::HashSet,
+   sync::{
+      Arc,
+      Mutex,
+      PoisonError,
+   },
+};
+
+use phoenix_hook::{
+   image::Image,
+   pattern::Pattern,
+   x86::{
+      Abi,
+      call_target,
+   },
+};
+
+use crate::{
+   Found,
+   one,
+};
+
+/// A function entry [`Image::hook_entry`] can displace: whole instructions
+/// with no RIP-relative operand, at least 14 bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Prologue {
+   pub pattern: Pattern,
+   pub len:     usize,
+}
+
+impl Prologue {
+   #[must_use]
+   pub fn at(self, image: &Image<'_>, func: usize) -> bool {
+      image
+         .read(func, self.len)
+         .is_some_and(|head| self.pattern.find_in(head).first() == Some(&0))
+   }
+}
+
+/// Code references as `target << 32 | site` RVAs sorted by target: every
+/// [`call_target`] into code, or every RIP-relative `lea`. One pass replaces a
+/// `.text` scan per lookup, about a second each on `Discord.exe`.
+struct RefIndex {
+   key:  (usize, usize),
+   base: usize,
+   refs: Vec<u64>,
+}
+
+static CALLS: Mutex<Option<Arc<RefIndex>>> = Mutex::new(None);
+static LEAS: Mutex<Option<Arc<RefIndex>>> = Mutex::new(None);
+
+/// The shared index in `cache` for `image`, built on first use from the
+/// `(site, target)` pairs `refs` finds in each executable segment.
+fn ref_index(
+   image: &Image<'_>,
+   cache: &Mutex<Option<Arc<RefIndex>>>,
+   refs: impl Fn(usize, &[u8], &mut dyn FnMut(usize, usize)),
+) -> Arc<RefIndex> {
+   let base = image
+      .segments
+      .iter()
+      .map(|segment| segment.addr)
+      .min()
+      .unwrap_or(0);
+   let code_len = image
+      .segments
+      .iter()
+      .filter(|segment| segment.executable)
+      .map(|segment| segment.bytes.len())
+      .sum();
+   let key = (base, code_len);
+   let mut cached = cache.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(index) = cached.as_ref().filter(|index| index.key == key) {
+      return Arc::clone(index);
+   }
+   let rva = |addr: usize| {
+      addr
+         .checked_sub(base)
+         .and_then(|rva| u32::try_from(rva).ok())
+         .map(u64::from)
+   };
+   let mut all = Vec::new();
+   for segment in image.segments.iter().filter(|segment| segment.executable) {
+      refs(segment.addr, &segment.bytes, &mut |site, target| {
+         if let (Some(target), Some(site)) = (rva(target), rva(site)) {
+            all.push(target << 32 | site);
+         }
+      });
+   }
+   all.sort_unstable();
+   let index = Arc::new(RefIndex {
+      key,
+      base,
+      refs: all,
+   });
+   *cached = Some(Arc::clone(&index));
+   index
+}
+
+/// Every call into code.
+fn call_index(image: &Image<'_>) -> Arc<RefIndex> {
+   ref_index(image, &CALLS, |addr, bytes, push| {
+      for offset in memchr::memchr2_iter(0xE8, 0xFF, bytes) {
+         if let Some((_, callee)) = call_target(image, &bytes[offset..], addr + offset)
+            && image.is_code(callee)
+         {
+            push(addr + offset, callee);
+         }
+      }
+   })
+}
+
+/// Every `lea r, [rip + disp32]`, any REX.
+fn lea_index(image: &Image<'_>) -> Arc<RefIndex> {
+   ref_index(image, &LEAS, |addr, bytes, push| {
+      for pos in memchr::memchr_iter(0x8D, bytes) {
+         let (Some(&rex), Some(&modrm), Some(disp)) = (
+            pos.checked_sub(1).and_then(|at| bytes.get(at)),
+            bytes.get(pos + 1),
+            bytes.get(pos + 2..pos + 6),
+         ) else {
+            continue;
+         };
+         if rex & 0xF0 != 0x40 || modrm & 0xC7 != 0x05 {
+            continue;
+         }
+         let disp = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
+         if let Some(target) = (addr + pos + 6).checked_add_signed(disp as isize) {
+            push(addr + pos - 1, target);
+         }
+      }
+   })
+}
+
+/// Frees the shared indexes once every locator has run.
+pub fn release_call_index() {
+   *CALLS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   *LEAS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+impl RefIndex {
+   /// The sites referencing a target in `targets`, as `(site, target)` in
+   /// target then site order.
+   fn range(&self, targets: std::ops::RangeInclusive<usize>) -> Vec<(usize, usize)> {
+      let rva = |addr: usize| {
+         u64::try_from(addr.saturating_sub(self.base))
+            .unwrap_or(u64::MAX)
+            .min(u64::from(u32::MAX))
+      };
+      let (low, high) = (rva(*targets.start()), rva(*targets.end()));
+      if *targets.end() < self.base {
+         return Vec::new();
+      }
+      let start = self.refs.partition_point(|&r| r >> 32 < low);
+      let end = self.refs.partition_point(|&r| r >> 32 <= high);
+      self.refs[start..end]
+         .iter()
+         .map(|&r| {
+            (
+               self.base + (r & 0xFFFF_FFFF) as usize,
+               self.base + (r >> 32) as usize,
+            )
+         })
+         .collect()
+   }
+
+   /// The sites referencing `target`, in address order.
+   fn sites(&self, target: usize) -> impl Iterator<Item = usize> {
+      self
+         .range(target..=target)
+         .into_iter()
+         .map(|(site, _)| site)
+   }
+
+}
+
+fn imm32(image: &Image<'_>, at: usize) -> Option<usize> {
+   image.read_u32(at).map(|value| value as usize)
+}
+
+fn rel32_target(image: &Image<'_>, field: usize) -> Option<usize> {
+   let rel = image.read_u32(field)?.cast_signed();
+   (field + 4).checked_add_signed(rel as isize)
+}
+
+
+/// Starts of the `lea reg, [rip + target]` instructions, in address order.
+fn lea_refs(image: &Image<'_>, target: usize) -> Vec<usize> {
+   lea_index(image).sites(target).collect()
+}
+
+/// The functions that call `callee`.
+fn callers(image: &Image<'_>, callee: usize) -> HashSet<usize> {
+   call_index(image)
+      .sites(callee)
+      .filter_map(|site| Some(image.function_bounds(site)?.0))
+      .collect()
+}
+
+/// Calls in `[start, start + len)` to what looks like a function entry, in
+/// order.
+fn calls_in(image: &Image<'_>, start: usize, len: usize) -> Vec<(usize, usize)> {
+   let Some(bytes) = image.read(start, len) else {
+      return Vec::new();
+   };
+   // A `call rel32` decoded at the wrong offset lands anywhere in `.text`, so
+   // its target must also open like a function, and not sit inside one the
+   // unwind table bounds. Linux build 2233's TesterUpdates page holds such a
+   // false call into the middle of a function right before `ActionRow`.
+   let entry = |target: usize| {
+      if image
+         .function_bounds(target)
+         .is_some_and(|(start, _)| start != target)
+      {
+         return false;
+      }
+      image.is_function(target)
+         || image.read(target, 1).is_some_and(|first| {
+            matches!(
+               first[0],
+               0xE9
+                  | 0x48
+                  | 0x4C
+                  | 0x40
+                  | 0x41
+                  | 0x55
+                  | 0x53
+                  | 0x56
+                  | 0x57
+                  | 0x89
+                  | 0x8B
+                  | 0xB8
+                  | 0x31
+                  | 0x33
+            )
+         })
+   };
+   let mut out = Vec::new();
+   let mut idx = 0;
+   while idx < bytes.len() {
+      if let Some((size, target)) = call_target(image, &bytes[idx..], start + idx)
+         && image.is_code(target)
+         && (bytes[idx] == 0xFF || entry(target))
+      {
+         out.push((start + idx, target));
+         idx += size;
+         continue;
+      }
+      idx += 1;
+   }
+   out
+}
+
+/// Win64 `Endpoints::for_stack` prologue: 3 pushes, `sub rsp, imm32` and
+/// `lea rbp, [rsp + imm32]`.
+pub const ENDPOINTS_PROLOGUE: Prologue = Prologue {
+   pattern: Pattern::new("55 56 57 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ??"),
+   len:     18,
+};
+
+/// `libdiscord`'s endpoint table builder, `fn(out, stack: u8) -> out`.
+#[derive(Clone, Copy, Debug)]
+pub struct Endpoints {
+   pub func:        usize,
+   /// Discord's `String::from(out, ptr, len)`, which allocates through its own
+   /// global allocator.
+   pub string_from: usize,
+}
+
+/// The one function that loads the remote auth gateway URL.
+///
+/// It copies the API origin for the stack, `{origin}/api/v9`, and the gateway,
+/// remote auth and RTC latency URLs into its output, each literal through
+/// `String::from`, whose call follows the load. Rust packs these literals
+/// without a NUL.
+pub fn endpoints(image: &Image<'_>) -> Found<Endpoints> {
+   let leas = lea_index(image);
+   let sites: Vec<usize> = image
+      .find_bytes(b"wss://remote-auth-gateway.discord.gg/?v=2")
+      .into_iter()
+      .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+      .collect();
+   let site = one("remote auth URL load", &sites)?;
+   let func = image
+      .function_containing(site)
+      .ok_or("remote auth URL load has no unwind entry")?;
+   let (_, string_from) = calls_in(image, site, 0x20)
+      .into_iter()
+      .next()
+      .ok_or("remote auth URL is never copied")?;
+   Ok(Endpoints { func, string_from })
+}
+
+/// The `je` that leaves `preferred_regions` out of the voice state update
+/// (op 4) when it is `None`: `cmp r64, -1; je past_the_field` just before the
+/// field name's load.
+pub fn preferred_regions_skip(image: &Image<'_>) -> Found<usize> {
+   let leas = lea_index(image);
+   let sites: Vec<usize> = image
+      .find_bytes(b"preferred_regions")
+      .into_iter()
+      .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+      .collect();
+   let site = one("preferred_regions load", &sites)?;
+   let start = site - 0x20;
+   let head = image
+      .read(start, 0x20)
+      .ok_or("preferred_regions load is unmapped")?;
+   let found = Pattern::new("48 83 ?? FF 74 ??").find_in(head);
+   let &cmp = found
+      .iter()
+      .rev()
+      .find(|&&at| head[at + 2] & 0xF8 == 0xF8)
+      .ok_or("preferred_regions has no skip branch")?;
+   let je = start + cmp + 4;
+   let target = (je + 2).wrapping_add_signed(isize::from(head[cmp + 5].cast_signed()));
+   if target <= site {
+      return Err(format!("preferred_regions skip at {je:#x} jumps back"));
+   }
+   Ok(je)
+}
+
+/// The capture high-pass filter's biquad coefficients, `a1, a2, b0, b1, b2`
+/// for 16, 32 and 48 kHz in order, as WebRTC's audio processing ships them.
+pub const HIGH_PASS_COEFFICIENTS: [f32; 15] = [
+   -1.94448, 0.94598, 0.97261, -1.94523, 0.97261, -1.97223, 0.97261, 0.98621, -1.97242, 0.98621,
+   -1.98149, 0.98166, 0.99079, -1.98157, 0.99079,
+];
+
+/// The capture high-pass filter's coefficient table in `.rdata`.
+pub fn high_pass_coefficients(image: &Image<'_>) -> Found<usize> {
+   let bytes: Vec<u8> = HIGH_PASS_COEFFICIENTS
+      .iter()
+      .flat_map(|value| value.to_le_bytes())
+      .collect();
+   one("high-pass coefficients", &image.find_bytes(&bytes))
+}
+
+/// The switch to another account, `fn(_, account: &Account, u8, _, _, _, _)`.
+///
+/// The single caller of the function that logs "switched accounts in place".
+/// `Account` is 48 bytes and holds the account's token.
+pub fn account_switch(image: &Image<'_>) -> Found<usize> {
+   let leas = lea_index(image);
+   let site = one(
+      "switched accounts log",
+      &image
+         .find_bytes(b"switched accounts in place")
+         .into_iter()
+         .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+         .collect::<Vec<_>>(),
+   )?;
+   let logger = image
+      .function_containing(site)
+      .ok_or("switched accounts log has no unwind entry")?;
+   one(
+      "account switch",
+      &callers(image, logger).into_iter().collect::<Vec<_>>(),
+   )
+}
+
+/// The login form's body, in the login page and the Add Account modal.
+///
+/// `fn(sret: *mut AnyElement, _, step: &u64, u8, _, _)`. Its entry jumps on
+/// the step, which is 0 while it asks for the email and password.
+pub fn login_form(image: &Image<'_>) -> Found<usize> {
+   let entry = match Abi::of(image) {
+      Abi::Win64 => Pattern::new(
+         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? \
+          48 C7 85 ?? ?? ?? ?? FE FF FF FF 49 89 D5 48 89 CB 4C 8B B5 ?? ?? ?? ?? 49 8B 00 \
+          48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 FF E0",
+      ),
+      Abi::SysV => return Err("the login form is only located on Windows".into()),
+   };
+   let leas = lea_index(image);
+   let mut funcs: Vec<usize> = image
+      .find_bytes(b"Forgot your password?")
+      .into_iter()
+      .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+      .filter_map(|site| image.function_containing(site))
+      .filter(|&func| {
+         image
+            .read(func, 72)
+            .is_some_and(|head| entry.find_in(head).first() == Some(&0))
+      })
+      .collect();
+   funcs.sort_unstable();
+   funcs.dedup();
+   one("login form", &funcs)
+}
+
+/// `libdiscord`'s token to user ID parser, `fn(&&Token) -> Option<u64>`, and
+/// where the token's string data and length sit in `Token`.
+#[derive(Clone, Copy, Debug)]
+pub struct TokenUserId {
+   pub func: usize,
+   pub data: usize,
+   pub len:  usize,
+}
+
+/// It splits the token on `.` and base64-decodes the first part as the ID,
+/// which only Discord's token format satisfies.
+pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
+   let parser = match Abi::of(image) {
+      Abi::Win64 => Pattern::new(
+         "55 56 57 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 45 ?? FE FF FF FF 48 8B 01 \
+          48 8B 70 ?? 48 8B 40 ?? 48 C7 45 ?? 00 00 00 00 48 89 45 ?? 48 8D 55 ?? 48 89 75 ?? \
+          48 89 45 ?? 48 C7 45 ?? 00 00 00 00 48 89 45 ?? 48 B8 2E 00 00 00 2E 00 00 00",
+      ),
+      Abi::SysV => return Err("the token parser is only located on Windows".into()),
+   };
+   let func = one("token user ID parser", &image.scan(parser))?;
+   let head = image
+      .read(func + 32, 8)
+      .ok_or("token user ID parser is unreadable")?;
+   Ok(TokenUserId {
+      func,
+      data: usize::from(head[0]),
+      len: usize::from(head[4]),
+   })
+}
+
+/// The `jne` in the voice connection's DAVE version check.
+///
+/// It lets any version but 0 through. Spacebar's voice servers never speak
+/// DAVE, so with it made a `jmp` version 0 is accepted at session start and
+/// in transitions.
+pub fn dave_downgrade_allow(image: &Image<'_>) -> Found<usize> {
+   let check = match Abi::of(image) {
+      Abi::Win64 => Pattern::new("66 45 85 C9 75 ?? 44 89 C3 48 89 D7 45 84 C0 75 ?? 80 BF ?? ?? 00 00 00 74 ?? C6 06 FF"),
+      Abi::SysV => return Err("the DAVE version check is only located on Windows".into()),
+   };
+   Ok(one("DAVE version check", &image.scan(check))? + 4)
+}
+
+/// Page 23's sidebar name, `Developer Options`, and the immediate holding its
+/// length. The page is staff only, so the runtime renames it for its Servers
+/// page.
+#[derive(Clone, Copy, Debug)]
+pub struct SparePage {
+   pub name: usize,
+   pub len:  usize,
+}
+
+/// Page 23's label loader: `lea <arg2>, [name]`, then its length moved into
+/// the third argument register.
+pub fn settings_spare_page(image: &Image<'_>) -> Found<SparePage> {
+   const NAME: &[u8] = b"Developer Options";
+   let found: Vec<SparePage> = image
+      .find_bytes(NAME)
+      .into_iter()
+      .flat_map(|name| lea_refs(image, name).into_iter().map(move |lea| (name, lea)))
+      .filter_map(|(name, lea)| {
+         let next = image.read(lea + 7, 6)?;
+         let len = match next {
+            [0x41, 0xB8, ..] => lea + 9,
+            [0xBA, ..] => lea + 8,
+            _ => return None,
+         };
+         (imm32(image, len)? == NAME.len()).then_some(SparePage { name, len })
+      })
+      .collect();
+   one("spare settings page loader", &found)
+}
+
+/// A sidebar section's page list: the pointer and length fields of its static
+/// entry, and the pages it lists.
+#[derive(Clone, Debug)]
+pub struct SidebarSection {
+   pub pages_field: usize,
+   pub len_field:   usize,
+   pub pages:       Vec<u8>,
+}
+
+/// Every copy of the `Staff Only` section, which lists page 23, and of the
+/// last one (`Other`), which lists page 24. Discord keeps the table twice.
+#[derive(Clone, Debug)]
+pub struct SidebarSections {
+   pub staff: Vec<SidebarSection>,
+   pub other: Vec<SidebarSection>,
+}
+
+/// Each section entry holds a flag, then its id, name, translation key and
+/// pages, so the page list sits `0x28` past the pointer to the id.
+pub fn settings_sections(image: &Image<'_>) -> Found<SidebarSections> {
+   fn sections(image: &Image<'_>, id: &[u8], page: u8) -> Found<Vec<SidebarSection>> {
+      let read_u64 = |at: usize| {
+         image
+            .read(at, 8)
+            .and_then(|bytes| <[u8; 8]>::try_from(bytes).ok())
+            .map(|bytes| usize::try_from(u64::from_le_bytes(bytes)).unwrap_or(usize::MAX))
+      };
+      let found: Vec<(usize, usize, usize)> = image
+         .find_bytes(id)
+         .into_iter()
+         .flat_map(|text| image.pointers_to(text))
+         .filter(|&slot| read_u64(slot + 8) == Some(id.len()))
+         .filter_map(|slot| {
+            let pages = read_u64(slot + 0x28)?;
+            let len = read_u64(slot + 0x30)?;
+            (1..=16).contains(&len).then_some((slot, pages, len))
+         })
+         .filter(|&(_, pages, len)| image.read(pages, len).is_some_and(|list| list.contains(&page)))
+         .collect();
+      found
+         .into_iter()
+         .map(|(slot, pages, len)| {
+            Ok(SidebarSection {
+               pages_field: slot + 0x28,
+               len_field:   slot + 0x30,
+               pages:       image.read(pages, len).ok_or("section pages unmapped")?.to_vec(),
+            })
+         })
+         .collect()
+   }
+   let staff = sections(image, b"USER_SETTINGS_STAFF_ONLY_SECTION", 23)?;
+   let other = sections(image, b"USER_SETTINGS_UTILITY_SECTION", 24)?;
+   if staff.is_empty() || staff.len() != other.len() {
+      return Err(format!(
+         "sidebar sections matched {} staff and {} other",
+         staff.len(),
+         other.len()
+      ));
+   }
+   Ok(SidebarSections { staff, other })
+}
+
+/// The function building the account's perks, and where its answer keeps the
+/// upload limit in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct UploadLimit {
+   pub func:  usize,
+   pub field: usize,
+}
+
+/// The account perks function and its upload limit field.
+///
+/// Two functions pick the limit by Nitro tier (`mov <reg>, 50 MiB; jmp; mov
+/// <reg>, 10 MiB`): the perks builder, and the one caller that copies its
+/// answer out unchanged. The caller is hooked, the builder names the field.
+pub fn upload_limit(image: &Image<'_>) -> Found<UploadLimit> {
+   const TIERS: Pattern = Pattern::new("?? 00 00 20 03 EB ?? ?? 00 00 A0 00");
+   let sites: Vec<(usize, usize)> = image
+      .scan(TIERS)
+      .into_iter()
+      .filter_map(|site| Some((image.function_bounds(site)?.0, site)))
+      .collect();
+   let [(a, a_site), (b, b_site)] = sites[..] else {
+      return Err(format!("upload limit tiers matched {} times", sites.len()));
+   };
+   let ((outer, _), (inner, site)) = if callers(image, b).contains(&a) {
+      ((a, a_site), (b, b_site))
+   } else if callers(image, a).contains(&b) {
+      ((b, b_site), (a, a_site))
+   } else {
+      return Err("upload limit functions don't call each other".to_owned());
+   };
+   let reg = image
+      .read(site, 1)
+      .and_then(|op| op[0].checked_sub(0xB8))
+      .filter(|reg| *reg < 8)
+      .ok_or("upload limit register not found")?;
+   let head = image.read(inner, 0x40).ok_or("perks builder is unmapped")?;
+   let base = head
+      .windows(3)
+      .find(|w| w[0] == 0x48 && w[1] == 0x89 && w[2] & 0xF8 == 0xC8)
+      .map(|w| w[2] & 7)
+      .ok_or("perks builder answer register not found")?;
+   let (_, end) = image.function_bounds(inner).ok_or("perks builder has no unwind entry")?;
+   let body = image.read(inner, end - inner).ok_or("perks builder is unmapped")?;
+   let store = [0x48, 0x89, 0x40 | (reg << 3) | base];
+   let field = body
+      .windows(4)
+      .find(|w| w[..3] == store)
+      .map(|w| usize::from(w[3]))
+      .ok_or("perks builder upload limit store not found")?;
+   Ok(UploadLimit { func: outer, field })
+}
+
+/// Phoenix's network watcher.
+///
+/// The import slots it registers and cancels through, the callback it
+/// registers for interface changes, and the check that lists the adapters that
+/// are up, answering 0 when none are.
+#[derive(Clone, Copy, Debug)]
+pub struct NetworkWatch {
+   pub register:   usize,
+   pub cancel:     usize,
+   pub callback:   usize,
+   pub connection: usize,
+}
+
+/// The watcher registering `NotifyIpInterfaceChange` and
+/// `NotifyUnicastIpAddressChange` with one context, cancelling the first when
+/// the second fails.
+pub fn network_watch(image: &Image<'_>) -> Found<NetworkWatch> {
+   const REGISTER: Pattern = Pattern::new("48 8D 15 ?? ?? ?? ?? 31 C9 49 89 F8 45 31 C9 FF 15");
+   const ADAPTERS: Pattern = Pattern::new("6A 2E 5B 4C 8B 3D");
+   let sites = image.scan(REGISTER);
+   let [first, second] = sites[..] else {
+      return Err(format!("network watch registration matched {} times", sites.len()));
+   };
+   let func = image
+      .function_bounds(first)
+      .filter(|bounds| image.function_bounds(second) == Some(*bounds))
+      .ok_or("network watch registrations are in different functions")?;
+   let body = image.read(func.0, func.1 - func.0).ok_or("network watch is unmapped")?;
+   let slots: Vec<usize> = body
+      .windows(2)
+      .enumerate()
+      .filter(|(_, op)| op == &[0xFF, 0x15])
+      .filter_map(|(offset, _)| rel32_target(image, func.0 + offset + 2))
+      .collect();
+   let [register, _, cancel] = slots[..] else {
+      return Err(format!("network watch makes {} import calls", slots.len()));
+   };
+   if register != rel32_target(image, first + 17).unwrap_or_default() {
+      return Err("network watch registers through another slot".to_owned());
+   }
+   let adapters = image.scan(ADAPTERS);
+   let [adapters] = adapters[..] else {
+      return Err(format!("network adapter check matched {} times", adapters.len()));
+   };
+   let connection = image
+      .function_containing(adapters)
+      .ok_or("network adapter check has no unwind entry")?;
+   Ok(NetworkWatch {
+      register,
+      cancel,
+      callback: rel32_target(image, first + 3).ok_or("network watch callback is unreadable")?,
+      connection,
+   })
+}
+
+/// The sidebar's channel row picture, which only group DM and user rows use.
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelRowPicture {
+   /// `(sret, channel_id, kind: u16, ...)`, an `Option` of the row's picture,
+   /// a group DM's own for kind 3.
+   pub lookup: usize,
+   /// The 6-byte `jne` after it that drops the picture unless the row's kind
+   /// is 1 or 3.
+   pub kind_check: usize,
+}
+
+pub fn channel_row_picture(image: &Image<'_>) -> Found<ChannelRowPicture> {
+   /// `cmp r8w, 1; je ...; movzx eax, r8w; cmp eax, 3; jne ...`
+   const KINDS: Pattern = Pattern::new("66 41 83 F8 01 74 ?? 41 0F B7 C0 83 F8 03 0F 85");
+   /// `or ecx, 2; cmp ecx, 3; jne ...`
+   const CHECK: Pattern = Pattern::new("83 C9 02 83 F9 03 0F 85");
+   let sites: Vec<usize> = image
+      .scan(KINDS)
+      .into_iter()
+      .filter_map(|site| Some(image.function_bounds(site)?.0))
+      .collect();
+   let lookup = one("channel row picture lookup", &sites)?;
+   let checks: Vec<usize> = call_index(image)
+      .sites(lookup)
+      .filter_map(|call| {
+         let after = image.read(call, 0x60)?;
+         let at = *CHECK.find_in(after).first()?;
+         Some(call + at + 6)
+      })
+      .collect();
+   let kind_check = one("channel row picture kind check", &checks)?;
+   Ok(ChannelRowPicture { lookup, kind_check })
+}
+
+/// What masks an avatar's picture into a circle.
+#[derive(Debug, Clone, Copy)]
+pub struct PictureMask {
+   /// GPUI's `Window::paint_image(&mut self, bounds, mask_bounds, &corner_radii,
+   /// ...)`.
+   pub paint_image: usize,
+   /// Mana's blob mask builder, which returns null when a picture has no mask.
+   pub mask: usize,
+}
+
+pub fn picture_mask(image: &Image<'_>) -> Found<PictureMask> {
+   /// `movq xmm1, [rdx]; movq xmm0, [r8]`, then the float ordering trick it
+   /// clamps the bounds with.
+   const PAINT_IMAGE: Pattern =
+      Pattern::new("F3 0F 7E 0A F3 41 0F 7E 00 66 0F 6F F1 66 0F 72 E6 1F 66 0F 72 D6 01 66 0F EF F1");
+   /// `cmp sil, 0x1b; sete dil; cmove r15, rax`, right before the mask call.
+   const BEFORE_MASK: Pattern = Pattern::new("40 80 FE 1B 40 0F 94 C7 4C 0F 44 F8");
+   let paints: Vec<usize> = image
+      .scan(PAINT_IMAGE)
+      .into_iter()
+      .filter_map(|site| Some(image.function_bounds(site)?.0))
+      .collect();
+   let paint_image = one("paint_image", &paints)?;
+   let site = one("picture mask call", &image.scan(BEFORE_MASK))?;
+   let mask = calls_in(image, site, 0x40)
+      .first()
+      .map(|&(_, callee)| callee)
+      .ok_or("picture mask builder call not found")?;
+   Ok(PictureMask { paint_image, mask })
+}
+

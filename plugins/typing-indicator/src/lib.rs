@@ -52,8 +52,7 @@ fn dots() -> Vec<String> {
                   0.4 + 0.6 * pulse
                )
             })
-            .collect::<Vec<_>>()
-            .join("");
+            .collect::<String>();
          format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{circles}</svg>"#)
       })
       .collect()
@@ -92,6 +91,7 @@ fn prune(channel_id: u64, user_id: Option<u64>) {
 struct TypingIndicator;
 
 #[sunbird_sdk::plugin(
+   platform: "windows",
    grants: [gateway],
    description: "Shows a typing icon at the end of a channel's row in the channel list while someone types in it (Desktop Phoenix on Windows)",
    version: "1.0.0",

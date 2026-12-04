@@ -18,7 +18,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::IconSpec;
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::svg::asset_load;
 
 use crate::gpui;
 
@@ -96,11 +96,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    }
    gpui::locate_img(ix);
-   let found = if crate::X86_CODE {
-      crate::located::get("desktop::asset_load", || desktop::asset_load(image))
-   } else {
-      phoenix_sigs::macos::asset_load(image)
-   };
+   let found = crate::located::get("svg::asset_load", || asset_load(ix));
    let load = match found {
       Ok(load) => load,
       Err(err) => {
@@ -151,7 +147,7 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       .unwrap_or_else(PoisonError::into_inner)
       .get(path)?
       .clone();
-   let ptr = gpui::discord_alloc(svg.len())?;
+   let ptr = gpui::host_alloc(svg.len().max(1), 1)?;
    // SAFETY: `ptr` holds `svg.len()` fresh bytes.
    unsafe { std::ptr::copy_nonoverlapping(svg.as_ptr(), ptr, svg.len()) };
    Some(Loaded {

@@ -4,7 +4,7 @@ use phoenix_hook::{
    image::Image,
    x86::{self, Abi},
 };
-use phoenix_sigs::desktop;
+use phoenix_sigs::locate::sunbird;
 
 use crate::servers;
 
@@ -308,8 +308,8 @@ pub fn install(image: &Image<'static>) {
       log::warn!("endpoints: only Windows builds are supported, staying on Discord");
       return;
    }
-   let found = match desktop::endpoints(image) {
-      Ok(found) if desktop::ENDPOINTS_PROLOGUE.at(image, found.func) => found,
+   let found = match sunbird::endpoints(image) {
+      Ok(found) if sunbird::ENDPOINTS_PROLOGUE.at(image, found.func) => found,
       Ok(found) => {
          log::warn!(
             "endpoints: prologue changed @ {:#x}, staying on Discord",
@@ -341,13 +341,13 @@ pub fn install(image: &Image<'static>) {
       },
    };
    let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, ForStackFn>(trampoline) });
-   match desktop::preferred_regions_skip(image)
+   match sunbird::preferred_regions_skip(image)
       .and_then(|je| unsafe { image.write_code(je, &[0xEB]) }.map_err(|err| err.to_string()))
    {
       Ok(()) => log::info!("endpoints: voice state updates leave out preferred_regions"),
       Err(err) => log::warn!("endpoints: preferred_regions stays in voice state updates: {err}"),
    }
-   match desktop::dave_downgrade_allow(image)
+   match sunbird::dave_downgrade_allow(image)
       .and_then(|jne| unsafe { image.write_code(jne, &[0xEB]) }.map_err(|err| err.to_string()))
    {
       Ok(()) => log::info!("endpoints: voice accepts DAVE protocol version 0"),
@@ -378,8 +378,8 @@ struct TokenParser {
 static TOKEN_PARSER: OnceLock<TokenParser> = OnceLock::new();
 
 fn install_token_user_id(image: &Image<'static>) -> Result<(), String> {
-   let found = desktop::token_user_id(image)?;
-   if !desktop::ENDPOINTS_PROLOGUE.at(image, found.func) {
+   let found = sunbird::token_user_id(image)?;
+   if !sunbird::ENDPOINTS_PROLOGUE.at(image, found.func) {
       return Err(format!("prologue changed @ {:#x}", found.func));
    }
    let trampoline = unsafe {

@@ -204,6 +204,7 @@ impl Budget {
 struct Loaded {
    source: String,
    origin: Origin,
+   header: Header,
    state:  PluginState,
 }
 
@@ -218,16 +219,24 @@ enum Origin {
 }
 
 impl Loaded {
-   const fn new(source: String, origin: Origin) -> Self {
+   fn new(source: String, origin: Origin) -> Self {
+      let header = Header::from(source.as_str());
       Self {
+         state: header.initial_state(false),
+         header,
          source,
          origin,
-         state: PluginState::Off,
       }
    }
 
+   fn replace_source(&mut self, source: String) -> String {
+      self.header = Header::from(source.as_str());
+      self.state = self.header.initial_state(self.state.requested());
+      std::mem::replace(&mut self.source, source)
+   }
+
    fn install(&mut self, source: String) {
-      let old = std::mem::replace(&mut self.source, source);
+      let old = self.replace_source(source);
       if matches!(self.origin, Origin::Bundled) {
          self.origin = Origin::Replacing(old);
       }
@@ -476,7 +485,7 @@ impl Engine {
                   name: name.clone(),
                   state: loaded.state.clone(),
                   installed: !matches!(loaded.origin, Origin::Bundled),
-                  header: Header::from(loaded.source.as_str()),
+                  header: loaded.header.clone(),
                   settings,
                   permissions: loaded
                      .source
@@ -497,7 +506,7 @@ impl Engine {
          .then_some(source)
          .ok_or_else(|| Error::Js(format!("the name {CONSOLE} belongs to the debug shell")))
          .and_then(|source| {
-            if let Some(min) = Header::from(source).min_sunbird.filter(|min| outdated(min)) {
+            if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                return Err(Error::Js(format!(
                   "needs Sunbird {min}, update Sunbird first"
                )));
@@ -590,20 +599,25 @@ impl Engine {
       });
    }
 
-   pub fn set_enabled(&mut self, name: &str, enabled: bool) {
-      let Some(loaded) = self.plugins.get_mut(name) else {
-         return;
-      };
-      if loaded.state.is_on() == enabled {
-         return;
+   pub fn set_enabled(&mut self, name: &str, enabled: bool) -> Result<(), crate::ToggleError> {
+      let loaded = self
+         .plugins
+         .get_mut(name)
+         .ok_or(crate::ToggleError::Missing)?;
+      if !loaded.state.supported() {
+         return Err(crate::ToggleError::Unsupported);
       }
-      loaded.state = PluginState::from_switch(enabled);
+      if loaded.state.is_on() == enabled {
+         return Ok(());
+      }
+      loaded.state = loaded.header.initial_state(enabled);
       if enabled {
          self.eval(name);
       } else {
          self.unload(name);
       }
       self.save_choices();
+      Ok(())
    }
 
    /// Adds `name` or replaces its source, then runs it unless the user turned
@@ -619,11 +633,15 @@ impl Engine {
          loaded.state.is_on()
       } else {
          let mut loaded = Loaded::new(source, Origin::Installed);
-         loaded.state = PluginState::On;
+         loaded.state = loaded.header.initial_state(true);
+         let on = loaded.state.is_on();
          self.plugins.insert(name.to_owned(), loaded);
-         true
+         on
       };
       if !enabled {
+         if previous.as_ref().is_some_and(|old| old.state.is_on()) {
+            self.unload(name);
+         }
          return Ok(());
       }
       self.unload(name);
@@ -655,8 +673,7 @@ impl Engine {
          else {
             return None;
          };
-         loaded.source = bundled;
-         loaded.state = PluginState::from_switch(loaded.state.is_on());
+         loaded.replace_source(bundled);
          Some(loaded.state.is_on())
       });
       let outcome = if let Some(enabled) = restored {
@@ -698,11 +715,11 @@ impl Engine {
    pub fn save_choices(&self) {
       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
       for (name, loaded) in &self.plugins {
-         if Header::from(loaded.source.as_str()).default_off {
-            if loaded.state.is_on() {
+         if loaded.header.default_off {
+            if loaded.state.requested() {
                enabled.insert(name.clone());
             }
-         } else if !loaded.state.is_on() {
+         } else if !loaded.state.requested() {
             disabled.insert(name.clone());
          }
       }
@@ -868,7 +885,7 @@ pub fn restart_budget(ctx: &Ctx<'_>) {
    }
 }
 
-/// One handle per live registry entry, frozen by [`lockdown`]. Plugins compare
+/// One handle per live registry entry, frozen by [`lockdown()`]. Plugins compare
 /// nothing and parse nothing, the runtime recognizes a handle by identity.
 fn registry<'js>(
    ctx: &Ctx<'js>,
@@ -1107,12 +1124,12 @@ pub fn load_plugins(
       !replaced
    });
    for (name, loaded) in &mut plugins {
-      let enabled = if Header::from(loaded.source.as_str()).default_off {
+      let enabled = if loaded.header.default_off {
          choices.enabled.contains(name)
       } else {
          !choices.disabled.contains(name)
       };
-      loaded.state = PluginState::from_switch(enabled);
+      loaded.state = loaded.header.initial_state(enabled);
    }
 
    let mut engine = state
@@ -1174,6 +1191,25 @@ mod tests {
       let mut loaded = Loaded::new("const works = 1;".to_owned(), Origin::Installed);
       loaded.state = state;
       loaded
+   }
+
+   #[test]
+   fn unsupported_install_and_replacement_never_run() {
+      let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
+      engine.install("p", source.to_owned()).unwrap();
+      assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
+      engine.reload("p");
+      let info = engine.plugins().pop().unwrap();
+      assert!(!info.state.supported());
+      assert!(!info.state.is_on());
+      assert!(info.state.error().is_none());
+
+      engine.plugins.insert("p".to_owned(), loaded(PluginState::Off));
+      engine.install("p", source.to_owned()).unwrap();
+      assert!(!engine.plugins["p"].state.supported());
+      engine.install("p", "throw new Error('disabled code ran');".into()).unwrap();
+      assert!(matches!(engine.plugins["p"].state, PluginState::Off));
    }
 
    #[test]

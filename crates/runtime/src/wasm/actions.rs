@@ -23,6 +23,7 @@ use crate::{
    ChoiceSpec,
    Gesture,
    IconSpec,
+   TapModifiers,
    WasmAction,
    wasm::{
       Guest,
@@ -169,25 +170,42 @@ fn registered(id: u64) -> Option<(Arc<Session>, u32)> {
       .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
 }
 
-/// Plugins asking about double taps, as `(mount id, session, tag)`.
-static TAPS: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
+#[derive(Clone)]
+struct Tap {
+   id:       u64,
+   session:  Weak<Session>,
+   tag:      u32,
+   modifier: Option<ui::TapModifier>,
+}
+
+static TAPS: Mutex<Vec<Tap>> = Mutex::new(Vec::new());
 
 /// Holds the list while it turns the platform's double taps on, so a last
 /// removal racing a first addition can't leave them off.
-pub(crate) fn add_tap(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
+pub(crate) fn add_tap(
+   id: u64,
+   session: Weak<Session>,
+   tag: u32,
+   modifier: Option<ui::TapModifier>,
+) -> Result<(), ui::UiError> {
    let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
    let mut taps = lock(&TAPS);
    if taps.is_empty() {
       platform.double_taps(true).map_err(refusal)?;
    }
-   taps.push((id, session, tag));
+   taps.push(Tap {
+      id,
+      session,
+      tag,
+      modifier,
+   });
    drop(taps);
    Ok(())
 }
 
 pub(crate) fn remove_tap(id: u64) {
    let mut taps = lock(&TAPS);
-   taps.retain(|(tap, ..)| *tap != id);
+   taps.retain(|tap| tap.id != id);
    if taps.is_empty()
       && let Some(platform) = crate::platform()
    {
@@ -196,11 +214,14 @@ pub(crate) fn remove_tap(id: u64) {
 }
 
 #[must_use]
-pub fn double_tapped(message: &str) -> Option<Gesture> {
+pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
    let taps = lock(&TAPS).clone();
    let lease = lease_of(message);
-   let gesture = taps.into_iter().find_map(|(_, session, tag)| {
-      let session = session.upgrade()?;
+   let gesture = taps.into_iter().find_map(|tap| {
+      if !accepts_modifier(tap.modifier, modifiers) {
+         return None;
+      }
+      let session = tap.session.upgrade()?;
       let root = lease.root();
       session
          .blocking(async |accessor, exports| {
@@ -209,7 +230,9 @@ pub fn double_tapped(message: &str) -> Option<Gesture> {
             };
             let message = accessor.with(|mut access| access.get().table.push(root))?;
             let borrowed = Resource::new_borrow(message.rep());
-            let gesture = handler.call_double_tapped(accessor, tag, borrowed).await;
+            let gesture = handler
+               .call_double_tapped(accessor, tap.tag, borrowed)
+               .await;
             accessor.with(|mut access| access.get().table.delete(message))?;
             gesture
          })
@@ -222,6 +245,14 @@ pub fn double_tapped(message: &str) -> Option<Gesture> {
          ui::Gesture::Edit => Gesture::Edit,
       }
    })
+}
+
+const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapModifiers>) -> bool {
+   match (required, held) {
+      (Some(ui::TapModifier::Ctrl), Some(held)) => held.ctrl,
+      (Some(ui::TapModifier::Shift), Some(held)) => held.shift,
+      _ => true,
+   }
 }
 
 fn lease_of(message: &str) -> Lease {

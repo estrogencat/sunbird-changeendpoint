@@ -74,6 +74,7 @@ names! {
       RelationshipUpdate = "RELATIONSHIP_UPDATE",
       RelationshipRemove = "RELATIONSHIP_REMOVE",
       TypingStart = "TYPING_START",
+      VoiceStateUpdate = "VOICE_STATE_UPDATE",
    }
 }
 
@@ -89,7 +90,13 @@ names! {
       NoAfkMove = "no-afk-move",
       /// Avatars opened in the media viewer can be copied and saved.
       SaveAvatars = "save-avatars",
+      /// Images, image links and videos offer Discord's native GIF favorite
+      /// star: inline on Windows and x86-64 Linux, in the media viewer on
+      /// Android.
+      FavoriteMedia = "favorite-media",
       CollapseChannels = "collapse-channels",
+      /// Profile popouts draw every role in their list, not just the ones that fit.
+      ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
       NoHaptics = "no-haptics",
@@ -97,7 +104,17 @@ names! {
       SpotifyKeepActivityWhenIdle = "spotify-keep-activity-when-idle",
       /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
       UnlockStreamQuality = "unlock-stream-quality",
+      /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
+      /// following Discord's zoom. Linux only.
+      WheelLineHeight = "wheel-line-height",
    }
+}
+
+/// The `tweaks.take` name that shows `count` quick reactions (1 to 20) in
+/// Desktop's message hover bar in place of 3.
+#[must_use]
+pub fn quick_reactions(count: u8) -> String {
+   format!("quick-reactions-{count}")
 }
 
 names! {
@@ -129,6 +146,8 @@ names! {
    /// Places `ui.mount` puts a node, by name.
    Slot {
       ComposerActions = "composer-actions",
+      /// The account row at the foot of the channel list, ahead of Mute, on Desktop.
+      AccountActions = "account-actions",
       HeaderActions = "header-actions",
       ServerList = "server-list",
       SettingsPage = "settings-page",

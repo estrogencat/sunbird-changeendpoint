@@ -41,6 +41,9 @@ use crate::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MountSlot {
    ComposerActions,
+   /// The account row at the foot of the channel list, ahead of Mute.
+   /// Desktop only.
+   AccountActions,
    HeaderActions,
    ServerList,
 }
@@ -63,6 +66,35 @@ pub struct ButtonSpec {
    pub disabled: bool,
 }
 
+/// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
+#[derive(Clone, Debug)]
+pub struct ProgressSpec {
+   pub value: f32,
+   pub start: String,
+   pub end:   String,
+}
+
+/// A button on a wasm plugin's user panel. A press reaches
+/// [`crate::wasm_button_pressed`] with its `id`.
+#[derive(Clone, Debug)]
+pub struct PanelButtonSpec {
+   pub id:     u64,
+   pub label:  String,
+   pub icon:   Option<IconSpec>,
+   pub active: bool,
+}
+
+/// A wasm plugin's panel above the account row, as the platform draws it.
+#[derive(Clone, Debug)]
+pub struct PanelSpec {
+   /// Drawn square before the title and subtitle.
+   pub image:    Option<String>,
+   pub title:    String,
+   pub subtitle: String,
+   pub progress: Option<ProgressSpec>,
+   pub buttons:  Vec<PanelButtonSpec>,
+}
+
 /// Why the platform could not do what a wasm plugin asked.
 #[derive(Clone, Copy, Debug)]
 pub enum UiRefusal {
@@ -79,13 +111,25 @@ pub enum Tweak {
    KeepDmCalls,
    NoAfkMove,
    SaveAvatars,
+   FavoriteMedia,
    CollapseChannels,
+   /// Keeps the profile popout's role list drawn whole.
+   ExpandProfileRoles,
    StayAfterForward,
    NoHaptics,
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
    UnlockStreamQuality,
+   /// Wheel scrolling in the message and DM lists goes GPUI's line height per
+   /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
+   WheelLineHeight,
+   /// The message hover bar shows this many quick reactions.
+   QuickReactions(u8),
 }
+
+/// The name of [`Tweak::QuickReactions`] before its count, like
+/// `quick-reactions-5`.
+const QUICK_REACTIONS: &str = "quick-reactions-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -98,13 +142,19 @@ impl FromStr for Tweak {
          "keep-dm-calls" => Self::KeepDmCalls,
          "no-afk-move" => Self::NoAfkMove,
          "save-avatars" => Self::SaveAvatars,
+         "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
+         "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-haptics" => Self::NoHaptics,
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
-         _ => return Err(()),
+         "wheel-line-height" => Self::WheelLineHeight,
+         _ => {
+            let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+            return count.parse().map(Self::QuickReactions).map_err(drop);
+         },
       })
    }
 }
@@ -386,6 +436,13 @@ pub enum Gesture {
    Edit,
 }
 
+/// Keyboard state captured before dispatching a desktop double click.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TapModifiers {
+   pub ctrl:  bool,
+   pub shift: bool,
+}
+
 /// What a phone draws in place of gg sans.
 #[derive(Clone, Copy, Debug)]
 pub enum Face {
@@ -415,6 +472,15 @@ pub enum Notice<'a> {
    UpdateAvailable(&'a Update),
    /// Plugins updated in place.
    PluginsUpdated(&'a [String]),
+}
+
+/// A picture on a plugin's banner, like an avatar or a server icon.
+#[derive(Clone, Copy, Debug)]
+pub struct BannerPicture<'a> {
+   /// An `https` URL the plugin may load images from.
+   pub url:   &'a str,
+   /// A circle, else a square with rounded corners.
+   pub round: bool,
 }
 
 pub trait Platform: Sync {
@@ -492,8 +558,16 @@ pub trait Platform: Sync {
    fn notify(&self, notice: Notice<'_>);
 
    /// Shows plugin `plugin`'s banner, closing it after a few seconds unless
-   /// `sticky`.
-   fn banner(&self, _plugin: &str, _title: &str, _body: Option<&str>, _sticky: bool) {}
+   /// `sticky`, with `picture` on its left where the platform draws one.
+   fn banner(
+      &self,
+      _plugin: &str,
+      _title: &str,
+      _body: Option<&str>,
+      _sticky: bool,
+      _picture: Option<BannerPicture<'_>>,
+   ) {
+   }
 
    /// Whether the site's loader updates this install, so site plugins wait
    /// for it.
@@ -527,7 +601,7 @@ pub trait Platform: Sync {
    }
 
    /// Adds or replaces the wasm button `id` in `slot`. A press reaches
-   /// [`crate::wasm::pressed`].
+   /// [`crate::wasm_button_pressed`].
    fn mount_button(
       &self,
       _plugin: &str,
@@ -543,6 +617,14 @@ pub trait Platform: Sync {
 
    fn unmount(&self, _id: u64) {}
 
+   /// Draws the picture at `url`, an `http(s)` URL the plugin may load, in
+   /// place of server folder `folder`'s icons as picture `id`, until
+   /// [`Self::unmount`] takes `id` down. The latest picture for a folder
+   /// shows.
+   fn set_folder_icon(&self, _id: u64, _folder: u64, _url: &str) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
    /// Takes `shortcut` from Discord as wasm shortcut `id`. A press reaches
    /// [`crate::wasm_button_pressed`].
    fn add_shortcut(&self, _id: u64, _shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
@@ -550,6 +632,17 @@ pub trait Platform: Sync {
    }
 
    fn remove_shortcut(&self, _id: u64) {}
+
+   /// Whether this platform can draw wasm user panels now.
+   fn user_panels(&self) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Draws wasm user panel `id` as `panel`, adding it the first time, or
+   /// hides it with `None`.
+   fn show_user_panel(&self, _id: u64, _panel: Option<&PanelSpec>) {}
+
+   fn remove_user_panel(&self, _id: u64) {}
 
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].

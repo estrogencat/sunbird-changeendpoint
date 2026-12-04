@@ -155,6 +155,7 @@ fn sync_shortcut(on: bool) {
 struct CollapseChannels;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    settings: Options,
    grants: [],
    description: "Collapses the channel list to the server rail and brings it back, from a header button or a shortcut",

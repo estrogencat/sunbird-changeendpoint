@@ -85,7 +85,10 @@ fn submit(field: Field) {
                };
                Chosen::Number(number)
             },
-            Control::Switch(_) | Control::Select { .. } | Control::Button => return,
+            Control::Switch(_)
+            | Control::Select { .. }
+            | Control::Multi { .. }
+            | Control::Button => return,
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
@@ -151,18 +154,11 @@ fn press(pressed: Press) {
          }
       },
       Press::Choose(index, at, option) => {
-         let Some(plugin) = plugin(index) else {
-            return;
-         };
-         if let Some(setting) = plugin.settings.get(at)
-            && let Control::Select { options, .. } = &setting.control
-            && let Some(choice) = options.get(option)
+         if let Some(plugin) = plugin(index)
+            && let Some(setting) = plugin.settings.get(at)
+            && let Some(value) = setting.control.pick(option)
          {
-            phoenix_runtime::set_setting(
-               &plugin.name,
-               &setting.key,
-               Chosen::Text(choice.value.clone()),
-            );
+            phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
          }
       },
       Press::Listed(index) => listed(index),

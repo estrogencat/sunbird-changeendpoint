@@ -25,6 +25,39 @@ const CENTRAL: u32 = 0x0201_4B50;
 const END: u32 = 0x0605_4B50;
 /// 1981-01-01 00:00, so output does not depend on the clock.
 const DOS_TIME: u32 = 0x0021_0000;
+/// General-purpose bit 11: UTF-8 filename and comment.
+const UTF8_FLAG: u16 = 1 << 11;
+
+/// Per-entry metadata preserved across archive rewrites.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attributes {
+   pub made_by:  u16,
+   pub flags:    u16,
+   pub external: u32,
+}
+
+impl Default for Attributes {
+   fn default() -> Self {
+      Self {
+         made_by:  20,
+         flags:    0,
+         external: 0,
+      }
+   }
+}
+
+impl Attributes {
+   /// Unix `version_made_by` and POSIX mode in `external` (file type +
+   /// permissions).
+   #[must_use]
+   pub const fn unix(mode: u32) -> Self {
+      Self {
+         made_by:  (3 << 8) | 0x0014,
+         flags:    0,
+         external: mode << 16,
+      }
+   }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -73,6 +106,7 @@ pub struct Record {
    pub crc:    u32,
    pub size:   u32,
    pub data:   Range<usize>,
+   pub attrs:  Attributes,
 }
 
 impl Record {
@@ -84,6 +118,7 @@ impl Record {
          crc:    self.crc,
          size:   self.size,
          raw:    Cow::Borrowed(&archive[self.data.clone()]),
+         attrs:  self.attrs,
       }
    }
 
@@ -139,6 +174,7 @@ pub struct Entry<'a> {
    pub size:   u32,
    /// The bytes as they sit in the archive, compressed when `method` says so.
    pub raw:    Cow<'a, [u8]>,
+   pub attrs:  Attributes,
 }
 
 impl<'a> Entry<'a> {
@@ -150,7 +186,14 @@ impl<'a> Entry<'a> {
          crc: crc32fast::hash(&raw),
          size: u32::try_from(raw.len()).map_err(|_| Error::Zip("entry over 4 GiB".into()))?,
          raw,
+         attrs: Attributes::default(),
       })
+   }
+
+   #[must_use]
+   pub const fn with_attrs(mut self, attrs: Attributes) -> Self {
+      self.attrs = attrs;
+      self
    }
 
    pub fn data(&self) -> Result<Cow<'_, [u8]>, Error> {
@@ -223,6 +266,11 @@ pub fn read_from<S: Source + ?Sized>(archive: &S) -> Result<Vec<Record>, Error> 
          crc: bytes.u32(at + 16)?,
          size: bytes.u32(at + 24)?,
          data,
+         attrs: Attributes {
+            made_by:  bytes.u16(at + 4)?,
+            flags:    bytes.u16(at + 8)? & UTF8_FLAG,
+            external: bytes.u32(at + 38)?,
+         },
       });
       at += 46 + name_len + usize::from(bytes.u16(at + 30)?) + usize::from(bytes.u16(at + 32)?);
    }
@@ -263,12 +311,24 @@ pub fn write(entries: Vec<Entry<'_>>) -> Result<Archive<'_>, Error> {
 /// a caller can hand each entry's bytes on as soon as it has them.
 #[derive(Default)]
 pub struct Writer {
-   central: Vec<u8>,
-   offset:  usize,
-   count:   usize,
+   central:   Vec<u8>,
+   offset:    usize,
+   count:     usize,
+   unaligned: bool,
 }
 
 impl Writer {
+   /// A writer that omits Android's 4-byte / 16 KiB `extra_field` zero
+   /// padding, so strict ZIP parsers (such as `AltStore` on iOS) never see
+   /// 1-3 byte extra fields.
+   #[must_use]
+   pub fn unaligned() -> Self {
+      Self {
+         unaligned: true,
+         ..Self::default()
+      }
+   }
+
    /// The local header of an entry whose `raw` bytes, compressed by `method`,
    /// come right after it.
    pub fn local(
@@ -279,11 +339,29 @@ impl Writer {
       size: u32,
       raw: usize,
    ) -> Result<Vec<u8>, Error> {
+      self.local_with_attrs(name, method, crc, size, raw, Attributes::default())
+   }
+
+   /// Like [`Self::local`], preserving `attrs` in the local and central
+   /// headers.
+   pub fn local_with_attrs(
+      &mut self,
+      name: &str,
+      method: Method,
+      crc: u32,
+      size: u32,
+      raw: usize,
+      attrs: Attributes,
+   ) -> Result<Vec<u8>, Error> {
       let too_big = || Error::Zip("zip64 is not supported".into());
-      let align = match method {
-         Method::Deflated => 1,
-         Method::Stored if name.as_bytes().ends_with(b".so") => 16384,
-         Method::Stored => 4,
+      let align = if self.unaligned {
+         1
+      } else {
+         match method {
+            Method::Deflated => 1,
+            Method::Stored if name.as_bytes().ends_with(b".so") => 16384,
+            Method::Stored => 4,
+         }
       };
       let pad = (align - (self.offset + 30 + name.len()) % align) % align;
       let compressed = u32::try_from(raw).map_err(|_| too_big())?;
@@ -292,7 +370,7 @@ impl Writer {
       let mut local = Vec::with_capacity(30 + name.len() + pad);
       put32(&mut local, LOCAL);
       put16(&mut local, method.version());
-      put16(&mut local, 0);
+      put16(&mut local, attrs.flags);
       put16(&mut local, method.id());
       put32(&mut local, DOS_TIME);
       put32(&mut local, crc);
@@ -305,16 +383,17 @@ impl Writer {
 
       let central = &mut self.central;
       put32(central, CENTRAL);
-      put16(central, 20);
+      put16(central, attrs.made_by);
       put16(central, method.version());
-      put16(central, 0);
+      put16(central, attrs.flags);
       put16(central, method.id());
       put32(central, DOS_TIME);
       put32(central, crc);
       put32(central, compressed);
       put32(central, size);
       put16(central, name_len);
-      central.extend_from_slice(&[0; 12]);
+      central.extend_from_slice(&[0; 8]);
+      put32(central, attrs.external);
       put32(central, u32::try_from(self.offset).map_err(|_| too_big())?);
       central.extend_from_slice(name.as_bytes());
 
@@ -354,4 +433,45 @@ fn put16(out: &mut Vec<u8>, value: u16) {
 
 fn put32(out: &mut Vec<u8>, value: u32) {
    out.extend_from_slice(&value.to_le_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn unaligned_writer_preserves_unix_attrs_without_extra_padding() {
+      let exec_attrs = Attributes {
+         made_by:  (3 << 8) | 0x0014,
+         flags:    UTF8_FLAG,
+         external: 0o100_755 << 16,
+      };
+      let link_attrs = Attributes::unix(0o120_777);
+
+      let mut writer = Writer::unaligned();
+      let mut archive = Vec::new();
+      for (name, data, attrs) in [
+         ("Payload/Discord.app/a", b"bin" as &[u8], exec_attrs),
+         ("Payload/Discord.app/sym", b"target", link_attrs),
+      ] {
+         let crc = crc32fast::hash(data);
+         let size = u32::try_from(data.len()).unwrap();
+         let local = writer
+            .local_with_attrs(name, Method::Stored, crc, size, data.len(), attrs)
+            .unwrap();
+         // Local header extra_len at offset 28 must be 0 so strict IPA parsers
+         // never see 1-3 byte zero padding.
+         assert_eq!(u16::from_le_bytes([local[28], local[29]]), 0);
+         archive.extend_from_slice(&local);
+         archive.extend_from_slice(data);
+      }
+      for part in writer.finish().unwrap() {
+         archive.extend_from_slice(&part);
+      }
+
+      let records = read(&archive).unwrap();
+      assert_eq!(records.len(), 2);
+      assert_eq!(records[0].attrs, exec_attrs);
+      assert_eq!(records[1].attrs, link_attrs);
+   }
 }

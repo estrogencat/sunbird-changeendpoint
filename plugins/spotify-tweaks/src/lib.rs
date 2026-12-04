@@ -22,6 +22,7 @@ struct Options {
 struct SpotifyTweaks;
 
 #[sunbird_sdk::plugin(
+   platform: "desktop",
    settings: Options,
    grants: [],
    description: "Keeps Spotify playing while you talk in voice and keeps its activity while you are idle",

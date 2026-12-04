@@ -28,15 +28,13 @@ use crate::{
          Val,
       },
    },
+   locate::x86_frame,
 };
 
 const SOURCE: &str = "elements/div.rs";
 
 /// Setters and pushes run this short.
 const SHORT: usize = 0x100;
-
-/// How many functions around `set_offset` its constructor sits.
-const NEIGHBOURS: usize = 16;
 
 /// Where `Interactivity` keeps its listener `Vec`s.
 const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
@@ -128,7 +126,7 @@ pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
          setters.len()
       ));
    };
-   let new = handle_new(ix, set_offset, offset)?;
+   let new = handle_new(ix, offset)?;
    Ok(ScrollHandle {
       new,
       set_offset,
@@ -241,11 +239,31 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
    let mut bias = HashMap::from([(base, 0_isize)]);
    let mut spills = HashMap::<(Reg, isize), isize>::new();
    let mut writes = Vec::new();
+   let mut half = None;
    for step in steps {
-      writes.extend(accesses(ix, step).into_iter().filter_map(|access| {
-         let at = bias.get(&access.base)?;
-         access.write.then_some((at + access.offset, access.size))
-      }));
+      let here = accesses(ix, step)
+         .into_iter()
+         .filter_map(|access| {
+            let at = bias.get(&access.base)?;
+            access.write.then_some((at + access.offset, access.size))
+         })
+         .collect::<Vec<(isize, usize)>>();
+      // macOS copies 16 bytes as two 8-byte stores in a row.
+      match (half, &here[..]) {
+         (Some(low), &[(high, 8)]) if high == low + 8 => {
+            writes.pop();
+            writes.push((low, 16));
+            half = None;
+         },
+         (_, &[(at, 8)]) => {
+            writes.push((at, 8));
+            half = Some(at);
+         },
+         _ => {
+            writes.extend(here);
+            half = None;
+         },
+      }
       match step.op {
          Op::Offset {
             reg,
@@ -346,29 +364,25 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
    (y == x + 4).then_some((usize::try_from(field).ok()?, usize::try_from(x).ok()?))
 }
 
-/// `ScrollHandle::new`, beside `set_offset`: two allocations or more of
-/// alignment 8, one stored into the other at the `offset` field, and a strong
-/// count of 1.
-fn handle_new(ix: &Index<'_>, set_offset: usize, offset: usize) -> Found<usize> {
+/// `ScrollHandle::new`: a short function of no arguments that opens with an
+/// allocation of alignment 8, makes three, stores one into another at the
+/// `offset` field, and writes a strong count of 1.
+fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
+   const HEAD: usize = 12;
    let offset = isize::try_from(offset).map_err(|err| err.to_string())?;
-   let setter = ix.func(set_offset)?;
-   let mut near = std::iter::successors(Some(setter), Func::next)
-      .skip(1)
-      .take(NEIGHBOURS)
-      .collect::<Vec<Func<'_>>>();
-   let mut before = setter;
-   for _ in 0..NEIGHBOURS {
-      let Some(previous) = before.start.checked_sub(1).and_then(|at| ix.function(at)) else {
-         break;
-      };
-      near.push(previous);
-      before = previous;
-   }
-   let found = near
-      .into_iter()
-      .filter(|func| func.size() <= SHORT * 4 && allocations(ix, func) >= 2)
+   let align = arg(ix, 1)?;
+   let found = ix
+      .heads(HEAD, |head| {
+         head
+            .iter()
+            .any(|step| matches!(step.op, Op::Imm { reg, value: 8 } if reg == align))
+      })
+      .filter(|func| func.size() <= SHORT * 4 && allocations(ix, func) >= 3)
       .filter(|func| {
          let steps = func.steps();
+         if reads_args(ix, &steps) {
+            return false;
+         }
          let stores = |want: fn(&Op, isize) -> bool| steps.iter().any(|step| want(&step.op, offset));
          stores(|op, field| {
             matches!(op, Op::Store { value: Value::Reg(_), offset, size: 8, .. } if *offset == field)
@@ -376,9 +390,30 @@ fn handle_new(ix: &Index<'_>, set_offset: usize, offset: usize) -> Found<usize> 
             matches!(op, Op::Store { value: Value::Imm(1), offset: 0, size: 8, .. })
          })
       })
+      .iter()
       .map(|func| func.start)
       .collect::<Vec<usize>>();
    crate::one("ScrollHandle::new", &found)
+}
+
+/// Whether `steps` read an argument register before their first call.
+fn reads_args(ix: &Index<'_>, steps: &[Step]) -> bool {
+   let args = (0..4)
+      .filter_map(|index| ix.isa.arg(index))
+      .collect::<Vec<Reg>>();
+   steps
+      .iter()
+      .take_while(|step| !matches!(step.op, Op::Call(_)))
+      .any(|step| {
+         match step.op {
+            Op::Move { src, .. } => args.contains(&src),
+            Op::Load { base, .. } | Op::Offset { base, .. } => args.contains(&base),
+            Op::Store { value, base, .. } => {
+               args.contains(&base) || matches!(value, Value::Reg(reg) if args.contains(&reg))
+            },
+            _ => false,
+         }
+      })
 }
 
 /// One push of a listener into an `Interactivity` `Vec`: `vec = this +
@@ -392,8 +427,9 @@ struct Pushed {
 }
 
 pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
-   // `add`, `lea`, `push 1; pop` and the jump on ELF builds.
-   const HEAD: usize = 6;
+   // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
+   // `push rbp; mov rbp, rsp`.
+   const HEAD: usize = 8;
    const CALL_SLOT: usize = 5;
    x86(ix)?;
    let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
@@ -403,7 +439,9 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
          if reg == vec && base == vec && LISTENERS.contains(&offset))
    };
    let pushes = ix
-      .heads(HEAD, |head| head.iter().take(2).any(opens))
+      .heads(HEAD, |head| {
+         head[x86_frame(ix, head)..].iter().take(2).any(opens)
+      })
       .into_iter()
       .filter_map(|func| {
          let head = func.head(HEAD);
@@ -493,7 +531,10 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
    let mut bounds = Vec::new();
    let mut bytes = Vec::new();
    let mut floats = Vec::new();
+   // macOS reads the 16 bytes as two 8-byte loads in a row.
+   let mut half = None;
    for ((step, hitboxes), events) in steps.iter().zip(hitboxes).zip(events) {
+      let low = half.take();
       for access in accesses(ix, step)
          .into_iter()
          .filter(|access| !access.write)
@@ -501,8 +542,14 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
          let Ok(at) = usize::try_from(access.offset) else {
             continue;
          };
-         if hitboxes & 1 << access.base != 0 && access.size == 16 {
+         let hitbox = hitboxes & 1 << access.base != 0;
+         if hitbox && access.size == 16 {
             bounds.push(at);
+         } else if hitbox && access.size == 8 {
+            match low {
+               Some(low) if low + 8 == at => bounds.push(low),
+               _ => half = Some(at),
+            }
          } else if events & 1 << access.base != 0 {
             match access.size {
                1 => bytes.push(at),
@@ -555,13 +602,20 @@ fn pushed_wrappers(ix: &Index<'_>, push: usize, listeners: isize) -> Vec<usize> 
          let Val::Addr(table) = regs[usize::from(vtable)] else {
             return;
          };
+         // A zero-sized listener's box allocation can sit between the
+         // vector's address and the call, leaving `vec` a copy of it.
+         let mut held = vec;
          let field = steps[at.saturating_sub(REACH)..at]
             .iter()
             .rev()
             .find_map(|prev| {
                match prev.op {
-                  Op::Offset { reg, offset, .. } if reg == vec => Some(offset),
-                  _ if prev.writes & 1 << vec != 0 => Some(isize::MIN),
+                  Op::Offset { reg, offset, .. } if reg == held => Some(offset),
+                  Op::Move { dst, src } if dst == held => {
+                     held = src;
+                     None
+                  },
+                  _ if prev.writes & 1 << held != 0 => Some(isize::MIN),
                   _ => None,
                }
             });
