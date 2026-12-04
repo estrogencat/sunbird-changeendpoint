@@ -91,7 +91,9 @@ impl GatewayRegistry {
       // Windows build 2383 dispatches through a second copy of the table that
       // names events through its own strings, so every copy's slots are swapped.
       let split_only = !entries.iter().any(|entry| entry.name == SPLIT_SEED);
-      for split in walk_split(image) {
+      let splits = walk_split(image);
+      let split = !splits.is_empty();
+      for split in splits {
          if split_only {
             // macOS dispatches MESSAGE_CREATE through the split table, whose
             // handler differs from the domain table's, which never runs.
@@ -102,6 +104,9 @@ impl GatewayRegistry {
             });
          }
          merge_entries(&mut entries, split);
+      }
+      if split {
+         add_scattered_slots(image, &mut entries);
       }
 
       Ok(Self::from_entries(entries))
@@ -404,6 +409,47 @@ fn walk_split(image: &Image<'_>) -> Vec<Vec<GatewayEntry>> {
       .into_iter()
       .map(|slot| walk_from_slot(image, slot))
       .collect()
+}
+
+/// Adds every other `{name_ptr, name_len, handler}` record of a known event
+/// that holds its known handler. Windows 2383 keeps the copy it dispatches
+/// through as small slices, each after its own name strings, so a walk from
+/// one record stops at the end of its slice (presence and typing events sit in
+/// later ones).
+fn add_scattered_slots(image: &Image<'_>, entries: &mut [GatewayEntry]) {
+   let width = image.pointer_width;
+   let mut by_handler: HashMap<usize, Vec<usize>> = HashMap::new();
+   for (index, entry) in entries.iter().enumerate() {
+      by_handler.entry(entry.handler).or_default().push(index);
+   }
+   let word = |bytes: &[u8], at: usize| -> Option<usize> {
+      let raw = bytes.get(at..at + width)?;
+      let mut buf = [0u8; 8];
+      buf.get_mut(..width)?.copy_from_slice(raw);
+      usize::try_from(u64::from_le_bytes(buf)).ok()
+   };
+   for segment in image.segments.iter().filter(|segment| !segment.executable) {
+      let bytes = &segment.bytes;
+      for at in (0..bytes.len().saturating_sub(STRIDE)).step_by(width) {
+         let Some(indices) = word(bytes, at + 2 * width).and_then(|code| by_handler.get(&code))
+         else {
+            continue;
+         };
+         let (Some(name_ptr), Some(name_len)) = (word(bytes, at), word(bytes, at + width)) else {
+            continue;
+         };
+         let slot = segment.addr + at;
+         for &index in indices {
+            let entry = &mut entries[index];
+            if entry.name.len() == name_len
+               && image.read(name_ptr, name_len) == Some(entry.name.as_bytes())
+               && !entry.slots.contains(&slot)
+            {
+               entry.slots.push(slot);
+            }
+         }
+      }
+   }
 }
 
 /// Checks whether `slice_start` is referenced by a 5-word `libdiscord` domain

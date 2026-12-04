@@ -28,6 +28,10 @@ use crate::{
    one,
 };
 
+/// Win64 8 pushes and `sub rsp, imm32`.
+const FRAME_PROLOGUE: Pattern =
+   Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ??");
+
 /// A function entry [`Image::hook_entry`] can displace: whole instructions
 /// with no RIP-relative operand, at least 14 bytes.
 #[derive(Clone, Copy, Debug)]
@@ -372,14 +376,13 @@ pub fn account_switch(image: &Image<'_>) -> Found<usize> {
 /// `fn(sret: *mut AnyElement, _, step: &u64, u8, _, _)`. Its entry jumps on
 /// the step, which is 0 while it asks for the email and password.
 pub fn login_form(image: &Image<'_>) -> Found<usize> {
-   let entry = match Abi::of(image) {
-      Abi::Win64 => Pattern::new(
-         "55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? \
-          48 C7 85 ?? ?? ?? ?? FE FF FF FF 49 89 D5 48 89 CB 4C 8B B5 ?? ?? ?? ?? 49 8B 00 \
-          48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 FF E0",
-      ),
-      Abi::SysV => return Err("the login form is only located on Windows".into()),
-   };
+   /// `mov rax, [r8]; lea rcx, [table]; movsxd rax, [rcx + rax*4]; add rax,
+   /// rcx; jmp rax`, the jump on the step. Builds differ in what the frame
+   /// setup before it saves.
+   const DISPATCH: Pattern = Pattern::new("49 8B 00 48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 FF E0");
+   if Abi::of(image) != Abi::Win64 {
+      return Err("the login form is only located on Windows".into());
+   }
    let leas = lea_index(image);
    let mut funcs: Vec<usize> = image
       .find_bytes(b"Forgot your password?")
@@ -387,9 +390,9 @@ pub fn login_form(image: &Image<'_>) -> Found<usize> {
       .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
       .filter_map(|site| image.function_containing(site))
       .filter(|&func| {
-         image
-            .read(func, 72)
-            .is_some_and(|head| entry.find_in(head).first() == Some(&0))
+         image.read(func, 0x60).is_some_and(|head| {
+            FRAME_PROLOGUE.find_in(head).first() == Some(&0) && !DISPATCH.find_in(head).is_empty()
+         })
       })
       .collect();
    funcs.sort_unstable();
@@ -576,11 +579,26 @@ pub fn upload_limit(image: &Image<'_>) -> Found<UploadLimit> {
       .ok_or("perks builder answer register not found")?;
    let (_, end) = image.function_bounds(inner).ok_or("perks builder has no unwind entry")?;
    let body = image.read(inner, end - inner).ok_or("perks builder is unmapped")?;
-   let store = [0x48, 0x89, 0x40 | (reg << 3) | base];
-   let field = body
+   let store = |reg: u8| [0x48, 0x89, 0x40 | (reg << 3) | base];
+   let direct = body
       .windows(4)
-      .find(|w| w[..3] == store)
-      .map(|w| usize::from(w[3]))
+      .find(|w| w[..3] == store(reg))
+      .map(|w| usize::from(w[3]));
+   // 2383 parks the limit in a stack slot (`mov [rbp + d], reg`) and copies
+   // it out later through another register.
+   let through_slot = || {
+      let after = image.read(site, 0x40)?;
+      let parked = [0x48, 0x89, 0x45 | (reg << 3)];
+      let slot = after.windows(4).find(|w| w[..3] == parked)?[3];
+      let tail = &body[site - inner..];
+      tail.windows(8).find_map(|w| {
+         let loaded = (w[0] == 0x48 && w[1] == 0x8B && w[2] & 0xC7 == 0x45 && w[3] == slot)
+            .then_some(w[2] >> 3 & 7)?;
+         (w[4..7] == store(loaded)).then_some(usize::from(w[7]))
+      })
+   };
+   let field = direct
+      .or_else(through_slot)
       .ok_or("perks builder upload limit store not found")?;
    Ok(UploadLimit { func: outer, field })
 }
@@ -684,19 +702,45 @@ pub struct PictureMask {
    pub mask: usize,
 }
 
-pub fn picture_mask(image: &Image<'_>) -> Found<PictureMask> {
-   /// `movq xmm1, [rdx]; movq xmm0, [r8]`, then the float ordering trick it
-   /// clamps the bounds with.
+/// GPUI's `Window::paint_image`.
+///
+/// Newer builds open it with `movq xmm1, [rdx]; movq xmm0, [r8]` and the float
+/// ordering trick it clamps the bounds with. Elsewhere it is the one caller of
+/// the tile cache whose closure expects a valid frame index, which the cache
+/// passes by vtable.
+fn paint_image(image: &Image<'_>) -> Found<usize> {
    const PAINT_IMAGE: Pattern =
       Pattern::new("F3 0F 7E 0A F3 41 0F 7E 00 66 0F 6F F1 66 0F 72 E6 1F 66 0F 72 D6 01 66 0F EF F1");
-   /// `cmp sil, 0x1b; sete dil; cmove r15, rax`, right before the mask call.
-   const BEFORE_MASK: Pattern = Pattern::new("40 80 FE 1B 40 0F 94 C7 4C 0F 44 F8");
+   const FRAME: &[u8] = b"It's the caller's job to pass a valid frame index";
    let paints: Vec<usize> = image
       .scan(PAINT_IMAGE)
       .into_iter()
       .filter_map(|site| Some(image.function_bounds(site)?.0))
       .collect();
-   let paint_image = one("paint_image", &paints)?;
+   if let [paint] = paints[..] {
+      return Ok(paint);
+   }
+   let leas = lea_index(image);
+   let mut caches: Vec<usize> = image
+      .find_bytes(FRAME)
+      .into_iter()
+      .flat_map(|text| leas.sites(text).collect::<Vec<_>>())
+      .filter_map(|site| image.function_containing(site))
+      .flat_map(|closure| image.pointers_to(closure))
+      // A `dyn FnMut` vtable keeps its calls 0x18 and 0x20 past its start.
+      .flat_map(|slot| leas.range(slot.saturating_sub(0x20)..=slot.saturating_sub(0x18)))
+      .filter_map(|(site, _)| image.function_containing(site))
+      .collect();
+   caches.sort_unstable();
+   caches.dedup();
+   let cache = one("frame tile cache", &caches)?;
+   one("paint_image", &callers(image, cache).into_iter().collect::<Vec<_>>())
+}
+
+pub fn picture_mask(image: &Image<'_>) -> Found<PictureMask> {
+   /// `cmp r8, 0x1b; sete r8; cmove r64, rax`, right before the mask call.
+   const BEFORE_MASK: Pattern = Pattern::new("80 ?? 1B ?? 0F 94 ?? ?? 0F 44");
+   let paint_image = paint_image(image)?;
    let site = one("picture mask call", &image.scan(BEFORE_MASK))?;
    let mask = calls_in(image, site, 0x40)
       .first()

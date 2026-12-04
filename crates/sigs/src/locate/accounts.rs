@@ -116,10 +116,14 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
       .map(|&(_, callee)| callee)
       .ok_or("total_mentions never releases its store")?;
    let (global, records) = accounts_global(ix)?;
-   let list = ix
+   let (list, shared) = match ix
       .literal(b"account-card:")
       .and(&ix.literal(b"account-avatar-"))
-      .one("manage accounts list")?;
+      .one("manage accounts list")
+   {
+      Ok(list) => (list, false),
+      Err(err) => (switcher_rows(ix).ok_or(err)?, true),
+   };
    let (tag, discrim) = list
       .calls()
       .into_iter()
@@ -128,7 +132,7 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
    let sites = ix
       .call_sites(tag)
       .into_iter()
-      .map(|site| (site, (list.start..list.end).contains(&site)))
+      .map(|site| (site, shared || (list.start..list.end).contains(&site)))
       .collect::<Vec<_>>();
    if sites.len() < 2 || !sites.iter().any(|&(_, inline)| inline) {
       return Err(format!("the discriminator helper {tag:#x} has calls {sites:x?}"));
@@ -407,6 +411,37 @@ fn overflow_split(head: &[Step], saved: Reg) -> bool {
 
 /// The discriminator helper: `cmp qword [account + field], -1`, then a test of
 /// the text against `"0"`, as the field.
+/// The switcher's row, where builds without the manage accounts list (2383)
+/// format the tag: a few small wrappers below the menu naming Manage
+/// Accounts. The account picker draws its rows through the same builder.
+fn switcher_rows<'ix>(ix: &'ix Index<'_>) -> Option<Func<'ix>> {
+   const DEPTH: usize = 4;
+   const WRAPPER: usize = 0x800;
+   let menu = ix
+      .literal(b"SWITCH_ACCOUNTS_MANAGE_ACCOUNTS")
+      .and(&ix.literal(b"manage-accounts"))
+      .one("account switch menu")
+      .ok()?;
+   let mut level = vec![menu];
+   for _ in 0..DEPTH {
+      let mut next = Vec::new();
+      for func in &level {
+         let calls = func.calls();
+         if calls.iter().any(|&callee| tag_helper(ix, callee).is_some()) {
+            return Some(*func);
+         }
+         next.extend(
+            calls
+               .into_iter()
+               .filter_map(|callee| ix.func(callee).ok())
+               .filter(|callee| callee.size() <= WRAPPER),
+         );
+      }
+      level = next;
+   }
+   None
+}
+
 fn tag_helper(ix: &Index<'_>, callee: usize) -> Option<usize> {
    let func = ix.func(callee).ok()?;
    if func.size() > 0x100 {
