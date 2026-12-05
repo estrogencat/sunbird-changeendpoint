@@ -103,6 +103,8 @@ interface ui {
       insert: func(child: borrow<node>, before: option<borrow<node>>);
       remove: func(child: borrow<node>);
       set-input: func(text: string);
+      /// Toggle syntax highlighting on a code text node. Plain code still supports selection.
+      set-code-highlight: func(enabled: bool) -> result<_, ui-error>;
    }
 
    /// 0xAARRGGBB.

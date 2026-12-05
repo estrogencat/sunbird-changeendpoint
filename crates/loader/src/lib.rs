@@ -140,7 +140,19 @@ fn desktop() {
 fn run() {
    // Unwinding out of a constructor aborts the host, so a bug here costs
    // plugins, not the app.
-   match panic::catch_unwind(AssertUnwindSafe(|| start(home(), bundled()))) {
+   match panic::catch_unwind(AssertUnwindSafe(|| {
+      let home = home();
+      #[cfg(target_os = "android")]
+      let plugins = unix::read_bundle(&home).map_err(|err| Error::PluginSetup(err.to_string()))?;
+      #[cfg(all(unix, not(target_os = "android")))]
+      let plugins = unix::read_bundle(&home).unwrap_or_else(|err| {
+         log::error!("plugin bundle: {err}");
+         Vec::new()
+      });
+      #[cfg(not(unix))]
+      let plugins = Vec::new();
+      start(home, plugins)
+   })) {
       Ok(Ok(started)) => {
          log::info!(
             "phoenix started on {} ({}), plugins: {:?}",
@@ -251,30 +263,6 @@ fn home() -> PathBuf {
    }
 }
 
-#[cfg_attr(
-   not(unix),
-   allow(
-      clippy::missing_const_for_fn,
-      reason = "only the unix body reads a bundle"
-   )
-)]
-fn bundled() -> Vec<Plugin> {
-   #[cfg(unix)]
-   {
-      match unix::read_bundle() {
-         Ok(plugins) => plugins,
-         Err(err) => {
-            log::error!("plugin bundle: {err}");
-            Vec::new()
-         },
-      }
-   }
-   #[cfg(not(unix))]
-   {
-      Vec::new()
-   }
-}
-
 #[cfg(unix)]
 mod unix {
    use std::{
@@ -334,7 +322,9 @@ mod unix {
    /// libraries straight out of the APK, so `dladdr` names
    /// `<apk>!/lib/<abi>/...` and the bundle is a stored entry in the same
    /// split.
-   pub fn read_bundle() -> misstep::Result<Vec<Plugin>> {
+   pub fn read_bundle(home: &Path) -> misstep::Result<Vec<Plugin>> {
+      #[cfg(not(target_os = "android"))]
+      let _ = home;
       let Some(path) = library_path() else {
          return Ok(Vec::new());
       };
@@ -359,8 +349,14 @@ mod unix {
             Err(err) => return Err(err.into()),
          }
       };
-      let plugins = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
-      plugins
+      #[cfg(target_os = "android")]
+      if bytes.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[') {
+         let selected = serde_json::from_slice(&bytes)?;
+         phoenix_runtime::initial_plugins::prepare(home, selected, Vec::new())?;
+         return Ok(Vec::new());
+      }
+      let sources = serde_json::from_slice::<BTreeMap<String, String>>(&bytes)?;
+      let plugins = sources
          .into_iter()
          .map(|(key, text)| {
             Ok(match key.strip_suffix(WASM_SUFFIX) {
@@ -378,7 +374,14 @@ mod unix {
                },
             })
          })
-         .collect()
+         .collect::<misstep::Result<Vec<_>>>()?;
+      #[cfg(target_os = "android")]
+      {
+         phoenix_runtime::initial_plugins::prepare(home, Vec::new(), plugins)?;
+         Ok(Vec::new())
+      }
+      #[cfg(not(target_os = "android"))]
+      Ok(plugins)
    }
 }
 

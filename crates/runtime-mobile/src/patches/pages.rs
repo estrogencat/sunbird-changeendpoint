@@ -485,7 +485,14 @@ fn code(text: &str, monospace: bool, highlight: bool) -> Draft {
    if monospace {
       content.set(Prop::FONT_FAMILY, Some(Value::Str("monospace".to_owned())));
    }
-   if highlight && text.len() <= 48 * 1024 {
+   if highlight {
+      highlight_code(&mut content, text);
+   }
+   content
+}
+
+pub(super) fn highlight_code(content: &mut Draft, text: &str) {
+   if text.len() <= 48 * 1024 {
       let spans = crate::highlight::js(text)
          .into_iter()
          .map(|(kind, run)| {
@@ -504,7 +511,6 @@ fn code(text: &str, monospace: bool, highlight: bool) -> Draft {
          .collect();
       content.set(prop!("spans"), Some(Value::Arr(spans)));
    }
-   content
 }
 
 fn boxed(content: Draft) -> Draft {

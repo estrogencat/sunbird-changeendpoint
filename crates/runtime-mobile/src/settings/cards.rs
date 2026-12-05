@@ -245,7 +245,7 @@ pub fn bar(fraction: f64, height: f64, color: i64) -> Tree {
       let props = fill_props((prop!("width"), Value::F64(track * fraction)));
       let mut fill = node(ViewKind::View, props.clone(), Vec::new());
       fill.animate = Some(Animate {
-         worklet: &templates().knob_worklet,
+         worklet: super::batch::switch_worklets().1,
          other:   props,
          flipped: false,
          spring:  EASE,

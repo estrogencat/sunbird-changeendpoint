@@ -7,6 +7,7 @@ use std::{
    borrow::Cow,
    mem,
    num::NonZero,
+   ops::Range,
    panic,
    sync::atomic::{
       AtomicUsize,
@@ -33,7 +34,10 @@ use sha2::{
 use crate::{
    Error,
    bytes::le32,
-   zip::Archive,
+   zip::{
+      Archive,
+      Source,
+   },
 };
 
 const KEY: &[u8] = include_bytes!("../keys/phoenix.pk8");
@@ -93,22 +97,186 @@ impl Hash {
    }
 }
 
+struct SigningKey {
+   key:     PrivateKey,
+   public:  Vec<u8>,
+   hash:    Hash,
+   lineage: &'static [u8],
+}
+
+impl SigningKey {
+   fn load() -> Result<Self, Error> {
+      let key = PrivateKey::from_pkcs8_der(KEY).map_err(|source| Error::Key(source.to_string()))?;
+      let public = key
+         .to_public_key()
+         .to_public_key_der()
+         .map_err(|source| Error::Key(source.to_string()))?
+         .into_vec();
+      let hash = if key.size() * 8 > 3072 {
+         Hash::Sha512
+      } else {
+         Hash::Sha256
+      };
+      let lineage = LINEAGE
+         .get(12..)
+         .ok_or_else(|| Error::Key("lineage file truncated".into()))?;
+      Ok(Self {
+         key,
+         public,
+         hash,
+         lineage,
+      })
+   }
+
+   fn block(&self, digests: &[Vec<u8>]) -> Result<Vec<u8>, Error> {
+      let count = le32(digests.len())?;
+      let mut top = vec![&[0x5A][..], &count];
+      top.extend(digests.iter().map(Vec::as_slice));
+      let digest = self.hash.digest(&top);
+
+      let algorithm = self.hash.algorithm().to_le_bytes();
+      let digests = prefixed(&prefixed(&[&algorithm[..], &prefixed(&digest)?].concat())?)?;
+      let certificates = prefixed(&prefixed(CERTIFICATE)?)?;
+      let public = prefixed(&self.public)?;
+      let sign_data = |data: &[u8]| -> Result<Vec<u8>, Error> {
+         let padding = match self.hash {
+            Hash::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
+            Hash::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
+         };
+         let signature = self
+            .key
+            .sign(padding, &self.hash.digest(&[data]))
+            .map_err(|source| Error::Key(source.to_string()))?;
+         prefixed(&prefixed(
+            &[&algorithm[..], &prefixed(&signature)?].concat(),
+         )?)
+      };
+
+      let v2_attributes = prefixed(&prefixed(
+         &[STRIPPING_PROTECTION.to_le_bytes(), V3_SCHEME.to_le_bytes()].concat(),
+      )?)?;
+      let v2_data = [&digests[..], &certificates, &v2_attributes].concat();
+      let v2_signers = prefixed(&prefixed(
+         &[&prefixed(&v2_data)?[..], &sign_data(&v2_data)?, &public].concat(),
+      )?)?;
+
+      let sdk = [ROTATION_MIN_SDK.to_le_bytes(), MAX_SDK.to_le_bytes()].concat();
+      let v3_attributes = prefixed(&prefixed(
+         &[&PROOF_OF_ROTATION.to_le_bytes()[..], self.lineage].concat(),
+      )?)?;
+      let v3_data = [&digests[..], &certificates, &sdk, &v3_attributes].concat();
+      let v3_signers = prefixed(&prefixed(
+         &[
+            &prefixed(&v3_data)?[..],
+            &sdk,
+            &sign_data(&v3_data)?,
+            &public,
+         ]
+         .concat(),
+      )?)?;
+
+      let pair = |id: u32, signers: &[u8]| {
+         [
+            &((4 + signers.len()) as u64).to_le_bytes()[..],
+            &id.to_le_bytes(),
+            signers,
+         ]
+         .concat()
+      };
+      let pairs = [pair(V2_BLOCK, &v2_signers), pair(V3_BLOCK, &v3_signers)].concat();
+      let size = ((pairs.len() + 8 + MAGIC.len()) as u64).to_le_bytes();
+      Ok([&size[..], &pairs, &size, MAGIC].concat())
+   }
+}
+
+/// Incremental APK v2/v3 signer: hashes entries in 1 MiB chunks as they stream
+/// out, keeping at most one chunk buffered instead of the whole archive.
+pub struct Signer {
+   signing: SigningKey,
+   digests: Vec<Vec<u8>>,
+   buf:     Vec<u8>,
+}
+
+impl Signer {
+   pub fn new() -> Result<Self, Error> {
+      Ok(Self {
+         signing: SigningKey::load()?,
+         digests: Vec::new(),
+         buf:     Vec::new(),
+      })
+   }
+
+   pub fn update(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+      if !self.buf.is_empty() {
+         let take = bytes.len().min(CHUNK - self.buf.len());
+         self.buf.extend_from_slice(&bytes[..take]);
+         bytes = &bytes[take..];
+         if self.buf.len() == CHUNK {
+            self.digests.push(self.signing.hash.chunk(&[&self.buf])?);
+            self.buf.clear();
+         }
+      }
+      while bytes.len() >= CHUNK {
+         let (head, tail) = bytes.split_at(CHUNK);
+         self.digests.push(self.signing.hash.chunk(&[head])?);
+         bytes = tail;
+      }
+      if !bytes.is_empty() {
+         self.buf.extend_from_slice(bytes);
+      }
+      Ok(())
+   }
+
+   pub fn update_source<S: Source + ?Sized>(
+      &mut self,
+      source: &S,
+      range: Range<usize>,
+   ) -> Result<(), Error> {
+      let mut at = range.start;
+      while at < range.end {
+         let end = at.saturating_add(CHUNK).min(range.end);
+         let piece = source.read(at..end)?;
+         self.update(&piece)?;
+         at = end;
+      }
+      Ok(())
+   }
+
+   fn finish_section(&mut self) -> Result<(), Error> {
+      if !self.buf.is_empty() {
+         self.digests.push(self.signing.hash.chunk(&[&self.buf])?);
+         self.buf.clear();
+      }
+      Ok(())
+   }
+
+   /// Finishes hashing the entries, central directory and pre-block end record,
+   /// updates `end`'s central directory offset past the signing block, and
+   /// returns the signing block.
+   pub fn finish(
+      mut self,
+      entries_len: usize,
+      central: &[u8],
+      end: &mut [u8],
+   ) -> Result<Vec<u8>, Error> {
+      self.finish_section()?;
+      self.update(central)?;
+      self.finish_section()?;
+      self.update(end)?;
+      self.finish_section()?;
+      let block = self.signing.block(&self.digests)?;
+      let start = le32(entries_len + block.len())?;
+      end.get_mut(16..20)
+         .ok_or(Error::Truncated)?
+         .copy_from_slice(&start);
+      Ok(block)
+   }
+}
+
 /// Signs `archive`: the signing block goes in front of the central directory
 /// and the end record points past it.
 pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
-   let key = PrivateKey::from_pkcs8_der(KEY).map_err(|source| Error::Key(source.to_string()))?;
-   let public = key
-      .to_public_key()
-      .to_public_key_der()
-      .map_err(|source| Error::Key(source.to_string()))?;
-   let hash = if key.size() * 8 > 3072 {
-      Hash::Sha512
-   } else {
-      Hash::Sha256
-   };
-   let lineage = LINEAGE
-      .get(12..)
-      .ok_or_else(|| Error::Key("lineage file truncated".into()))?;
+   let signing = SigningKey::load()?;
 
    let directory = archive.directory;
    let (entries, rest) = archive.parts.split_at(directory);
@@ -116,63 +284,8 @@ pub fn sign(archive: &mut Archive<'_>) -> Result<(), Error> {
    for section in [entries, &rest[..1], &rest[1..]] {
       split_section(section, &mut chunks);
    }
-   let digests = digest_chunks(hash, &chunks)?;
-   let count = le32(digests.len())?;
-   let mut top = vec![&[0x5A][..], &count];
-   top.extend(digests.iter().map(Vec::as_slice));
-   let digest = hash.digest(&top);
-
-   let algorithm = hash.algorithm().to_le_bytes();
-   let digests = prefixed(&prefixed(&[&algorithm[..], &prefixed(&digest)?].concat())?)?;
-   let certificates = prefixed(&prefixed(CERTIFICATE)?)?;
-   let public = prefixed(public.as_bytes())?;
-   let sign_data = |data: &[u8]| -> Result<Vec<u8>, Error> {
-      let padding = match hash {
-         Hash::Sha256 => Pkcs1v15Sign::new::<Sha256>(),
-         Hash::Sha512 => Pkcs1v15Sign::new::<Sha512>(),
-      };
-      let signature = key
-         .sign(padding, &hash.digest(&[data]))
-         .map_err(|source| Error::Key(source.to_string()))?;
-      prefixed(&prefixed(
-         &[&algorithm[..], &prefixed(&signature)?].concat(),
-      )?)
-   };
-
-   let v2_attributes = prefixed(&prefixed(
-      &[STRIPPING_PROTECTION.to_le_bytes(), V3_SCHEME.to_le_bytes()].concat(),
-   )?)?;
-   let v2_data = [&digests[..], &certificates, &v2_attributes].concat();
-   let v2_signers = prefixed(&prefixed(
-      &[&prefixed(&v2_data)?[..], &sign_data(&v2_data)?, &public].concat(),
-   )?)?;
-
-   let sdk = [ROTATION_MIN_SDK.to_le_bytes(), MAX_SDK.to_le_bytes()].concat();
-   let v3_attributes = prefixed(&prefixed(
-      &[&PROOF_OF_ROTATION.to_le_bytes()[..], lineage].concat(),
-   )?)?;
-   let v3_data = [&digests[..], &certificates, &sdk, &v3_attributes].concat();
-   let v3_signers = prefixed(&prefixed(
-      &[
-         &prefixed(&v3_data)?[..],
-         &sdk,
-         &sign_data(&v3_data)?,
-         &public,
-      ]
-      .concat(),
-   )?)?;
-
-   let pair = |id: u32, signers: &[u8]| {
-      [
-         &((4 + signers.len()) as u64).to_le_bytes()[..],
-         &id.to_le_bytes(),
-         signers,
-      ]
-      .concat()
-   };
-   let pairs = [pair(V2_BLOCK, &v2_signers), pair(V3_BLOCK, &v3_signers)].concat();
-   let size = ((pairs.len() + 8 + MAGIC.len()) as u64).to_le_bytes();
-   let block = [&size[..], &pairs, &size, MAGIC].concat();
+   let digests = digest_chunks(signing.hash, &chunks)?;
+   let block = signing.block(&digests)?;
 
    let start = le32(entries.iter().map(|part| part.len()).sum::<usize>() + block.len())?;
    let end = archive.parts[directory + 1].to_mut();
@@ -246,4 +359,58 @@ fn digest_chunks(hash: Hash, chunks: &[Vec<&[u8]>]) -> Result<Vec<Vec<u8>>, Erro
 /// `bytes` behind its u32 length.
 fn prefixed(bytes: &[u8]) -> Result<Vec<u8>, Error> {
    Ok([&le32(bytes.len())?[..], bytes].concat())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::zip::{
+      self,
+      Entry,
+      Writer,
+   };
+
+   #[test]
+   fn streaming_signer_matches_batch_sign() {
+      let sizes = [0usize, 13, CHUNK - 1, CHUNK, CHUNK + 7, 2 * CHUNK + 500];
+      let payloads = sizes
+         .into_iter()
+         .enumerate()
+         .map(|(i, len)| (format!("entry_{i}"), vec![u8::try_from(i).unwrap().wrapping_mul(37); len]))
+         .collect::<Vec<_>>();
+
+      let entries = payloads
+         .iter()
+         .map(|(name, data)| Entry::stored(name.clone(), &data[..]).unwrap())
+         .collect::<Vec<_>>();
+      let mut archive = zip::write(entries).unwrap();
+      sign(&mut archive).unwrap();
+      let batch = archive
+         .parts
+         .into_iter()
+         .flat_map(Cow::into_owned)
+         .collect::<Vec<_>>();
+
+      let mut writer = Writer::default();
+      let mut signer = Signer::new().unwrap();
+      let mut streamed = Vec::new();
+      for (name, data) in &payloads {
+         let entry = Entry::stored(name.clone(), &data[..]).unwrap();
+         let local = writer
+            .local(&entry.name, entry.method, entry.crc, entry.size, entry.raw.len())
+            .unwrap();
+         signer.update(&local).unwrap();
+         streamed.extend_from_slice(&local);
+         signer.update_source(&data[..], 0..data.len()).unwrap();
+         streamed.extend_from_slice(data);
+      }
+      let entries_len = streamed.len();
+      let [central, mut end] = writer.finish().unwrap();
+      let block = signer.finish(entries_len, &central, &mut end).unwrap();
+      streamed.extend_from_slice(&block);
+      streamed.extend_from_slice(&central);
+      streamed.extend_from_slice(&end);
+
+      assert_eq!(streamed, batch);
+   }
 }

@@ -47,9 +47,11 @@ pub mod discord;
 pub mod fetch;
 pub mod gateway;
 pub mod highlight;
+pub mod initial_plugins;
 pub mod installer;
 pub mod js;
 pub mod local;
+pub mod located;
 pub mod permissions;
 mod platform;
 mod plugin_platform;
@@ -74,6 +76,7 @@ pub use platform::{
    IconSpec,
    Look,
    LookError,
+   MenuEntry,
    MountSlot,
    Notice,
    PageEvent,
@@ -107,6 +110,8 @@ pub enum Error {
    NoTarget,
    #[error("the runtime is already running")]
    AlreadyStarted,
+   #[error("initial plugins: {0}")]
+   PluginSetup(String),
    #[error("the runtime has not started")]
    NotStarted,
    #[error("{path}: {source}")]
@@ -820,6 +825,11 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
 /// Loads a wasm component as plugin `name` and writes it to
 /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
 pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
+   let _guard = initial_plugins::file_lock();
+   save_wasm_locked(name, bytes)
+}
+
+fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
    let dir = state.plugins_dir();
@@ -848,6 +858,11 @@ pub fn save_wasm(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
 /// `home/plugins/<name>.js` once it started. Code that throws while starting
 /// is not saved, and the version that ran before runs on.
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
+   let _guard = initial_plugins::file_lock();
+   save_source_locked(name, source, true)
+}
+
+fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
@@ -860,7 +875,9 @@ pub fn save_source(name: &str, source: String) -> Result<(), Error> {
       handle.sync_all()
    };
    write().map_err(io_error(&pending))?;
-   let started = engine().map_or(Ok(()), |mut engine| engine.install(name, source));
+   let started = engine().map_or(Ok(()), |mut engine| {
+      engine.install(name, source, enable_new)
+   });
    if let Err(error) = started {
       let _ = std::fs::remove_file(&pending);
       return Err(Error::PluginStart {
@@ -915,12 +932,14 @@ pub enum Uninstalled {
 /// Deletes a plugin installed into `home/plugins` and unloads it, putting
 /// back the bundled plugin it replaced.
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+   let _guard = initial_plugins::file_lock();
    let state = STATE.get().ok_or(Error::NotStarted)?;
+   initial_plugins::finish_pending(&state.home, name)?;
+   update::discard_staged(&state.home, name)?;
    if let Some(host) = wasm_owner(name) {
       let file = state.plugins_dir().join(format!("{name}.wasm"));
       std::fs::remove_file(&file).map_err(io_error(&file))?;
       host.unload(name);
-      update::discard_staged(&state.home, name)?;
       let Some(bundled) = host.bundled(name) else {
          return Ok(Uninstalled::Removed);
       };
@@ -932,7 +951,6 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    }
    let file = state.plugins_dir().join(format!("{name}.js"));
    std::fs::remove_file(&file).map_err(io_error(&file))?;
-   update::discard_staged(&state.home, name)?;
    Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
 }
 

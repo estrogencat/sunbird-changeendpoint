@@ -626,14 +626,19 @@ impl Engine {
    /// New code that throws while starting is dropped and its error returned.
    /// The version that ran before runs again, and a new plugin is not added.
    /// Over a version that already failed, the new code stays.
-   pub fn install(&mut self, name: &str, source: String) -> Result<(), SourceError> {
+   pub fn install(
+      &mut self,
+      name: &str,
+      source: String,
+      enable_new: bool,
+   ) -> Result<(), SourceError> {
       let previous = self.plugins.get(name).cloned();
       let enabled = if let Some(loaded) = self.plugins.get_mut(name) {
          loaded.install(source);
          loaded.state.is_on()
       } else {
          let mut loaded = Loaded::new(source, Origin::Installed);
-         loaded.state = loaded.header.initial_state(true);
+         loaded.state = loaded.header.initial_state(enable_new);
          let on = loaded.state.is_on();
          self.plugins.insert(name.to_owned(), loaded);
          on
@@ -1197,7 +1202,7 @@ mod tests {
    fn unsupported_install_and_replacement_never_run() {
       let mut engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
       let source = "// @platform unknown\nthrow new Error('unsupported code ran');";
-      engine.install("p", source.to_owned()).unwrap();
+      engine.install("p", source.to_owned(), true).unwrap();
       assert!(matches!(engine.set_enabled("p", true), Err(crate::ToggleError::Unsupported)));
       engine.reload("p");
       let info = engine.plugins().pop().unwrap();
@@ -1206,9 +1211,11 @@ mod tests {
       assert!(info.state.error().is_none());
 
       engine.plugins.insert("p".to_owned(), loaded(PluginState::Off));
-      engine.install("p", source.to_owned()).unwrap();
+      engine.install("p", source.to_owned(), true).unwrap();
       assert!(!engine.plugins["p"].state.supported());
-      engine.install("p", "throw new Error('disabled code ran');".into()).unwrap();
+      engine
+         .install("p", "throw new Error('disabled code ran');".into(), true)
+         .unwrap();
       assert!(matches!(engine.plugins["p"].state, PluginState::Off));
    }
 
@@ -1219,7 +1226,7 @@ mod tests {
          .plugins
          .insert("p".to_owned(), loaded(PluginState::Off));
       let broken = "throw new Error('boom');";
-      assert!(engine.install("p", broken.to_owned()).is_ok());
+      assert!(engine.install("p", broken.to_owned(), true).is_ok());
       assert_eq!(engine.source("p").as_deref(), Some(broken));
       assert!(matches!(
          engine.plugins.get("p").map(|loaded| &loaded.state),

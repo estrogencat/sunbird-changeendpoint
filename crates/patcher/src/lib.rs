@@ -32,6 +32,7 @@ use std::{
       Write,
    },
    io::Read,
+   ops::Range,
    str::FromStr,
 };
 
@@ -107,15 +108,15 @@ impl FontSearch {
 /// Inflates and parses one dex once for both searches: `font` and, unless
 /// `launcher_found`, the launcher, returned patched when this dex holds it.
 /// Only the launcher's failures fail the patch.
-fn patch_dex(
-   entry: &Entry<'_>,
+fn patch_dex_with(
+   load: impl FnOnce() -> Result<Vec<u8>, Error>,
    launcher_found: bool,
    font: &mut FontSearch,
 ) -> Result<Option<Vec<u8>>, Error> {
    if launcher_found && !matches!(font, FontSearch::Looking) {
       return Ok(None);
    }
-   let dex = match entry.data().and_then(|data| dex::parse(data.into_owned())) {
+   let dex = match load().and_then(dex::parse) {
       Ok(dex) => dex,
       Err(_) if launcher_found => {
          *font = FontSearch::Stopped;
@@ -134,6 +135,14 @@ fn patch_dex(
       return Ok(None);
    }
    dex::patch(dex)
+}
+
+fn patch_dex(
+   entry: &Entry<'_>,
+   launcher_found: bool,
+   font: &mut FontSearch,
+) -> Result<Option<Vec<u8>>, Error> {
+   patch_dex_with(|| entry.data().map(Cow::into_owned), launcher_found, font)
 }
 
 /// The numbers Phoenix's host name table gives `names` in `apk`.
@@ -350,6 +359,52 @@ pub struct Prepared {
    frida:     Option<Frida>,
 }
 
+impl Prepared {
+   fn libraries_for(
+      &self,
+      machine: Machine,
+      dir: &str,
+   ) -> Result<impl Iterator<Item = &Library>, Error> {
+      let libraries = self
+         .libraries
+         .iter()
+         .filter(move |library| library.machine == machine);
+      if !libraries.clone().any(|library| library.name == LOADER) {
+         return Err(Error::Input(format!(
+            "no {LOADER} (loader) built for {dir}"
+         )));
+      }
+      Ok(libraries)
+   }
+
+   /// Store the user's official catalog selections, to be installed on the
+   /// device.
+   pub fn select_plugins(
+      &mut self,
+      names: &std::collections::BTreeSet<String>,
+   ) -> Result<(), Error> {
+      if names.is_empty() {
+         return Ok(());
+      }
+      if self.needed != Some(LOADER) || self.bundle.is_some() {
+         return Err(Error::Input(
+            "catalog selections require a runtime without embedded plugins".into(),
+         ));
+      }
+      if names.iter().any(|name| {
+         name.is_empty()
+            || !name
+               .bytes()
+               .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+      }) {
+         return Err(Error::Input("invalid catalog plugin name".into()));
+      }
+      self.bundle = Some(serde_json::to_vec(names).map_err(|err| Error::Input(err.to_string()))?);
+      self.plugins = Some(names.iter().cloned().collect());
+      Ok(())
+   }
+}
+
 impl Payload {
    pub fn prepare(self) -> Result<Prepared, Error> {
       let Self { runtime, frida } = self;
@@ -377,7 +432,7 @@ impl Payload {
       Ok(Prepared {
          needed: Some(LOADER),
          libraries,
-         bundle: Some(bundle(&plugins)?),
+         bundle: (!plugins.is_empty()).then(|| bundle(&plugins)).transpose()?,
          plugins: Some(plugins.into_keys().collect()),
          frida,
       })
@@ -429,7 +484,7 @@ fn patch_split<'a>(
    let records = zip::read(apk)?;
    let mut replaced: Vec<Option<Option<Vec<u8>>>> = vec![None; records.len()];
    let mut dirs = Vec::new();
-   let mut font = if prepared.bundle.is_some() {
+   let mut font = if prepared.needed == Some(LOADER) {
       FontSearch::Looking
    } else {
       FontSearch::Stopped
@@ -467,7 +522,7 @@ fn patch_split<'a>(
          log(&format!("{name}: launcher returns true"));
          progress.dex = true;
          replaced[index] = Some(Some(data));
-      } else if prepared.bundle.is_some()
+      } else if prepared.needed == Some(LOADER)
          && name == icon_aliases::PATH
          && let Some(data) = icon_aliases::restore(&record.entry(apk).data()?, Format::Android)
       {
@@ -505,20 +560,13 @@ fn patch_split<'a>(
          out.push(Entry::stored(path, data)?);
          Ok(())
       };
-      if let Some(bundle) = &prepared.bundle {
-         let libraries = prepared
-            .libraries
-            .iter()
-            .filter(|library| library.machine == machine);
-         if !libraries.clone().any(|library| library.name == LOADER) {
-            return Err(Error::Input(format!(
-               "no {LOADER} (loader) built for {dir}"
-            )));
-         }
-         for library in libraries {
+      if prepared.needed == Some(LOADER) {
+         for library in prepared.libraries_for(machine, &dir)? {
             add(&library.name, Cow::Borrowed(&library.bytes))?;
          }
-         add(PLUGIN_BUNDLE, Cow::Borrowed(bundle))?;
+         if let Some(bundle) = &prepared.bundle {
+            add(PLUGIN_BUNDLE, Cow::Borrowed(bundle))?;
+         }
       }
       if let Some(frida) = &prepared.frida {
          if frida.gadget.machine != machine {
@@ -551,10 +599,23 @@ impl<'a> Apk<'a> {
 /// Swaps the loader of an APK this patcher made, one merged from the splits,
 /// for `loader` and signs it again, so the install updates in place.
 pub fn swap_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Error> {
+   swap(apk, loader, true)
+}
+
+/// The running Android loader has already moved plugin selections and legacy
+/// bundles into app storage. The update only needs native libraries.
+pub fn swap_installed_loader<'a>(apk: &'a [u8], loader: &'a Library) -> Result<Apk<'a>, Error> {
+   swap(apk, loader, false)
+}
+
+fn swap<'a>(apk: &'a [u8], loader: &'a Library, keep_plugins: bool) -> Result<Apk<'a>, Error> {
    let mut swapped = false;
    let mut entries = Vec::new();
    for record in zip::read(apk)? {
       let entry = record.entry(apk);
+      if !keep_plugins && record.name.starts_with("lib/") && record.name.rsplit('/').next() == Some(PLUGIN_BUNDLE) {
+         continue;
+      }
       let is_loader = record
          .name
          .strip_suffix(LOADER)
@@ -745,4 +806,373 @@ pub fn merge<'a>(
 
    log("signing");
    signed(out)
+}
+
+/// A piece of a streamed merged APK, in file order.
+pub enum MergePart<'a> {
+   /// `range` of input split `source`, unchanged.
+   Copy { source: usize, range: Range<usize> },
+   /// Newly generated or patched bytes.
+   Bytes(Cow<'a, [u8]>),
+}
+
+struct ApkStream<F> {
+   writer:      zip::Writer,
+   signer:      sign::Signer,
+   entries_len: usize,
+   emit:        F,
+}
+
+impl<'a, F> ApkStream<F>
+where
+   F: FnMut(MergePart<'a>) -> Result<(), Error>,
+{
+   fn new(emit: F) -> Result<Self, Error> {
+      Ok(Self {
+         writer: zip::Writer::default(),
+         signer: sign::Signer::new()?,
+         entries_len: 0,
+         emit,
+      })
+   }
+
+   fn emit_bytes(&mut self, bytes: Cow<'a, [u8]>) -> Result<(), Error> {
+      self.entries_len = self
+         .entries_len
+         .checked_add(bytes.len())
+         .ok_or(Error::Overflow)?;
+      self.signer.update(&bytes)?;
+      (self.emit)(MergePart::Bytes(bytes))
+   }
+
+   fn emit_entry(&mut self, entry: Entry<'a>) -> Result<(), Error> {
+      let local = self.writer.local(
+         &entry.name,
+         entry.method,
+         entry.crc,
+         entry.size,
+         entry.raw.len(),
+      )?;
+      self.emit_bytes(Cow::Owned(local))?;
+      self.emit_bytes(entry.raw)
+   }
+
+   fn emit_copy<S: zip::Source + ?Sized>(
+      &mut self,
+      source_idx: usize,
+      source: &S,
+      record: &Record,
+   ) -> Result<(), Error> {
+      let local = self.writer.local(
+         &record.name,
+         record.method,
+         record.crc,
+         record.size,
+         record.data.len(),
+      )?;
+      self.emit_bytes(Cow::Owned(local))?;
+      self.entries_len = self
+         .entries_len
+         .checked_add(record.data.len())
+         .ok_or(Error::Overflow)?;
+      self.signer.update_source(source, record.data.clone())?;
+      (self.emit)(MergePart::Copy {
+         source: source_idx,
+         range:  record.data.clone(),
+      })
+   }
+
+   fn finish(mut self) -> Result<(), Error> {
+      let [central, mut end] = self.writer.finish()?;
+      let block = self.signer.finish(self.entries_len, &central, &mut end)?;
+      (self.emit)(MergePart::Bytes(Cow::Owned(block)))?;
+      (self.emit)(MergePart::Bytes(Cow::Owned(central)))?;
+      (self.emit)(MergePart::Bytes(Cow::Owned(end)))
+   }
+}
+
+/// Streams a merged, signed APK from `apks` to `emit` in file order, holding
+/// only one patched file in memory at a time so a phone's browser can patch
+/// without copying every split into wasm memory.
+pub fn merge_stream<'a, S: zip::Source + ?Sized>(
+   apks: &[&S],
+   prepared: &'a Prepared,
+   package: &PackageName,
+   label: Option<&str>,
+   log: &mut dyn FnMut(&str),
+   emit: impl FnMut(MergePart<'a>) -> Result<(), Error>,
+) -> Result<(), Error> {
+   let (mut base, mut abi, mut configs) = (None, None, Vec::new());
+   for (index, &apk) in apks.iter().enumerate() {
+      let records = zip::read_from(apk)?;
+      match role(&records) {
+         Role::Base if base.is_none() => base = Some((index, records)),
+         Role::Abi if abi.is_none() => abi = Some((index, records)),
+         Role::Base | Role::Abi => {
+            return Err(Error::Input("pass one base and one ABI split".into()));
+         },
+         Role::Config => configs.push((index, records)),
+         Role::Other => log("skipped a file that is not a Discord split"),
+      }
+   }
+   let (Some((base_idx, base_records)), Some((abi_idx, abi_records))) = (base, abi) else {
+      return Err(Error::Input("need base.apk and the ABI split".into()));
+   };
+
+   log(&match &prepared.plugins {
+      None => "plugin runtime: off".to_owned(),
+      Some(names) if names.is_empty() => "plugins: none".to_owned(),
+      Some(names) => format!("plugins: {}", names.join(", ")),
+   });
+
+   let mut stream = ApkStream::new(emit)?;
+   let mut progress = Progress::default();
+   let mut names = emit_base_split(
+      &mut stream,
+      apks,
+      base_idx,
+      &base_records,
+      &configs,
+      prepared,
+      package,
+      label,
+      &mut progress,
+      log,
+   )?;
+   emit_abi_split(
+      &mut stream,
+      abi_idx,
+      apks[abi_idx],
+      &abi_records,
+      &names,
+      prepared,
+      &mut progress,
+      log,
+   )?;
+   progress.check()?;
+
+   let mut added = 0;
+   for (cfg_idx, cfg_records) in &configs {
+      let cfg_src = apks[*cfg_idx];
+      for record in cfg_records {
+         if record.name.starts_with("res/") && names.insert(record.name.clone()) {
+            stream.emit_copy(*cfg_idx, cfg_src, record)?;
+            added += 1;
+         }
+      }
+   }
+   log(&format!(
+      "resources: added {added} file(s) from config splits"
+   ));
+
+   log("signing");
+   stream.finish()
+}
+
+#[expect(
+   clippy::too_many_arguments,
+   reason = "streams the base split alongside the config tables it merges"
+)]
+fn emit_base_split<'a, S, F>(
+   stream: &mut ApkStream<F>,
+   apks: &[&S],
+   base_idx: usize,
+   records: &[Record],
+   configs: &[(usize, Vec<Record>)],
+   prepared: &'a Prepared,
+   package: &PackageName,
+   label: Option<&str>,
+   progress: &mut Progress,
+   log: &mut dyn FnMut(&str),
+) -> Result<HashSet<String>, Error>
+where
+   S: zip::Source + ?Sized,
+   F: FnMut(MergePart<'a>) -> Result<(), Error>,
+{
+   let base_src = apks[base_idx];
+   let mut names = HashSet::with_capacity(records.len() + 8);
+   let mut font = if prepared.needed == Some(LOADER) {
+      FontSearch::Looking
+   } else {
+      FontSearch::Stopped
+   };
+
+   for record in records {
+      if is_stale(&record.name) || record.name == FONT_RESOLVER {
+         continue;
+      }
+      names.insert(record.name.clone());
+      match record.name.as_str() {
+         "AndroidManifest.xml" => {
+            let data = record.contents(base_src)?;
+            let patched = manifest::patch(&data, &package.0, label)?;
+            let mut line = format!(
+               "manifest: removed {} split attribute(s), splits.required=false: {}",
+               patched.removed, patched.flipped
+            );
+            if patched.added_permission {
+               line.push_str(", +REQUEST_INSTALL_PACKAGES");
+            }
+            if patched.renamed > 0 {
+               let _ = write!(line, ", {} value(s) renamed to {package}", patched.renamed);
+               if let Some(shown) = label {
+                  let _ = write!(line, " / \"{shown}\"");
+               }
+            }
+            log(&line);
+            stream.emit_entry(Entry::stored(record.name.clone(), patched.data)?)?;
+         },
+         "resources.arsc" => {
+            let base_table = record.contents(base_src)?;
+            let tables = configs
+               .iter()
+               .filter_map(|(cfg_idx, cfg_records)| {
+                  cfg_records
+                     .iter()
+                     .find(|entry| entry.name == "resources.arsc")
+                     .map(|entry| entry.contents(apks[*cfg_idx]).map(Cow::Owned))
+               })
+               .collect::<Result<Vec<Cow<'_, [u8]>>, Error>>()?;
+            let rename = (!package.is_original()).then_some(package.0.as_str());
+            let merged = arsc::merge(&base_table, &tables, rename)?;
+            log(&format!(
+               "resources: merged {} config split table(s)",
+               tables.len()
+            ));
+            stream.emit_entry(Entry::stored(record.name.clone(), merged)?)?;
+         },
+         name if is_dex(name) => {
+            if let Some(data) =
+               patch_dex_with(|| record.contents(base_src), progress.dex, &mut font)?
+            {
+               log(&format!("{name}: launcher returns true"));
+               progress.dex = true;
+               stream.emit_entry(Entry::stored(record.name.clone(), data)?)?;
+            } else {
+               stream.emit_copy(base_idx, base_src, record)?;
+            }
+         },
+         name if prepared.needed == Some(LOADER) && name == icon_aliases::PATH => {
+            let data = record.contents(base_src)?;
+            if let Some(restored) = icon_aliases::restore(&data, Format::Android) {
+               log("resources: restored missing plugin icon aliases");
+               stream.emit_entry(Entry::stored(record.name.clone(), restored)?)?;
+            } else {
+               stream.emit_copy(base_idx, base_src, record)?;
+            }
+         },
+         _ => stream.emit_copy(base_idx, base_src, record)?,
+      }
+   }
+
+   if let Some(entry) = font.into_entry()? {
+      names.insert(entry.name.clone());
+      stream.emit_entry(entry)?;
+   }
+   Ok(names)
+}
+
+#[expect(
+   clippy::too_many_arguments,
+   reason = "streams the ABI split's libraries and appended payload"
+)]
+fn emit_abi_split<'a, S, F>(
+   stream: &mut ApkStream<F>,
+   abi_idx: usize,
+   abi_src: &S,
+   records: &[Record],
+   base_names: &HashSet<String>,
+   prepared: &'a Prepared,
+   progress: &mut Progress,
+   log: &mut dyn FnMut(&str),
+) -> Result<(), Error>
+where
+   S: zip::Source + ?Sized,
+   F: FnMut(MergePart<'a>) -> Result<(), Error>,
+{
+   let abi_names = records
+      .iter()
+      .map(|record| record.name.as_str())
+      .collect::<HashSet<&str>>();
+   let mut dirs = Vec::new();
+
+   for record in records {
+      if is_stale(&record.name)
+         || record.name == FONT_RESOLVER
+         || !record.name.starts_with("lib/")
+         || base_names.contains(&record.name)
+      {
+         continue;
+      }
+      if let Some(dir) = record.name.strip_suffix(host::LIBRARY) {
+         let mut data = record.contents(abi_src)?;
+         let patched = host::patch(&record.name, &mut data, prepared.needed)?;
+         let renamed = prepared
+            .needed
+            .map_or_else(String::new, |needed| format!(", liblog.so -> {needed}"));
+         log(&format!(
+            "{}: access evaluator {:#x} returns true{renamed}",
+            record.name, patched.access
+         ));
+         dirs.push((dir.to_owned(), patched.machine));
+         progress.host.push(patched.machine);
+         stream.emit_entry(Entry::stored(record.name.clone(), data)?)?;
+      } else {
+         stream.emit_copy(abi_idx, abi_src, record)?;
+      }
+   }
+
+   for (dir, machine) in dirs {
+      let mut add = |name: &str, data: Cow<'a, [u8]>| -> Result<(), Error> {
+         let path = format!("{dir}{name}");
+         if abi_names.contains(path.as_str()) {
+            return Err(Error::Input(format!("{path} is already in the APK")));
+         }
+         log(&format!("added {path}"));
+         if !base_names.contains(&path) {
+            stream.emit_entry(Entry::stored(path, data)?)?;
+         }
+         Ok(())
+      };
+      if prepared.needed == Some(LOADER) {
+         for library in prepared.libraries_for(machine, &dir)? {
+            add(&library.name, Cow::Borrowed(&library.bytes))?;
+         }
+         if let Some(bundle) = &prepared.bundle {
+            add(PLUGIN_BUNDLE, Cow::Borrowed(bundle))?;
+         }
+      }
+      if let Some(frida) = &prepared.frida {
+         if frida.gadget.machine != machine {
+            return Err(Error::Input(format!("frida-gadget is not built for {dir}")));
+         }
+         for (name, data) in frida::files(&frida.gadget.bytes, &frida.script) {
+            add(name, data)?;
+         }
+      }
+   }
+   Ok(())
+}
+
+#[cfg(test)]
+mod plugin_update_tests {
+   use super::*;
+
+   #[test]
+   fn in_app_loader_update_leaves_bundled_code_out_of_the_signed_apk() {
+      let mut elf = vec![0; 20];
+      elf[..5].copy_from_slice(b"\x7fELF\x02");
+      elf[18] = 183; // ELF EM_AARCH64
+      let loader = Library::new(LOADER, elf.clone()).unwrap();
+      let path = format!("lib/arm64-v8a/{LOADER}");
+      let bundle = format!("lib/arm64-v8a/{PLUGIN_BUNDLE}");
+      let apk = signed(vec![
+         Entry::stored(path.clone(), elf).unwrap(),
+         Entry::stored(bundle.clone(), &b"{}"[..]).unwrap(),
+      ]).unwrap().into_parts().concat();
+      let updated = swap_installed_loader(&apk, &loader).unwrap().into_parts().concat();
+      let records = zip::read(&updated).unwrap();
+      assert!(records.iter().any(|entry| entry.name == path));
+      assert!(records.iter().all(|entry| entry.name != bundle));
+   }
 }

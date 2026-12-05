@@ -3,14 +3,13 @@ name: discord
 # the release the site serves works with it: every split is signed with
 # Discord's certificate, every locator finds its target (`sigscan check`),
 # props.in keeps its indices and the host name table numbers every name the
-# runtime uses. A passing build goes into web/discord.json through a pull
-# request the bot opens; phones and the site read that file from main. Someone
-# merges it after trying the build on a phone, since these checks miss
+# runtime uses. A passing build goes into web/discord.json through a Gerrit
+# change the bot uploads; phones and the site read that file from main. Someone
+# submits it after trying the build on a phone, since these checks miss
 # behaviour changes (layouts, hooks that resolve but misbehave).
 #
-# The bot is a GitHub App (its client ID is the BOT_CLIENT_ID repository
-# variable and its key the BOT_PRIVATE_KEY secret) because pull requests that
-# GITHUB_TOKEN opens never run CI.
+# The bot is the sunbird-bot Gerrit account, and its SSH key is the
+# GERRIT_SSH_KEY secret.
 on:
   schedule:
     - cron: '41 */6 * * *'
@@ -78,13 +77,6 @@ jobs:
     if: needs.verify.outputs.version != ''
     runs-on: ubuntu-latest
     steps:
-      - id: app
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.BOT_CLIENT_ID }}
-          private-key: ${{ secrets.BOT_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -97,19 +89,25 @@ jobs:
           jq --slurpfile android "$RUNNER_TEMP/discord.json" '.android = $android[0]' web/discord.json > "$RUNNER_TEMP/merged.json"
           mv "$RUNNER_TEMP/merged.json" web/discord.json
       - env:
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          GERRIT_SSH_KEY: ${{ secrets.GERRIT_SSH_KEY }}
+          GERRIT_HOST_KEY: '[review-ssh.sunbird.tools]:67 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBnsUBEEJthyF0w7/y+jomCFzeCyqOOhJCL1nKOqZtR1'
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          branch="discord/$VERSION"
-          id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git switch --create "$branch"
-          git add web/discord.json
-          git commit --message "web: offer discord $VERSION"
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
-          if [ "$(gh pr view "$branch" --json state --jq .state 2>/dev/null)" != OPEN ]; then
-            gh pr create --head "$branch" --base main --title "web: offer discord $VERSION" \
-              --body "Discord $VERSION is signed by Discord, passes \`sigscan check\`, keeps the props.in indices and has every host name the runtime uses. Merge it after patching it on a phone (the site's version list has it once it's on the tracker) and checking that the bundled plugins and settings work, since merging offers it to every phone and makes it the site's default."
+          remote=ssh://sunbird-bot@review-ssh.sunbird.tools:67/sunbird
+          (umask 077; printf '%s\n' "$GERRIT_SSH_KEY" > "$RUNNER_TEMP/key")
+          printf '%s\n' "$GERRIT_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          ssh=(ssh -p 67 -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts")
+          export GIT_SSH_COMMAND="${ssh[*]}"
+          # One Change-Id per version, so the next run sees its change instead of uploading another.
+          change="I$(printf 'discord %s' "$VERSION" | sha1sum | cut -c1-40)"
+          if "${ssh[@]}" sunbird-bot@review-ssh.sunbird.tools gerrit query --format=JSON "change:$change" | grep -q '"project"'; then
+            echo "change $change already exists"
+            exit 0
           fi
+          git config user.name sunbird-bot
+          git config user.email sunbird-bot@review.sunbird.tools
+          git commit --quiet web/discord.json \
+            --message "web: offer discord $VERSION" \
+            --message "Discord $VERSION is signed by Discord, passes \`sigscan check\`, keeps the props.in indices and has every host name the runtime uses. Submit it after patching it on a phone and checking that the bundled plugins and settings work, since it offers the build to every phone and makes it the site's default." \
+            --message "Change-Id: $change"
+          git push "$remote" HEAD:refs/for/main%topic=discord

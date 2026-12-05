@@ -46,6 +46,8 @@ pub enum MountSlot {
    AccountActions,
    HeaderActions,
    ServerList,
+   /// Beside the search bar in the GIF picker.
+   GifPicker,
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +66,17 @@ pub struct ButtonSpec {
    /// Drawn in the accent tint, like a toggle that is on.
    pub active:   bool,
    pub disabled: bool,
+   /// Rows the button opens as a dropdown instead of sending `press`, from the node's `toggle`
+   /// children. Only the GIF picker draws them.
+   pub menu:     Vec<MenuEntry>,
+}
+
+/// A row in a mounted button's dropdown, sending `toggled` to `tag` when pressed.
+#[derive(Clone, Debug)]
+pub struct MenuEntry {
+   pub label: String,
+   pub on:    bool,
+   pub tag:   u32,
 }
 
 /// A bar filled to `value` (0 to 1), with `start` and `end` under its ends.
@@ -308,7 +321,7 @@ pub enum TextStyle {
    Muted,
    Heading,
    Label,
-   Code,
+   Code { highlight: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

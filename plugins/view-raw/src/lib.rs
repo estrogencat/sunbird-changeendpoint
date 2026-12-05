@@ -140,7 +140,9 @@ fn show(message: &sunbird::plugin::json::Value) -> Result<(), String> {
       root.insert(&text_node(&raw, TextStyle::Code, 202)?, None);
    }
    root.insert(&text_node("Raw JSON", TextStyle::Heading, 203)?, None);
-   root.insert(&text_node(&json, TextStyle::Code, 204)?, None);
+   let code = text_node(&json, TextStyle::Code, 204)?;
+   code.set_code_highlight(true).map_err(|err| err.name())?;
+   root.insert(&code, None);
 
    let mounted = open_page(&title, &root).map_err(|err| err.name())?;
    PAGE.set(Some(Page {
@@ -158,7 +160,7 @@ struct ViewRaw;
    grants: [],
    tags: Hook,
    description: "Opens a message's raw text and JSON in a viewer",
-   version: "1.2.2",
+   version: "1.2.3",
    author: "cmdr-chara",
 )]
 impl Plugin for ViewRaw {

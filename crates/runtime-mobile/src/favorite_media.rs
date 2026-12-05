@@ -14,25 +14,18 @@ use phoenix_sigs::locate::{
    mobile,
 };
 
-static PATCHES: OnceLock<[CodePatch; 4]> = OnceLock::new();
+static PATCHES: OnceLock<Option<[CodePatch; 4]>> = OnceLock::new();
 /// The handles of plugins holding the star on, patched while any does.
 static HOLDS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-/// Locates the viewer's star gate while the shared index is alive.
-pub fn install() {
-   let Some(state) = phoenix_runtime::state() else {
-      return;
-   };
-   match crate::with_index(&state.image, mobile::viewer_star) {
-      Ok(patches) => {
-         let _ = PATCHES.set(patches);
-      },
-      Err(err) => log::warn!("favorite media: {err}"),
-   }
-}
-
 pub fn take() -> Result<u64, UiRefusal> {
-   let Some(patches) = PATCHES.get() else {
+   let patches = PATCHES.get_or_init(|| {
+      let state = phoenix_runtime::state()?;
+      crate::located::get("viewer_star", &state.image, false, mobile::viewer_star)
+         .inspect_err(|err| log::warn!("favorite media: {err}"))
+         .ok()
+   });
+   let Some(patches) = patches.as_ref() else {
       return Err(UiRefusal::NotFoundInThisBuild);
    };
    let mut holds = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -56,7 +49,7 @@ pub fn release(handle: u64) -> bool {
    };
    holds.swap_remove(at);
    if holds.is_empty()
-      && let Some(patches) = PATCHES.get()
+      && let Some(patches) = PATCHES.get().and_then(Option::as_ref)
    {
       write(patches, false);
    }

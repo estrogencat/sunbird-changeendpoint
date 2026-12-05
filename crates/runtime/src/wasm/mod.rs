@@ -1057,8 +1057,8 @@ impl Plugin {
 #[derive(Default)]
 pub struct Choices {
    /// `None` when the user never toggled it, so its default applies.
-   enabled: Option<bool>,
-   chosen:  BTreeMap<String, Chosen>,
+   pub(super) enabled: Option<bool>,
+   chosen:             BTreeMap<String, Chosen>,
 }
 
 #[derive(Default, serde::Deserialize)]

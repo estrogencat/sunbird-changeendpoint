@@ -2983,6 +2983,16 @@ fn build_code_box(
    Some(box_div)
 }
 
+fn push_code_box(mut parent: RawDiv, code: RawDiv, id: &str, page: u64, key: u64) -> RawDiv {
+   if crate::selectable::ready() {
+      let mut region = crate::selectable::code_box(code, id, page, key);
+      gpui::push_any(&mut parent, &mut region);
+      parent
+   } else {
+      gpui::push_div(parent, code)
+   }
+}
+
 /// What a tab stands for in drawn code, which has no tab stops.
 const TAB: &str = "    ";
 
@@ -3141,12 +3151,7 @@ fn build_page_body(
             let mut block = titled_block(6.0, None, title.as_deref())?;
             let id = format!("sunbird-code-{sec_idx}");
             if let Some(code_box) = build_code_box(msym, &id, text, *monospace, *highlight) {
-               if crate::selectable::ready() {
-                  let mut any = crate::selectable::code_box(code_box, &id, page, sec_idx as u64);
-                  gpui::push_any(&mut block, &mut any);
-               } else {
-                  block = gpui::push_div(block, code_box);
-               }
+               block = push_code_box(block, code_box, &id, page, sec_idx as u64);
             }
             body = gpui::push_div(body, block);
          },
@@ -3440,7 +3445,13 @@ impl Tree<'_> {
    ) -> Option<RawDiv> {
       let argb = color.map(|rgb| 0xFF00_0000 | rgb);
       let (font_px, argb) = match style {
-         TextStyle::Code => return build_code_box(self.msym, &self.id(node), text, true, false),
+         TextStyle::Code { highlight } => {
+            let id = self.id(node);
+            let code = build_code_box(self.msym, &id, text, true, highlight)?;
+            let mut outer = gpui::v_stack(0.0)?;
+            gpui::style_div(&mut outer, |s| s.length(s.at.size[0], W_FULL));
+            return Some(push_code_box(outer, code, &id, self.page, u64::from(node.key)));
+         },
          TextStyle::Heading => (17.0, argb),
          TextStyle::Label => (12.0, argb.or_else(|| Some(col_muted()))),
          TextStyle::Muted => (13.5, argb.or_else(|| Some(col_muted()))),

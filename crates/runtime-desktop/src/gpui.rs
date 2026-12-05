@@ -2571,7 +2571,6 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
    let pal = crate::mana_theme::sunbird_palette();
    let text = crate::mana_theme::color_to_hsla(pal.text, None);
    let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
-   let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
    let danger = crate::mana_theme::color_to_hsla(pal.danger, None);
    let positive = crate::mana_theme::color_to_hsla(pal.positive, None);
 
@@ -2580,9 +2579,9 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
    let mut top = b.h_row(12.0, true);
    let mut names = b.v_stack(4.0);
    let counts = if total == 0 {
-      format!("v{} · No plugins installed yet", update::VERSION)
+      format!("v{RELEASE} · No plugins installed yet")
    } else {
-      format!("v{} · {enabled} of {total} plugins on", update::VERSION)
+      format!("v{RELEASE} · {enabled} of {total} plugins on")
    };
    // The styled lines need optional symbols; a build without them still names
    // Sunbird and its version through the required text block.
@@ -2604,7 +2603,7 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
       "sunbird-header-reload",
       "Reload All",
       BtnVariant::Secondary,
-      BtnSize::Small,
+      BtnSize::Medium,
       Action::ReloadAll,
    );
    actions = b.push_button(
@@ -2612,21 +2611,22 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
       "sunbird-header-devtools",
       "DevTools",
       BtnVariant::Secondary,
-      BtnSize::Small,
+      BtnSize::Medium,
       Action::OpenDevTools,
    );
    top = b.push_div(top, actions);
    header = b.push_div(header, top);
 
-   // What is wrong or waiting, then where the console is. A healthy build shows
-   // only the console chip, so the row never crowds the title.
+   // What is wrong or waiting. A healthy, current build shows no chips.
    let mut chips = b.h_row(8.0, false);
+   let mut shown = false;
    let failed = crate::health::snapshot().feature_failures().len();
    if failed > 0 {
       let plural = if failed == 1 { "patch" } else { "patches" };
       let label = format!("{failed} {plural} off on this Discord build");
       if let Some(chip) = b.chip(&label, danger, 0.16) {
          chips = b.push_div(chips, chip);
+         shown = true;
       }
    }
    let waiting = update::found().is_some_and(|found| {
@@ -2636,10 +2636,10 @@ fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
       && let Some(chip) = b.chip("Update available", positive, 0.16)
    {
       chips = b.push_div(chips, chip);
+      shown = true;
    }
-   let console = format!("DevTools: {}", phoenix_ui_desktop::DEVTOOLS_SHORTCUT);
-   if let Some(chip) = b.chip(&console, accent, 0.10) {
-      chips = b.push_div(chips, chip);
+   if !shown {
+      return header;
    }
    b.push_div(header, chips)
 }
@@ -3674,6 +3674,10 @@ fn discord_row(b: &Builder) -> RawDiv {
    b.push_div(stack, b.progress_bar(fraction))
 }
 
+/// The release this build belongs to. `update::VERSION` is the build stamp the
+/// site compares, which reads as noise in the header.
+const RELEASE: &str = env!("CARGO_PKG_VERSION");
+
 const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
 
 fn server_row(b: &Builder) -> RawDiv {
@@ -3751,7 +3755,9 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
       }
    }
    (
-      status.unwrap_or_else(|| format!("Sunbird {} is up to date.", update::VERSION)),
+      status.unwrap_or_else(|| {
+         format!("Sunbird {RELEASE} is up to date (build {}).", update::VERSION)
+      }),
       "Check for Updates",
       BtnVariant::Secondary,
       Action::CheckUpdates,

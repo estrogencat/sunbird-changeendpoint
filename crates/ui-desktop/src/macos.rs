@@ -566,9 +566,9 @@ fn start_status_item() {
                   ns_string(action.label()),
                   sel(c"sunbirdTray:"),
                   // An uppercase key adds Shift to the default Command, so
-                  // the menu shows the monitor's Shift-Command-C.
+                  // the menu shows the monitor's Shift-Command-X.
                   ns_string(if matches!(action, TrayAction::OpenDevtools) {
-                     "C"
+                     "X"
                   } else {
                      ""
                   }),
@@ -591,14 +591,14 @@ struct Shortcut {
    run:       fn(),
 }
 
-/// Sunbird's shortcuts while Discord is focused: Command-Shift-C opens its
+/// Sunbird's shortcuts while Discord is focused: Command-Shift-X opens its
 /// `DevTools`, which Discord leaves free. Matched by physical key code so
 /// non-Latin layouts (Russian, Greek, etc.) trigger the same key.
-const KVK_ANSI_C: u16 = 0x08;
+const KVK_ANSI_X: u16 = 0x07;
 const SHORTCUTS: [Shortcut; 1] = [Shortcut {
    modifiers: COMMAND_SHIFT,
-   code:      KVK_ANSI_C,
-   label:     "c",
+   code:      KVK_ANSI_X,
+   label:     "x",
    run:       crate::open_devtools,
 }];
 
@@ -725,6 +725,6 @@ fn start_shortcuts() {
    if monitor.is_null() {
       log::info!("shortcuts: AppKit refused the key monitor");
    } else {
-      log::info!("shortcuts: Command-Shift-C opens DevTools");
+      log::info!("shortcuts: Command-Shift-X opens DevTools");
    }
 }

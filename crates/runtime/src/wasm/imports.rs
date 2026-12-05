@@ -50,6 +50,7 @@ use crate::{
    Decoration,
    Holding,
    IconSpec,
+   MenuEntry,
    MountSlot,
    PanelButtonSpec,
    PanelSpec,
@@ -777,7 +778,7 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
       return Rewritten::Kept(None);
    };
    let hooks = hooks_for(event, true, &parsed);
-   let current = Doc::shared(parsed);
+   let mut current = Doc::shared(parsed);
    let mut accepted = None::<String>;
    let mut vouched = Vouched::default();
    let mut edited = false;
@@ -785,6 +786,12 @@ pub fn before(event: EventId, name: &str, json: &str) -> Rewritten {
       let Some(session) = session.upgrade() else {
          continue;
       };
+      // An earlier hook can retain an entity in its resource table, which must
+      // not see this hook's edits.
+      if Arc::get_mut(&mut current).is_none() {
+         let snapshot = lock(&current).parsed.clone();
+         current = Doc::shared(snapshot);
+      }
       lock(&current).changed = false;
       let lease = Lease::new(&current, true);
       let verdict = session.blocking(async |accessor, exports| {
@@ -1951,16 +1958,49 @@ impl ui::HostUserPanel for Guest {
    }
 }
 
-fn button_of(component: &ui::Component) -> Option<ButtonSpec> {
-   let ui::Component::Button(button) = component else {
+fn button_of(node: &NodeData) -> Option<ButtonSpec> {
+   let ui::Component::Button(button) = &node.component else {
       return None;
    };
+   let menu = node
+      .children
+      .iter()
+      .filter_map(|child| {
+         let child = lock(child);
+         let ui::Component::Toggle(toggle) = &child.component else {
+            return None;
+         };
+         Some(MenuEntry {
+            label: toggle.label.clone(),
+            on:    toggle.on,
+            tag:   child.tag,
+         })
+      })
+      .collect();
    Some(ButtonSpec {
       label:    button.label.clone(),
       icon:     button.icon.clone().map(IconSpec::from),
       active:   button.active,
       disabled: button.disabled,
+      menu,
    })
+}
+
+/// Redraws the mounted button at or above `tree`, whose dropdown rows come from its children.
+fn update_mounted(tree: &Arc<Mutex<NodeData>>) {
+   let mut at = Some(Arc::clone(tree));
+   while let Some(node) = at {
+      let data = lock(&node);
+      if let Some(id) = data.mounted {
+         let button = button_of(&data);
+         drop(data);
+         if let (Some(button), Some(platform)) = (button, crate::platform()) {
+            platform.update_button(id, &button);
+         }
+         return;
+      }
+      at = data.parent.upgrade();
+   }
 }
 
 pub(crate) const fn refusal(refused: UiRefusal) -> ui::UiError {
@@ -1988,11 +2028,8 @@ impl ui::HostNode for Guest {
          return Err(ui::UiError::WrongKind);
       }
       data.component = component;
-      let mounted = data.mounted.zip(button_of(&data.component));
       drop(data);
-      if let (Some((id, button)), Some(platform)) = (mounted, crate::platform()) {
-         platform.update_button(id, &button);
-      }
+      update_mounted(&tree);
       pages::redraw(&tree);
       Ok(())
    }
@@ -2034,6 +2071,7 @@ impl ui::HostNode for Guest {
          .unwrap_or(data.children.len());
       data.children.insert(at, child);
       drop(data);
+      update_mounted(&parent);
       pages::redraw(&parent);
    }
 
@@ -2048,6 +2086,7 @@ impl ui::HostNode for Guest {
       drop(data);
       if removed {
          lock(&child).parent = Weak::new();
+         update_mounted(&parent);
          pages::redraw(&parent);
       }
    }
@@ -2058,6 +2097,18 @@ impl ui::HostNode for Guest {
       };
       lock(&tree).typed = Some(text);
       pages::redraw(&tree);
+   }
+
+   fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      if !matches!(&data.component, ui::Component::Text(text) if text.style == ui::TextStyle::Code) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.highlight = enabled;
+      drop(data);
+      pages::redraw(&tree);
+      Ok(())
    }
 
    fn drop(&mut self, node: Resource<Node>) -> wasmtime::Result<()> {
@@ -2094,13 +2145,14 @@ impl ui::Host for Guest {
          "account-actions" => MountSlot::AccountActions,
          "header-actions" => MountSlot::HeaderActions,
          "server-list" => MountSlot::ServerList,
+         "gif-picker" => MountSlot::GifPicker,
          "settings-page" => return Err(ui::UiError::NotOnThisPlatform),
          _ => return Err(ui::UiError::NotFoundInThisBuild),
       };
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.tree(&root)?;
       let mut node = lock(&tree);
-      let button = button_of(&node.component).ok_or(ui::UiError::NotOnThisPlatform)?;
+      let button = button_of(&node).ok_or(ui::UiError::NotOnThisPlatform)?;
       let id = next_id();
       platform
          .mount_button(&self.plugin.name, slot, id, &button)
@@ -2328,9 +2380,18 @@ pub(crate) fn place_here() -> Place {
 
 /// Sends a press to the plugin that mounted the button with platform id `id`.
 pub fn pressed(id: u64) {
+   send_mounted(id, None, UiEvent::Press);
+}
+
+/// A press on the dropdown row of button `id` sending `toggled` to `tag`.
+pub fn menu_toggled(id: u64, tag: u32, on: bool) {
+   send_mounted(id, Some(tag), UiEvent::Toggled(on));
+}
+
+fn send_mounted(id: u64, row: Option<u32>, event: UiEvent) {
    let Some((session, tag)) = lock(&MOUNTS)
       .get(&id)
-      .and_then(|mount| Some((mount.session.upgrade()?, mount.tag)))
+      .and_then(|mount| Some((mount.session.upgrade()?, row.unwrap_or(mount.tag))))
    else {
       return;
    };
@@ -2338,11 +2399,7 @@ pub fn pressed(id: u64) {
    session.run(Box::new(move |accessor, exports| {
       Box::pin(async move {
          match exports.ui.as_ref() {
-            Some(handler) => {
-               handler
-                  .call_on_event(accessor, tag, UiEvent::Press, place)
-                  .await
-            },
+            Some(handler) => handler.call_on_event(accessor, tag, event, place).await,
             None => Ok(()),
          }
       })

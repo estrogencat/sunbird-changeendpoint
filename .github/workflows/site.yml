@@ -160,8 +160,12 @@ jobs:
       # only. version.json above keeps their CRCs.
       - run: |
           version=$(nix run nixpkgs#fq -- -r .workspace.package.version Cargo.toml)
-          gh release upload "v$version" --clobber --repo "$GITHUB_REPOSITORY" \
-            web/plugins/sunbird-windows-x86_64.exe web/plugins/sunbird-windows-aarch64.exe
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+            gh release upload "v$version" --clobber --repo "$GITHUB_REPOSITORY" \
+              web/plugins/sunbird-windows-x86_64.exe web/plugins/sunbird-windows-aarch64.exe
+          else
+            echo "::warning::v$version has no release, so its Windows launchers are not published"
+          fi
           rm web/plugins/sunbird-windows-*.exe
         env:
           GH_TOKEN: ${{ github.token }}

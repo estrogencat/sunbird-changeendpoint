@@ -148,7 +148,7 @@ fn installed_from_splits(base: &str) -> bool {
 /// Writes `base` with `loader` swapped in and signed to `path`.
 fn write_update(base: &str, loader: &patcher::Library, path: &Path) -> Result<(), String> {
    let map = crate::host::Map::open(base).map_err(|err| format!("{base}: {err}"))?;
-   let apk = patcher::swap_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
+   let apk = patcher::swap_installed_loader(map.bytes(), loader).map_err(|err| err.to_string())?;
    write_apk(&apk, path)
 }
 

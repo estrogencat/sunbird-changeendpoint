@@ -313,9 +313,12 @@ fn styled(text: &str, style: TextStyle, color: Option<u32>) -> Draft {
       TextStyle::Label => label(text, 12.0, 600, color.unwrap_or(MUTED)),
       TextStyle::Muted => label(text, 14.0, 400, color.unwrap_or(MUTED)),
       TextStyle::Body => label(text, 14.0, 400, color.unwrap_or(TEXT)),
-      TextStyle::Code => {
+      TextStyle::Code { highlight } => {
          let mut code = label(text, 12.0, 400, color.unwrap_or(TEXT));
          code.set(Prop::FONT_FAMILY, Some(str("monospace")));
+         if highlight {
+            super::pages::highlight_code(&mut code, text);
+         }
          view(
             ViewKind::View,
             vec![

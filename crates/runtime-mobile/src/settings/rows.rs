@@ -172,9 +172,10 @@ pub fn switch_row(
    }
    if let Some(track) = row.kids.get_mut(2).and_then(|wrap| wrap.kids.get_mut(0)) {
       track.press = Some(toggle);
-      animate(track, &layouts.track_worklet, &layouts.track_off, on);
+      let (track_worklet, knob_worklet) = super::batch::switch_worklets();
+      animate(track, track_worklet, &layouts.track_off, on);
       if let Some(knob) = track.kids.get_mut(0) {
-         animate(knob, &layouts.knob_worklet, &layouts.knob_off, on);
+         animate(knob, knob_worklet, &layouts.knob_off, on);
       }
    }
    if icon.is_none() {

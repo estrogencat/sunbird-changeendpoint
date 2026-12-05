@@ -38,6 +38,7 @@ mod fetch;
 mod folder_icons;
 mod forward;
 mod gateway_send;
+mod gif_picker;
 mod gifs;
 mod gpui_font;
 mod gpui_theme;
@@ -57,6 +58,7 @@ mod modal;
 #[cfg(windows)]
 mod net_refresh;
 mod notices;
+mod observers;
 mod onboarding;
 mod os;
 mod reactions;
@@ -410,6 +412,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
+   feature("gif_picker", || gif_picker::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
       views::install(&ix);
@@ -462,6 +465,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
          require(discord::hooked(), "the HTTP transport is not hooked"),
       );
       feature("gateway_send", || gateway_send::install(&image, &ix));
+      feature("dispatch_observers", || observers::install(&image, &ix));
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
@@ -515,6 +519,7 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
       let ix = located::LazyIndex::new(&image);
       discord::install(&image, &ix);
       gateway_send::install(&image, &ix);
+      observers::install(&image, &ix);
       phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
    })();
    // Without a runtime `started` never runs, so the offer to update is made
@@ -564,25 +569,24 @@ fn open_access_gate(
 /// What opens beside the gate: message alerts a gated client drops, and on
 /// macOS the webview stacking hCaptcha needs.
 fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   if X86_CODE {
-      health::feature("notification_gate", || open_notification_gate(image, ix));
-   } else {
-      health::feature("notification_gate", || close_enforced(image, ix));
-      // Linux's webviews have no frame to order under.
-      #[cfg(target_os = "macos")]
+   health::feature("notification_gate", || close_enforced(image, ix));
+   // Linux's webviews have no frame to order under.
+   #[cfg(target_os = "macos")]
+   if !X86_CODE {
       health::feature("webview_pages", || keep_pages_over_frame(image, ix));
    }
 }
 
-/// Makes arm64's `client_access::enforced` answer false. `push_access` asks
-/// it without the access function and drops every message alert for a gated
-/// account, notifications and their sounds included.
+/// Makes `client_access::enforced` answer false, so no check drops message
+/// alerts for a gated account, notifications and their sounds included.
 fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
+   use phoenix_sigs::locate::{RETURN_FALSE, X86_RETURN_FALSE};
+   let answer: &[u8] = if X86_CODE { &X86_RETURN_FALSE } else { &RETURN_FALSE };
    let enforced = located::get("locate::access_enforced", || {
       phoenix_sigs::locate::access_enforced(ix).map(|func| func.start)
    });
    // SAFETY: as for the access function in `open_access_gate`.
-   match enforced.map(|at| unsafe { image.write_code(at, &phoenix_sigs::locate::RETURN_FALSE) }) {
+   match enforced.map(|at| unsafe { image.write_code(at, answer) }) {
       Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
       Ok(Err(err)) => log::error!("access gate: {err}"),
       Err(err) => log::warn!("access gate: {err}, message alerts stay off"),
@@ -635,31 +639,6 @@ fn route_direct_calls(image: &Image<'static>) {
       "desktop: {hooked} of {} gateway handlers hooked for direct calls",
       handlers.len()
    );
-}
-
-/// Makes the `surfaces` notification provider decline message alerts, which it
-/// claims and returns empty on a gated client, so the planner's fallback builds
-/// the real one. The x86 counterpart of macOS's [`close_enforced`].
-fn open_notification_gate(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   let decline: &[u8] = match phoenix_hook::x86::Abi::of(image) {
-      phoenix_hook::x86::Abi::SysV => &[0x31, 0xC0, 0xC3],
-      phoenix_hook::x86::Abi::Win64 => &[0x31, 0xC0, 0x90],
-   };
-   let gate = match crate::located::get("locate::notification_gate", || {
-      phoenix_sigs::locate::notification_gate(ix)
-   }) {
-      Ok(gate) => gate,
-      Err(err) => {
-         log::warn!("notification gate: {err}, leaving it");
-         return;
-      },
-   };
-   // SAFETY: Discord's own code, written from `DllMain` or the constructor
-   // before it runs.
-   match unsafe { image.write_code(gate, decline) } {
-      Ok(()) => log::info!("notification gate: open"),
-      Err(err) => log::error!("notification gate: {err}"),
-   }
 }
 
 /// Rewrites `build_expiry`'s state to its own "not expiring" path, so a build
@@ -741,6 +720,7 @@ impl Platform for Desktop {
          MountSlot::AccountActions => buttons::account_hooked(),
          MountSlot::HeaderActions => toolbar::ready(),
          MountSlot::ServerList => server_list::ready(),
+         MountSlot::GifPicker => gif_picker::buttons_ready(),
       };
       if !drawn {
          return Err(UiRefusal::NotFoundInThisBuild);
@@ -790,6 +770,15 @@ impl Platform for Desktop {
             }
          },
          Some(MountSlot::ServerList) => server_list::set(server_list::Button { id, label }),
+         Some(MountSlot::GifPicker) => gif_picker::set_button(
+            buttons::Button {
+               id,
+               label,
+               tint: button.active.then_some(ACCENT),
+               icon: button.icon.as_ref().and_then(icons::path),
+            },
+            button.menu.clone(),
+         ),
          None => {},
       }
    }
@@ -803,6 +792,7 @@ impl Platform for Desktop {
          Some(MountSlot::ComposerActions | MountSlot::AccountActions) => buttons::remove(&[id]),
          Some(MountSlot::HeaderActions) => toolbar::remove(id),
          Some(MountSlot::ServerList) => server_list::remove(&[id]),
+         Some(MountSlot::GifPicker) => gif_picker::remove(id),
          None => folder_icons::remove(id),
       }
    }

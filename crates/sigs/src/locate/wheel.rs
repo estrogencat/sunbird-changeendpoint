@@ -19,6 +19,7 @@ use crate::{
    Found,
    index::{
       Index,
+      Isa,
       Op,
    },
 };
@@ -26,6 +27,9 @@ use crate::{
 /// Why a build other than Linux reports no wheel handlers: other platforms
 /// take another branch of the handlers, with other distances.
 pub const LINUX_ONLY: &str = "Linux only";
+/// arm64 loads the constant through an FP load the index does not record as
+/// a global access, so the 53/3 constant has no loaders there.
+pub const X86_ONLY: &str = "arm64 not supported yet";
 
 /// What the handlers scroll per line of a whole notch.
 pub const PER_LINE: f64 = 53.0 / 3.0;
@@ -48,6 +52,9 @@ pub struct Wheel {
 pub fn wheel(ix: &Index<'_>) -> Found<Wheel> {
    if ix.image.format != Format::Elf {
       return Err(LINUX_ONLY.to_owned());
+   }
+   if ix.isa == Isa::Aarch64 {
+      return Err(X86_ONLY.to_owned());
    }
    let mut constants = ix
       .text(&PER_LINE.to_le_bytes())

@@ -451,6 +451,16 @@ pub mod buttons {
          out.assume_init()
       }
    }
+   /// `button` drawn like the chat bar's own, with its label as a tooltip
+   /// where Mana's `Clickable` was found.
+   pub fn element(button: &Button) -> Option<RawAnyElement> {
+      let cell = icon_button(button, 0.0)?;
+      match CLICKABLE.get() {
+         Some(found) => Some(tooltipped(cell, button, found, "sunbird-gif")),
+         None => gpui::div_any(cell),
+      }
+   }
+
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one, with
    /// `pad_rems` around it.

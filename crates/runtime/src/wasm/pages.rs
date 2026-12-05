@@ -61,6 +61,7 @@ pub struct NodeData {
    pub(crate) page:      Option<u64>,
    /// What the user typed into an input, which replaces its `initial`.
    pub(crate) typed:     Option<String>,
+   pub(crate) highlight: bool,
 }
 
 impl NodeData {
@@ -76,6 +77,7 @@ impl NodeData {
          mounted: None,
          page: None,
          typed: None,
+         highlight: false,
       }))
    }
 }
@@ -123,7 +125,13 @@ fn kind(data: &NodeData) -> PageKind {
       ui::Component::Text(text) => {
          PageKind::Text {
             text:  text.value.clone(),
-            style: text.style.into(),
+            style: match text.style {
+               ui::TextStyle::Body => TextStyle::Body,
+               ui::TextStyle::Muted => TextStyle::Muted,
+               ui::TextStyle::Heading => TextStyle::Heading,
+               ui::TextStyle::Label => TextStyle::Label,
+               ui::TextStyle::Code => TextStyle::Code { highlight: data.highlight },
+            },
             color: text.color,
          }
       },
@@ -188,18 +196,6 @@ impl From<ui::Align> for Align {
          ui::Align::Center => Self::Center,
          ui::Align::End => Self::End,
          ui::Align::Stretch => Self::Stretch,
-      }
-   }
-}
-
-impl From<ui::TextStyle> for TextStyle {
-   fn from(style: ui::TextStyle) -> Self {
-      match style {
-         ui::TextStyle::Body => Self::Body,
-         ui::TextStyle::Muted => Self::Muted,
-         ui::TextStyle::Heading => Self::Heading,
-         ui::TextStyle::Label => Self::Label,
-         ui::TextStyle::Code => Self::Code,
       }
    }
 }

@@ -4,8 +4,8 @@
 //!
 //! The splits this phone needs come from the tracker the file names, each
 //! checked against its hash, and merge with the site's loader and the
-//! installed APK's plugins into one APK, signed like the site's, under the
-//! installed package and label, so it installs over this one and keeps the
+//! installed APK's native libraries into one APK, signed like the site's, under
+//! the installed package and label, so it installs over this one and keeps the
 //! login.
 
 use std::{
@@ -24,7 +24,6 @@ use std::{
 };
 
 use patcher::{
-   Bundled,
    LOADER,
    Library,
    PackageName,
@@ -35,7 +34,6 @@ use patcher::{
    zip,
 };
 use phoenix_runtime::{
-   Code,
    fetch,
    update::DISCORD_BUILDS,
 };
@@ -445,23 +443,11 @@ fn update(build: &Build) -> Result<(), String> {
    progress.at = names.len();
    set(State::Running(build.clone(), progress.clone()));
    let loader = crate::loader::download()?;
-   // Installed plugins live in the app's files and outlast the update, so only
-   // the bundled ones ride along.
-   let plugins = phoenix_runtime::plugins()
-      .into_iter()
-      .filter_map(|plugin| {
-         let bundled = match phoenix_runtime::bundled(&plugin.name)? {
-            Code::Js(source) => Bundled::Js(source),
-            Code::Wasm(bytes) => Bundled::Wasm(bytes),
-         };
-         Some((plugin.name, bundled))
-      })
-      .collect();
    // `wanted` puts the ABI split second.
    let mut libraries = carried(&apks[1])?;
    libraries.push(loader);
    let prepared = Payload {
-      runtime: Some(Runtime { libraries, plugins }),
+      runtime: Some(Runtime { libraries, plugins: BTreeMap::new() }),
       frida:   None,
    }
    .prepare()

@@ -50,7 +50,7 @@ pub const DISCORD_BUILDS: &str = "https://update.sunbird.tools/discord.json";
 static MARKER: &str = concat!("phoenix-version:", env!("PHOENIX_VERSION"), ";");
 
 #[derive(serde::Deserialize)]
-struct Site {
+pub(crate) struct Site {
    loader:        String,
    #[serde(default)]
    loader_crcs:   BTreeMap<String, u32>,
@@ -59,6 +59,27 @@ struct Site {
    plugins:       BTreeMap<String, u32>,
    #[serde(default)]
    wasm_plugins:  BTreeMap<String, u32>,
+}
+
+impl Site {
+   pub(crate) fn fetch() -> Result<Self, String> {
+      let body =
+         crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
+      serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))
+   }
+
+   pub(crate) fn selected(&self, name: &str) -> Result<crate::Code, String> {
+      if outdated(&self.loader) {
+         return Err(format!("update Sunbird to {} first", self.loader));
+      }
+      if let Some(&crc) = self.wasm_plugins.get(name) {
+         download_component(name, Some(crc)).map(crate::Code::Wasm)
+      } else if let Some(&crc) = self.plugins.get(name) {
+         download_plugin(name, Some(crc)).map(crate::Code::Js)
+      } else {
+         Err(format!("{name} is no longer in the official catalog"))
+      }
+   }
 }
 
 /// What the site has that this install lacks.
@@ -283,9 +304,7 @@ pub fn outdated(min_sunbird: &str) -> bool {
 /// Asks the site what this install lacks, and remembers it for [`found`].
 /// `None` means up to date.
 fn query() -> Result<Option<Update>, String> {
-   let body = crate::fetch::get(&format!("{ASSETS}version.json")).map_err(|err| err.to_string())?;
-   let site =
-      serde_json::from_slice::<Site>(&body).map_err(|err| format!("version.json: {err}"))?;
+   let site = Site::fetch()?;
    let loader = (site.loader.as_str() > VERSION).then_some(site.loader);
    let updates_loader = crate::platform().is_some_and(<dyn crate::Platform>::updates_loader);
    // Plugins come along with an in-app loader update, so one tap brings both. Elsewhere the
@@ -652,9 +671,13 @@ fn install_update(
    if !adds.is_empty() && !allow(&adds) {
       return Ok(Outcome::Declined(adds));
    }
+   let _guard = crate::initial_plugins::file_lock();
+   if crate::reach(name).is_none() {
+      return Err(format!("{name} was uninstalled"));
+   }
    match fetched {
-      Fetched::Js(source) => crate::save_source(name, source),
-      Fetched::Wasm(bytes) => crate::save_wasm(name, bytes),
+      Fetched::Js(source) => crate::save_source_locked(name, source, true),
+      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, bytes),
    }
    .map_err(|err| err.to_string())?;
    Ok(Outcome::Installed)
@@ -764,6 +787,10 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
    let mut failed = Vec::new();
    for name in &update.plugins {
       let staged = download(name, update).and_then(|fetched| {
+         let _guard = crate::initial_plugins::file_lock();
+         if crate::reach(name).is_none() {
+            return Err(format!("{name} was uninstalled"));
+         }
          // The user is asked about it at the next Update this loader runs.
          let adds = vet(name, &fetched)?;
          if !adds.is_empty() {
@@ -886,6 +913,11 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
 
 #[cfg(test)]
 mod tests {
+   use std::sync::atomic::{
+      AtomicUsize,
+      Ordering,
+   };
+
    use super::*;
 
    fn update(loader_crcs: &[(&str, u32)]) -> Update {
@@ -902,11 +934,16 @@ mod tests {
    }
 
    fn stage_dir() -> std::path::PathBuf {
+      // macOS clocks tick in microseconds, so tests starting together can
+      // read the same stamp.
+      static NEXT: AtomicUsize = AtomicUsize::new(0);
+      let n = NEXT.fetch_add(1, Ordering::Relaxed);
       let stamp = std::time::SystemTime::now()
          .duration_since(std::time::UNIX_EPOCH)
          .unwrap()
          .as_nanos();
-      let home = std::env::temp_dir().join(format!("sunbird-stage-{}-{stamp}", std::process::id()));
+      let home = std::env::temp_dir()
+         .join(format!("sunbird-stage-{}-{stamp}-{n}", std::process::id()));
       fs::create_dir_all(home.join(STAGED)).unwrap();
       home
    }

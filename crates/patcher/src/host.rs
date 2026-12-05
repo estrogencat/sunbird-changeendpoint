@@ -164,9 +164,9 @@ fn access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<usize
       .read(text.start, text.len())
       .ok_or_else(|| Error::Host(format!("{path}: .text outside every segment")))?;
 
-   let mut functions = references(file.machine, text.start, code)
-      .filter(|(_, target)| slots.contains(target))
-      .filter_map(|(at, _)| image.function_containing(at))
+   let mut functions = references_to(file.machine, text.start, code, &slots)
+      .into_iter()
+      .filter_map(|at| image.function_containing(at))
       .collect::<Vec<usize>>();
    functions.sort_unstable();
    functions.dedup();
@@ -202,87 +202,84 @@ fn section<'data, 'file>(
       .ok_or_else(|| Error::Host(format!("{path}: no {name} section")))
 }
 
-/// `(instruction, target)` for every PC-relative address the code forms. On
-/// arm64 that is `adrp` followed within four instructions by an `add` or 64-bit
-/// `ldr` on the same register. On `x86_64` it is a REX.W `lea` or `mov` from
-/// `[rip + disp32]`. ARM is [`thumb_references`].
-fn references(
-   machine: Machine,
-   base: usize,
-   code: &[u8],
-) -> Box<dyn Iterator<Item = (usize, usize)> + '_> {
+/// Instruction addresses whose PC-relative target is in `slots`. On arm64 that
+/// is `adrp` followed within four instructions by an `add` or 64-bit `ldr` on
+/// the same register. On `x86_64` it is a REX.W `lea` or `mov` from
+/// `[rip + disp32]`. ARM is [`thumb_references_to`].
+fn references_to(machine: Machine, base: usize, code: &[u8], slots: &[usize]) -> Vec<usize> {
+   if slots.is_empty() {
+      return Vec::new();
+   }
    match machine {
       Machine::Aarch64 => {
-         let words = code
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| u32::from_le_bytes(*word))
-            .collect::<Vec<u32>>();
-
-         Box::new((0..words.len()).flat_map(move |index| {
-            let word = words[index];
+         let chunks = code.as_chunks::<4>().0;
+         let mut found = Vec::new();
+         for (index, raw) in chunks.iter().enumerate() {
+            let word = u32::from_le_bytes(*raw);
+            if word & 0x9F00_0000 != 0x9000_0000 {
+               continue;
+            }
+            let imm = i64::from((word >> 29) & 3 | ((word >> 5) & 0x7_FFFF) << 2);
+            let imm = if imm & (1 << 20) != 0 {
+               imm - (1 << 21)
+            } else {
+               imm
+            };
+            let Ok(offset) = isize::try_from(imm << 12) else {
+               continue;
+            };
             let pc = base + 4 * index;
-            let is_adrp = word & 0x9F00_0000 == 0x9000_0000;
-            let page = is_adrp
-               .then(|| {
-                  let imm = i64::from((word >> 29) & 3 | ((word >> 5) & 0x7_FFFF) << 2);
-                  let imm = if imm & (1 << 20) != 0 {
-                     imm - (1 << 21)
-                  } else {
-                     imm
-                  };
-                  isize::try_from(imm << 12).ok()
-               })
-               .flatten()
-               .map(|offset| (pc & !0xFFF).wrapping_add_signed(offset));
+            let page = (pc & !0xFFF).wrapping_add_signed(offset);
             let register = word & 0x1F;
-
-            let partners = words
-               .get(index + 1..(index + 5).min(words.len()))
-               .unwrap_or_default();
-            partners
-               .iter()
-               .filter_map(move |&next| {
-                  let page = page?;
-                  let same = (next >> 5) & 0x1F == register;
-                  let imm12 = ((next >> 10) & 0xFFF) as usize;
-                  match next & 0xFFC0_0000 {
-                     0x9100_0000 if same => Some((pc, page + imm12)),
-                     0xF940_0000 if same => Some((pc, page + imm12 * 8)),
-                     _ => None,
-                  }
-               })
-               .collect::<Vec<_>>()
-         }))
+            for partner in &chunks[index + 1..(index + 5).min(chunks.len())] {
+               let next = u32::from_le_bytes(*partner);
+               if (next >> 5) & 0x1F != register {
+                  continue;
+               }
+               let imm12 = ((next >> 10) & 0xFFF) as usize;
+               let target = match next & 0xFFC0_0000 {
+                  0x9100_0000 => page + imm12,
+                  0xF940_0000 => page + imm12 * 8,
+                  _ => continue,
+               };
+               if slots.contains(&target) {
+                  found.push(pc);
+               }
+            }
+         }
+         found
       },
 
       Machine::X86_64 => {
-         Box::new((0..code.len().saturating_sub(7)).filter_map(move |at| {
+         let mut found = Vec::new();
+         for at in 0..code.len().saturating_sub(7) {
             let &[rex, opcode, modrm, ..] = &code[at..] else {
-               return None;
+               continue;
             };
             let rip_relative =
                matches!(rex, 0x48 | 0x4C) && matches!(opcode, 0x8B | 0x8D) && modrm & 0xC7 == 0x05;
             if !rip_relative {
-               return None;
+               continue;
             }
-            let disp = i32::from_le_bytes(code[at + 3..at + 7].try_into().ok()?);
-            Some((
-               base + at,
-               (base + at + 7).wrapping_add_signed(disp as isize),
-            ))
-         }))
+            let Ok(disp) = code[at + 3..at + 7].try_into().map(i32::from_le_bytes) else {
+               continue;
+            };
+            let target = (base + at + 7).wrapping_add_signed(disp as isize);
+            if slots.contains(&target) {
+               found.push(base + at);
+            }
+         }
+         found
       },
 
-      Machine::Arm => Box::new(thumb_references(base, code).into_iter()),
+      Machine::Arm => thumb_references_to(base, code, slots),
    }
 }
 
 /// Thumb-2 forms a `.data.rel.ro` address as `ldr Rn, [pc, #x]` or its `ldr.w`
 /// form, loading `target - (pc + 4)` from the literal pool, then `add Rn, pc`.
 /// The target itself never appears in the file.
-fn thumb_references(base: usize, code: &[u8]) -> Vec<(usize, usize)> {
+fn thumb_references_to(base: usize, code: &[u8], slots: &[usize]) -> Vec<usize> {
    let half = |at: usize| Some(u16::from_le_bytes(code.get(at..at + 2)?.try_into().ok()?));
    let word = |at: usize| Some(i32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?));
    let mut loaded = [None; 16];
@@ -311,7 +308,10 @@ fn thumb_references(base: usize, code: &[u8]) -> Vec<(usize, usize)> {
          let rn = usize::from((((first >> 7) & 1) << 3) | (first & 7));
          if let Some(offset) = loaded[rn] {
             let pc = base + at + 4;
-            found.push((base + at, pc.wrapping_add_signed(offset as isize)));
+            let target = pc.wrapping_add_signed(offset as isize);
+            if slots.contains(&target) {
+               found.push(base + at);
+            }
          }
       }
       at += 2;
