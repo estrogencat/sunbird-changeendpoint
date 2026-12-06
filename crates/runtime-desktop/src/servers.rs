@@ -2,7 +2,7 @@ use std::{
    collections::{BTreeMap, HashMap},
    fs,
    path::{Path, PathBuf},
-   sync::{Arc, Mutex, OnceLock, PoisonError},
+   sync::{Arc, LazyLock, Mutex, PoisonError},
    time::SystemTime,
 };
 
@@ -271,7 +271,7 @@ pub enum Route {
    Block,
 }
 
-static LEGACY: OnceLock<Server> = OnceLock::new();
+static FALLBACK: LazyLock<Option<Server>> = LazyLock::new(|| builtin().remove("spacebar"));
 static ROUTES: Mutex<Option<(Option<SystemTime>, Arc<Routes>)>> = Mutex::new(None);
 static ACTIVE: Mutex<Option<(Option<SystemTime>, Option<u64>)>> = Mutex::new(None);
 static VIEWER: Mutex<Option<Identity>> = Mutex::new(None);
@@ -294,10 +294,6 @@ fn viewer() -> Option<Identity> {
          });
    }
    *current
-}
-
-pub fn set_legacy(server: Server) {
-   let _ = LEGACY.set(server);
 }
 
 fn storage_file(data_dir: &Path) -> PathBuf {
@@ -453,10 +449,9 @@ pub fn viewing() -> Option<Identity> {
    viewer()
 }
 
-/// The legacy single server from `endpoints.json`, used for accounts no
-/// server claims.
-pub fn legacy() -> Option<&'static Server> {
-   LEGACY.get()
+/// The built-in Spacebar server, for Spacebar accounts no server claims.
+pub fn legacy<'a>() -> Option<&'a Server> {
+   FALLBACK.as_ref()
 }
 
 fn active_user() -> Option<u64> {
@@ -587,7 +582,7 @@ fn api_rest<'a>(url: &'a str, routes: &Routes) -> Option<&'a str> {
    DISCORD_APIS
       .into_iter()
       .chain(routes.apis())
-      .chain(LEGACY.get().map(|server| server.api.as_str()))
+      .chain(legacy().map(|server| server.api.as_str()))
       .filter(|base| {
          url.strip_prefix(base)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
@@ -650,11 +645,11 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
       None if routes.login_discord => DISCORD_API,
       None => routes
          .login()
-         .or_else(|| LEGACY.get())
+         .or_else(legacy)
          .map_or(DISCORD_API, |server| server.api.as_str()),
       Some(Identity::Discord) => DISCORD_API,
       Some(Identity::Jwt(id)) => {
-         let Some(server) = routes.of_user(id).or_else(|| LEGACY.get()) else {
+         let Some(server) = routes.of_user(id).or_else(legacy) else {
             log::warn!("servers: an account with no known server made a request, blocked");
             return Route::Block;
          };
@@ -697,7 +692,7 @@ pub fn gateway_for(token: &str) -> Option<Gateway> {
             .filter(|key| routes.servers.contains_key(*key));
          let server = key
             .and_then(|key| routes.servers.get(key))
-            .or_else(|| LEGACY.get())?;
+            .or_else(legacy)?;
          Some(Gateway {
             url: server.gateway.clone(),
             spacebar: true,
@@ -711,7 +706,7 @@ pub fn gateway_for(token: &str) -> Option<Gateway> {
 /// The server `identity`'s images come from, `None` for Discord's.
 pub fn media_server_of(identity: Identity) -> Option<Server> {
    match identity {
-      Identity::Jwt(id) => routes().of_user(id).or_else(|| LEGACY.get()).cloned(),
+      Identity::Jwt(id) => routes().of_user(id).or_else(legacy).cloned(),
       Identity::Discord | Identity::Unreadable => None,
    }
 }
@@ -723,8 +718,8 @@ pub fn media_server() -> Option<Server> {
       Some(Identity::Unreadable) | None => {},
    }
    match active_user() {
-      Some(id) => routes.of_user(id).or_else(|| LEGACY.get()).cloned(),
+      Some(id) => routes.of_user(id).or_else(legacy).cloned(),
       None if routes.login_discord => None,
-      None => routes.login().or_else(|| LEGACY.get()).cloned(),
+      None => routes.login().or_else(legacy).cloned(),
    }
 }

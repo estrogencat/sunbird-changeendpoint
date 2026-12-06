@@ -18,28 +18,10 @@ const GATEWAY: &[u8] = b"wss://gateway.discord.gg";
 const REMOTE_AUTH: &[u8] = b"wss://remote-auth-gateway.discord.gg/?v=2";
 const API_SUFFIX: &[u8] = b"/api/v9";
 const NO_REMOTE_AUTH: &str = "wss://remote-auth.invalid/";
-const SECRET_FILES: [&str; 2] = ["secrets.json", "secrets.dpapi"];
-
-#[derive(serde::Deserialize)]
-struct Session {
-   user_id: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(serde::Deserialize, serde::Serialize)]
-struct Config {
-   api: String,
-   gateway: String,
-   origin: Option<String>,
-   cdn: Option<String>,
-   media: Option<String>,
-}
-
 struct Target {
    api: String,
    origin: String,
    gateway: String,
-   cdn: Option<String>,
-   media: Option<String>,
 }
 
 struct Installed {
@@ -59,47 +41,6 @@ pub fn data_dir() -> PathBuf {
       },
       PathBuf::from,
    )
-}
-
-fn origin_of(url: &str) -> Option<String> {
-   let scheme_end = url.find("://")? + 3;
-   let path = url[scheme_end..]
-      .find('/')
-      .map_or(url.len(), |at| scheme_end + at);
-   Some(url[..path].to_owned())
-}
-
-fn target(config: Config) -> Result<Target, String> {
-   let api = config.api.trim_end_matches('/').to_owned();
-   let gateway = config.gateway.trim_end_matches('/').to_owned();
-   if !api.starts_with("https://") && !api.starts_with("http://") {
-      return Err(format!("api {api} is not an http(s) URL"));
-   }
-   if !gateway.starts_with("wss://") && !gateway.starts_with("ws://") {
-      return Err(format!("gateway {gateway} is not a ws(s) URL"));
-   }
-   let origin = match config.origin {
-      Some(origin) => origin.trim_end_matches('/').to_owned(),
-      None => origin_of(&api).ok_or_else(|| format!("api {api} has no origin"))?,
-   };
-   let host = |url: Option<String>, name: &str| -> Result<Option<String>, String> {
-      url.map(|url| {
-         let url = url.trim_end_matches('/').to_owned();
-         if url.starts_with("https://") || url.starts_with("http://") {
-            Ok(url)
-         } else {
-            Err(format!("{name} {url} is not an http(s) URL"))
-         }
-      })
-      .transpose()
-   };
-   Ok(Target {
-      api,
-      origin,
-      gateway,
-      cdn: host(config.cdn, "cdn")?,
-      media: host(config.media, "media")?,
-   })
 }
 
 pub fn media_url(url: &str) -> Option<String> {
@@ -200,76 +141,21 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T
    serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-fn backend() -> Option<Config> {
-   let dir = data_dir();
-   let marker = dir.join("sunbird-endpoints");
-   let signed_in = read_json::<Session>(&dir.join("session.json"))
-      .is_some_and(|session| session.user_id.is_some())
-      || read_json::<Vec<serde::de::IgnoredAny>>(&dir.join("accounts.json"))
-         .is_some_and(|accounts| !accounts.is_empty())
-      || SECRET_FILES.iter().any(|name| dir.join(name).exists());
-   let wanted = fs::read(dir.join("endpoints.json"))
-      .ok()
-      .map(|bytes| serde_json::from_slice::<Config>(&bytes).map_err(|err| err.to_string()));
-   if signed_in {
-      let Some(owner) = read_json::<Config>(&marker) else {
-         if wanted.is_some() {
-            log::error!("endpoints: signed in on Discord, sign out before switching backends");
-         }
-         return None;
-      };
-      match &wanted {
-         Some(Ok(wanted)) if wanted.api == owner.api => {},
-         _ => {
-            log::warn!(
-               "endpoints: signed in on {}, staying there until you sign out",
-               owner.api
-            );
-            return Some(owner);
-         },
-      }
-   }
-   let config = match wanted {
-      Some(Ok(config)) => config,
-      Some(Err(err)) => {
-         log::error!("endpoints: endpoints.json: {err}, staying on Discord");
-         let _ = fs::remove_file(&marker);
-         return None;
-      },
-      None => {
-         let _ = fs::remove_file(&marker);
-         return None;
-      },
-   };
-   let written = serde_json::to_vec(&config)
-      .map_err(|err| err.to_string())
-      .and_then(|record| fs::write(&marker, record).map_err(|err| err.to_string()));
-   if let Err(err) = written {
-      log::error!("endpoints: could not record the backend: {err}, staying on Discord");
-      return None;
-   }
-   Some(config)
-}
-
 /// Accounts can sit on different servers, so the gateway goes through the
 /// local relay, which picks the server from the token in IDENTIFY. The origin
 /// stays Discord's: Discord refuses logins from any other (50067) and Spacebar
 /// never checks it.
-fn relayed(legacy: Option<Target>) -> Target {
+fn relayed() -> Target {
    let routes = servers::routes();
    let login = routes.login().map(|server| Target {
       api: server.api.clone(),
       origin: String::new(),
       gateway: String::new(),
-      cdn: server.cdn.clone(),
-      media: server.media.clone(),
    });
-   let base = login.or(legacy).unwrap_or_else(|| Target {
+   let base = login.unwrap_or_else(|| Target {
       api: servers::DISCORD_API.to_owned(),
       origin: servers::DISCORD_ORIGIN.to_owned(),
       gateway: String::new(),
-      cdn: None,
-      media: None,
    });
    #[cfg(windows)]
    let relay = crate::relay::gateway();
@@ -288,22 +174,7 @@ fn relayed(legacy: Option<Target>) -> Target {
 }
 
 pub fn install(image: &Image<'static>) {
-   let legacy = backend().and_then(|config| {
-      target(config)
-         .map_err(|err| log::error!("endpoints: {err}, staying on Discord"))
-         .ok()
-   });
-   if let Some(legacy) = &legacy {
-      servers::set_legacy(servers::Server {
-         name: None,
-         api: legacy.api.clone(),
-         gateway: legacy.gateway.clone(),
-         origin: Some(legacy.origin.clone()),
-         cdn: legacy.cdn.clone(),
-         media: legacy.media.clone(),
-      });
-   }
-   let target = relayed(legacy);
+   let target = relayed();
    if Abi::of(image) != Abi::Win64 {
       log::warn!("endpoints: only Windows builds are supported, staying on Discord");
       return;

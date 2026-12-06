@@ -308,7 +308,7 @@ fn status(b: &Builder, routes: &servers::Routes) -> RawDiv {
                format!("Account {id} · {}", host(&server.api)),
             ),
             (None, Some(legacy)) => (
-               "Connected to the endpoints.json server".to_owned(),
+               format!("Connected to {}", label("spacebar", legacy)),
                format!("Account {id} · {}", host(&legacy.api)),
             ),
             (None, None) => (
@@ -434,7 +434,7 @@ fn accounts(b: &Builder, mut root: RawDiv, routes: &servers::Routes) -> RawDiv {
       root,
       b.text_block(
          "Accounts",
-         "Accounts link themselves to the server they log in to. An unlinked Spacebar account uses the endpoints.json server.",
+         "Accounts link themselves to the server they log in to. An unlinked Spacebar account uses Spacebar.",
       ),
    );
    if routes.linked().is_empty() {
