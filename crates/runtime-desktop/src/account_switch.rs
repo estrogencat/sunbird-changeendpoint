@@ -24,11 +24,10 @@ static ORIGINAL: OnceLock<SwitchFn> = OnceLock::new();
 const ACCOUNT_SIZE: usize = 48;
 const USER_WORD: usize = 3;
 
-/// Account numbers and whose they are, learned this session. Phoenix renumbers
-/// accounts on restart.
-static KNOWN: Mutex<Option<HashMap<usize, servers::Identity>>> = Mutex::new(None);
-/// The account last switched to, while its identity is not known yet.
-static UNNAMED: Mutex<Option<usize>> = Mutex::new(None);
+/// User IDs and whose servers they are on, learned this session.
+static KNOWN: Mutex<Option<HashMap<u64, servers::Identity>>> = Mutex::new(None);
+/// The user last switched to, while its identity is not known yet.
+static UNNAMED: Mutex<Option<u64>> = Mutex::new(None);
 
 pub fn install(image: &Image<'static>) {
    let func = match sunbird::account_switch(image) {
@@ -57,12 +56,12 @@ pub fn install(image: &Image<'static>) {
    log::info!("account switch: hooked @ {func:#x}");
 }
 
-fn learn(index: usize, identity: servers::Identity) {
+fn learn(user: u64, identity: servers::Identity) {
    KNOWN
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .get_or_insert_default()
-      .insert(index, identity);
+      .insert(user, identity);
 }
 
 /// The account loading history is the one on screen, so it names the account
@@ -72,17 +71,10 @@ pub fn history_loaded(identity: servers::Identity) {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .take();
-   if let Some(index) = unnamed {
-      log::info!("account switch: account {index} learned from history");
-      learn(index, identity);
+   if let Some(user) = unnamed {
+      log::info!("account switch: user {user} learned from history");
+      learn(user, identity);
    }
-}
-
-/// The record's last word is the account number Phoenix logs.
-fn account_index(account: *const u8) -> Option<usize> {
-   let bytes = x86::read_memory(account as usize, ACCOUNT_SIZE)?;
-   let last = bytes.as_chunks::<8>().0.last()?;
-   Some(usize::from_le_bytes(*last)).filter(|&index| index < 64)
 }
 
 /// The record's fourth word is the account's user ID.
@@ -101,27 +93,21 @@ unsafe extern "C" fn detour(
    c: usize,
    d: usize,
 ) -> usize {
-   let (index, user) = if account.is_null() {
-      (None, None)
-   } else {
-      (account_index(account), account_user(account))
-   };
-   if let Some(index) = index {
-      let named = user.and_then(servers::identity_of_user);
-      if let Some(identity) = named {
-         learn(index, identity);
-      }
-      let known = named.or_else(|| {
+   // 2498 replaced the record's trailing account number with a pointer, so
+   // accounts are told apart by user ID.
+   let user = if account.is_null() { None } else { account_user(account) };
+   if let Some(user) = user {
+      let known = servers::identity_of_user(user).or_else(|| {
          KNOWN
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
-            .and_then(|known| known.get(&index).copied())
+            .and_then(|known| known.get(&user).copied())
       });
       if let Some(identity) = known {
          servers::set_viewer(identity);
       }
-      *UNNAMED.lock().unwrap_or_else(PoisonError::into_inner) = known.is_none().then_some(index);
+      *UNNAMED.lock().unwrap_or_else(PoisonError::into_inner) = known.is_none().then_some(user);
    }
    let original = ORIGINAL.wait();
    // SAFETY: forwards every argument to the original switch.
