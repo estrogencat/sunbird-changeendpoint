@@ -47,6 +47,7 @@ use sunbird::plugin::{
       current_user,
       defer,
       now,
+      running_on,
       sleep,
    },
    json::{
@@ -78,7 +79,10 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
-   types::Place,
+   types::{
+      Place,
+      Platform,
+   },
    ui::toast,
 };
 use sunbird_sdk::{
@@ -226,6 +230,7 @@ enum Hook {
    Sticker,
    Perks,
    SettingsProto,
+   SettingsPush,
 }
 
 /// Desktop writes servers to its cache for minutes after READY_SUPPLEMENTAL (26
@@ -318,6 +323,9 @@ struct State {
    /// The real tier before any spoofing, from the app's cache. None until the
    /// account has synced there once.
    premium:          Option<u64>,
+   /// The unspoofed tier recorded for an account on mobile, where synthetic
+   /// USER_UPDATE frames advertise Nitro to unlock the App Icon page.
+   real_premium:     Option<(u64, u64)>,
    user:             Option<u64>,
    settle_by:        u64,
    loaded_guilds:    Option<usize>,
@@ -1010,6 +1018,25 @@ fn unpad(cell: &Cell) -> Option<u64> {
    cell_text(cell)?.parse().ok()
 }
 
+async fn load_cached_assets<T: FromJson>(query: &str, add: fn(&mut State, u64, &[T])) {
+   let Ok(rows) = sql(query.to_owned(), Vec::new()).await else {
+      return;
+   };
+   for chunk in rows.rows.chunks(PARSE_CHUNK) {
+      STATE.with_borrow_mut(|state| {
+         for row in chunk {
+            if let [key, value] = row.as_slice()
+               && let Some(guild) = unpad(key)
+               && let Some(list) = cell_text(value).and_then(Vec::<T>::parse)
+            {
+               add(state, guild, &list);
+            }
+         }
+      });
+      sleep(0).await;
+   }
+}
+
 /// Phoenix loads guilds lazily and never hands READY to plugins on mobile:
 /// guilds and their emojis and stickers live in its cache.
 async fn load() {
@@ -1068,6 +1095,10 @@ async fn load() {
          rows.len()
       },
    };
+   // Recent Phoenix builds cache these arrays separately and leave the inline fields empty.
+   load_cached_assets("SELECT k, CAST(v AS TEXT) FROM guild_emojis", State::add_emojis).await;
+   load_cached_assets("SELECT k, CAST(v AS TEXT) FROM guild_stickers", State::add_stickers).await;
+
    let growing = STATE.with_borrow_mut(|state| {
       state.growing = state.loaded_guilds.is_none_or(|loaded| guilds > loaded);
       state.loaded_guilds = Some(guilds);
@@ -1112,13 +1143,22 @@ async fn load() {
    }
 }
 
+fn is_mobile() -> bool {
+   matches!(running_on(), Platform::Android | Platform::Ios)
+}
+
 fn apply_user(account: &Account) {
    let Some(user) = account.id else {
       return;
    };
    let switched = STATE.with_borrow_mut(|state| {
       let switched = state.user.is_some_and(|previous| previous != user);
-      state.premium = match account.premium_type {
+      // Only trust a recorded unspoofed tier when it belongs to this account.
+      let real_premium = state
+         .real_premium
+         .filter(|&(id, _)| id == user)
+         .map(|(_, tier)| tier);
+      state.premium = match real_premium.or(account.premium_type) {
          Some(tier) => Some(tier),
          None if switched => Some(0),
          None => state.premium.or(Some(0)),
@@ -1129,6 +1169,7 @@ fn apply_user(account: &Account) {
          let base_user = state.base_user.take().filter(|&(id, _)| id == user);
          *state = State {
             premium: state.premium,
+            real_premium: real_premium.map(|tier| (user, tier)),
             user: state.user,
             settle_by: now() + SETTLE_MS,
             loaded_at: now(),
@@ -1144,9 +1185,9 @@ fn apply_user(account: &Account) {
    }
 }
 
-async fn fetch_me() {
+async fn fetch_me(force: bool) {
    let skip = STATE.with_borrow_mut(|state| {
-      let skip = state.premium.is_some() || state.fetching_me;
+      let skip = state.fetching_me || (!force && state.premium.is_some());
       state.fetching_me = true;
       skip
    });
@@ -1159,7 +1200,15 @@ async fn fetch_me() {
       .filter(|response| (200..300).contains(&response.status))
       .and_then(|response| Account::parse(&response.body));
    match account {
-      Some(account) => apply_user(&account),
+      Some(account) => {
+         STATE.with_borrow_mut(|state| {
+            if let Some(id) = account.id {
+               state.real_premium = Some((id, account.premium_type.unwrap_or(0)));
+            }
+            state.fetching_me = false;
+         });
+         apply_user(&account);
+      },
       None => STATE.with_borrow_mut(|state| state.fetching_me = false),
    }
 }
@@ -1176,13 +1225,42 @@ async fn read_tier() {
             .inspect(|&text| remember_cached_user(text))
             .and_then(Account::parse);
          match account {
-            Some(account) => apply_user(&account),
-            None => fetch_me().await,
+            Some(account) => {
+               let mobile = is_mobile();
+               let known_real = account.id.is_some_and(|id| {
+                  STATE.with_borrow(|state| {
+                     state.real_premium.is_some_and(|(known, _)| known == id)
+                  })
+               });
+               if mobile && account.premium_type == Some(2) && !known_real {
+                  // A cached `premium_type: 2` on mobile can be our own spoofed
+                  // USER_UPDATE from an earlier session; ask `/users/@me` once
+                  // so emoji and sticker fallbacks still follow the real tier.
+                  if let Some(id) = account.id {
+                     STATE.with_borrow_mut(|state| {
+                        if state.user.is_none() {
+                           state.user = Some(id);
+                        }
+                     });
+                  }
+                  fetch_me(true).await;
+                  return;
+               }
+               if mobile
+                  && !known_real
+                  && let Some(id) = account.id
+               {
+                  let real = account.premium_type.unwrap_or(0);
+                  STATE.with_borrow_mut(|state| state.real_premium = Some((id, real)));
+               }
+               apply_user(&account);
+            },
+            None => fetch_me(false).await,
          }
       },
       Err(err) => {
          write(Level::Warn, &format!("reading the account: {err}"));
-         fetch_me().await;
+         fetch_me(false).await;
       },
    }
 }
@@ -1224,8 +1302,10 @@ async fn send_sticker(id: u64) {
 }
 
 /// Themes (perk 17) and app icons (perk 27) only check
-/// `user.perks.active_perks_bitmask`, so granting them leaves `premium_type`
-/// alone. Discord strips `client_theme_settings` (field 3 of `appearance`,
+/// `user.perks.active_perks_bitmask` on desktop, so granting them leaves
+/// `premium_type` alone there. Mobile also gates the App Icon page on
+/// `premium_type`, so mobile advertises Nitro while the appearance bypass is
+/// on. Discord strips `client_theme_settings` (field 3 of `appearance`,
 /// field 13) from the settings proto of accounts without Nitro, so the picked
 /// theme is kept in storage and put back into responses and READY.
 const APPEARANCE_PERKS: [u32; 2] = [17, 27];
@@ -1288,16 +1368,62 @@ fn grant_perks(user: &Value) -> bool {
    changed
 }
 
+fn revoke_perks(user: &Value) {
+   let Some(perks) = user.get("perks") else {
+      return;
+   };
+   let Some(words) = perks.get("active_perks_bitmask") else {
+      return;
+   };
+   let items = words.items();
+   let Some(first) = items.first().and_then(Value::unsigned) else {
+      return;
+   };
+   let mask = APPEARANCE_PERKS.iter().fold(0, |mask, perk| mask | 1 << perk);
+   let rest = items.iter().skip(1).map(Value::to_text);
+   let list = std::iter::once((first & !mask).to_string())
+      .chain(rest)
+      .collect::<Vec<_>>();
+   perks.set("active_perks_bitmask", &format!("[{}]", list.join(",")));
+}
+
 /// Remembers `user` as the account's own, then grants it the perks when on.
 fn patch_user(user: &Value, appearance: bool) {
-   if let Some(id) = user.get("id").and_then(|id| id.unsigned())
+   let id = user.get("id").and_then(|id| id.unsigned());
+   let mobile = is_mobile();
+   if mobile && let Some(id) = id {
+      let real = user
+         .get("premium_type")
+         .and_then(|premium| premium.unsigned())
+         .unwrap_or(0);
+      STATE.with_borrow_mut(|state| state.real_premium = Some((id, real)));
+   }
+   // Captured before spoofing, so turning the setting off hands the app the
+   // real user back.
+   if let Some(id) = id
       && user.get("perks").is_some()
    {
       let text = user.to_text();
       STATE.with_borrow_mut(|state| state.base_user = Some((id, text)));
    }
    if appearance {
+      if mobile {
+         set_tier(user, NITRO);
+      }
       grant_perks(user);
+   }
+}
+
+/// Mobile gates the App Icon page on `premium_type` too, so the appearance
+/// bypass advertises a plan there.
+const NITRO: u64 = 2;
+
+fn set_tier(user: &Value, tier: u64) {
+   user.set("premium_type", &tier.to_string());
+   if tier == 0 {
+      user.remove("premium_tier");
+   } else {
+      user.set("premium_tier", &tier.to_string());
    }
 }
 
@@ -1328,14 +1454,35 @@ async fn sync_perks(appearance: bool) {
       // Loaded after READY, so start from the app's cached user.
       read_tier().await;
    }
-   let Some(user) = STATE
-      .with_borrow(|state| state.base_user.as_ref().map(|(_, text)| text.clone()))
-      .and_then(|text| Value::parse(&text))
-   else {
+   let (base, real) = STATE.with_borrow(|state| {
+      let base = state.base_user.clone();
+      let real = base
+         .as_ref()
+         .and_then(|&(id, _)| state.real_premium.filter(|&(known, _)| known == id))
+         .map(|(_, tier)| tier);
+      (base, real)
+   });
+   let Some((_, text)) = base else {
       return;
    };
+   let Some(user) = Value::parse(&text) else {
+      return;
+   };
+   let mobile = is_mobile();
    if appearance {
+      if mobile {
+         set_tier(&user, NITRO);
+      }
       grant_perks(&user);
+   } else {
+      if mobile && let Some(real) = real {
+         set_tier(&user, real);
+      }
+      // The cached snapshot can carry the perks an earlier session granted.
+      let tier = if mobile { real } else { STATE.with_borrow(|state| state.premium) };
+      if tier == Some(0) {
+         revoke_perks(&user);
+      }
    }
    if let Err(err) = enqueue(Event::UserUpdate.name(), &user.to_text()) {
       write(Level::Warn, &format!("syncing perks: {}", err.name()));
@@ -1538,6 +1685,31 @@ fn remember_sent_theme(body: &Body) {
    }
 }
 
+/// Discord echoes each settings change over the gateway without the theme a
+/// free account may not have, and that echo can land after the HTTP response.
+fn restore_pushed_theme(update: &Value) {
+   if !Options::load().appearance {
+      return;
+   }
+   let Some(settings) = update
+      .get("settings")
+      .filter(|settings| settings.get("type").and_then(|kind| kind.unsigned()) == Some(1))
+   else {
+      return;
+   };
+   let Some(proto) = settings.get("proto").and_then(|proto| proto.text()) else {
+      return;
+   };
+   let key = theme_key(STATE.with_borrow(|state| state.user));
+   match restore_theme(&proto, &key) {
+      Ok(Some(restored)) => {
+         settings.set("proto", &format!("\"{restored}\""));
+      },
+      Ok(None) => {},
+      Err(err) => write(Level::Warn, &format!("restoring the pushed theme: {err}")),
+   }
+}
+
 fn restore_received_theme(body: &Body) {
    if !Options::load().appearance {
       return;
@@ -1594,7 +1766,7 @@ struct Fakenitro;
    grants: [rewrite, discord_write, messages],
    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
-   version: "0.7.3",
+   version: "0.7.8",
    author: "mantikafasi",
 )]
 impl Plugin for Fakenitro {
@@ -1617,6 +1789,7 @@ impl Plugin for Fakenitro {
          [
             (Hook::Ready, Event::Ready.name()),
             (Hook::UserUpdate, Event::UserUpdate.name()),
+            (Hook::SettingsPush, Event::UserSettingsProtoUpdate.name()),
          ]
          .into_iter()
          .filter_map(|(tag, event)| intercept(tag.into(), event, all()).ok()),
@@ -1767,7 +1940,8 @@ impl Plugin for Fakenitro {
          | Hook::Tier
          | Hook::Sticker
          | Hook::Perks
-         | Hook::SettingsProto => {},
+         | Hook::SettingsProto
+         | Hook::SettingsPush => {},
       }
    }
 
@@ -1775,6 +1949,7 @@ impl Plugin for Fakenitro {
       match tag {
          Hook::Ready => patch_ready(&payload.json()),
          Hook::UserUpdate => patch_user(&payload.json(), Options::load().appearance),
+         Hook::SettingsPush => restore_pushed_theme(&payload.json()),
          _ => {
             refresh();
             if let Some(message) = payload.message() {

@@ -1,11 +1,15 @@
-//! Native GPUI message context menu (`phoenix.ui.addMessageAction`) for
-//! Desktop Phoenix.
+//! Native GPUI context menus (`phoenix.ui.addMessageAction` and
+//! `add-menu-action`) for Desktop Phoenix.
 //!
 //! Hooks Discord's `MessageContextMenu` item builder (called by both the
 //! right-click context menu and the `...` message action popover), reads
 //! `message_id` and `channel_id` from the input before Discord consumes it,
 //! and appends a native `MenuItem::Separator` plus each visible plugin
 //! `MenuItem::Action` with a native `Rc<dyn Fn>` click callback.
+//!
+//! The menus on a person, a channel and a server reuse those item
+//! constructors: only their builders differ, and each takes its target's id
+//! by value in the first argument, so there is no input struct to read.
 
 use std::{
    collections::{
@@ -33,6 +37,7 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::{
    ChoiceSpec,
    IconSpec,
+   MenuTarget,
    WasmAction,
    WasmTab,
 };
@@ -76,6 +81,33 @@ type BuildMenuFn = unsafe extern "C" fn(
    s3: u64,
 ) -> *mut RawMenuVec;
 
+/// The menu builders that take one id: `fn(sret, id, ..) -> Vec<MenuItem>`'s
+/// own conversion. Eight arguments covers every one of them (the person menu
+/// reads seven), and a detour that forwards fewer than its target reads hands
+/// Discord stack garbage.
+type BuildTargetFn = unsafe extern "C" fn(
+   sret: *mut c_void,
+   id: u64,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void;
+
+/// The step those builders end on, which reads the items they built.
+type MenuRowsFn = unsafe extern "C" fn(
+   sret: *mut c_void,
+   items: *mut RawMenuVec,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void;
+
 type PropsNewFn = unsafe extern "C" fn(*mut u8, *const SharedString, u8, u8) -> *mut u8;
 type WithIdFn =
    unsafe extern "C" fn(*mut RawMenuItem, *mut RawMenuItem, *const u8, usize) -> *mut RawMenuItem;
@@ -110,6 +142,74 @@ unsafe impl Sync for MenuSymbols {}
 
 static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 
+/// Each detour's own original, stored right after the hook that made it: a
+/// detour without one has nowhere to send the call.
+static ROWS_ORIG: [OnceLock<MenuRowsFn>; 3] =
+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static TARGET_ORIG: [OnceLock<BuildTargetFn>; 3] =
+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+
+thread_local! {
+   /// `(rows_slot, target)` of the menu currently being built. Only the
+   /// matching rows step consumes it so another menu's step cannot steal it.
+   static BUILDING: std::cell::Cell<Option<(usize, Target)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this build hooked the menu for `target`.
+pub fn supports(target: MenuTarget) -> bool {
+   match target {
+      MenuTarget::Message => MENU_SYMS.get().is_some(),
+      MenuTarget::User => TARGET_ORIG[0].get().is_some(),
+      MenuTarget::Channel => TARGET_ORIG[1].get().is_some(),
+      MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
+   }
+}
+
+/// Whether at least one of the non-message context menus was hooked.
+pub fn supports_target_menus() -> bool {
+   TARGET_ORIG.iter().any(|slot| slot.get().is_some())
+}
+
+/// What a menu is on, which is what its rows act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+   Message { id: u64, channel: u64 },
+   User(u64),
+   Channel(u64),
+   Guild(u64),
+}
+
+impl Target {
+   const fn kind(self) -> MenuTarget {
+      match self {
+         Self::Message { .. } => MenuTarget::Message,
+         Self::User(_) => MenuTarget::User,
+         Self::Channel(_) => MenuTarget::Channel,
+         Self::Guild(_) => MenuTarget::Guild,
+      }
+   }
+
+   const fn id(self) -> u64 {
+      match self {
+         Self::Message { id, .. } | Self::User(id) | Self::Channel(id) | Self::Guild(id) => id,
+      }
+   }
+}
+
+/// One slot per [`MenuTarget`].
+const KINDS: usize = 4;
+
+const fn slot(kind: MenuTarget) -> usize {
+   match kind {
+      MenuTarget::Message => 0,
+      MenuTarget::User => 1,
+      MenuTarget::Channel => 2,
+      MenuTarget::Guild => 3,
+   }
+}
+
 /// Snapshot of one registered `phoenix.ui.addMessageAction` item, read on the
 /// GPUI thread when a message context menu opens.
 #[derive(Clone, Debug)]
@@ -123,6 +223,8 @@ pub struct ActionMeta {
    /// The action whose submenu this one sits in.
    pub parent:      Option<u64>,
    pub owner:       Owner,
+   /// Which menu it belongs in.
+   pub kind:        MenuTarget,
 }
 
 /// Which engine runs an action.
@@ -135,7 +237,17 @@ pub enum Owner {
    Tab(u64),
 }
 
-static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_COUNT: [AtomicUsize; KINDS] = [
+   AtomicUsize::new(0),
+   AtomicUsize::new(0),
+   AtomicUsize::new(0),
+   AtomicUsize::new(0),
+];
+
+/// How many rows a menu of this kind would draw.
+fn active(kind: MenuTarget) -> usize {
+   ACTIVE_COUNT[slot(kind)].load(Ordering::Acquire)
+}
 static ACTIONS: LazyLock<RwLock<Vec<ActionMeta>>> = LazyLock::new(|| RwLock::new(Vec::new()));
 static JS_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
@@ -144,9 +256,8 @@ static WASM_ACTIONS: RwLock<Vec<ActionMeta>> = RwLock::new(Vec::new());
 /// `(action_id, message_id, channel_id)` to invoke when the user clicks it.
 #[derive(Clone, Copy)]
 struct PendingClick {
-   action:  u64,
-   message: u64,
-   channel: u64,
+   action: u64,
+   target: Target,
 }
 
 const MAX_PENDING_CLICKS: usize = 512;
@@ -184,9 +295,8 @@ static WORKER_TX: OnceLock<mpsc::Sender<PendingClick>> = OnceLock::new();
 /// A plugin submenu's children, found again when its builder runs.
 #[derive(Clone, Copy)]
 struct PendingSubmenu {
-   parent:  u64,
-   message: u64,
-   channel: u64,
+   parent: u64,
+   target: Target,
 }
 
 static SUBMENUS: LazyLock<Mutex<ClickTable<PendingSubmenu>>> = LazyLock::new(|| {
@@ -238,6 +348,7 @@ pub fn wasm_added(action: &WasmAction) {
             action: action.id,
             child,
          },
+         kind: action.target,
       }
    };
    let row = meta(&action.row, None, None);
@@ -267,6 +378,7 @@ pub fn tab_added(tab: &WasmTab) {
       has_visible: false,
       parent:      None,
       owner:       Owner::Tab(tab.id),
+      kind:        MenuTarget::Message,
    };
    if let Ok(mut guard) = WASM_ACTIONS.write() {
       guard.push(row);
@@ -311,11 +423,27 @@ fn merge() {
       .flatten()
       .collect::<Vec<_>>();
    items.sort_by_key(|item| (item.priority, item.id));
+   let mut counts = [0_usize; KINDS];
+   for item in &items {
+      counts[slot(item.kind)] += 1;
+   }
    let len = items.len();
    if let Ok(mut guard) = ACTIONS.write() {
       *guard = items;
    }
-   ACTIVE_COUNT.store(len, Ordering::Release);
+   for (count, held) in counts.into_iter().zip(&ACTIVE_COUNT) {
+      held.store(count, Ordering::Release);
+   }
+   // A row that just came or went is answered for again rather than from the
+   // list it was registered with.
+   ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear();
+   LABELS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear();
    if len > 0 {
       ensure_worker();
    }
@@ -331,32 +459,62 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                let owner = ACTIONS.read().ok().and_then(|actions| {
                   Some(actions.iter().find(|meta| meta.id == click.action)?.owner)
                });
-               match owner {
-                  Some(Owner::Wasm { action, child }) => {
+               let message = match click.target {
+                  Target::Message { id, channel } => Some((id, channel)),
+                  Target::User(_) | Target::Channel(_) | Target::Guild(_) => None,
+               };
+               match (owner, message) {
+                  (Some(Owner::Wasm { action, child }), Some((id, channel))) => {
                      phoenix_runtime::wasm_action_press(
                         action,
                         child,
-                        &message_json(click.message, click.channel),
+                        &message_json(id, channel),
                      );
                   },
-                  Some(Owner::Tab(tab)) => {
-                     match author_of(&message_json(click.message, click.channel)) {
+                  (Some(Owner::Wasm { action, child }), None) => {
+                     phoenix_runtime::wasm_menu_press(
+                        action,
+                        child,
+                        click.target.kind(),
+                        click.target.id(),
+                     );
+                  },
+                  (Some(Owner::Tab(tab)), Some((id, channel))) => {
+                     match author_of(&message_json(id, channel)) {
                         Some(user) => phoenix_runtime::wasm_tab_opened(tab, user),
                         None => phoenix_ui_desktop::toast("This message has no author to show"),
                      }
                   },
-                  Some(Owner::Js) => {
+                  (Some(Owner::Js), Some((id, channel))) => {
                      if let Some(engine) = phoenix_runtime::engine() {
-                        crate::js::ui::invoke_message_action(
+                        crate::js::ui::invoke_message_action(&engine, click.action, id, channel);
+                     }
+                  },
+                  (Some(Owner::Js), None) => {
+                     if let Some(engine) = phoenix_runtime::engine() {
+                        crate::js::ui::invoke_menu_action(
                            &engine,
                            click.action,
-                           click.message,
-                           click.channel,
+                           click.target.kind(),
+                           click.target.id(),
                         );
                      }
                   },
-                  None => {},
+                  // A profile tab's row is registered for the message menu
+                  // alone, so its press arrives with a message or not at all.
+                  (Some(Owner::Tab(_)), None) | (None, _) => {},
                }
+               // A press can change the state a row's label and visibility read
+               // from, so drop cached answers for this target immediately.
+               let on = click.target.id();
+               LABELS
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .invalidate_target(on);
+               ASKED
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .invalidate_target(on);
             }
          });
       tx
@@ -550,6 +708,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.message_channel_offset,
       menu.layout,
    );
+   install_target_menus(image, ix);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -569,7 +728,7 @@ unsafe extern "C" fn build_context_menu_detour(
 
    // Read `message_id` and `channel_id` BEFORE calling `orig_build`, because
    // `MessageContextMenu` takes `input` by value and drops it before returning.
-   let wanted = ACTIVE_COUNT.load(Ordering::Acquire) > 0 || double_click::pending();
+   let wanted = active(MenuTarget::Message) > 0 || double_click::pending();
    let (message_id, channel_id) = if wanted && !input.is_null() {
       // SAFETY: `input` is a live `MessageContextMenuInput`; offsets were
       // decoded from `MessageContextMenu` and its permission check callee.
@@ -615,14 +774,145 @@ unsafe extern "C" fn build_context_menu_detour(
       return out;
    }
 
-   if message_id == 0 || sret.is_null() || ACTIVE_COUNT.load(Ordering::Acquire) == 0 {
+   if message_id == 0 || sret.is_null() || active(MenuTarget::Message) == 0 {
       return out;
    }
 
    let _ = std::panic::catch_unwind(|| {
-      append_plugin_actions(syms, sret, message_id, channel_id);
+      append_plugin_actions(syms, sret, Target::Message {
+         id:      message_id,
+         channel: channel_id,
+      });
    });
    out
+}
+
+/// Hooks the menus on a person, a channel and a server, which need the
+/// message menu's item constructors, so this runs after them.
+fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let menus = match crate::located::TARGET_MENUS.get(ix) {
+      Ok(menus) => menus,
+      Err(err) => {
+         log::warn!("desktop context menu: {err}, no rows on people or channels");
+         return;
+      },
+   };
+   // The rows steps come first: without one a builder's detour has nothing to
+   // append to. Windows shares one or two steps across the three menus while
+   // Linux can compile one per menu, and ShadowHook refuses a second hook on
+   // one address, so each distinct step is hooked once.
+   let mut unique = menus.rows.to_vec();
+   unique.sort_unstable();
+   unique.dedup();
+   let row_detours = [
+      rows_detour::<0> as *const () as usize,
+      rows_detour::<1> as *const () as usize,
+      rows_detour::<2> as *const () as usize,
+   ];
+   let mut hooked_rows = Vec::with_capacity(unique.len());
+   for (slot, &step) in unique.iter().enumerate() {
+      // SAFETY: runs from `prepare` before Discord threads execute; the detour
+      // matches the step's sret ABI and forwards every argument.
+      if let Some(rows) = unsafe {
+         crate::hook::<MenuRowsFn>(
+            image,
+            step,
+            row_detours[slot],
+            "desktop context menu: menu rows hook failed",
+         )
+      } {
+         let _ = ROWS_ORIG[slot].set(rows);
+         hooked_rows.push((step, slot));
+      }
+   }
+   let builder_detours = [
+      target_detour::<0> as *const () as usize,
+      target_detour::<1> as *const () as usize,
+      target_detour::<2> as *const () as usize,
+   ];
+   for (kind_idx, (what, build, rows_step)) in [
+      ("person", menus.user, menus.rows[0]),
+      ("channel", menus.channel, menus.rows[1]),
+      ("server", menus.guild, menus.rows[2]),
+   ]
+   .into_iter()
+   .enumerate()
+   {
+      let Some(&(_, rows_slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == rows_step) else {
+         continue;
+      };
+      // SAFETY: as above; each builder takes its target's id by value in the
+      // first argument after the return slot, which `menu::target_menus`
+      // checked, and the detour forwards all eight.
+      if let Some(build_fn) = unsafe {
+         crate::hook::<BuildTargetFn>(
+            image,
+            build,
+            builder_detours[kind_idx],
+            &format!("desktop context menu: {what} menu hook failed"),
+         )
+      } {
+         let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
+         let _ = TARGET_ORIG[kind_idx].set(build_fn);
+         log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
+      }
+   }
+}
+
+unsafe extern "C" fn target_detour<const KIND: usize>(
+   sret: *mut c_void,
+   id: u64,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void {
+   let (Some(&build), Some(&rows_slot)) = (TARGET_ORIG[KIND].get(), TARGET_ROWS_SLOT[KIND].get())
+   else {
+      return sret;
+   };
+   let target = match KIND {
+      0 => Target::User(id),
+      1 => Target::Channel(id),
+      _ => Target::Guild(id),
+   };
+   let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
+   // SAFETY: forwards all arguments verbatim to the original builder.
+   let out = unsafe { build(sret, id, a2, a3, s0, s1, s2, s3) };
+   BUILDING.set(held);
+   out
+}
+
+/// Appends the plugin rows to the items a builder just finished, which is the
+/// last moment they are still a `Vec<MenuItem>`.
+unsafe extern "C" fn rows_detour<const SLOT: usize>(
+   sret: *mut c_void,
+   items: *mut RawMenuVec,
+   a2: usize,
+   a3: usize,
+   s0: u64,
+   s1: u64,
+   s2: u64,
+   s3: u64,
+) -> *mut c_void {
+   let Some(&rows) = ROWS_ORIG[SLOT].get() else {
+      return sret;
+   };
+   if !items.is_null()
+      && let Some((expected, target)) = BUILDING.get()
+      && expected == SLOT
+   {
+      BUILDING.set(None);
+      if let Some(menu) = MENU_SYMS.get() {
+         let _ = std::panic::catch_unwind(|| {
+            append_plugin_actions(menu, items, target);
+         });
+      }
+   }
+   // SAFETY: forwards all arguments verbatim to the original rows step.
+   unsafe { rows(sret, items, a2, a3, s0, s1, s2, s3) }
 }
 
 /// The JSON of the message the last menu opened on, read from Discord's memory
@@ -663,15 +953,117 @@ pub fn menu_message(id: u64) -> Option<String> {
       .map(|(.., json)| json.clone())
 }
 
-fn append_plugin_actions(
-   syms: &MenuSymbols,
-   vec: *mut RawMenuVec,
-   message_id: u64,
-   channel_id: u64,
-) {
-   let actions: Vec<ActionMeta> = ACTIONS
-      .read()
-      .map_or_else(|_| Vec::new(), |guard| guard.clone());
+/// GPUI rebuilds an open menu every frame, so cached visibility and submenu
+/// labels are reused across frames for this window without re-querying the
+/// guest on every frame.
+const ASKED_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Hard cap on cached `(action_id, target_id)` entries.
+const ASKED_MAX: usize = 256;
+
+/// Short-lived cache keyed by `(action_id, target_id)` with an invalidation
+/// epoch so an unlocked guest call that raced with a click or action change
+/// cannot write stale state back.
+struct MenuCache<V> {
+   epoch: u64,
+   map:   HashMap<(u64, u64), (V, std::time::Instant)>,
+}
+
+impl<V> MenuCache<V> {
+   fn new() -> Self {
+      Self {
+         epoch: 0,
+         map:   HashMap::new(),
+      }
+   }
+
+   fn clear(&mut self) {
+      self.epoch = self.epoch.wrapping_add(1);
+      self.map.clear();
+   }
+
+   fn invalidate_target(&mut self, target_id: u64) {
+      self.epoch = self.epoch.wrapping_add(1);
+      self.map.retain(|key, _| key.1 != target_id);
+   }
+
+   fn fresh(&self, key: &(u64, u64), now: std::time::Instant) -> Option<&V> {
+      self
+         .map
+         .get(key)
+         .filter(|(_, at)| now.duration_since(*at) < ASKED_FRESH)
+         .map(|(val, _)| val)
+   }
+
+   fn insert_if_current(
+      &mut self,
+      epoch: u64,
+      key: (u64, u64),
+      value: V,
+      now: std::time::Instant,
+   ) {
+      if self.epoch != epoch {
+         return;
+      }
+      if self.map.len() >= ASKED_MAX {
+         self
+            .map
+            .retain(|_, (_, at)| now.duration_since(*at) < ASKED_FRESH);
+         if self.map.len() >= ASKED_MAX
+            && let Some(oldest) = self
+               .map
+               .iter()
+               .min_by_key(|(_, (_, at))| *at)
+               .map(|(key, _)| *key)
+         {
+            self.map.remove(&oldest);
+         }
+      }
+      self.map.insert(key, (value, now));
+   }
+}
+
+/// What a conditional row last answered for the thing a menu is on.
+static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(MenuCache::new()));
+
+/// Whether `action`'s row shows, caching the answer across frame rebuilds.
+///
+/// If the guest engine is busy or trapped (`None`), an already-cached answer
+/// for this target stands so an open menu row does not flicker, while an
+/// uncached conditional row stays hidden until its predicate approves it.
+fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> bool {
+   let key = (action, target.id());
+   let now = std::time::Instant::now();
+   let epoch = {
+      let held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(&answer) = held.fresh(&key, now) {
+         return answer;
+      }
+      held.epoch
+   };
+   // The guest call runs without the lock so another menu or worker click does
+   // not wait on it.
+   let fresh = ask();
+   let mut held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+   let Some(answer) = fresh else {
+      return held.map.get(&key).is_some_and(|(answer, _)| *answer);
+   };
+   held.insert_if_current(epoch, key, answer, now);
+   answer
+}
+
+fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Target) {
+   let kind = target.kind();
+   let actions: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+      |_| Vec::new(),
+      |guard| {
+         guard
+            .iter()
+            .filter(|action| action.kind == kind)
+            .cloned()
+            .collect()
+      },
+   );
    if actions.is_empty() {
       return;
    }
@@ -683,19 +1075,28 @@ fn append_plugin_actions(
          if !action.has_visible {
             return true;
          }
-         match action.owner {
-            Owner::Wasm { action, .. } => {
-               phoenix_runtime::wasm_action_visible(
-                  action,
-                  &message_json(message_id, channel_id),
-               )
-            },
-            Owner::Tab(_) => true,
-            Owner::Js => {
-               phoenix_runtime::engine().is_none_or(|engine| {
-                  crate::js::ui::check_action_visible(&engine, action.id, message_id, channel_id)
+         match (action.owner, target) {
+            (Owner::Wasm { action: id, .. }, Target::Message { id: message, channel }) => {
+               shown(action.id, target, || {
+                  phoenix_runtime::wasm_action_asked(id, &message_json(message, channel))
                })
             },
+            (Owner::Wasm { action: id, .. }, _) => {
+               shown(action.id, target, || {
+                  phoenix_runtime::wasm_menu_asked(id, kind, target.id())
+               })
+            },
+            (Owner::Tab(_), _) => true,
+            (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
+               phoenix_runtime::try_engine().map(|engine| {
+                  crate::js::ui::check_action_visible(&engine, action.id, id, channel)
+               })
+            }),
+            (Owner::Js, _) => shown(action.id, target, || {
+               phoenix_runtime::try_engine().map(|engine| {
+                  crate::js::ui::check_menu_visible(&engine, action.id, kind, target.id())
+               })
+            }),
          }
       })
       .collect();
@@ -718,24 +1119,30 @@ fn append_plugin_actions(
          .iter()
          .filter(|child| child.parent == Some(action.id))
          .peekable();
-      let items: Vec<RawMenuItem> = if children.peek().is_none() {
-         action_item(syms, action, message_id, channel_id)
-            .into_iter()
-            .collect()
-      } else if let Some(item) = syms
+      if children.peek().is_none() {
+         if let Some(mut item) = action_item(syms, action, target) {
+            // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+            unsafe { (syms.vec_push)(vec, &raw mut item) };
+         }
+      } else if let Some(mut item) = syms
          .submenu
-         .and_then(|submenu| submenu_item(syms, &submenu, action, message_id, channel_id))
+         .and_then(|submenu| submenu_item(syms, &submenu, action, target))
       {
-         vec![item]
-      } else {
-         // Without one of Discord's submenus to copy, the children go flat.
-         children
-            .filter_map(|child| action_item(syms, child, message_id, channel_id))
-            .collect()
-      };
-      for mut item in items {
          // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
          unsafe { (syms.vec_push)(vec, &raw mut item) };
+      } else {
+         // Without one of Discord's submenus to copy, the children go flat.
+         let mut inline: Vec<ActionMeta> = children.cloned().collect();
+         relabel(&mut inline, PendingSubmenu {
+            parent: action.id,
+            target,
+         });
+         for child in &inline {
+            if let Some(mut item) = action_item(syms, child, target) {
+               // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+               unsafe { (syms.vec_push)(vec, &raw mut item) };
+            }
+         }
       }
    }
 }
@@ -785,16 +1192,10 @@ fn finish_item(
 
 /// A native `MenuItem::Action` with our `Rc<dyn Fn>` click handler, at the
 /// offsets `sigs` decoded.
-fn action_item(
-   syms: &MenuSymbols,
-   action: &ActionMeta,
-   message: u64,
-   channel: u64,
-) -> Option<RawMenuItem> {
+fn action_item(syms: &MenuSymbols, action: &ActionMeta, target: Target) -> Option<RawMenuItem> {
    let token = register_click(PendingClick {
       action: action.id,
-      message,
-      channel,
+      target,
    });
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
@@ -842,8 +1243,7 @@ fn submenu_item(
    syms: &MenuSymbols,
    submenu: &SubmenuLayout,
    action: &ActionMeta,
-   message: u64,
-   channel: u64,
+   target: Target,
 ) -> Option<RawMenuItem> {
    let vtbl = SUBMENU_VTBL.get()?;
    if submenu.props_size != syms.layout.props_size {
@@ -854,8 +1254,7 @@ fn submenu_item(
       .unwrap_or_else(PoisonError::into_inner)
       .insert(PendingSubmenu {
          parent: action.id,
-         message,
-         channel,
+         target,
       });
    let rc_ptr = gpui::alloc_rc_u64(token)
       .or_else(|| (!crate::X86_CODE).then(|| gpui::pinned_rc_u64(token)))?;
@@ -865,6 +1264,82 @@ fn submenu_item(
    item.put(submenu.builder + 8, ptr::from_ref(vtbl));
    item.put(submenu.kind, submenu.kind_value);
    Some(finish_item(syms, item, submenu.props, action))
+}
+
+/// A submenu's rows as the plugin labels them now, by parent row and the id
+/// of the thing the menu is on.
+static LABELS: LazyLock<Mutex<MenuCache<Vec<ChoiceSpec>>>> =
+   LazyLock::new(|| Mutex::new(MenuCache::new()));
+
+/// Gives `children` the labels the plugin would write for the thing this menu
+/// is on, so a row can read "Unfavorite" rather than "Favorite".
+///
+/// Discord rebuilds an open submenu as often as an open menu, so the answer
+/// is kept briefly the way [`shown`] keeps its own, and the rows the plugin
+/// registered stand whenever it answers nothing, answers an empty list, or
+/// answers a list of another length.
+fn relabel(children: &mut [ActionMeta], pending: PendingSubmenu) {
+   let (target, key) = (pending.target, (pending.parent, pending.target.id()));
+   if matches!(target, Target::Message { .. }) {
+      return;
+   }
+   let Some(owner) = children.first().map(|child| child.owner) else {
+      return;
+   };
+   let now = std::time::Instant::now();
+   let epoch = {
+      let held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(rows) = held.fresh(&key, now) {
+         apply_relabel(children, rows);
+         return;
+      }
+      held.epoch
+   };
+   // The guest call runs without the lock so another menu or worker click does
+   // not wait on it.
+   let fresh = ask_children(owner, pending.parent, target);
+   let rows = {
+      let mut held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(rows) = fresh {
+         held.insert_if_current(epoch, key, rows.clone(), now);
+         rows
+      } else if let Some((cached, _)) = held.map.get(&key) {
+         cached.clone()
+      } else {
+         return;
+      }
+   };
+   apply_relabel(children, &rows);
+}
+
+fn apply_relabel(children: &mut [ActionMeta], rows: &[ChoiceSpec]) {
+   if rows.len() != children.len() {
+      return;
+   }
+   for (child, row) in children.iter_mut().zip(rows) {
+      child.label.clone_from(&row.label);
+      child.icon = match &row.icon {
+         Some(IconSpec::Mana(name)) => Some(name.clone()),
+         Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
+      };
+      child.danger = row.danger;
+   }
+}
+
+/// Asks whichever engine registered a submenu's rows what they should say.
+/// `parent` is the row the submenu hangs off, which is how the JS registry
+/// knows it, while a wasm row carries its own plugin side id.
+fn ask_children(owner: Owner, parent: u64, target: Target) -> Option<Vec<ChoiceSpec>> {
+   match owner {
+      Owner::Wasm { action, .. } => {
+         phoenix_runtime::wasm_menu_children(action, target.kind(), target.id())
+      },
+      Owner::Js => {
+         let engine = phoenix_runtime::try_engine()?;
+         crate::js::ui::menu_children(&engine, parent, target.kind(), target.id())
+      },
+      Owner::Tab(_) => None,
+   }
 }
 
 /// A plugin submenu's builder, `fn(&self) -> Vec<MenuItem>`, which Discord
@@ -896,14 +1371,19 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
       else {
          return;
       };
-      let actions: Vec<ActionMeta> = ACTIONS
-         .read()
-         .map_or_else(|_| Vec::new(), |guard| guard.clone());
-      for child in actions
-         .iter()
-         .filter(|child| child.parent == Some(pending.parent))
-      {
-         if let Some(mut item) = action_item(syms, child, pending.message, pending.channel) {
+      let mut children: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+         |_| Vec::new(),
+         |guard| {
+            guard
+               .iter()
+               .filter(|child| child.parent == Some(pending.parent))
+               .cloned()
+               .collect()
+         },
+      );
+      relabel(&mut children, pending);
+      for child in &children {
+         if let Some(mut item) = action_item(syms, child, pending.target) {
             // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown
             // by Discord's own push.
             unsafe { (syms.vec_push)(out, &raw mut item) };
@@ -926,22 +1406,21 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
 mod arm64 {
    use std::{
       ffi::c_void,
-      sync::{
-         OnceLock,
-         atomic::Ordering,
-      },
+      sync::OnceLock,
    };
 
    use phoenix_hook::image::{
       Image,
       sret_caller,
    };
+   use phoenix_runtime::MenuTarget;
 
    use super::{
-      ACTIVE_COUNT,
       MENU_SYMS,
       MenuSymbols,
       RawMenuVec,
+      Target,
+      active,
       append_plugin_actions,
    };
 
@@ -1042,7 +1521,7 @@ mod arm64 {
       f3: f64,
    ) -> RawMenuVec {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
-      let active = ACTIVE_COUNT.load(Ordering::Acquire) > 0;
+      let active = active(MenuTarget::Message) > 0;
       let wanted = active || crate::double_click::pending();
       // The input is consumed by the builder, so its ids are read first.
       let ids = match (IDS.get(), input.is_null(), wanted) {
@@ -1085,7 +1564,10 @@ mod arm64 {
          }
          if active {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-               append_plugin_actions(syms, &raw mut out, message, channel);
+               append_plugin_actions(syms, &raw mut out, Target::Message {
+                  id:      message,
+                  channel,
+               });
             }));
          }
       }

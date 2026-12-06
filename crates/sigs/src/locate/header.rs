@@ -560,10 +560,10 @@ fn leaf_size(ix: &Index<'_>, push: usize, color: usize, outlined: bool) -> Found
                if !matches!(step.op, Op::Call(_)) {
                   return None;
                }
-               let ((Val::Imm(8), Val::Imm(size)) | (Val::Imm(size), Val::Imm(8))) =
-                  (regs[usize::from(first)], regs[usize::from(second)])
-               else {
-                  return None;
+               let size = match (regs[usize::from(first)], regs[usize::from(second)]) {
+                  (Val::Imm(8), Val::Imm(size)) | (Val::Imm(size), Val::Imm(8)) => size,
+                  (Val::Imm(size), _) if aligns_by_8(ix, step) => size,
+                  _ => return None,
                };
                usize::try_from(size)
                   .ok()
@@ -579,6 +579,23 @@ fn leaf_size(ix: &Index<'_>, push: usize, color: usize, outlined: bool) -> Found
       [] => Err("node SVG leaf size not found".to_owned()),
       _ => Err(format!("node SVG leaf sizes {sizes:#x?}")),
    }
+}
+
+/// Whether `call` goes to an allocator that takes only the size, which 2.0.3
+/// uses: a short function that passes alignment 8 to its failure path.
+fn aligns_by_8(ix: &Index<'_>, call: &Step) -> bool {
+   const SHORT: usize = 0x40;
+   let (Op::Call(callee), Some(first)) = (call.op, ix.isa.arg(0)) else {
+      return false;
+   };
+   let Some(callee) = ix.func(callee).ok().filter(|callee| callee.size() <= SHORT) else {
+      return false;
+   };
+   let steps = callee.steps();
+   steps
+      .iter()
+      .zip(&regs_of(ix, &steps))
+      .any(|(step, regs)| matches!(step.op, Op::Call(_)) && regs[usize::from(first)] == Val::Imm(8))
 }
 
 /// Discord's node text: a node of its own, colored, holding a text child.

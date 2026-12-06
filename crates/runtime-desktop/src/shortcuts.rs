@@ -4,13 +4,14 @@
 //! plugin engine.
 
 use std::sync::{
+   Arc,
    Mutex,
    OnceLock,
    PoisonError,
    mpsc,
 };
 
-use phoenix_ui_desktop::Shortcut;
+use phoenix_runtime::ShortcutSpec as Shortcut;
 
 /// The keys plugins registered, each with how many handlers hold it.
 static KEYS: Mutex<Vec<(Shortcut, usize)>> = Mutex::new(Vec::new());
@@ -20,7 +21,7 @@ static WASM: Mutex<Vec<(u64, Shortcut)>> = Mutex::new(Vec::new());
 
 /// Holds `shortcut` for wasm shortcut `id`.
 pub fn hold_wasm(id: u64, shortcut: Shortcut) {
-   hold(shortcut);
+   hold(&shortcut);
    WASM.lock().unwrap_or_else(PoisonError::into_inner).push((id, shortcut));
 }
 
@@ -32,37 +33,84 @@ pub fn release_wasm(id: u64) {
    };
    let (_, shortcut) = wasm.remove(at);
    drop(wasm);
-   release(shortcut);
+   release(&shortcut);
 }
 
 /// Starts taking `shortcut` from Discord, until the matching [`release`].
-pub fn hold(shortcut: Shortcut) {
-   phoenix_ui_desktop::set_shortcut_handler(take);
+pub fn hold(shortcut: &Shortcut) {
+   if !native_available() {
+      phoenix_ui_desktop::set_shortcut_handler(take_legacy);
+   }
    let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
-   match keys.iter_mut().find(|(key, _)| *key == shortcut) {
+   match keys.iter_mut().find(|(key, _)| key == shortcut) {
       Some((_, holders)) => *holders += 1,
-      None => keys.push((shortcut, 1)),
+      None => keys.push((shortcut.clone(), 1)),
    }
 }
 
 /// Leaves `shortcut` to Discord again once no handler holds it.
-pub fn release(shortcut: Shortcut) {
+pub fn release(shortcut: &Shortcut) {
    let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
-   if let Some((_, holders)) = keys.iter_mut().find(|(key, _)| *key == shortcut) {
+   if let Some((_, holders)) = keys.iter_mut().find(|(key, _)| key == shortcut) {
       *holders = holders.saturating_sub(1);
    }
    keys.retain(|&(_, holders)| holders > 0);
 }
 
-/// On Discord's UI thread: whether a plugin holds `shortcut`, queueing its
-/// handlers when one does.
-fn take(shortcut: Shortcut) -> bool {
-   let held = KEYS
+fn native_available() -> bool {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   {
+      crate::gpui_shortcuts::ready()
+   }
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   false
+}
+
+pub fn key_name(key: &str) -> Option<Arc<str>> {
+   if key.is_empty() || key.len() > 32 || key.chars().any(char::is_control) {
+      return None;
+   }
+   if !native_available() && !matches!(key.as_bytes(), [byte] if byte.is_ascii_alphanumeric()) {
+      return None;
+   }
+   Some(key.to_ascii_lowercase().into())
+}
+
+fn take_legacy(shortcut: phoenix_ui_desktop::Shortcut) -> bool {
+   if native_available() {
+      return false;
+   }
+   let key = [shortcut.key.to_ascii_lowercase()];
+   std::str::from_utf8(&key).is_ok_and(|key| {
+      take(key, Modifiers {
+         ctrl: shortcut.ctrl,
+         shift: shortcut.shift,
+         alt: shortcut.alt,
+      }, false)
+   })
+}
+
+#[derive(Clone, Copy)]
+pub struct Modifiers {
+   pub ctrl:  bool,
+   pub shift: bool,
+   pub alt:   bool,
+}
+
+/// Matches GPUI's key name without allocating or waiting for a plugin.
+pub fn take(key: &str, mods: Modifiers, held: bool) -> bool {
+   let shortcut = KEYS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter()
-      .any(|&(key, _)| key == shortcut);
-   held && worker().send(shortcut).is_ok()
+      .find(|(shortcut, _)| {
+         shortcut.key.eq_ignore_ascii_case(key)
+            && shortcut.ctrl == mods.ctrl
+            && shortcut.shift == mods.shift
+            && shortcut.alt == mods.alt
+      })
+      .map(|(shortcut, _)| shortcut.clone());
+   shortcut.is_some_and(|shortcut| held || worker().send(shortcut).is_ok())
 }
 
 fn worker() -> &'static mpsc::Sender<Shortcut> {
@@ -73,13 +121,13 @@ fn worker() -> &'static mpsc::Sender<Shortcut> {
          .spawn(move || {
             while let Ok(shortcut) = rx.recv() {
                if let Some(engine) = phoenix_runtime::engine() {
-                  crate::js::ui::run_shortcut(&engine, shortcut);
+                  crate::js::ui::run_shortcut(&engine, &shortcut);
                }
                let ids = WASM
                   .lock()
                   .unwrap_or_else(PoisonError::into_inner)
                   .iter()
-                  .filter(|(_, held)| *held == shortcut)
+                  .filter(|(_, held)| held == &shortcut)
                   .map(|(id, _)| *id)
                   .collect::<Vec<_>>();
                for id in ids {
@@ -136,6 +184,7 @@ pub mod linux {
    const SHIFT: u32 = 1 << 0;
    const CONTROL: u32 = 1 << 2;
    const ALT: u32 = 1 << 3;
+   const KEY_F1: u32 = 59;
 
    static ADD_DISPATCHER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
    static POLL: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
@@ -221,6 +270,11 @@ pub mod linux {
       if HELD.load(Ordering::Relaxed) == code {
          return true;
       }
+      // `HELD` drops F1's repeats and release along with the press.
+      if code == KEY_F1 && phoenix_ui_desktop::f1_taken() {
+         HELD.store(code, Ordering::Relaxed);
+         return true;
+      }
       let Some(key) = ROWS.iter().find_map(|&(first, keys)| {
          let at = usize::try_from(code.checked_sub(first)?).ok()?;
          keys.get(at).copied()
@@ -238,7 +292,7 @@ pub mod linux {
          std::thread::spawn(phoenix_ui_desktop::open_devtools);
          true
       } else {
-         (shortcut.ctrl || shortcut.alt) && crate::shortcuts::take(shortcut)
+         (shortcut.ctrl || shortcut.alt) && super::take_legacy(shortcut)
       };
       if taken {
          HELD.store(code, Ordering::Relaxed);

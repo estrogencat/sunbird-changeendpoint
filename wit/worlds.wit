@@ -35,6 +35,9 @@ world with-rewrite {
 
 world with-discord-read {
    import discord;
+   // The `discord-handler` export takes an `entities.body`, so a plugin without the gateway
+   // grant still needs entities to build.
+   import entities;
 }
 
 world with-discord-write {
@@ -60,6 +63,7 @@ world plugin {
    include with-messages;
    export settings-handler;
    export ui-handler;
+   export menu-handler;
    export commands-handler;
    export gateway-handler;
    export rewrite-handler;

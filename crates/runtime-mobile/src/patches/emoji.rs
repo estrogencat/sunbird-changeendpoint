@@ -67,11 +67,11 @@ pub(super) fn pick_sticker_press(id: &str, frame: &[u8]) -> Vec<Op> {
    Vec::new()
 }
 
-fn give_back(frame: &[u8]) {
+pub fn give_back(frame: &[u8]) {
    patches().resent.push(frame.to_owned());
    if !bridge::inject(frame) {
       patches().resent.retain(|sent| *sent != frame);
-      log::warn!("patches: the picker did not take the press back");
+      log::warn!("patches: Phoenix did not take a press back");
    }
 }
 

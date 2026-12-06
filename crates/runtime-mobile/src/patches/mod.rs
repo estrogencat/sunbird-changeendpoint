@@ -18,6 +18,7 @@ mod emoji;
 pub mod events;
 pub mod hidden;
 pub mod menu;
+pub mod mentions;
 pub mod mount;
 pub mod nodes;
 pub mod pages;

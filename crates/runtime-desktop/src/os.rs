@@ -38,6 +38,13 @@ pub trait DesktopOs {
 
    /// Called on the UI thread before a double click reaches plugins.
    fn tap_modifiers() -> phoenix_runtime::TapModifiers;
+
+   /// Whether a visible Discord window has stopped answering, where the OS
+   /// can tell.
+   // ponytail: Windows only; Linux and macOS have no cheap hung-window query.
+   fn hung() -> bool {
+      false
+   }
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -73,6 +80,7 @@ mod windows {
       fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
       fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
       fn InvalidateRect(hwnd: isize, rect: *const c_void, erase: i32) -> i32;
+      fn IsHungAppWindow(hwnd: isize) -> i32;
    }
 
    #[repr(C)]
@@ -155,6 +163,29 @@ mod windows {
          let state = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) };
          Some(state < 0)
       }
+
+      fn hung() -> bool {
+         let mut found = (std::process::id(), false);
+         // SAFETY: `hung_window` reads and writes `found` only during this
+         // call.
+         unsafe { EnumWindows(hung_window, (&raw mut found).addr().cast_signed()) };
+         found.1
+      }
+   }
+
+   /// Sets the flag in `lparam`'s `(pid, hung)` when `hwnd` is one of that
+   /// process's visible windows and has stopped answering.
+   unsafe extern "system" fn hung_window(hwnd: isize, lparam: isize) -> i32 {
+      // SAFETY: `lparam` is the `(pid, hung)` `hung` passed.
+      let found = unsafe { &mut *(lparam as *mut (u32, bool)) };
+      let mut pid = 0u32;
+      // SAFETY: Win32 queries on a window handle EnumWindows passed.
+      let hung = unsafe {
+         GetWindowThreadProcessId(hwnd, &raw mut pid);
+         pid == found.0 && IsWindowVisible(hwnd) != 0 && IsHungAppWindow(hwnd) != 0
+      };
+      found.1 |= hung;
+      i32::from(!hung)
    }
 
    /// Posts GPUI's forced update with its validated window token to each of

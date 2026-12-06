@@ -69,7 +69,7 @@ const MAX_CLOSURE: usize = 0x40;
 const SECTION_KEY: &CStr = c"SUNBIRD_SETTINGS_SECTION";
 const SECTION_TEXT: &CStr = c"Sunbird Settings";
 
-/// `host::section` and the sidebar render share this shape.
+/// `host::section`'s render shape.
 type RenderFn = unsafe extern "C" fn(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
@@ -78,6 +78,18 @@ type RenderFn = unsafe extern "C" fn(
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement;
+
+/// The settings sidebar render takes no host vtable, so `window` is the fourth
+/// slot and `cx` is the fifth.
+type SidebarFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   host_state: *mut c_void,
+   host_data: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> *mut RawAnyElement;
+
+const SIDEBAR_ARGS: usize = 5;
 
 /// `fn(&mut HostState, &mut Context)`. Its result, if any, passes through.
 type PageChangedFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize;
@@ -229,7 +241,7 @@ static MODE: OnceLock<Mode> = OnceLock::new();
 static OPEN: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<RenderFn> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
-static ORIG_SIDEBAR: OnceLock<RenderFn> = OnceLock::new();
+static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
 static ORIG_SELECTED: OnceLock<SelectedFn> = OnceLock::new();
 static TITLE: OnceLock<Title> = OnceLock::new();
 static ORIG_HEADER: OnceLock<HeaderFn> = OnceLock::new();
@@ -651,13 +663,17 @@ fn hook_unselect(
    let Some(_) = found(ix.hookable(rows.sidebar)) else {
       return false;
    };
+   if let Some(args) = rows.sidebar_args.filter(|&args| args > SIDEBAR_ARGS) {
+      log::warn!("desktop settings: the sidebar takes {args} arguments");
+      return false;
+   }
    if !hook_selected(image, ix, rows) {
       return false;
    }
    // SAFETY: runs from `prepare` before Discord's threads; the sidebar render
-   // has `host::section`'s ABI.
+   // takes `(sret, state, data, window, cx)`.
    let Some(orig) = (unsafe {
-      crate::hook_sret::<RenderFn>(
+      crate::hook_sret::<SidebarFn>(
          image,
          rows.sidebar,
          sidebar_detour as *const () as usize,
@@ -736,10 +752,12 @@ unsafe extern "C" fn sidebar_detour(
    sret: *mut RawAnyElement,
    host_state: *mut c_void,
    host_data: *mut c_void,
-   host_vtable: *const c_void,
    window: *mut c_void,
    cx: *mut c_void,
 ) -> *mut RawAnyElement {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
+   unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
@@ -751,7 +769,7 @@ unsafe extern "C" fn sidebar_detour(
    }
    UNSELECT.store(open, Ordering::Release);
    // SAFETY: forwards all arguments verbatim to the original render.
-   let out = unsafe { orig(sret, host_state, host_data, host_vtable, window, cx) };
+   let out = unsafe { orig(sret, host_state, host_data, window, cx) };
    UNSELECT.store(false, Ordering::Release);
    out
 }
@@ -891,7 +909,7 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
 ) {
    gpui::select_tab(Tab::ALL[PAGE]);
    OPEN.store(true, Ordering::Release);
-   crate::modal::force_redraw();
+   refresh();
 }
 
 /// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.
@@ -902,6 +920,13 @@ unsafe extern "C" fn entry_clicked(
    _app: *mut c_void,
 ) {
    OPEN.store(true, Ordering::Release);
+   refresh();
+}
+
+pub fn refresh() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Settings]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
    crate::modal::force_redraw();
 }
 
@@ -919,6 +944,12 @@ unsafe extern "C" fn section_detour(
       // SAFETY: `[cx]` is `*mut gpui::App` inside `Context<T>`.
       unsafe { *(cx.cast::<*mut c_void>()) }
    };
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the section's Window and Context belong to the active UI-thread render.
+   unsafe {
+      crate::redraw::observe_app(app);
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+   }
    if !app.is_null() {
       // SAFETY: `app` is a live `&mut gpui::App` on the UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };

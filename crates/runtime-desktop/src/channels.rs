@@ -25,6 +25,8 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::channel;
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::redraw::{self, Target};
 use crate::{
    gpui,
    members::{
@@ -39,7 +41,7 @@ type LabelFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *m
 static ORIG_LABEL: OnceLock<LabelFn> = OnceLock::new();
 static CHANNEL_SLOT: AtomicUsize = AtomicUsize::new(0);
 static LABEL_SLOT: AtomicUsize = AtomicUsize::new(0);
-/// The row's `window` and `app` frame slots, for animating typing dots.
+/// The row's frame slots for targeted redraw and animated typing dots.
 static ARGS: OnceLock<channel::RenderArgs> = OnceLock::new();
 
 /// Space between the decorations and the name.
@@ -59,6 +61,10 @@ pub fn redraw_soon() {
    const FRAME: Duration = Duration::from_millis(34);
    static PENDING: AtomicBool = AtomicBool::new(false);
    static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if redraw::invalidate(&[Target::Channels]) {
+      return;
+   }
    if PENDING.swap(true, Ordering::AcqRel) {
       return;
    }
@@ -159,6 +165,14 @@ unsafe extern "C" fn label_detour(
 /// the row's label call.
 unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    RENDERS.fetch_add(1, Ordering::Relaxed);
+   // SAFETY: the locator verifies the frame slots at the label call.
+   let (window, app) = unsafe { render_args(frame) };
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: the arguments belong to the current UI-thread render.
+   unsafe {
+      redraw::observe_app(app);
+      redraw::capture(Target::Channels, window);
+   }
    if !CHANNELS.active() || item.is_null() || frame.is_null() {
       return;
    }
@@ -184,17 +198,26 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
             .cast::<gpui::RawAnyElement>()
       };
       let _ = std::panic::catch_unwind(|| gpui::decorate_label(slot, &start, &end, GAP));
-      if gpui::take_animation_drawn()
-         && let Some(args) = ARGS.get()
-      {
-         // SAFETY: the row render's decoded slots off `frame` hold the
-         // `&mut Window` and `&mut App` it renders with, on this thread.
-         unsafe {
-            let window = frame.add(args.window).cast::<*mut c_void>().read_unaligned();
-            let app = frame.add(args.app).cast::<*mut c_void>().read_unaligned();
-            crate::modal::request_animation_frame(window, app);
-         }
+      if gpui::take_animation_drawn() {
+         // SAFETY: window and app belong to this render, or are null.
+         unsafe { crate::modal::request_animation_frame(window, app) };
       }
+   }
+}
+
+unsafe fn render_args(frame: *const u8) -> (*mut c_void, *mut c_void) {
+   if let Some(args) = ARGS.get()
+      && !frame.is_null()
+   {
+      // SAFETY: these slots were decoded at the row's label call on this frame.
+      unsafe {
+         (
+            frame.add(args.window).cast::<*mut c_void>().read_unaligned(),
+            frame.add(args.app).cast::<*mut c_void>().read_unaligned(),
+         )
+      }
+   } else {
+      (std::ptr::null_mut(), std::ptr::null_mut())
    }
 }
 

@@ -1,16 +1,26 @@
 //! The forward dialog's channel switch, which `phoenix.ui.stayAfterForward`
 //! turns off.
 
+use phoenix_hook::arm64::Insn;
+
 use crate::{
    Found,
    index::{
       Func,
       Index,
       Isa,
+      Native,
       Op,
       Reg,
+      Step,
    },
-   locate::CodePatch,
+   locate::{
+      CodePatch,
+      arg_offset,
+      arm64_b,
+      regs_of,
+      seeded_steps,
+   },
 };
 
 const TOAST: &[u8] = b"Message forwarded!";
@@ -19,6 +29,9 @@ const TOAST: &[u8] = b"Message forwarded!";
 const STUB: usize = 6;
 /// The switch is 54 bytes on Linux, 59 on Windows and 72 on macOS.
 const MOST: usize = 0x80;
+/// The most steps past an inlined switch's branch to its pointer read and
+/// dialog offset.
+const INLINED: usize = 32;
 
 /// The function the forward dialog calls after sending to open the one
 /// destination's channel, patched to return at its entry.
@@ -53,12 +66,109 @@ pub fn stay_after_forward(ix: &Index<'_>) -> Found<CodePatch> {
       .collect::<Vec<_>>();
    switches.sort_unstable();
    switches.dedup();
+   if switches.is_empty() {
+      return inlined_switch(ix, &dialogs, dialog);
+   }
    let switch = crate::one("forward channel switch", &switches)?;
    match ix.isa {
       #[cfg(desktop_locators)]
       Isa::X86_64 { .. } => CodePatch::at(ix, switch, &[0xC3]),
       Isa::Aarch64 => CodePatch::at(ix, switch, &0xD65F_03C0_u32.to_le_bytes()),
       Isa::Thumb2 => Err("Desktop Phoenix has no Thumb-2 build".into()),
+   }
+}
+
+/// The switch inlined into a dialog (Windows since 2.0.3), patched to always
+/// skip it: the branch on the inlined `len == 1` test becomes a jump. Reads
+/// match the tested register's walked offset, since a linear walk through
+/// other blocks can shift it off the dialog's.
+fn inlined_switch(ix: &Index<'_>, dialogs: &[Func<'_>], dialog: Reg) -> Found<CodePatch> {
+   let mut skips = Vec::new();
+   for func in dialogs {
+      let steps = seeded_steps(ix, func.flat_steps(), &[(dialog, 0)]);
+      let regs = regs_of(ix, &steps);
+      let field = |at: usize, base: Reg| arg_offset(regs[at][usize::from(base)]);
+      for at in 0..steps.len() {
+         let tested = match steps[at].op {
+            Op::CmpMem {
+               base,
+               offset,
+               size: 8,
+               value: 1,
+            } => field(at, base).map(|origin| (origin, offset, at + 1)),
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if matches!(
+               steps.get(at + 1).map(|step| step.op),
+               Some(Op::Cmp { reg: cmp, value: 1 }) if cmp == reg
+            ) =>
+            {
+               field(at, base).map(|origin| (origin, offset, at + 2))
+            },
+            _ => None,
+         };
+         let Some((origin, len, branch)) = tested else {
+            continue;
+         };
+         let Some(&Step {
+            op: Op::Branch(target),
+            ..
+         }) = steps.get(branch)
+         else {
+            continue;
+         };
+         let mut after = branch + 1..steps.len().min(branch + 1 + INLINED);
+         let reads_ptr = after.clone().any(|at| {
+            matches!(
+               steps[at].op,
+               Op::Load { base, offset, size: 8, .. }
+                  if offset == len - 8 && field(at, base) == Some(origin)
+            )
+         });
+         let offsets_dialog = after.any(|at| {
+            matches!(
+               steps[at].op,
+               Op::Offset { base, offset, .. } if offset > 0 && field(at, base) == Some(origin)
+            )
+         });
+         if reads_ptr && offsets_dialog {
+            skips.push((steps[branch].at, target, steps[branch].native));
+         }
+      }
+   }
+   skips.sort_unstable_by_key(|&(site, ..)| site);
+   skips.dedup_by_key(|&mut (site, ..)| site);
+   let [(site, target, native)] = skips[..] else {
+      return Err(format!(
+         "forward channel switch matched 0 times, {} inlined",
+         skips.len()
+      ));
+   };
+   if let Native::Arm64(insn) = native {
+      return match insn {
+         Insn::BCond { cond: 1, .. } => {
+            CodePatch::at(ix, site, &arm64_b(site, target)?.to_le_bytes())
+         },
+         _ => {
+            Err(format!(
+               "the inlined forward switch branch at {site:#x} is no b.ne"
+            ))
+         },
+      };
+   }
+   // `jne rel8` becomes `jmp rel8`, `jne rel32` a `nop` and `jmp rel32`,
+   // whose two bytes must share an aligned word.
+   match ix.image.read(site, 2) {
+      Some([0x75, _]) => CodePatch::at(ix, site, &[0xEB]),
+      Some([0x0F, 0x85]) if site % 8 != 7 => CodePatch::at(ix, site, &[0x90, 0xE9]),
+      _ => {
+         Err(format!(
+            "the inlined forward switch branch at {site:#x} is no patchable jne"
+         ))
+      },
    }
 }
 

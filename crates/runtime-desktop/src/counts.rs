@@ -106,10 +106,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // They read the friend requests count's code, so they look before it is
    // hooked.
    let home = crate::located::get("counts::home_count", || {
-      counts::home_count(ix, found.friend_requests)
+      counts::home_count(ix, &found)
    });
    let home_state = crate::located::get("counts::home_badge", || {
-      counts::home_badge(ix, found.friend_requests)
+      counts::home_badge(ix, &found)
    });
    let tallies = crate::located::get("counts::relationship_counts", || {
       counts::relationship_counts(ix)
@@ -144,10 +144,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let _ = MESSAGE_REQUESTS
       .set(unsafe { std::mem::transmute::<usize, CountFn>(found.message_requests) });
    if let Ok(home) = &home {
-      HOME_INLINES_FRIENDS.store(
-         home.friend_requests == FriendRequests::Inlined,
-         Ordering::Release,
-      );
+      let subtracts = match home.friend_requests {
+         FriendRequests::Inlined | FriendRequests::Tallied => true,
+         FriendRequests::Called => false,
+      };
+      HOME_INLINES_FRIENDS.store(subtracts, Ordering::Release);
    }
    // SAFETY: as above, for the count's ABI.
    if let Some(original) = unsafe {

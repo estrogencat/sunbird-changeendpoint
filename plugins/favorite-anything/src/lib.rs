@@ -13,10 +13,10 @@ thread_local! {
 struct FavoriteAnything;
 
 #[sunbird_sdk::plugin(
-   platform: ["android", "windows-x86_64", "linux-x86_64"],
+   platform: ["android", "ios", "windows-x86_64", "linux-x86_64"],
    grants: [],
-   description: "Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android media viewer)",
-   version: "0.4.1",
+   description: "Adds the GIF favorite star to images, image links and videos (Windows, x86-64 Linux, Android and iOS media viewer)",
+   version: "0.4.2",
    author: "TheUnrealZaka, Nouvborne",
 )]
 impl Plugin for FavoriteAnything {

@@ -17,6 +17,9 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::Api;
 
+const ALPHABET: &[u8; 36] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+const MAX_PART_LEN: usize = 64;
+
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    Upload,
@@ -24,8 +27,51 @@ enum Hook {
    Edit,
 }
 
+#[derive(Clone, Copy, sunbird_sdk::Choice)]
+enum MethodKind {
+   #[choice(value = "random", label = "Random characters")]
+   Random,
+   #[choice(value = "consistent", label = "Consistent name")]
+   Consistent,
+   #[choice(value = "timestamp", label = "Timestamp")]
+   Timestamp,
+}
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "method",
+      title = "Anonymising method",
+      description = "How uploaded file names are generated",
+      default = MethodKind::Random
+   )]
+   method:            MethodKind,
+   #[setting(
+      key = "randomisedLength",
+      title = "Random characters length",
+      description = "Length of the random name when using random characters (1 to 32)",
+      default = 10.0
+   )]
+   randomised_length: f64,
+   #[setting(
+      key = "consistent",
+      title = "Consistent name",
+      description = "File name used when the consistent method is selected",
+      default = "image"
+   )]
+   consistent:        String,
+   #[setting(
+      key = "prefix",
+      title = "Prefix",
+      description = "Optional prefix added before the generated name",
+      default = ""
+   )]
+   prefix:            String,
+}
+
 thread_local! {
    static SEED: Cell<u64> = const { Cell::new(0) };
+   static LAST_TIMESTAMP: Cell<u64> = const { Cell::new(0) };
    static HOOKS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -36,8 +82,18 @@ struct Rng {
 impl Rng {
    fn new() -> Self {
       let state = SEED.with(|seed| {
-         let state = seed.get();
-         if state == 0 { now() | 1 } else { state }
+         let existing = seed.get();
+         if existing != 0 {
+            return existing;
+         }
+         // Mix the initial clock value with SplitMix64 so the first output is
+         // well-distributed.
+         let mut z = now().wrapping_add(0x9E37_79B9_7F4A_7C15);
+         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+         let mixed = (z ^ (z >> 31)) | 1;
+         seed.set(mixed);
+         mixed
       });
       Self { state }
    }
@@ -53,21 +109,42 @@ impl Rng {
    }
 }
 
-fn base36(mut n: u64) -> String {
-   let mut out = String::new();
-   loop {
-      let digit = (n % 36) as u8;
-      out.push(if digit < 10 {
-         b'0' + digit
-      } else {
-         b'a' + digit - 10
-      } as char);
-      n /= 36;
-      if n == 0 {
-         break;
-      }
+fn next_timestamp() -> u64 {
+   LAST_TIMESTAMP.with(|last| {
+      let next = now().max(last.get().saturating_add(1));
+      last.set(next);
+      next
+   })
+}
+
+const fn random_length(raw: f64) -> usize {
+   if !raw.is_finite() {
+      return 10;
    }
-   out.chars().rev().collect()
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to 1..=32 first"
+   )]
+   let len = raw.round().clamp(1.0, 32.0) as usize;
+   len
+}
+
+fn random_chars(len: usize, rng: &mut Rng) -> String {
+   let mut out = String::with_capacity(len);
+   for _ in 0..len {
+      let idx = usize::try_from(rng.next() % 36).unwrap_or(0);
+      out.push(ALPHABET[idx] as char);
+   }
+   out
+}
+
+// Discord keeps ASCII alphanumerics, `-` and `_` verbatim in cloud upload keys.
+fn sanitize_part(raw: &str) -> String {
+   raw.chars()
+      .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+      .take(MAX_PART_LEN)
+      .collect()
 }
 
 /// The `.ext` or `.tar.ext` ending of `filename`, at most 16 alphanumerics.
@@ -77,41 +154,39 @@ fn extension(filename: &str) -> Option<&str> {
    if tail.is_empty() || tail.len() > 16 || !tail.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
       return None;
    }
-   let start = filename[..dot]
-      .strip_suffix(".tar")
-      .or_else(|| filename[..dot].strip_suffix(".TAR"))
-      .map_or(dot, str::len);
+   let start = if dot >= 4 && filename.as_bytes()[dot - 4..dot].eq_ignore_ascii_case(b".tar") {
+      dot - 4
+   } else {
+      dot
+   };
    Some(&filename[start..])
 }
 
-fn anonymise(filename: &str, rng: &mut Rng) -> String {
+fn anonymise(filename: &str, options: &Options, rng: &mut Rng) -> String {
    let suffix = extension(filename)
       .filter(|suffix| !filename.starts_with(suffix))
       .unwrap_or("");
-   let random = format!("{:0>10}", base36(rng.next() % 36u64.pow(10)));
-   format!("file-{random}{suffix}")
-}
-
-fn alias_pattern(name: &str) -> bool {
-   let lower = name.to_ascii_lowercase();
-   let Some(rest) = lower.strip_prefix("file-") else {
-      return false;
-   };
-   let Some((id, ext)) = rest.split_once('.') else {
-      return rest.len() == 10 && rest.chars().all(|c| c.is_ascii_alphanumeric());
-   };
-   if id.len() != 10 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
-      return false;
+   let prefix = sanitize_part(&options.prefix);
+   match options.method {
+      MethodKind::Random => {
+         let len = random_length(options.randomised_length);
+         let random = random_chars(len, rng);
+         format!("{prefix}{random}{suffix}")
+      },
+      MethodKind::Consistent => {
+         let consistent = sanitize_part(&options.consistent);
+         let base = if consistent.is_empty() {
+            "image"
+         } else {
+            consistent.as_str()
+         };
+         format!("{prefix}{base}{suffix}")
+      },
+      MethodKind::Timestamp => format!("{prefix}{}{suffix}", next_timestamp()),
    }
-   let ext_lower = ext.to_ascii_lowercase();
-   let ext_lower = ext_lower.strip_prefix("tar.").unwrap_or(&ext_lower);
-   !ext_lower.is_empty()
-      && ext_lower.len() <= 16
-      && ext_lower.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-fn anonymise_attachments(body: &Body, rng: &mut Rng) -> bool {
-   let mut changed = false;
+fn anonymise_attachments(body: &Body, options: &Options, rng: &mut Rng) {
    for attachment in body.uploads() {
       let Some(filename) = attachment.filename() else {
          continue;
@@ -119,16 +194,12 @@ fn anonymise_attachments(body: &Body, rng: &mut Rng) -> bool {
       if filename.is_empty() {
          continue;
       }
-      let new = anonymise(&filename, rng);
-      if attachment.set_filename(&new).is_ok() {
-         changed = true;
-      }
+      let new = anonymise(&filename, options, rng);
+      let _ = attachment.set_filename(&new);
    }
-   changed
 }
 
-fn rename_message_attachments(body: &Body) -> bool {
-   let mut changed = false;
+fn rename_message_attachments(body: &Body) {
    for message in body.messages() {
       for attachment in message.attachments() {
          let Some(uploaded) = attachment.uploaded_filename() else {
@@ -137,27 +208,33 @@ fn rename_message_attachments(body: &Body) -> bool {
          let Some(filename) = attachment.filename() else {
             continue;
          };
-         let Some(name) = uploaded.rsplit('/').next() else {
+         let Some(name) = uploaded
+            .rsplit('/')
+            .next()
+            .filter(|name| !name.is_empty())
+         else {
             continue;
          };
-         if !alias_pattern(name) {
-            continue;
-         }
          if filename == name && attachment.title().is_none() {
             continue;
          }
          if attachment.set_filename(name).is_ok() {
             let _ = attachment.clear_title();
-            changed = true;
          }
       }
    }
-   changed
 }
 
 struct AnonymiseFileNames;
 
-#[sunbird_sdk::plugin(tags: Hook, grants: [discord_write], description: "Randomizes filenames of new Discord cloud attachments while keeping their extensions", version: "1.1.0", author: "sh-ayu, amaanq")]
+#[sunbird_sdk::plugin(
+   tags: Hook,
+   settings: Options,
+   grants: [discord_write],
+   description: "Anonymises filenames of uploaded attachments while keeping their extensions",
+   version: "1.2.0",
+   author: "sh-ayu, amaanq, RedBoardDev",
+)]
 impl Plugin for AnonymiseFileNames {
    async fn init() -> Result<(), String> {
       let upload = intercept_requests(Hook::Upload.into(), &Route {
@@ -181,11 +258,16 @@ impl Plugin for AnonymiseFileNames {
       _request: Request,
       body: &Body,
    ) -> discord_write_handler::RequestVerdict {
-      let mut rng = Rng::new();
       match tag {
-         Hook::Upload => anonymise_attachments(body, &mut rng),
-         Hook::Message | Hook::Edit => rename_message_attachments(body),
-      };
+         Hook::Upload => {
+            let options = Options::load();
+            let mut rng = Rng::new();
+            anonymise_attachments(body, &options, &mut rng);
+         },
+         Hook::Message | Hook::Edit => {
+            rename_message_attachments(body);
+         },
+      }
       discord_write_handler::RequestVerdict::Keep
    }
 }

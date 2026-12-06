@@ -305,24 +305,34 @@ fn offer_switch(data: &mut [u8]) {
 /// check report a valid build in a thin arm64 `PhoenixFatClient`. Both
 /// evaluators are patched because they share a lock and patching one crashes
 /// the client. A canary build otherwise disconnects and shows "Build expired"
-/// 14 days after it was built.
+/// 14 days after it was built. The media viewer's favorite star patches go in
+/// too, since signed iOS code cannot be patched at runtime, and a build they
+/// miss on is left without them.
 fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    let writes = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
       let ix = Index::new(&file.image, Isa::Aarch64);
       let gates = locate::mobile::access_gate(&ix).map_err(Error::Host)?;
       let expiry = locate::mobile::build_expiry(&ix).map_err(Error::Host)?;
+      let star = locate::mobile::viewer_star(&ix).map_or_else(|_| Vec::new(), Vec::from);
       [
-         ("access gate", gates[0], RETURN_TRUE),
-         ("access gate", gates[1], RETURN_TRUE),
-         ("build expiry", expiry, RETURN_VALID),
+         ("access gate", gates[0], &RETURN_TRUE[..]),
+         ("access gate", gates[1], &RETURN_TRUE[..]),
+         ("build expiry", expiry, &RETURN_VALID[..]),
       ]
+      .into_iter()
+      .chain(
+         star
+            .iter()
+            .map(|patch| ("viewer star", patch.site, &patch.patched[..patch.len])),
+      )
       .map(|(what, vaddr, code)| {
          file
             .file_offset(vaddr)
-            .map(|at| (what, at, code))
+            .map(|at| (what, at, code.to_vec()))
             .ok_or_else(|| Error::Host(format!("{path}: {what} {vaddr:#x} has no file backing")))
       })
+      .collect::<Vec<_>>()
    };
 
    for write in writes {

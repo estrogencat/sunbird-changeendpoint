@@ -48,7 +48,9 @@ for split in "${fetched[@]}"; do
 done
 
 for abi in arm64_v8a armeabi_v7a; do
-   unzip -p "splits/config.$abi.apk" "lib/${abi/_/-}/liblibdiscord_wasm_host.so" > "$abi.so"
+   # 358207 moved the guest from liblibdiscord_wasm_host.so into libapp.so.
+   unzip -p "splits/config.$abi.apk" "lib/${abi/_/-}/libapp.so" > "$abi.so" ||
+      unzip -p "splits/config.$abi.apk" "lib/${abi/_/-}/liblibdiscord_wasm_host.so" > "$abi.so"
    target/release/sigscan "$abi.so" check
 done
 python3 scripts/extract-schema.py splits/base.apk --check

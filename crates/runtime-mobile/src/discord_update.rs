@@ -293,6 +293,9 @@ fn newer() -> Result<Option<Build>, String> {
    if cfg!(target_arch = "x86_64") {
       return Ok(None);
    }
+   if !crate::loader::sunbird_signed() {
+      return Err("signed with another key, so an update signed here cannot replace it".to_owned());
+   }
    let body = fetch::get(DISCORD_BUILDS).map_err(|err| err.to_string())?;
    let builds =
       serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;

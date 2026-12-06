@@ -56,6 +56,17 @@ pub fn hide_gift(hide: bool) -> bool {
    true
 }
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn active_view() -> Option<crate::redraw::EntityId> {
+   ACTIVE_VIEW.get()
+}
+
+#[cfg(any(x86_desktop, target_os = "macos"))]
+thread_local! {
+   static ACTIVE_VIEW: std::cell::Cell<Option<crate::redraw::EntityId>> =
+      const { std::cell::Cell::new(None) };
+}
+
 pub mod buttons {
    use std::{
       cell::Cell,
@@ -154,7 +165,10 @@ pub mod buttons {
          None => buttons.push(button),
       }
       drop(buttons);
-      accessories::invalidate_discord_windows();
+      match place {
+         Place::Composer => invalidate_composers(),
+         Place::Account => accessories::invalidate_discord_windows(),
+      }
    }
 
    /// Whether the chat bar's button row is hooked in this build.
@@ -171,16 +185,24 @@ pub mod buttons {
 
    /// Stops drawing the buttons `ids`, wherever they are.
    pub fn remove(ids: &[u64]) {
-      let mut gone = false;
-      for place in [Place::Composer, Place::Account] {
+      let [composer_changed, account_changed] = [Place::Composer, Place::Account].map(|place| {
          let mut buttons = list(place).lock().unwrap_or_else(PoisonError::into_inner);
          let before = buttons.len();
          buttons.retain(|button| !ids.contains(&button.id));
-         gone |= buttons.len() != before;
-      }
-      if gone {
+         buttons.len() != before
+      });
+      if account_changed {
          accessories::invalidate_discord_windows();
+      } else if composer_changed {
+         invalidate_composers();
       }
+   }
+
+   fn invalidate_composers() {
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      crate::redraw::invalidate_composers_or_fallback();
+      #[cfg(not(any(x86_desktop, target_os = "macos")))]
+      accessories::invalidate_discord_windows();
    }
 
    /// Hooks the chat bar's button row from [`crate::prepare`].
@@ -536,12 +558,33 @@ pub mod buttons {
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
       // The emoji button's wrapper is named while the bar renders.
-      IN_BAR.set(true);
+      let in_bar = IN_BAR.replace(true);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      // SAFETY: these are the original arguments in the slots checked by view_notify.
+      let previous_view = unsafe { scope_view(a3, a4) };
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
-      IN_BAR.set(false);
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      super::ACTIVE_VIEW.set(previous_view);
+      IN_BAR.set(in_bar);
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
       out
+   }
+
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   unsafe fn scope_view(window: usize, cx: usize) -> Option<crate::redraw::EntityId> {
+      use crate::redraw;
+      if !redraw::available() || cx == 0 {
+         return super::ACTIVE_VIEW.replace(None);
+      }
+      // SAFETY: the locator verifies the hidden result slot, the Window,
+      // and that this UI-thread render reads the App at the start of Context.
+      let view = unsafe {
+         let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
+         redraw::observe_app(app);
+         redraw::read_current_view(ptr::with_exposed_provenance_mut::<c_void>(window))
+      };
+      super::ACTIVE_VIEW.replace(view)
    }
 
    /// Puts the plugin buttons in a row ahead of the element `sret` holds, on

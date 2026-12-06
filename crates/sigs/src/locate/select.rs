@@ -106,18 +106,23 @@ pub fn select(ix: &Index<'_>) -> Found<Select> {
    let [label, options, ..] = built[..] else {
       return Err("Select's label and options setters not found".to_owned());
    };
-   let value = *change_at
-      .checked_sub(1)
-      .and_then(|at| built.get(at))
-      .ok_or("Select::value not found")?;
    // Each setter moves the whole `Select` through.
-   for (what, setter) in [("label", label), ("options", options), ("value", value)] {
+   let moves_select = |setter: usize| -> Found<bool> {
       let steps = ix.func(setter)?.flat_steps();
       let regs = regs_of(ix, &steps);
-      if !copies(ix, &steps, &regs)
+      Ok(copies(ix, &steps, &regs)
          .iter()
-         .any(|copy| copy.len == size)
-      {
+         .any(|copy| copy.len == size))
+   };
+   // Other calls, like a `String` clone, can sit between `value` and
+   // `on_change`.
+   let value = *built[..change_at]
+      .iter()
+      .rev()
+      .find(|&&callee| moves_select(callee).is_ok_and(|moved| moved))
+      .ok_or("Select::value not found")?;
+   for (what, setter) in [("label", label), ("options", options)] {
+      if !moves_select(setter)? {
          return Err(format!(
             "Select::{what} doesn't move a {size:#x}-byte Select"
          ));

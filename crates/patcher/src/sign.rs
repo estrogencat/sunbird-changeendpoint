@@ -16,6 +16,7 @@ use std::{
    thread,
 };
 
+use memchr::memmem;
 use rsa::{
    Pkcs1v15Sign,
    PrivateKey,
@@ -33,10 +34,14 @@ use sha2::{
 
 use crate::{
    Error,
-   bytes::le32,
+   bytes::{
+      Bytes,
+      le32,
+   },
    zip::{
       Archive,
       Source,
+      directory,
    },
 };
 
@@ -271,6 +276,23 @@ impl Signer {
          .copy_from_slice(&start);
       Ok(block)
    }
+}
+
+/// Whether `apk`'s signing block carries phoenix's certificate, as every APK
+/// this crate signs does and an APK signed with another key does not.
+pub fn by_phoenix(apk: &[u8]) -> Result<bool, Error> {
+   let start = directory(apk)?.range.start;
+   let bytes = Bytes(apk);
+   let magic = start.checked_sub(MAGIC.len()).ok_or(Error::Truncated)?;
+   if bytes.slice(magic..start)? != MAGIC {
+      return Ok(false);
+   }
+   let size = magic.checked_sub(8).ok_or(Error::Truncated)?;
+   let block = usize::try_from(u64::from_le_bytes(bytes.array(size)?))
+      .ok()
+      .and_then(|length| start.checked_sub(length.checked_add(8)?))
+      .ok_or(Error::Truncated)?;
+   Ok(memmem::find(bytes.slice(block..start)?, CERTIFICATE).is_some())
 }
 
 /// Signs `archive`: the signing block goes in front of the central directory

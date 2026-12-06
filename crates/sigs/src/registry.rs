@@ -171,7 +171,10 @@ impl GatewayRegistry {
          if start != handler {
             continue;
          }
-         for word in stored_results(&op::decode(image, isa, start, end), isa) {
+         // A handler that also returns an `Err` stores that tag too, so only
+         // handlers storing one constant vote.
+         let mut words = stored_results(&op::decode(image, isa, start, end), isa).into_iter();
+         if let (Some(word), None) = (words.next(), words.next()) {
             *votes.entry(word).or_default() += 1;
          }
       }
@@ -189,12 +192,12 @@ impl GatewayRegistry {
 
 /// The distinct pointer-sized constants `steps` store at offset 0 of the value
 /// the hidden return pointer points at, following the pointer through moves
-/// and stack spills.
+/// and spills to the stack or to slots off a frame register like `rbp`.
 fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
    let width = if matches!(isa, Isa::Thumb2) { 4 } else { 8 };
    let sp = isa.sp();
    let mut sret = HashSet::from([isa.sret()]);
-   let mut spilled = HashSet::<isize>::new();
+   let mut spilled = HashSet::<(Reg, isize)>::new();
    let mut imms = HashMap::<Reg, u64>::new();
    let mut words = HashSet::new();
    let forget = |reg: Reg, sret: &mut HashSet<Reg>, imms: &mut HashMap<Reg, u64>| {
@@ -204,6 +207,7 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
    for step in steps {
       sret.retain(|&reg| step.writes & 1 << reg == 0);
       imms.retain(|&reg, _| step.writes & 1 << reg == 0);
+      spilled.retain(|&(base, _)| base == sp || step.writes & 1 << base == 0);
       match step.op {
          Op::Imm { reg, value } => {
             sret.remove(&reg);
@@ -224,11 +228,11 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
             base,
             offset,
             size,
-         } if base == sp && size == width => {
+         } if size == width && !sret.contains(&base) => {
             if sret.contains(&reg) {
-               spilled.insert(offset);
+               spilled.insert((base, offset));
             } else {
-               spilled.remove(&offset);
+               spilled.remove(&(base, offset));
             }
          },
          Op::Store {
@@ -256,7 +260,7 @@ fn stored_results(steps: &[op::Step], isa: Isa) -> HashSet<u64> {
             size,
          } => {
             forget(reg, &mut sret, &mut imms);
-            if base == sp && size == width && spilled.contains(&offset) {
+            if size == width && spilled.contains(&(base, offset)) {
                sret.insert(reg);
             }
          },

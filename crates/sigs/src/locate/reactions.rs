@@ -47,14 +47,26 @@ pub fn quick_reaction_take(ix: &Index<'_>) -> Found<usize> {
       return crate::one("quick reaction take", &direct);
    }
    // Newer builds call the builder two calls down from the chat state.
-   let deeper = ix
-      .source("chat/state.rs")
-      .iter()
-      .flat_map(Func::calls)
-      .filter_map(|callee| ix.func(callee).ok())
-      .flat_map(|func| func.calls())
-      .collect();
-   crate::one("quick reaction take", &takes(deeper))
+   let deeper = takes(
+      ix.source("chat/state.rs")
+         .iter()
+         .flat_map(Func::calls)
+         .filter_map(|callee| ix.func(callee).ok())
+         .flat_map(|func| func.calls())
+         .collect(),
+   );
+   if !deeper.is_empty() {
+      return crate::one("quick reaction take", &deeper);
+   }
+   // Windows since 2.0.3 reaches the chat state's call only through a
+   // function table, and a `chat/modal.rs` function calls it directly.
+   let modal = takes(
+      ix.source("chat/modal.rs")
+         .iter()
+         .flat_map(Func::calls)
+         .collect(),
+   );
+   crate::one("quick reaction take", &modal)
 }
 
 /// The count the take's code bytes hold.

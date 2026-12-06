@@ -42,7 +42,7 @@ use crate::{
 
 /// How far before a match a string literal can start. Rust merges literals
 /// into one blob, so code loads the start of the literal, not the match.
-const LITERAL_REACH: usize = 512;
+pub(crate) const LITERAL_REACH: usize = 512;
 
 /// The longest `&str` the string table records.
 const MAX_STR: usize = 4096;

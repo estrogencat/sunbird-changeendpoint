@@ -33,6 +33,7 @@ use crate::{
          message_id,
       },
       commands,
+      mentions,
       number,
       patches,
       worker::{
@@ -131,6 +132,14 @@ impl Patches {
    ) -> bool {
       if phoenix_runtime::remote::enabled() {
          self.record_view(node, event, payload);
+      }
+      if event == mentions::LINK_PRESS
+         && mentions::on()
+         && let Some(press) = self.mention_press(node, payload)
+      {
+         // The lookup waits on Discord, which the worker must not.
+         std::thread::spawn(move || mentions::open(&press, &raw));
+         return true;
       }
       if event == Prop::NAVIGATE.key()
          && let Some(page) = self.top_page_on(node)
@@ -440,7 +449,7 @@ impl Patches {
 
    /// The message in row `index` of list `node`. A row without a message id
    /// is placed by the nearest row that has one, counting message rows only.
-   fn row_place(&self, node: i32, index: i32) -> Option<Place> {
+   pub fn row_place(&self, node: i32, index: i32) -> Option<Place> {
       const NEAR_ROWS: i32 = 12;
       if let Some(id) = self.row_message(node, index) {
          return Some(Place::Message(id));

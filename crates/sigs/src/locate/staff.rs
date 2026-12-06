@@ -19,6 +19,8 @@ use std::{
    fmt,
 };
 
+use phoenix_hook::arm64::Insn;
+
 use crate::{
    Found,
    StaffField,
@@ -29,6 +31,7 @@ use crate::{
       Native,
       Op,
       Reg,
+      Step,
       Value,
       flow::{
          self,
@@ -42,7 +45,7 @@ use crate::{
 const LOCK_DATA: isize = 0x10;
 
 /// How many instructions may separate the discriminant read from the payload
-/// read.
+/// read, or from a branch to it and the branch's target from it.
 const PAIR_REACH: usize = 3;
 
 /// A field read through a guard, its offset counted through the adds that
@@ -57,12 +60,12 @@ struct Read {
 
 /// The 4- and 8-byte reads and in-place compares in `func` whose base is a
 /// pointer loaded from a stack slot a call filled.
-fn reads(ix: &Index<'_>, func: &Func<'_>) -> Vec<Read> {
+fn reads(ix: &Index<'_>, steps: &[Step]) -> Vec<Read> {
    let sp = usize::from(ix.isa.sp());
    // The call that last filled each stack slot it was passed the address of.
    let mut filled = HashMap::<isize, usize>::new();
    let mut out = Vec::new();
-   flow::walk(ix.isa, &func.steps(), |step, at, regs| {
+   flow::walk(ix.isa, steps, |step, at, regs| {
       let mut read = |base: Reg, offset: isize| {
          if let Val::Spilled { slot, bias } = regs[usize::from(base)]
             && let Some(&lock) = filled.get(&slot)
@@ -122,18 +125,43 @@ fn points_at_lock(ix: &Index<'_>, lock: usize) -> bool {
 }
 
 /// The tags of the `(tag, tag + 8)` pairs read off one guard close together,
-/// in state offsets.
-fn pairs(ix: &Index<'_>, reads: &[Read], headers: &mut HashMap<usize, isize>) -> Vec<isize> {
+/// in state offsets. Windows arm64 moves the payload read out of line, to
+/// where a `cbz` or `cbnz` on the tag goes.
+fn pairs(
+   ix: &Index<'_>,
+   steps: &[Step],
+   reads: &[Read],
+   headers: &mut HashMap<usize, isize>,
+) -> Vec<isize> {
    let x86 = !matches!(ix.isa, Isa::Aarch64 | Isa::Thumb2);
-   let mut tags = reads
+   let index_of = steps
       .iter()
       .enumerate()
-      .flat_map(|(at, tag)| {
-         reads[at + 1..]
+      .map(|(index, step)| (step.at, index))
+      .collect::<HashMap<usize, usize>>();
+   let near = |from: usize, to: usize| to > from && to - from <= PAIR_REACH;
+   let follows = |tag: usize, value: usize| {
+      let Op::Load { reg, .. } = steps[tag].op else {
+         return near(tag, value);
+      };
+      near(tag, value)
+         || steps.iter().skip(tag + 1).take(PAIR_REACH).any(|step| {
+            matches!(step.native, Native::Arm64(Insn::Cbz { rt, target, .. })
+               if rt == reg
+                  && index_of.get(&target).is_some_and(|&to| to == value || near(to, value)))
+         })
+   };
+   let mut tags = reads
+      .iter()
+      .flat_map(|tag| {
+         reads
             .iter()
-            .take_while(move |value| value.step - tag.step <= PAIR_REACH)
-            .filter(move |value| value.base == tag.base && value.offset == tag.offset + 8)
-            .map(move |_| *tag)
+            .filter(|value| {
+               value.base == tag.base
+                  && value.offset == tag.offset + 8
+                  && follows(tag.step, value.step)
+            })
+            .map(|_| *tag)
       })
       .map(|tag| {
          let header = *headers.entry(tag.lock).or_insert_with(|| {
@@ -204,7 +232,8 @@ pub fn staff(ix: &Index<'_>) -> Found<Staff> {
    let mut headers = HashMap::new();
    let mut votes = BTreeMap::<isize, Vec<Func<'_>>>::new();
    for func in ix.source("ops/experiments.rs") {
-      for tag in pairs(ix, &reads(ix, &func), &mut headers) {
+      let steps = func.steps();
+      for tag in pairs(ix, &steps, &reads(ix, &steps), &mut headers) {
          votes.entry(tag).or_default().push(func);
       }
    }

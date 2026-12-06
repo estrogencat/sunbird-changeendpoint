@@ -29,6 +29,7 @@ use std::{
    sync::{
       Arc,
       atomic::{
+         AtomicBool,
          AtomicU64,
          Ordering,
       },
@@ -119,6 +120,16 @@ const HEAP_LIMIT: usize = 128 << 20;
 
 /// Drains in a row that may run out of budget before [`Engine::starve`] runs.
 const OVERRUNS: u32 = 3;
+
+/// Whether a drain ran out of budget with promise jobs still queued.
+static JOBS_LEFT: AtomicBool = AtomicBool::new(false);
+
+/// Whether promise jobs wait for the next entry into the engine, which any
+/// gateway event then makes even when no JS plugin hooks it.
+#[must_use]
+pub fn jobs_left() -> bool {
+   JOBS_LEFT.load(Ordering::Acquire)
+}
 
 const SEEN_URLS: usize = 32_768;
 
@@ -404,6 +415,7 @@ impl Engine {
             Ok(true) => {},
             Ok(false) => {
                self.overruns.set(0);
+               JOBS_LEFT.store(false, Ordering::Release);
                return;
             },
             Err(err) => log::error!("a promise job threw: {err}"),
@@ -412,11 +424,13 @@ impl Engine {
       let overruns = self.overruns.get() + 1;
       if overruns < OVERRUNS {
          self.overruns.set(overruns);
+         JOBS_LEFT.store(true, Ordering::Release);
          log::warn!("promise jobs ran past {BUDGET:?}, the rest wait for the next call");
          return;
       }
       self.overruns.set(0);
       self.starve();
+      JOBS_LEFT.store(false, Ordering::Release);
    }
 
    /// Runs out the queue with every allocation failing. A job that would
@@ -528,6 +542,10 @@ impl Engine {
                   .map_err(|err| SourceError::caught(&err, source))
             })
          });
+      if outcome.is_err() {
+         // What it registered before it threw would otherwise stay live.
+         self.unload(name);
+      }
       let loaded = self.plugins.get_mut(name)?;
       match outcome {
          Ok(()) => {
@@ -718,6 +736,11 @@ impl Engine {
    }
 
    pub fn save_choices(&self) {
+      // Safe mode's plugins are off only for this start; saving now would
+      // make that permanent.
+      if crate::safe_mode() {
+         return;
+      }
       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
       for (name, loaded) in &self.plugins {
          if loaded.header.default_off {
@@ -1134,7 +1157,7 @@ pub fn load_plugins(
       } else {
          !choices.disabled.contains(name)
       };
-      loaded.state = loaded.header.initial_state(enabled);
+      loaded.state = loaded.header.initial_state(enabled && !crate::safe_mode());
    }
 
    let mut engine = state

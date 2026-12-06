@@ -58,6 +58,7 @@ const ID_RELOAD_ALL: usize = 1002;
 const ID_CHECK_UPDATES: usize = 1003;
 const ID_COPY_URL: usize = 1004;
 const ID_OPEN_PLUGINS: usize = 1005;
+const ID_SAFE_RESTART: usize = 1007;
 
 const IDI_APPLICATION: usize = 32512;
 const TRAY_UID: u32 = 0x5342_5244; // "SBRD"
@@ -600,6 +601,7 @@ fn run_menu_action(cmd: usize) {
       ID_CHECK_UPDATES => TrayAction::CheckUpdates,
       ID_COPY_URL => TrayAction::CopyUrl,
       ID_OPEN_PLUGINS => TrayAction::OpenPlugins,
+      ID_SAFE_RESTART => TrayAction::SafeRestart,
       _ => return,
    };
    action.run();
@@ -641,6 +643,7 @@ unsafe extern "system" fn tray_wnd_proc(
                      let update_lbl = wide("Check for Updates");
                      let copy_lbl = wide("Copy DevTools URL");
                      let folder_lbl = wide("Open Plugins Folder");
+                     let safe_lbl = wide("Restart Without Plugins");
 
                      AppendMenuW(menu, MF_STRING, ID_OPEN_DEVTOOLS, devtools_lbl.as_ptr());
                      AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
@@ -649,6 +652,8 @@ unsafe extern "system" fn tray_wnd_proc(
                      AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                      AppendMenuW(menu, MF_STRING, ID_COPY_URL, copy_lbl.as_ptr());
                      AppendMenuW(menu, MF_STRING, ID_OPEN_PLUGINS, folder_lbl.as_ptr());
+                     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+                     AppendMenuW(menu, MF_STRING, ID_SAFE_RESTART, safe_lbl.as_ptr());
                      SetMenuDefaultItem(menu, 0, 1);
 
                      let mut pt = Point { x: 0, y: 0 };
@@ -795,13 +800,13 @@ fn shell_execute(target: &str) -> Result<(), Error> {
    Ok(())
 }
 
-/// Opens the native Windows file picker filtered to `.js` plugin bundles.
-fn pick_js_path() -> Option<PathBuf> {
+/// Opens the native Windows file picker filtered to `.js` and `.wasm` plugins.
+fn pick_plugin_path() -> Option<PathBuf> {
    let mut file_buf = vec![0u16; 32_768];
-   let filter: Vec<u16> = "JavaScript Plugins (*.js)\0*.js\0All Files (*.*)\0*.*\0\0"
+   let filter: Vec<u16> = "Sunbird Plugins (*.js, *.wasm)\0*.js;*.wasm\0All Files (*.*)\0*.*\0\0"
       .encode_utf16()
       .collect();
-   let title = wide("Install Sunbird Plugin (.js)");
+   let title = wide("Install Sunbird Plugin (.js, .wasm)");
    let def_ext = wide("js");
    #[expect(
       clippy::cast_possible_truncation,
@@ -866,9 +871,12 @@ fn message_box(title: &str, body: &str, kind: u32) -> i32 {
 
 /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
 const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
+const KEY_QUERY_VALUE: u32 = 0x0001;
 const KEY_SET_VALUE: u32 = 0x0002;
 const REG_SZ: u32 = 1;
 const ERROR_FILE_NOT_FOUND: i32 = 2;
+const ERROR_MORE_DATA: i32 = 234;
+const ERROR_NO_MORE_ITEMS: i32 = 259;
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Sunbird";
 const PROTOCOL_KEY: &str = r"Software\Classes\discord";
@@ -900,6 +908,16 @@ unsafe extern "system" {
       len: u32,
    ) -> i32;
    fn RegDeleteValueW(key: isize, name: *const u16) -> i32;
+   fn RegEnumValueW(
+      key: isize,
+      index: u32,
+      name: *mut u16,
+      name_len: *mut u32,
+      reserved: *mut u32,
+      kind: *mut u32,
+      data: *mut u8,
+      data_len: *mut u32,
+   ) -> i32;
    fn RegGetValueW(
       key: isize,
       sub_key: *const u16,
@@ -967,71 +985,114 @@ fn set_autostart(mode: Autostart) -> Result<(), Error> {
 /// like the Electron client's, stay untouched.
 fn claim_links() -> Result<(), Error> {
    let command = format!("\"{}\" -- --url -- \"%1\"", installed_launcher()?.display());
-   let phoenix = std::env::current_exe()
+   let phoenix = phoenix_exe()?;
+   let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
+   spawn_watch("discord links", watched, move || {
+      let reclaim = read_value(LINK_KEY, "")
+         .is_none_or(|current| current != command && current.to_lowercase().contains(&phoenix));
+      if reclaim { write_value(LINK_KEY, "", Some(&command)) } else { Ok(()) }
+   })
+}
+
+/// Sends Discord's own start-at-login entry through the launcher. Discord's
+/// "open on startup" switch writes a Run value naming its exe, which starts it
+/// at login without Sunbird, behind the access gate. Where Sunbird's own entry
+/// exists the value is deleted instead, so login never starts Discord twice.
+fn claim_startup() -> Result<(), Error> {
+   let launcher = installed_launcher()?.display().to_string();
+   let launcher_lower = launcher.to_lowercase();
+   let phoenix = phoenix_exe()?;
+   let watched = open_key(RUN_KEY, KEY_NOTIFY)?;
+   spawn_watch("discord startup", watched, move || {
+      let ours = read_value(RUN_KEY, RUN_VALUE).is_some();
+      for (name, command) in string_values(RUN_KEY)? {
+         if name == RUN_VALUE {
+            continue;
+         }
+         let lower = command.to_lowercase();
+         if ours && (lower.contains(&phoenix) || lower.contains(&launcher_lower)) {
+            write_value(RUN_KEY, &name, None)?;
+         } else if let Some(args) =
+            lower.find(&phoenix).and_then(|at| command.get(at + phoenix.len()..))
+         {
+            let rerouted = format!("\"{launcher}\"{}", args.trim_start_matches('"'));
+            write_value(RUN_KEY, &name, Some(&rerouted))?;
+         }
+      }
+      Ok(())
+   })
+}
+
+/// This Discord's exe path, lowercased for matching registry commands.
+fn phoenix_exe() -> Result<String, Error> {
+   std::env::current_exe()
+      .map(|exe| exe.display().to_string().to_lowercase())
       .map_err(|err| {
          Error::Platform {
             message: format!("current exe: {err}"),
          }
-      })?
-      .display()
-      .to_string()
-      .to_lowercase();
-   let watched = open_key(PROTOCOL_KEY, KEY_NOTIFY)?;
+      })
+}
+
+/// Runs `check` now and again after every change under `watched`, on a thread
+/// of its own, until it fails.
+fn spawn_watch(
+   what: &'static str,
+   watched: isize,
+   mut check: impl FnMut() -> Result<(), Error> + Send + 'static,
+) -> Result<(), Error> {
+   let watch = move || {
+      // SAFETY: an unnamed auto-reset event with default security.
+      let changed = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+      if changed.is_null() {
+         log::warn!("{what}: CreateEventW: {}", std::io::Error::last_os_error());
+         return;
+      }
+      loop {
+         // Armed before the check, so a write between the check and the wait
+         // still signals.
+         // SAFETY: `watched` is open with KEY_NOTIFY and `changed` is a live
+         // event.
+         let armed =
+            unsafe { RegNotifyChangeKeyValue(watched, 1, REG_NOTIFY_CHANGE_LAST_SET, changed, 1) };
+         if armed != 0 {
+            let err = std::io::Error::from_raw_os_error(armed);
+            log::warn!("{what}: RegNotifyChangeKeyValue: {err}");
+            return;
+         }
+         if let Err(err) = check() {
+            log::warn!("{what}: {err}");
+            return;
+         }
+         // SAFETY: `changed` is a live event handle.
+         unsafe { WaitForSingleObject(changed, INFINITE) };
+      }
+   };
    thread::Builder::new()
-      .name("sunbird-links".to_owned())
-      .spawn(move || keep_links(watched, &command, &phoenix))
+      .name(format!("sunbird-{}", what.replace(' ', "-")))
+      .spawn(watch)
+      .map(drop)
       .map_err(|err| {
          Error::Platform {
-            message: format!("links thread: {err}"),
+            message: format!("{what} thread: {err}"),
          }
-      })?;
-   Ok(())
+      })
 }
 
-fn keep_links(watched: isize, command: &str, phoenix: &str) {
-   // SAFETY: an unnamed auto-reset event with default security.
-   let changed = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
-   if changed.is_null() {
-      log::warn!(
-         "discord links: CreateEventW: {}",
-         std::io::Error::last_os_error()
-      );
-      return;
-   }
-   loop {
-      // Armed before the check, so a write between the check and the wait
-      // still signals.
-      // SAFETY: `watched` is open with KEY_NOTIFY and `changed` is a live
-      // event.
-      let armed =
-         unsafe { RegNotifyChangeKeyValue(watched, 1, REG_NOTIFY_CHANGE_LAST_SET, changed, 1) };
-      if armed != 0 {
-         let err = std::io::Error::from_raw_os_error(armed);
-         log::warn!("discord links: RegNotifyChangeKeyValue: {err}");
-         return;
-      }
-      let reclaim = read_default(LINK_KEY)
-         .is_none_or(|current| current != command && current.to_lowercase().contains(phoenix));
-      if reclaim && let Err(err) = write_value(LINK_KEY, "", Some(command)) {
-         log::warn!("discord links: {err}");
-         return;
-      }
-      // SAFETY: `changed` is a live event handle.
-      unsafe { WaitForSingleObject(changed, INFINITE) };
-   }
-}
-
-/// The default value of `HKEY_CURRENT_USER\{sub_key}`, when it is a string.
-fn read_default(sub_key: &str) -> Option<String> {
+/// Value `name` of `HKEY_CURRENT_USER\{sub_key}`, when it is a string. An
+/// empty `name` is the key's default value.
+fn read_value(sub_key: &str, name: &str) -> Option<String> {
    let sub_key = wide(sub_key);
+   let name = (!name.is_empty()).then(|| wide(name));
    let mut buf = [0u16; 1024];
    let mut len = u32::try_from(size_of_val(&buf)).unwrap_or(u32::MAX);
-   // SAFETY: `sub_key` is NUL-terminated and `len` is `buf`'s size in bytes.
+   // SAFETY: `sub_key` and `name` are NUL-terminated and `len` is `buf`'s size
+   // in bytes.
    let read = unsafe {
       RegGetValueW(
          HKEY_CURRENT_USER,
          sub_key.as_ptr(),
-         ptr::null(),
+         name.as_ref().map_or(ptr::null(), Vec::as_ptr),
          RRF_RT_REG_SZ,
          ptr::null_mut(),
          buf.as_mut_ptr().cast(),
@@ -1041,9 +1102,56 @@ fn read_default(sub_key: &str) -> Option<String> {
    if read != 0 {
       return None;
    }
-   let units = &buf[..len as usize / 2];
-   let text = units.strip_suffix(&[0]).unwrap_or(units);
-   Some(String::from_utf16_lossy(text))
+   Some(utf16_text(&buf[..len as usize / 2]))
+}
+
+/// The string values of `HKEY_CURRENT_USER\{sub_key}` as names and data.
+fn string_values(sub_key: &str) -> Result<Vec<(String, String)>, Error> {
+   let key = open_key(sub_key, KEY_QUERY_VALUE)?;
+   let mut values = Vec::new();
+   let mut result = Ok(());
+   for index in 0.. {
+      let mut name = [0u16; 256];
+      let mut data = [0u16; 2048];
+      let mut name_len = u32::try_from(name.len()).unwrap_or(u32::MAX);
+      let mut data_len = u32::try_from(size_of_val(&data)).unwrap_or(u32::MAX);
+      let mut kind = 0;
+      // SAFETY: `key` is open for queries, and each length is its buffer's
+      // size, in characters for the name and bytes for the data.
+      let read = unsafe {
+         RegEnumValueW(
+            key,
+            index,
+            name.as_mut_ptr(),
+            &raw mut name_len,
+            ptr::null_mut(),
+            &raw mut kind,
+            data.as_mut_ptr().cast(),
+            &raw mut data_len,
+         )
+      };
+      match read {
+         0 if kind == REG_SZ => {
+            values.push((
+               String::from_utf16_lossy(&name[..name_len as usize]),
+               utf16_text(&data[..data_len as usize / 2]),
+            ));
+         },
+         0 | ERROR_MORE_DATA => {},
+         ERROR_NO_MORE_ITEMS => break,
+         err => {
+            result = Err(reg_err("RegEnumValueW", err));
+            break;
+         },
+      }
+   }
+   // SAFETY: opened above and closed once.
+   unsafe { RegCloseKey(key) };
+   result.map(|()| values)
+}
+
+fn utf16_text(units: &[u16]) -> String {
+   String::from_utf16_lossy(units.strip_suffix(&[0]).unwrap_or(units))
 }
 
 fn installed_launcher() -> Result<PathBuf, Error> {
@@ -1149,6 +1257,10 @@ impl DesktopHost for Host {
       claim_links()
    }
 
+   fn claim_startup() -> Result<(), Error> {
+      claim_startup()
+   }
+
    fn copy(text: &str) -> Result<(), Error> {
       copy(text)
    }
@@ -1157,8 +1269,8 @@ impl DesktopHost for Host {
       open(target)
    }
 
-   fn pick_js_path() -> Option<PathBuf> {
-      pick_js_path()
+   fn pick_plugin_path() -> Option<PathBuf> {
+      pick_plugin_path()
    }
 
    fn notify(title: &str, body: &str) {

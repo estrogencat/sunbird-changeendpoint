@@ -190,7 +190,7 @@ pub fn attach(div: &mut RawDiv, id: &str, page: u64) {
             edge.speed.store(0, Ordering::Relaxed);
          } else {
             set_offset(next, y);
-            crate::modal::force_redraw();
+            crate::modal::refresh_overlays();
          }
       }
    }
@@ -219,8 +219,8 @@ unsafe fn on_move(
    event: *const u8,
    phase: u8,
    hitbox: *const u8,
-   _window: *const c_void,
-   _app: *mut u8,
+   window: *const c_void,
+   app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
       let Some(edges) = EDGES.get().filter(|_| phase == crate::modal::PHASE_CAPTURE) else {
@@ -275,7 +275,22 @@ unsafe fn on_move(
       let was = f32::from_bits(edge.speed.swap(speed.to_bits(), Ordering::Relaxed));
       if was == 0.0 && speed != 0.0 {
          edge.stepped.store(now_ms(), Ordering::Relaxed);
-         crate::modal::force_redraw();
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         {
+            let window = window.cast_mut();
+            // SAFETY: GPUI supplies the live Window and App. Its animation
+            // scheduler requires a current render entity, which input may lack.
+            let requested = unsafe {
+               crate::redraw::read_current_view(window).is_some()
+                  && crate::modal::request_animation_frame(window, app.cast())
+            };
+            if requested {
+               return;
+            }
+         }
+         #[cfg(not(any(x86_desktop, target_os = "macos")))]
+         let _ = (window, app);
+         crate::modal::refresh_overlays();
       }
    });
 }

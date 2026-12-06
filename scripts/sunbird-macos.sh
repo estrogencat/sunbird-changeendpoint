@@ -141,13 +141,14 @@ copy="\$home/Sunbird.app"
 # Package 2.0.2 renamed the executable to "Discord Development".
 exe=\$(/usr/bin/plutil -extract CFBundleExecutable raw "\$discord/Contents/Info.plist" 2>/dev/null || echo Discord)
 # Intel Macs, and Apple silicon running Discord's Intel build under Rosetta,
-# load the x86_64 loader.
+# load the x86_64 loader. Launch Services runs this script under Rosetta when
+# it is installed, where uname says x86_64, so ask the hardware.
 arch=arm64
 case \$(/usr/bin/file -b "\$discord/Contents/MacOS/\$exe" 2>/dev/null) in
    *arm64*) ;;
    *x86_64*) arch=x86_64 ;;
 esac
-[ "\$(/usr/bin/uname -m)" = x86_64 ] && arch=x86_64
+[ "\$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || arch=x86_64
 loader_fits() { /usr/bin/file -b "\$home/libphoenix.dylib" 2>/dev/null | grep -q "\$arch"; }
 # Bumped when the copy's branding changes, so existing copies are rebuilt.
 brand=4

@@ -113,6 +113,7 @@ pub fn add(plugin: &str, name: &str, spec: Spec) -> Result<u64, String> {
       hook(entry)?;
    }
    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   let affected = entries.clone();
    PATCHES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -124,7 +125,7 @@ pub fn add(plugin: &str, name: &str, spec: Spec) -> Result<u64, String> {
          after: spec.after,
          hidden: spec.hidden,
       });
-   crate::modal::force_redraw();
+   invalidate(&affected);
    Ok(id)
 }
 
@@ -135,8 +136,9 @@ pub fn update(id: u64, spec: Spec) {
       patch.before = spec.before;
       patch.after = spec.after;
       patch.hidden = spec.hidden;
+      let affected = patch.entries.clone();
       drop(patches);
-      crate::modal::force_redraw();
+      invalidate(&affected);
    }
 }
 
@@ -144,11 +146,30 @@ pub fn update(id: u64, spec: Spec) {
 /// nothing.
 pub fn remove(id: Option<u64>, plugin: &str) {
    let mut patches = PATCHES.lock().unwrap_or_else(PoisonError::into_inner);
-   let before = patches.len();
-   patches.retain(|patch| id.map_or_else(|| patch.plugin != plugin, |id| patch.id != id));
-   let changed = patches.len() != before;
+   let mut affected = Vec::new();
+   patches.retain(|patch| {
+      let remove = id.map_or_else(|| patch.plugin == plugin, |id| patch.id == id);
+      if remove {
+         affected.extend_from_slice(&patch.entries);
+      }
+      !remove
+   });
    drop(patches);
-   if changed {
+   if !affected.is_empty() {
+      affected.sort_unstable();
+      affected.dedup();
+      invalidate(&affected);
+   }
+}
+
+fn invalidate(entries: &[usize]) {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   for &entry in entries {
+      crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::View(entry)]);
+   }
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   {
+      let _ = entries;
       crate::modal::force_redraw();
    }
 }
@@ -206,6 +227,16 @@ unsafe extern "C" fn detour<const SLOT: usize>(
       std::mem::transmute::<usize, RenderFn>(orig.load(Ordering::Acquire))(out, closure, window, cx)
    };
    let entry = entry.load(Ordering::Acquire);
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if entry != 0 {
+      // SAFETY: the cached-view closure receives the live Window on GPUI's UI thread.
+      unsafe {
+         crate::redraw::capture(
+            crate::redraw::Target::View(entry),
+            ptr::with_exposed_provenance_mut(window),
+         );
+      }
+   }
    let _ = panic::catch_unwind(AssertUnwindSafe(|| wrap(entry, out)));
    ret
 }

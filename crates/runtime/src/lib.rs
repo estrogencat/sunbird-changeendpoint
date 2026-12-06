@@ -77,6 +77,7 @@ pub use platform::{
    Look,
    LookError,
    MenuEntry,
+   MenuTarget,
    MountSlot,
    Notice,
    PageEvent,
@@ -134,9 +135,9 @@ pub enum Error {
    },
    #[error(transparent)]
    Hook(#[from] phoenix_hook::Error),
-   #[error("{url}: plugins install from https:// links to a .js file, a GitHub file or a gist")]
+   #[error("{url}: link a .js or .wasm file, a GitHub file or a gist over https://")]
    PluginUrl { url: String },
-   #[error("{url}: this GitHub page is not a file, link the plugin's .js file")]
+   #[error("{url}: this GitHub page is not a file, link the plugin's .js or .wasm file")]
    PluginGitHubPage { url: String },
    #[error("{url}: the gist has {found} .js files, link one with its #file- anchor")]
    PluginGist { url: String, found: usize },
@@ -181,6 +182,19 @@ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 /// Phoenix's Staff Settings page reads `(user.flags | flag_override) & 1`, and
 /// the platforms set that bit while this is on.
 static STAFF: AtomicBool = AtomicBool::new(false);
+
+/// Keeps every plugin off for this start without saving that over the user's
+/// choices. Set by the platform before [`start`].
+static SAFE_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_safe_mode(on: bool) {
+   SAFE_MODE.store(on, Ordering::Release);
+}
+
+#[must_use]
+pub fn safe_mode() -> bool {
+   SAFE_MODE.load(Ordering::Acquire)
+}
 
 /// The running runtime, once [`start`] published it.
 #[must_use]
@@ -372,6 +386,9 @@ pub enum Control {
    },
    Number(f64),
    Button,
+   Notice {
+      danger: bool,
+   },
 }
 
 impl Control {
@@ -394,7 +411,12 @@ impl Control {
                .collect();
             Some(Chosen::List(next))
          },
-         Self::Switch(_) | Self::Text(_) | Self::Secret(_) | Self::Number(_) | Self::Button => None,
+         Self::Switch(_)
+         | Self::Text(_)
+         | Self::Secret(_)
+         | Self::Number(_)
+         | Self::Button
+         | Self::Notice { .. } => None,
       }
    }
 }
@@ -583,12 +605,25 @@ pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
    wasm::decorations::render_one(decorator, id)
 }
 
-/// Whether wasm action `action` shows for `message`, the message's JSON as
-/// Phoenix cached it. Blocks on its plugin, so call it off Discord's UI
-/// threads.
+/// Whether wasm action `action` shows on `message`, and `None` when the
+/// plugin could not be asked: busy with an event of its own, or gone. Blocks.
 #[must_use]
-pub fn wasm_action_visible(action: u64, message: &str) -> bool {
-   wasm::actions::visible(action, message)
+pub fn wasm_action_asked(action: u64, message: &str) -> Option<bool> {
+   wasm::actions::asked(action, message)
+}
+
+/// Whether wasm menu row `action` shows on the thing the menu is on, and
+/// `None` when the plugin could not be asked. Blocks.
+#[must_use]
+pub fn wasm_menu_asked(action: u64, target: MenuTarget, id: u64) -> Option<bool> {
+   wasm::actions::menu_asked(action, target, id)
+}
+
+/// The rows of wasm menu row `action`'s submenu for the thing the menu is on,
+/// as the plugin labels them now. `None` when it could not be asked. Blocks.
+#[must_use]
+pub fn wasm_menu_children(action: u64, target: MenuTarget, id: u64) -> Option<Vec<ChoiceSpec>> {
+   wasm::actions::menu_children(action, target, id)
 }
 
 /// What a wasm plugin puts in the message box for a press on custom emoji
@@ -630,6 +665,12 @@ pub fn wasm_button_pressed(id: u64) {
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
 pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
    wasm::actions::press(action, child, message);
+}
+
+/// Runs wasm menu row `action` on the thing the menu is on, or its submenu
+/// row `child`.
+pub fn wasm_menu_press(action: u64, child: Option<u32>, target: MenuTarget, id: u64) {
+   wasm::actions::menu_press(action, child, target, id);
 }
 
 /// Redraws the platform's settings pages.
@@ -977,16 +1018,16 @@ pub fn reload_all() {
    }
 }
 
-/// The first loaded library named in [`LIBRARIES`], else on Windows the
+/// The loaded library [`LIBRARIES`] lists first, else on Windows the
 /// process's executable.
 pub fn target() -> Result<Image<'static>, Error> {
    // SAFETY: the target is the host app's own library, which stays mapped for
    // the life of the process, and scans run before the host's threads touch its
    // data.
    let mut images = unsafe { Image::loaded() };
-   let at = images
+   let at = LIBRARIES
       .iter()
-      .position(|image| LIBRARIES.contains(&image.file_name()));
+      .find_map(|name| images.iter().position(|image| image.file_name() == *name));
    // The launcher injects only into Phoenix, whose executable it reads from
    // Discord's packaging file, so a name not listed yet is still the client.
    // The executable is the first module listed.

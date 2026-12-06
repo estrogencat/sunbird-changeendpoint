@@ -947,12 +947,13 @@ fn label_call(
       })
       .collect::<Option<Vec<_>>>()
       .ok_or_else(|| format!("the label call at {:#x} passes no frame slots", call.at))?;
-   // The name element is built by the first call after its id, into the slot
-   // the setter is handed.
+   // The name element is built by a call after its id, into the slot the
+   // setter is handed. Before 2.0.3 it is the first call after the id; 2.0.3
+   // builds it elsewhere first and may wrap it into that slot.
+   let first = ix.isa.arg(0).ok_or("no first argument register")?;
    let built = (stored_at + 1..call_at)
-      .find(|&at| flow::calls(&steps[at]))
-      .and_then(|at| frame_arg(ix, steps, at, ix.isa.arg(0)?));
-   if built != Some(args[2]) {
+      .any(|at| flow::calls(&steps[at]) && frame_arg(ix, steps, at, first) == Some(args[2]));
+   if !built {
       return Err(format!(
          "the label call at {:#x} is not handed the name",
          call.at

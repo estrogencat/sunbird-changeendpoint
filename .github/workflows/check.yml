@@ -54,7 +54,8 @@ jobs:
           alpha=$(curl -fsS "$TRACKER/index" | jq -r .latest.alpha)
           for abi in arm64_v8a armeabi_v7a; do
             curl -fsSL "$TRACKER/download/$alpha/config.$abi" -o split.apk
-            unzip -p split.apk "lib/${abi/_/-}/liblibdiscord_wasm_host.so" > "$abi.so"
+            unzip -p split.apk "lib/${abi/_/-}/libapp.so" > "$abi.so" ||
+              unzip -p split.apk "lib/${abi/_/-}/liblibdiscord_wasm_host.so" > "$abi.so"
             check "$alpha $abi" "$abi.so"
           done
           if [ -n "$DESKTOP" ]; then

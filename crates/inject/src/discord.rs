@@ -1,7 +1,9 @@
 //! Installs the Discord build that Sunbird's Updater tab downloaded and
-//! unpacked into `%LOCALAPPDATA%\Sunbird\discord\<version>`
+//! unpacked into `%LOCALAPPDATA%\Sunbird\discord\<version>` (or `manual` for
+//! an explicit developer manifest install)
 //! (`crates/runtime-desktop/src/discord_update.rs`), while Discord is closed.
-//! A newer Discord is never downgraded.
+//! Normal pinned updates never downgrade a newer Discord; an explicit `manual`
+//! install swaps in regardless of version or channel.
 
 use std::{
    ffi::c_void,
@@ -18,7 +20,17 @@ use std::{
 /// Phoenix's executable names before `discord-packaging.json` named it.
 /// Package 2.0.2 renamed build 2498's `Discord.exe` to
 /// `DiscordDevelopment.exe`.
-const CLIENTS: [&str; 2] = ["Discord.exe", "DiscordDevelopment.exe"];
+const CLIENTS: [&str; 4] = [
+   "Discord.exe",
+   "DiscordDevelopment.exe",
+   "DiscordCanary.exe",
+   "DiscordPTB.exe",
+];
+
+/// Directory name for a developer-picked manifest build that bypasses the
+/// downgrade guard.
+const MANUAL: &str = "manual";
+const MANUAL_LABEL: &str = "manual.label";
 
 /// Phoenix's executable in `app`: the one its packaging file names, else the
 /// higher version of the known names, and the later name on a tie.
@@ -48,10 +60,25 @@ fn packaged(app: &Path) -> Option<PathBuf> {
 }
 
 /// Moves the newest staged build into `app` when it is newer than the
-/// installed Discord, which must be closed. A failed move puts every file
-/// back.
+/// installed Discord, which must be closed. An explicit developer-staged
+/// `manual` directory swaps in regardless of version or channel. A failed move
+/// puts every file back.
 pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
-   let Ok(entries) = fs::read_dir(home.join("discord")) else {
+   let dir = home.join("discord");
+   let manual = dir.join(MANUAL);
+   if manual.is_dir() {
+      let old = client(app);
+      swap(&manual, app)?;
+      if let Some(old) = old
+         && client(app).is_some_and(|new| new != old)
+      {
+         let _ = fs::remove_file(old);
+      }
+      let _ = fs::remove_dir_all(&manual);
+      let _ = fs::remove_file(dir.join(MANUAL_LABEL));
+      return Ok(());
+   }
+   let Ok(entries) = fs::read_dir(&dir) else {
       return Ok(());
    };
    // Unpacking writes `<version>.partial`, which doesn't parse.
@@ -273,6 +300,41 @@ mod tests {
       )
       .unwrap();
       assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn manual_build_bypasses_downgrade_guard() {
+      let root = std::env::temp_dir().join(format!("sunbird-manual-{}", std::process::id()));
+      let (home, app) = (root.join("home"), root.join("app"));
+      let staged = home.join("discord").join(MANUAL);
+      fs::create_dir_all(&staged).unwrap();
+      fs::create_dir_all(&app).unwrap();
+      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+         .join("System32")
+         .join("kernel32.dll");
+      // Existing exe has a real version resource; staged exe is an empty stub
+      // (lower/unreadable version) on another channel, which normal `apply`
+      // would refuse.
+      fs::copy(&stand_in, app.join("DiscordDevelopment.exe")).unwrap();
+      fs::write(staged.join("DiscordCanary.exe"), "canary-build").unwrap();
+      fs::write(
+         staged.join("discord-packaging.json"),
+         r#"{"channel": "canary", "runtime_executable": "DiscordCanary.exe"}"#,
+      )
+      .unwrap();
+      fs::write(home.join("discord").join(MANUAL_LABEL), "canary 2.0.100809").unwrap();
+
+      apply(&home, &app).unwrap();
+
+      assert!(!app.join("DiscordDevelopment.exe").exists());
+      assert_eq!(client(&app), Some(app.join("DiscordCanary.exe")));
+      assert_eq!(
+         fs::read_to_string(app.join("DiscordCanary.exe")).unwrap(),
+         "canary-build"
+      );
+      assert!(!staged.exists());
+      assert!(!home.join("discord").join(MANUAL_LABEL).exists());
       fs::remove_dir_all(root).unwrap();
    }
 }

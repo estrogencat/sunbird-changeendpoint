@@ -36,7 +36,7 @@ use crate::{
    accessories::{
       self,
       RenderedAccessory,
-      invalidate_discord_windows,
+      redraw,
    },
    cache::BoundedCache,
    members::{
@@ -428,7 +428,7 @@ fn resolver() -> &'static mpsc::Sender<u64> {
                   .is_ok_and(|mut map| map.replace_at(message_id, revision, author).is_some());
                // Queues the decorations, or redraws with ones already known.
                if stored && HEADERS.lookup(author).is_some() {
-                  invalidate_discord_windows();
+                  redraw();
                }
             }
          });
@@ -550,13 +550,32 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       return node;
    };
    // SAFETY: forwards `child_node`'s own arguments.
-   let mut node = unsafe { (symbols.child_node)(node, child) };
+   let node = unsafe { (symbols.child_node)(node, child) };
    if !HEADERS.active() || node.is_null() || frame.is_null() {
       return node;
    }
    let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
+   append_drawn(symbols, node, drawn)
+}
+
+/// Appends `drawn` to `node` as the member list's name builder hook does, or
+/// leaves it as it is before the header hooks are in.
+#[cfg(x86_desktop)]
+pub fn append_to_node(node: *mut c_void, drawn: Vec<RenderedAccessory>) -> *mut c_void {
+   SYMBOLS
+      .get()
+      .map_or(node, |symbols| append_drawn(symbols, node, drawn))
+}
+
+/// Appends the decorations' icons to `node`, or their text where they drew
+/// none, and returns the node's handle.
+fn append_drawn(
+   symbols: &Symbols,
+   mut node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+) -> *mut c_void {
    // The name keeps its own gap, so only text right after other text needs one.
    let mut after_text = false;
    for item in drawn {
@@ -788,6 +807,23 @@ pub mod arm64 {
          LAST_NAME_NODE.set(ret as usize);
       }
       ret
+   }
+
+   /// Appends `icons` to `node` as the member list's name add hook does, or
+   /// leaves it as it is before the header hooks are in.
+   pub fn append_icons_to(
+      node: *mut c_void,
+      icons: Vec<(&'static str, Option<u32>)>,
+   ) -> *mut c_void {
+      SYMBOLS.get().map_or(node, |symbols| {
+         append_icons(
+            node,
+            symbols.svg_new,
+            symbols.push_svg,
+            symbols.svg_color,
+            icons,
+         )
+      })
    }
 
    unsafe extern "C" fn child_node_detour(node: *mut c_void, child: *mut c_void) -> *mut c_void {

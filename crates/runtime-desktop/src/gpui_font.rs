@@ -31,6 +31,11 @@ pub fn is_supported() -> bool {
 
 pub fn install(image: &phoenix_hook::image::Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    hook::install(image, ix);
+   #[cfg(windows)]
+   match dwrite::fall_back_to_japanese() {
+      Ok(()) => log::info!("desktop fonts: Japanese fallback installed"),
+      Err(err) => log::warn!("desktop fonts: Japanese fallback: {err}"),
+   }
 }
 
 /// Installed font families by the name GPUI's text system finds them by,
@@ -53,6 +58,14 @@ pub fn families() -> Vec<String> {
 /// text system finds by name, through raw COM vtables.
 #[cfg(windows)]
 mod dwrite {
+   use std::sync::{
+      OnceLock,
+      atomic::{
+         AtomicPtr,
+         Ordering,
+      },
+   };
+
    type Com = *mut *const usize;
 
    #[repr(C)]
@@ -84,6 +97,147 @@ mod dwrite {
    unsafe fn release(this: Com) {
       // SAFETY: `IUnknown::Release` is slot 2 of every COM vtable.
       unsafe { method::<unsafe extern "system" fn(Com) -> u32>(this, 2)(this) };
+   }
+
+   /// What Electron Discord draws Japanese with on Windows in English, then
+   /// in Japanese.
+   const JAPANESE_FAMILIES: [&str; 2] = ["Noto Sans JP", "Meiryo"];
+
+   /// Kana and CJK punctuation, kanji with their extension blocks, and the
+   /// full-width forms.
+   const JAPANESE_RANGES: [[u32; 2]; 6] = [
+      [0x3000, 0x30FF],
+      [0x31F0, 0x4DBF],
+      [0x4E00, 0x9FFF],
+      [0xF900, 0xFAFF],
+      [0xFF00, 0xFFEF],
+      [0x2_0000, 0x3_134F],
+   ];
+
+   static IID_IDWRITE_FACTORY2: Guid = Guid(0x0439_FC60, 0xCA44, 0x4994, [
+      0x8D, 0xEE, 0x3A, 0x9A, 0xF7, 0xB7, 0x32, 0xEC,
+   ]);
+   static IID_IDWRITE_TEXT_LAYOUT2: Guid = Guid(0x1093_C18F, 0x8D5E, 0x43F0, [
+      0xB0, 0x64, 0x09, 0x17, 0x31, 0x1B, 0x52, 0x5E,
+   ]);
+
+   type OutFn = unsafe extern "system" fn(Com, *mut Com) -> i32;
+   type CreateTextLayout =
+      unsafe extern "system" fn(Com, *const u16, u32, Com, f32, f32, *mut Com) -> i32;
+
+   static ORIGINAL: OnceLock<CreateTextLayout> = OnceLock::new();
+   static FALLBACK: AtomicPtr<*const usize> = AtomicPtr::new(std::ptr::null_mut());
+
+   /// The `*out` a successful `call` wrote.
+   fn out(what: &str, call: impl FnOnce(*mut Com) -> i32) -> Result<Com, String> {
+      let mut object = std::ptr::null_mut();
+      let hr = call(&raw mut object);
+      if hr < 0 || object.is_null() {
+         return Err(format!("{what} failed: {hr:#x}"));
+      }
+      Ok(object)
+   }
+
+   unsafe extern "system" fn create_text_layout(
+      this: Com,
+      text: *const u16,
+      len: u32,
+      format: Com,
+      max_width: f32,
+      max_height: f32,
+      layout: *mut Com,
+   ) -> i32 {
+      let original = *ORIGINAL.wait();
+      // SAFETY: the caller's arguments, unchanged.
+      let hr = unsafe { original(this, text, len, format, max_width, max_height, layout) };
+      if hr < 0 {
+         return hr;
+      }
+      // SAFETY: a successful call wrote a live layout, slot 0 is
+      // `QueryInterface`, slot 78 of `IDWriteTextLayout2` is `SetFontFallback`,
+      // which takes its own reference to the never-released fallback.
+      unsafe {
+         let layout = *layout;
+         let query: unsafe extern "system" fn(Com, *const Guid, *mut Com) -> i32 =
+            method(layout, 0);
+         if let Ok(layout2) = out("layout2", |o| {
+            query(layout, &raw const IID_IDWRITE_TEXT_LAYOUT2, o)
+         }) {
+            let set: unsafe extern "system" fn(Com, Com) -> i32 = method(layout2, 78);
+            set(layout2, FALLBACK.load(Ordering::Acquire));
+            release(layout2);
+         }
+      }
+      hr
+   }
+
+   /// Gives every new DirectWrite layout a fallback that draws Japanese with
+   /// [`JAPANESE_FAMILIES`] ahead of the system's, which picks Yu Gothic UI
+   /// whatever Discord's language. GPUI never sets one itself.
+   pub(super) fn fall_back_to_japanese() -> Result<(), String> {
+      let names =
+         JAPANESE_FAMILIES.map(|family| family.encode_utf16().chain([0]).collect::<Vec<u16>>());
+      let names = names.each_ref().map(Vec::as_ptr);
+      // SAFETY: a shared factory (kind 0) lives for the process, and its
+      // vtable is the one every factory in the process shares. Slots 26 and 27
+      // are `IDWriteFactory2::GetSystemFontFallback` and
+      // `CreateFontFallbackBuilder`, the builder's 3, 4 and 5 are `AddMapping`,
+      // `AddMappings` and `CreateFontFallback`, and the factory's 18 is
+      // `CreateTextLayout`, an aligned word in dwrite.dll. A null collection,
+      // locale and base family mean the system's and any. `FALLBACK` and
+      // `ORIGINAL` are set before the detour can run.
+      unsafe {
+         let factory = out("DWriteCreateFactory", |o| {
+            DWriteCreateFactory(0, &raw const IID_IDWRITE_FACTORY2, o)
+         })?;
+         let create_builder: OutFn = method(factory, 27);
+         let builder = out("CreateFontFallbackBuilder", |o| create_builder(factory, o))?;
+         let add_mapping: unsafe extern "system" fn(
+            Com,
+            *const [u32; 2],
+            u32,
+            *const *const u16,
+            u32,
+            Com,
+            *const u16,
+            *const u16,
+            f32,
+         ) -> i32 = method(builder, 3);
+         let hr = add_mapping(
+            builder,
+            JAPANESE_RANGES.as_ptr(),
+            6,
+            names.as_ptr(),
+            2,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1.0,
+         );
+         let get_system: OutFn = method(factory, 26);
+         let system = out("GetSystemFontFallback", |o| get_system(factory, o))?;
+         let add_mappings: unsafe extern "system" fn(Com, Com) -> i32 = method(builder, 4);
+         let hr = if hr < 0 {
+            hr
+         } else {
+            add_mappings(builder, system)
+         };
+         release(system);
+         let create: OutFn = method(builder, 5);
+         let fallback = if hr < 0 {
+            Err(format!("AddMapping failed: {hr:#x}"))
+         } else {
+            out("CreateFontFallback", |o| create(builder, o))
+         };
+         release(builder);
+         FALLBACK.store(fallback?, Ordering::Release);
+
+         let slot = (*factory).add(18) as usize;
+         let _ = ORIGINAL.set(method(factory, 18));
+         phoenix_hook::image::swap_words(&[(slot, create_text_layout as *const () as usize)])
+            .map_err(|err| err.to_string())?;
+      }
+      Ok(())
    }
 
    /// The `en-us` name of `names`, or its first.

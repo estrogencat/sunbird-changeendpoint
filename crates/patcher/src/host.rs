@@ -1,5 +1,5 @@
-//! Patches to `liblibdiscord_wasm_host.so`, located from anchors so a new build
-//! only needs a re-run while the code keeps its shape.
+//! Patches to the library holding Phoenix's guest, located from anchors so a
+//! new build only needs a re-run while the code keeps its shape.
 
 use std::ops::Range;
 
@@ -19,7 +19,24 @@ use crate::{
    bytes::Bytes,
 };
 
-pub const LIBRARY: &str = "liblibdiscord_wasm_host.so";
+/// Where builds keep the guest, newest first. From 358207 it is `libapp.so`,
+/// which `liblibdiscord_wasm_host.so` opens, and only it needs `liblog.so`.
+const LIBRARIES: [&str; 2] = ["libapp.so", "liblibdiscord_wasm_host.so"];
+
+/// The guest library among an APK's entry `names`.
+pub fn library<'a>(names: &(impl Iterator<Item = &'a str> + Clone)) -> Option<&'static str> {
+   LIBRARIES
+      .into_iter()
+      .find(|&library| names.clone().any(|name| lib_dir(name, library).is_some()))
+}
+
+/// The `lib/<abi>/` directory of `name` when it is `library`.
+pub fn lib_dir<'a>(name: &'a str, library: &str) -> Option<&'a str> {
+   name
+      .strip_suffix(library)
+      .filter(|dir| dir.starts_with("lib/") && dir.ends_with('/'))
+}
+
 /// The loader's name inside the APK. It replaces `liblog.so` in the host's
 /// `DT_NEEDED` list, so it must be the same length to fit in `.dynstr`. The
 /// loader itself needs `liblog.so`, which keeps the host's log imports bound.

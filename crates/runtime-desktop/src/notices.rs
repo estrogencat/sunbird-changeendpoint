@@ -7,6 +7,7 @@
 use std::{
    ffi::c_void,
    sync::{
+      Arc,
       Condvar,
       Mutex,
       MutexGuard,
@@ -41,8 +42,8 @@ const MAX_SHOWN: usize = 3;
 const MAX_KEPT: usize = 50;
 const WIDTH: f32 = 400.0;
 const MARGIN: f32 = 16.0;
-/// How often a counting-down banner's bar moves.
-const TICK: Duration = Duration::from_millis(50);
+/// Whole-window redraws are expensive on builds without GPUI frame scheduling.
+const FALLBACK_TICK: Duration = Duration::from_millis(250);
 
 /// A banner picture's side, and a square one's corner radius.
 const PICTURE: f32 = 40.0;
@@ -93,7 +94,7 @@ impl Notice {
 
 struct Shown {
    id:     u64,
-   notice: Notice,
+   notice: Arc<Notice>,
    /// Set when it first shows, so a banner waiting behind the shown ones keeps
    /// its whole duration.
    until:  Option<Instant>,
@@ -110,11 +111,11 @@ fn shown() -> MutexGuard<'static, Vec<Shown>> {
 
 /// Turns banners on once the overlay hook is in, and sends Sunbird's own
 /// toasts and notifications to them.
-pub fn enable() {
+pub fn enable(native_animation: bool) {
    if READY.swap(true, Ordering::AcqRel) {
       return;
    }
-   std::thread::spawn(expire);
+   std::thread::spawn(move || expire(native_animation));
    phoenix_ui_desktop::show_in_app(|title, body| {
       show(Notice::plain("Sunbird", title, body)).is_some()
    });
@@ -133,13 +134,13 @@ pub fn show(notice: Notice) -> Option<u64> {
       let mut shown = shown();
       shown.push(Shown {
          id,
-         notice,
+         notice: Arc::new(notice),
          until: None,
       });
       let extra = shown.len().saturating_sub(MAX_KEPT);
       shown.drain(..extra);
    }
-   crate::modal::force_redraw();
+   crate::modal::refresh_overlays();
    Some(id)
 }
 
@@ -149,26 +150,36 @@ pub fn show(notice: Notice) -> Option<u64> {
    clippy::significant_drop_tightening,
    reason = "the condvar waits take the guard"
 )]
-fn expire() {
+fn expire(native_animation: bool) {
+   let mut animate_at = None;
    loop {
-      let now = Instant::now();
       let mut shown = shown();
+      let now = Instant::now();
       let before = shown.len();
       shown.retain(|shown| shown.until.is_none_or(|until| until > now));
-      if shown.len() != before {
+      let waiting = shown.len().saturating_sub(MAX_SHOWN);
+      if !native_animation && shown[waiting..].iter().any(|shown| shown.until.is_some()) {
+         animate_at.get_or_insert(now + FALLBACK_TICK);
+      } else {
+         animate_at = None;
+      }
+      if shown.len() != before || animate_at.is_some_and(|at| at <= now) {
+         animate_at = None;
          drop(shown);
-         crate::modal::force_redraw();
+         crate::modal::refresh_overlays();
          continue;
       }
-      let next = shown.iter().filter_map(|shown| shown.until).min();
+      let next = shown
+         .iter()
+         .filter_map(|shown| shown.until)
+         .chain(animate_at)
+         .min();
       drop(match next {
          Some(until) => {
-            let shown = WAKE
-               .wait_timeout(shown, (until - now).min(TICK))
-               .map_or_else(|err| err.into_inner().0, |(shown, _)| shown);
-            drop(shown);
-            crate::modal::force_redraw();
-            continue;
+            WAKE
+               .wait_timeout(shown, until - now)
+               .unwrap_or_else(PoisonError::into_inner)
+               .0
          },
          None => WAKE.wait(shown).unwrap_or_else(PoisonError::into_inner),
       });
@@ -177,7 +188,7 @@ fn expire() {
 
 pub fn dismiss(id: u64) {
    shown().retain(|shown| shown.id != id);
-   crate::modal::force_redraw();
+   crate::modal::refresh_overlays();
 }
 
 pub fn is_shown(id: u64) -> bool {
@@ -191,7 +202,7 @@ pub fn remove_plugin(plugin: &str) {
    shown.retain(|shown| shown.notice.source != plugin);
    if shown.len() != before {
       drop(shown);
-      crate::modal::force_redraw();
+      crate::modal::refresh_overlays();
    }
 }
 
@@ -392,11 +403,14 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
 
 /// The newest banners still up, stacked in the window's bottom right corner
 /// under a count of those waiting, or `None` when there are none.
-pub fn build() -> Option<RawDiv> {
+///
+/// # Safety
+///
+/// Called during a GPUI render with its live `window` and `app` pointers.
+pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let now = Instant::now();
-   let (up, waiting): (Vec<(u64, Notice, Option<f32>)>, usize) = {
+   let (up, waiting): (Vec<_>, usize) = {
       let mut shown = shown();
-      shown.retain(|shown| shown.until.is_none_or(|until| until > now));
       let waiting = shown.len().saturating_sub(MAX_SHOWN);
       let mut started = false;
       for entry in &mut shown[waiting..] {
@@ -419,7 +433,7 @@ pub fn build() -> Option<RawDiv> {
                      / duration.as_secs_f32().max(f32::EPSILON))
                   .clamp(0.0, 1.0)
                });
-            (shown.id, shown.notice.clone(), left)
+            (shown.id, Arc::clone(&shown.notice), left)
          })
          .collect();
       drop(shown);
@@ -444,10 +458,16 @@ pub fn build() -> Option<RawDiv> {
    if waiting > 0 {
       stack = gpui::push_div(stack, waiting_pill(waiting)?);
    }
+   let mut animating = false;
    for (slot, (id, notice, left)) in up.iter().enumerate() {
       if let Some(banner) = banner(slot, *id, notice, *left) {
          stack = gpui::push_div(stack, banner);
+         animating |= left.is_some_and(|left| left > 0.0);
       }
+   }
+   if animating {
+      // SAFETY: the render's live window and app, as supplied by the caller.
+      unsafe { crate::modal::request_animation_frame(window, app) };
    }
    Some(stack)
 }

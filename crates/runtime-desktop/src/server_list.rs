@@ -29,7 +29,6 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::rail;
 
 use crate::{
-   accessories,
    gpui::{
       self,
       RawAnyElement,
@@ -169,7 +168,7 @@ pub fn set(button: Button) {
    }
    drop(buttons);
    REMEASURE.store(true, Ordering::Release);
-   accessories::invalidate_discord_windows();
+   invalidate();
 }
 
 pub fn remove(ids: &[u64]) {
@@ -179,11 +178,21 @@ pub fn remove(ids: &[u64]) {
    if buttons.len() != before {
       drop(buttons);
       REMEASURE.store(true, Ordering::Release);
-      accessories::invalidate_discord_windows();
+      invalidate();
    }
 }
 
+pub fn invalidate() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::ServerRail]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   crate::accessories::invalidate_discord_windows();
+}
+
 extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   // SAFETY: Rail::render receives the live Window on GPUI's UI thread.
+   unsafe { crate::redraw::capture(crate::redraw::Target::ServerRail, window) };
    // The jump is written just before `HEIGHTS` is set, all before Discord
    // runs.
    let heights = HEIGHTS.wait();

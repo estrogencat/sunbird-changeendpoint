@@ -42,10 +42,15 @@ use sunbird::plugin::{
       Cell,
       sql,
    },
+   tweaks::{
+      Held,
+      take,
+   },
 };
 use sunbird_sdk::{
    Api,
    Event,
+   Tweak,
 };
 
 const USERS_MAX: usize = 20_000;
@@ -64,6 +69,7 @@ enum Hook {
    MessageDelete,
    MessageDeleteBulk,
    Messages,
+   Profile,
    Lookup,
 }
 
@@ -111,6 +117,7 @@ thread_local! {
    static STATE: RefCell<State> = RefCell::new(State::default());
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static INTERCEPTORS: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
+   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
 }
 
 fn mention_ids(text: &str, out: &mut Vec<u64>) {
@@ -163,6 +170,26 @@ fn mentioned(message: &Value, out: &mut Vec<u64>) {
    }
 }
 
+/// Updates `message` once no lookup it waits on is running, and keeps it while
+/// mentions nobody looked up remain, since a click on one fetches its user.
+fn flush(channel: u64, message: u64, entry: &mut Waiting, pending: &HashMap<u64, bool>) -> bool {
+   if entry.unknown.iter().any(|unknown| pending.contains_key(unknown)) {
+      return true;
+   }
+   if std::mem::take(&mut entry.added) {
+      let update = Update {
+         id:         message,
+         channel_id: channel,
+         guild_id:   entry.guild,
+         mentions:   entry.mentions.clone(),
+      };
+      if let Err(err) = enqueue(Event::MessageUpdate.name(), &update.to_json()) {
+         write(Level::Warn, &format!("updating a message: {err:?}"));
+      }
+   }
+   !entry.unknown.is_empty()
+}
+
 fn id_of(value: &Value, key: &str) -> Option<u64> {
    value.get(key)?.unsigned()
 }
@@ -179,34 +206,21 @@ impl State {
       Some(user)
    }
 
-   /// Ends the wait on `id`, and hands Discord an update for each message
-   /// with nothing left to wait on.
+   /// Ends the lookup of `id`, and hands Discord an update for each message
+   /// that gained a mention and has no lookup left running.
    fn settle(&mut self, id: u64, user: Option<&User>) {
       self.pending.remove(&id);
+      let pending = &self.pending;
       self.waiting.retain(|&(channel, message), entry| {
          let Some(at) = entry.unknown.iter().position(|unknown| *unknown == id) else {
             return true;
          };
-         entry.unknown.swap_remove(at);
          if let Some(user) = user {
+            entry.unknown.swap_remove(at);
             entry.mentions.push(user.clone());
             entry.added = true;
          }
-         if !entry.unknown.is_empty() {
-            return true;
-         }
-         if entry.added {
-            let update = Update {
-               id:         message,
-               channel_id: channel,
-               guild_id:   entry.guild,
-               mentions:   std::mem::take(&mut entry.mentions),
-            };
-            if let Err(err) = enqueue(Event::MessageUpdate.name(), &update.to_json()) {
-               write(Level::Warn, &format!("updating a message: {err:?}"));
-            }
-         }
-         false
+         flush(channel, message, entry, pending)
       });
    }
 
@@ -276,14 +290,16 @@ impl State {
       if let Some(quoted) = message.get("referenced_message") {
          self.fill(&quoted);
       }
+      let (mentions, unknown) = self.fill(message);
+      self.waiting.remove(&(channel, id));
+      // Bot lists and logs mention many people, so their users wait for a
+      // click to open one.
       let person = !message
          .get("author")
          .and_then(|author| author.get("bot"))
          .and_then(|bot| bot.boolean())
          .unwrap_or(false)
          && message.get("webhook_id").is_none();
-      let (mentions, unknown) = self.fill(message);
-      self.waiting.remove(&(channel, id));
       let ask = person && unknown.len() <= ASK_MAX;
       let unknown = unknown
          .into_iter()
@@ -377,7 +393,7 @@ struct ValidUser;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Fixes mentions of people Phoenix hasn't loaded showing up as @unknown-user",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "yuax",
    tags: Hook,
 )]
@@ -398,10 +414,27 @@ impl Plugin for ValidUser {
             all,
          )?,
       ]);
-      INTERCEPTORS.set(vec![intercept_responses(Hook::Messages.into(), &Route {
-         method:   Some(Method::Get),
-         endpoint: Api::Messages.into(),
-      })]);
+      INTERCEPTORS.set(vec![
+         intercept_responses(Hook::Messages.into(), &Route {
+            method:   Some(Method::Get),
+            endpoint: Api::Messages.into(),
+         }),
+         intercept_responses(Hook::Profile.into(), &Route {
+            method:   Some(Method::Get),
+            endpoint: Api::Profile.into(),
+         }),
+      ]);
+      // Clicking a mention of someone unloaded opens their profile, which this
+      // plugin learns them from.
+      match take(Tweak::OpenUnloadedUsers.name()) {
+         Ok(held) => HELD.set(Some(held)),
+         Err(err) => {
+            write(
+               Level::Info,
+               &format!("mentions of unloaded users stay unclickable: {}", err.name()),
+            );
+         },
+      }
       Ok(())
    }
 
@@ -433,12 +466,17 @@ impl Plugin for ValidUser {
    }
 
    async fn discord_rewrite_response(
-      _tag: Hook,
+      tag: Hook,
       _request: Request,
       status: u16,
       body: &Body,
    ) -> Option<Response> {
       if status != 200 {
+         return None;
+      }
+      if tag == Hook::Profile {
+         let user = body.json()?.get("user");
+         STATE.with_borrow_mut(|state| state.learn(user));
          return None;
       }
       let list = body.json()?.items();
@@ -469,7 +507,7 @@ impl Plugin for ValidUser {
             match state.pending.get(&id) {
                Some(true) => state.fetch.push_back(id),
                // Unasked ids give up without a miss, so a message that may ask
-               // still can.
+               // still can, and a click on the mention still fetches the user.
                Some(false) => state.settle(id, None),
                None => {},
             }

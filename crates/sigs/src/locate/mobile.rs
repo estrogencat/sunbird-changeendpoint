@@ -1,5 +1,6 @@
 //! Locators for the Android and iOS hosts, one Rust tree.
 
+use memchr::memmem;
 use phoenix_hook::arm64::Insn;
 
 use crate::{
@@ -63,6 +64,49 @@ pub fn access_gate(ix: &Index<'_>) -> Found<[usize; 2]> {
             evaluators.len()
          ))
       },
+   }
+}
+
+/// The host's client-access evaluator.
+///
+/// It is the one function that loads the `{ptr, len}` slice naming the
+/// `2026-11-phoenix-app-access` experiment. The patcher rewrites it to return
+/// `Some(true)` on disk, and the Android runtime hooks it in memory, so this
+/// reads the same function on both. A second copy of the string sits in the
+/// image with no code referencing it, so the slot that backs a code load
+/// names the one evaluator.
+pub fn access_evaluator(ix: &Index<'_>) -> Found<usize> {
+   const EXPERIMENT: &[u8] = b"2026-11-phoenix-app-access";
+   let width = ix.image.pointer_width;
+   let mut funcs = Vec::new();
+   for string in ix.image.find_data(EXPERIMENT) {
+      let target = (string as u64).to_le_bytes();
+      let slots = ix
+         .image
+         .segments
+         .iter()
+         .filter(|segment| !segment.executable)
+         .flat_map(|segment| {
+            memmem::find_iter(&segment.bytes, &target[..width])
+               .map(|at| segment.addr + at)
+               .collect::<Vec<usize>>()
+         })
+         .filter(|slot| {
+            slot % width == 0 && ix.image.read_usize(slot + width) == Some(EXPERIMENT.len())
+         });
+      for slot in slots {
+         for (site, _) in ix.loads_of(slot..slot + 1) {
+            if let Some(func) = ix.image.function_containing(site) {
+               funcs.push(func);
+            }
+         }
+      }
+   }
+   funcs.sort_unstable();
+   funcs.dedup();
+   match funcs[..] {
+      [func] => Ok(func),
+      _ => Err(format!("access evaluator matched {} functions", funcs.len())),
    }
 }
 
@@ -148,6 +192,7 @@ const NOP: u32 = 0xD503_201F;
 /// The gate skips still images (kind 0, not animated) and plain videos
 /// (kind 1) and flags GIF videos (kind 2). Patching both skips to `nop` and
 /// the flag to `kind >= 1` gives them the star, plain videos saved as videos.
+/// On already patched code every patch's shipped bytes equal its patched ones.
 pub fn viewer_star(ix: &Index<'_>) -> Found<[CodePatch; 4]> {
    if ix.isa != Isa::Aarch64 {
       return Err("the viewer star patches are arm64 code".to_owned());
@@ -277,7 +322,8 @@ fn star_gates(
       let video = rest[branch];
       let after = &rest[branch + 1..];
       let (none, merge, skip) = match video.native {
-         Native::Arm64(Insn::BCond { cond: 0, target }) => {
+         // `b.eq none`, or the `nop` [`viewer_star`] puts there.
+         Native::Arm64(Insn::BCond { cond: 0, .. } | Insn::Other(NOP)) => {
             let Op::Jump(jump) = after
                .iter()
                .find(|s| matches!(s.op, Op::Jump(_) | Op::Branch(_) | Op::Call(_)))?
@@ -285,13 +331,21 @@ fn star_gates(
             else {
                return None;
             };
-            (target, jump, VideoSkip::Taken(video.at))
+            let none = match video.native {
+               Native::Arm64(Insn::BCond { target, .. }) => Some(target),
+               _ => None,
+            };
+            (none, jump, VideoSkip::Taken(video.at))
          },
-         Native::Arm64(Insn::BCond { cond: 1, target }) => {
+         // `b.ne merge`, or `b.al merge` once patched.
+         Native::Arm64(Insn::BCond {
+            cond: 1 | 0xE,
+            target,
+         }) => {
             let Op::Jump(jump) = after.first()?.op else {
                return None;
             };
-            (jump, target, VideoSkip::Around(video.at))
+            (Some(jump), target, VideoSkip::Around(video.at))
          },
          _ => return None,
       };
@@ -312,9 +366,9 @@ fn star_gates(
 }
 
 /// The image arm of [`viewer_star`]'s gate, which tests the animated byte
-/// just below the kind and skips stills to `none`, as `(the byte's base, its
-/// offset, the skip)`.
-fn still_skip(arm: &[Step], none: usize) -> Option<(Reg, isize, usize)> {
+/// just below the kind and skips stills to `none` (or holds the patched
+/// `nop`), as `(the byte's base, its offset, the skip)`.
+fn still_skip(arm: &[Step], none: Option<usize>) -> Option<(Reg, isize, usize)> {
    let (animated, base, below) = arm.iter().take(2).find_map(|s| {
       match s.op {
          Op::Load {
@@ -328,7 +382,7 @@ fn still_skip(arm: &[Step], none: usize) -> Option<(Reg, isize, usize)> {
    })?;
    let still = arm.iter().take(10).position(|s| {
       match s.native {
-         Native::Arm64(Insn::BCond { cond: 1, target }) => target == none,
+         Native::Arm64(Insn::BCond { cond: 1, target }) => Some(target) == none,
          Native::Arm64(
             Insn::Cbz {
                rt,
@@ -341,9 +395,14 @@ fn still_skip(arm: &[Step], none: usize) -> Option<(Reg, isize, usize)> {
                nonzero: false,
                target,
             },
-         ) => rt == animated && target == none,
+         ) => rt == animated && Some(target) == none,
          _ => false,
       }
+   });
+   let still = still.or_else(|| {
+      arm.iter()
+         .take(10)
+         .position(|s| matches!(s.native, Native::Arm64(Insn::Other(NOP))))
    })?;
    let tests = !matches!(arm[still].native, Native::Arm64(Insn::BCond { .. }))
       || arm[..still]
@@ -353,26 +412,35 @@ fn still_skip(arm: &[Step], none: usize) -> Option<(Reg, isize, usize)> {
 }
 
 /// `cmp wK, #2; ...; cset wV, eq` with no other flag reader before the next
-/// call, as `(cmp, cset)`.
+/// call, as `(cmp, cset)`, else the `cmp wK, #1; ...; cset wV, hs` it is
+/// patched to.
 fn video_flag(ix: &Index<'_>, steps: &[Step], kind: u8) -> Found<(usize, usize)> {
-   let cset_eq = |s: &Step| {
-      ix.image
-         .read_u32(s.at)
-         .is_some_and(|w| w & !0x1F == 0x1A9F_17E0)
+   let flag = |value: u64, cond: u32| {
+      let cset = move |s: &Step| {
+         ix.image
+            .read_u32(s.at)
+            .is_some_and(|w| w & !0x1F == 0x1A9F_07E0 | (cond << 12))
+      };
+      steps
+         .iter()
+         .enumerate()
+         .filter_map(|(at, s)| {
+            if !matches!(s.op, Op::Cmp { reg, value: imm } if reg == kind && imm == value) {
+               return None;
+            }
+            let set = steps.get(at + 1..at + 4)?.iter().position(cset)? + at + 1;
+            let call = steps[set..]
+               .iter()
+               .position(|s| matches!(s.op, Op::Call(_)))?
+               + set;
+            let reads_flags = steps[at + 1..call]
+               .iter()
+               .any(|s| matches!(s.op, Op::Branch(_)) || (s.at != steps[set].at && cset(s)));
+            (!reads_flags).then_some((s.at, steps[set].at))
+         })
+         .collect::<Vec<_>>()
    };
-   let found = steps.iter().enumerate().filter_map(|(at, s)| {
-      if !matches!(s.op, Op::Cmp { reg, value: 2 } if reg == kind) {
-         return None;
-      }
-      let cset = steps.get(at + 1..at + 4)?.iter().position(cset_eq)? + at + 1;
-      let call = steps[cset..]
-         .iter()
-         .position(|s| matches!(s.op, Op::Call(_)))?
-         + cset;
-      let reads_flags = steps[at + 1..call]
-         .iter()
-         .any(|s| matches!(s.op, Op::Branch(_)) || (s.at != steps[cset].at && cset_eq(s)));
-      (!reads_flags).then_some((s.at, steps[cset].at))
-   });
-   one("media viewer video flag", &found.collect::<Vec<_>>())
+   let stock = flag(2, 1);
+   let found = if stock.is_empty() { flag(1, 3) } else { stock };
+   one("media viewer video flag", &found)
 }

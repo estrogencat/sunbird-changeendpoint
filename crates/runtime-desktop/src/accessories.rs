@@ -75,13 +75,14 @@ type RenderRowFn = unsafe extern "C" fn(
    row: *const c_void,
    a2: usize,
    a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-   s4: u64,
-   s5: u64,
-   s6: u64,
+   s0: usize,
+   s1: usize,
+   s2: usize,
+   s3: usize,
+   s4: usize,
+   s5: usize,
+   s6: usize,
+   #[cfg(not(windows))] f0: f32,
 ) -> *mut RawAnyElement;
 
 /// One rendered plugin message accessory line for Desktop GPUI.
@@ -156,6 +157,7 @@ enum CacheEntry {
 }
 
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
+static RENDER_ARGS: OnceLock<phoenix_sigs::locate::gpui::RenderArgs> = OnceLock::new();
 static ORIG_BUILD_BODY: OnceLock<BuildMessageBodyFn> = OnceLock::new();
 static ORIG_OPT_DELETE: [OnceLock<(OptimisticDeleteFn, settings::DeleteIds)>; MAX_DELETES] =
    [const { OnceLock::new() }; MAX_DELETES];
@@ -204,7 +206,7 @@ pub fn redecorate(message_id: Option<u64>) {
          None => map.clear(),
       }
    }
-   invalidate_discord_windows();
+   redraw();
 }
 static CACHE: LazyLock<RwLock<BoundedCache<CacheEntry>>> =
    LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_CACHE_ENTRIES)));
@@ -259,7 +261,7 @@ fn settled(mut items: Vec<RenderedAccessory>, wasm_after: bool) -> CacheEntry {
 
 pub fn set_rendered(message_id: u64, items: Vec<RenderedAccessory>, revision: u64) {
    if publish(message_id, items, revision) {
-      invalidate_discord_windows();
+      redraw();
    }
 }
 
@@ -299,7 +301,7 @@ pub fn add_resolved(
       let _ = ensure_worker().send(message_id);
    }
    if changed {
-      invalidate_discord_windows();
+      redraw();
    }
 }
 
@@ -360,7 +362,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                   }
                }
                if any_visible {
-                  invalidate_discord_windows();
+                  redraw();
                }
             }
          });
@@ -368,7 +370,7 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
    })
 }
 
-fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
+fn lookup_cached(message_id: u64, render: RenderContext) -> Option<Vec<RenderedAccessory>> {
    let cached = || match CACHE.read().ok()?.get(message_id)? {
       CacheEntry::Ready(items) | CacheEntry::Partial(items) if !items.is_empty() => {
          Some(items.clone())
@@ -394,7 +396,7 @@ fn lookup_cached(message_id: u64) -> Option<Vec<RenderedAccessory>> {
    // The body's tint was read earlier in this render, so a tint needs another.
    let tinted = items.iter().any(|item| item.tint.is_some());
    if publish(message_id, items, revision) && tinted {
-      invalidate_discord_windows();
+      render.redraw_tint();
    }
    cached()
 }
@@ -475,6 +477,47 @@ pub fn invalidate_discord_windows() {
    }
 }
 
+pub fn redraw() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Messages]);
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   invalidate_discord_windows();
+}
+
+#[derive(Clone, Copy)]
+struct RenderContext {
+   window: *mut c_void,
+   app:    *mut c_void,
+}
+
+impl RenderContext {
+   /// # Safety
+   ///
+   /// The slots hold the arguments of the current UI-thread render.
+   unsafe fn capture(args: Option<phoenix_sigs::locate::gpui::RenderArgs>, slots: &[usize]) -> Self {
+      let pointer = |slot| ptr::with_exposed_provenance_mut(slots.get(slot).copied().unwrap_or(0));
+      let render = Self {
+         window: args.map_or(ptr::null_mut(), |args| pointer(args.window)),
+         app:    args.and_then(|args| args.app).map_or(ptr::null_mut(), pointer),
+      };
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      // SAFETY: the locator verified these arguments and this render owns them.
+      unsafe {
+         crate::redraw::observe_app(render.app);
+         crate::redraw::capture(crate::redraw::Target::Messages, render.window);
+      }
+      render
+   }
+
+   fn redraw_tint(self) {
+      // SAFETY: tint lookup runs during the same UI-thread render that supplied
+      // these pointers, or they are null when argument decoding failed.
+      if !unsafe { crate::modal::request_animation_frame(self.window, self.app) } {
+         redraw();
+      }
+   }
+}
+
 std::thread_local! {
    /// The message the render on this thread is drawing, read by header hooks.
    static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -512,10 +555,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    MSG_ID_OFFSET.store(row.id, Ordering::Release);
    ROW_RC.store(row.rc, Ordering::Release);
    ROW_VALUE.store(row.value, Ordering::Release);
+   if let Some(args) = row.redraw {
+      let _ = RENDER_ARGS.set(args);
+   }
 
    // SAFETY: runs from `prepare` before Discord threads execute;
-   // `render_row_detour` matches `MessageRow::render`'s exact 11-argument sret
-   // ABI.
+   // the detour forwards the render's sret, integer slots, and SysV float.
    let Some(orig) = (unsafe {
       crate::hook::<RenderRowFn>(
          image,
@@ -646,16 +691,24 @@ unsafe extern "C" fn render_row_detour(
    row: *const c_void,
    a2: usize,
    a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-   s4: u64,
-   s5: u64,
-   s6: u64,
+   s0: usize,
+   s1: usize,
+   s2: usize,
+   s3: usize,
+   s4: usize,
+   s5: usize,
+   s6: usize,
+   #[cfg(not(windows))] f0: f32,
 ) -> *mut RawAnyElement {
    let Some(orig) = ORIG_RENDER_ROW.get().copied() else {
       return sret;
+   };
+   // SAFETY: only decoded Window and App slots are read from these arguments.
+   let render = unsafe {
+      RenderContext::capture(
+         RENDER_ARGS.get().copied(),
+         &[sret.addr(), row.addr(), a2, a3, s0, s1, s2, s3, s4, s5, s6],
+      )
    };
    let message_id = if row.is_null() {
       0
@@ -684,18 +737,20 @@ unsafe extern "C" fn render_row_detour(
    let prev = RENDERING.with(|slot| slot.replace(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
-   let out = unsafe { orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6) };
+   let out = unsafe {
+      orig(sret, row, a2, a3, s0, s1, s2, s3, s4, s5, s6, #[cfg(not(windows))] f0)
+   };
    RENDERING.with(|slot| slot.set(prev));
 
    if !sret.is_null() {
-      decorate(sret, message_id);
+      decorate(sret, message_id, render);
    }
    out
 }
 
 /// Wraps the row `sret` rendered for `message_id` with the accessories
 /// plugins returned for it.
-fn decorate(sret: *mut RawAnyElement, message_id: u64) {
+fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
@@ -704,7 +759,7 @@ fn decorate(sret: *mut RawAnyElement, message_id: u64) {
       return;
    }
 
-   let Some(items) = lookup_cached(message_id) else {
+   let Some(items) = lookup_cached(message_id, render) else {
       return;
    };
 
@@ -850,6 +905,7 @@ mod arm64 {
    use super::{
       RENDERING,
       RawAnyElement,
+      RenderContext,
       decorate,
    };
 
@@ -895,8 +951,15 @@ mod arm64 {
       true
    }
 
-   type BodyFn =
-      unsafe extern "C" fn(*const c_void, *mut c_void, usize, usize, usize, usize) -> Returned;
+   type BodyFn = unsafe extern "C" fn(
+      *const c_void,
+      *mut c_void,
+      usize,
+      usize,
+      usize,
+      usize,
+      usize,
+   ) -> Returned;
 
    /// What the builder leaves in `x0` and `x1`, passed back as is.
    #[repr(C)]
@@ -928,10 +991,11 @@ mod arm64 {
       a3: usize,
       a4: usize,
       a5: usize,
+      a6: usize,
    ) -> Returned {
       let orig = *BODY.get().expect("the detour only runs once BODY is set");
       // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5)) }
+      unsafe { super::tinting_body(view, config, || orig(view, config, a2, a3, a4, a5, a6)) }
    }
 
    /// The message the row renders, `row.rc -> Rc<Message>`, and its id.
@@ -972,6 +1036,13 @@ mod arm64 {
       s3: usize,
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
+      // SAFETY: only decoded Window and App slots are read from the live render.
+      let render = unsafe {
+         RenderContext::capture(
+            ROW.get().and_then(|row| row.redraw),
+            &[row.addr(), a1, a2, a3, a4, a5, a6, a7, s0, s1, s2, s3],
+         )
+      };
       let (message, id) = if row.is_null() {
          (std::ptr::null(), 0)
       } else {
@@ -997,7 +1068,7 @@ mod arm64 {
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
       if valid {
-         decorate(&raw mut out, id);
+         decorate(&raw mut out, id, render);
       }
       out
    }

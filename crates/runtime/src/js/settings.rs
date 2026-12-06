@@ -29,14 +29,27 @@ impl<'js> IntoJs<'js> for Control {
          Self::Select { chosen, .. } => chosen.into_js(ctx),
          Self::Multi { chosen, .. } => chosen.into_js(ctx),
          Self::Number(number) => number.into_js(ctx),
-         Self::Button => Ok(Value::new_undefined(ctx.clone())),
+         Self::Button | Self::Notice { .. } => Ok(Value::new_undefined(ctx.clone())),
       }
    }
 }
 
 impl Engine {
    pub fn set_setting(&self, plugin: &str, key: &str, value: Chosen) {
-      self.with(|ctx| {
+      let saved = self.with(|ctx| {
+         let notice = ctx.userdata::<Registry<'_>>().is_some_and(|registry| {
+            registry
+               .defined
+               .borrow()
+               .get(plugin)
+               .and_then(|list| list.iter().find(|definition| definition.key == key))
+               .is_some_and(|definition| matches!(definition.kind, Kind::Notice { .. }))
+         });
+         // A notice carries no value, so a generic setter must not persist one
+         // or run its callback.
+         if notice {
+            return false;
+         }
          let change = ctx.userdata::<Registry<'_>>().and_then(|registry| {
             // onChange sees the value as the setting's getter reads it, so a
             // stale or reordered pick reaches the plugin the same way.
@@ -62,8 +75,11 @@ impl Engine {
          {
             log::error!("[{plugin}] {key} onChange: {err}");
          }
+         true
       });
-      self.save_choices();
+      if saved {
+         self.save_choices();
+      }
    }
 
    pub fn press(&self, plugin: &str, key: &str) {
@@ -117,6 +133,9 @@ pub enum Kind<'js> {
    },
    Number(f64),
    Button(Function<'js>),
+   Notice {
+      danger: bool,
+   },
 }
 
 impl Kind<'_> {
@@ -158,6 +177,7 @@ impl Kind<'_> {
          (Self::Number(_), Some(Chosen::Number(number))) => Control::Number(*number),
          (Self::Number(default), _) => Control::Number(*default),
          (Self::Button(_), _) => Control::Button,
+         (Self::Notice { danger }, _) => Control::Notice { danger: *danger },
       }
    }
 }
@@ -238,12 +258,26 @@ fn setting_kind<'js>(ctx: &Ctx<'js>, key: &str, spec: &Object<'js>) -> rquickjs:
       },
       "number" => Kind::Number(spec.get::<_, Option<f64>>("default")?.unwrap_or_default()),
       "button" => Kind::Button(spec.get("onPress")?),
+      "notice" => {
+         Kind::Notice {
+            danger: match spec.get::<_, Option<String>>("variant")?.as_deref() {
+               None => false,
+               Some("danger") => true,
+               Some(other) => {
+                  return Err(Exception::throw_type(
+                     ctx,
+                     &format!("setting {key}: unknown notice variant {other:?}, expected danger"),
+                  ));
+               },
+            },
+         }
+      },
       other => {
          return Err(Exception::throw_type(
             ctx,
             &format!(
                "setting {key}: unknown type {other:?}, expected switch, text, secret, select, \
-                multiselect, number or button"
+                multiselect, number, button or notice"
             ),
          ));
       },
@@ -327,7 +361,7 @@ fn define<'js>(
 
    let values = Object::new(ctx.clone())?;
    for definition in &definitions {
-      if matches!(definition.kind, Kind::Button(_)) {
+      if matches!(definition.kind, Kind::Button(_) | Kind::Notice { .. }) {
          continue;
       }
       let (owner, key) = (plugin.to_owned(), definition.key.clone());

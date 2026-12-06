@@ -177,6 +177,12 @@ pub fn manifest_info(apk: &[u8]) -> Result<manifest::Info, Error> {
    manifest::read(&record.entry(apk).data()?)
 }
 
+/// Whether `apk` is signed with Sunbird's key, so an update this crate signs
+/// installs over it.
+pub fn signed_by_sunbird(apk: &[u8]) -> Result<bool, Error> {
+   sign::by_phoenix(apk)
+}
+
 /// The loader's name in the APK.
 pub const LOADER: &str = host::INJECTED;
 
@@ -490,15 +496,13 @@ fn patch_split<'a>(
       FontSearch::Stopped
    };
 
+   let library = host::library(&records.iter().map(|record| record.name.as_str()));
    for (index, record) in records.iter().enumerate() {
       if is_stale(&record.name) {
          continue;
       }
       let name = &record.name;
-      if let Some(dir) = name
-         .strip_suffix(host::LIBRARY)
-         .filter(|dir| dir.starts_with("lib/"))
-      {
+      if let Some(dir) = library.and_then(|library| host::lib_dir(name, library)) {
          let (patched, owned) = if record.method == Method::Stored {
             let data = &mut apk[record.data.clone()];
             (host::patch(name, data, prepared.needed)?, None)
@@ -689,7 +693,7 @@ fn role(records: &[Record]) -> Role {
    let has = |wanted: &dyn Fn(&str) -> bool| records.iter().any(|record| wanted(&record.name));
    if has(&|name| name == "classes.dex") {
       Role::Base
-   } else if has(&|name| name.starts_with("lib/") && name.ends_with(host::LIBRARY)) {
+   } else if host::library(&records.iter().map(|record| record.name.as_str())).is_some() {
       Role::Abi
    } else if has(&|name| name == "resources.arsc") {
       Role::Config
@@ -1095,6 +1099,7 @@ where
       .map(|record| record.name.as_str())
       .collect::<HashSet<&str>>();
    let mut dirs = Vec::new();
+   let library = host::library(&records.iter().map(|record| record.name.as_str()));
 
    for record in records {
       if is_stale(&record.name)
@@ -1104,7 +1109,7 @@ where
       {
          continue;
       }
-      if let Some(dir) = record.name.strip_suffix(host::LIBRARY) {
+      if let Some(dir) = library.and_then(|library| host::lib_dir(&record.name, library)) {
          let mut data = record.contents(abi_src)?;
          let patched = host::patch(&record.name, &mut data, prepared.needed)?;
          let renamed = prepared

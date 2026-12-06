@@ -28,16 +28,20 @@ pub struct LauncherConfig {
    /// The loader rewrites `build_expiry`'s state so the build never reads
    /// as expired. On by default; an alpha install outlives its build stamp.
    pub patch_build_expiry: bool,
+   /// Unlocks unsupported developer tools (like installing any Discord build
+   /// from manifests on Windows) and marks `/debug` reports accordingly.
+   pub developer_mode:     bool,
 }
 
 impl Default for LauncherConfig {
    fn default() -> Self {
       Self {
-         onboarded:            false,
-         auto_start:           true,
-         start_minimized:      false,
-         auto_update:          true,
-         patch_build_expiry:   true,
+         onboarded:          false,
+         auto_start:         true,
+         start_minimized:    false,
+         auto_update:        true,
+         patch_build_expiry: true,
+         developer_mode:     false,
       }
    }
 }
@@ -62,6 +66,7 @@ impl LauncherConfig {
             "start_minimized" => config.start_minimized = value,
             "auto_update" => config.auto_update = value,
             "patch_build_expiry" => config.patch_build_expiry = value,
+            "developer_mode" => config.developer_mode = value,
             _ => {},
          }
       }
@@ -71,12 +76,13 @@ impl LauncherConfig {
    #[must_use]
    pub fn render(self) -> String {
       format!(
-         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\n",
+         "onboarded={}\nauto_start={}\nstart_minimized={}\nauto_update={}\npatch_build_expiry={}\ndeveloper_mode={}\n",
          self.onboarded,
          self.auto_start,
          self.start_minimized,
          self.auto_update,
-         self.patch_build_expiry
+         self.patch_build_expiry,
+         self.developer_mode
       )
    }
 
@@ -185,17 +191,19 @@ mod tests {
             && !defaults.start_minimized
             && defaults.auto_update
             && defaults.patch_build_expiry
+            && !defaults.developer_mode
       );
    }
 
    #[test]
    fn round_trips_and_skips_junk() {
       let config = LauncherConfig {
-         onboarded:            true,
-         auto_start:           false,
-         start_minimized:      true,
-         auto_update:          false,
-         patch_build_expiry:   false,
+         onboarded:          true,
+         auto_start:         false,
+         start_minimized:    true,
+         auto_update:        false,
+         patch_build_expiry: false,
+         developer_mode:     true,
       };
       assert_eq!(LauncherConfig::parse(&config.render()), config);
       let parsed = LauncherConfig::parse(

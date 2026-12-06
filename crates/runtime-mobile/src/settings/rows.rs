@@ -17,7 +17,10 @@ use crate::settings::{
    ICON_PLUGIN,
    Press,
    Slot,
-   theme::template_props,
+   theme::{
+      Color,
+      template_props,
+   },
    tree::{
       Animate,
       Tree,
@@ -38,23 +41,33 @@ pub fn is_radius(key: Prop) -> bool {
 }
 
 pub fn section(title: &str, rows: Vec<Tree>) -> Tree {
+   section_with_title(title, rows, None)
+}
+
+/// `section`, tinting the header when `title_color` is set.
+fn section_with_title(title: &str, rows: Vec<Tree>, title_color: Option<i64>) -> Tree {
    let layouts = templates();
    let mut section = Tree::from_template(&layouts.section);
-   let mut group = Tree::from_template(&layouts.group);
-   group.kids = rows
-      .into_iter()
-      .enumerate()
-      .flat_map(|(index, row)| {
-         let divider = (index > 0).then(|| Tree::from_template(&layouts.divider));
-         divider.into_iter().chain([row])
-      })
-      .collect();
    if !title.is_empty() {
       let mut header = Tree::from_template(&layouts.header);
       header.set(Prop::TEXT, Some(text(title)));
+      if let Some(color) = title_color {
+         header.set(Prop::COLOR, Some(Value::I64(color)));
+      }
       section.kids.push(header);
    }
-   section.kids.push(group);
+   if !rows.is_empty() {
+      let mut group = Tree::from_template(&layouts.group);
+      group.kids = rows
+         .into_iter()
+         .enumerate()
+         .flat_map(|(index, row)| {
+            let divider = (index > 0).then(|| Tree::from_template(&layouts.divider));
+            divider.into_iter().chain([row])
+         })
+         .collect();
+      section.kids.push(group);
+   }
    section
 }
 
@@ -123,6 +136,36 @@ pub fn value_row(label: &str, value: &str) -> Tree {
          value_node.set(Prop::TEXT, Some(text(value)));
       }
       row.kids.truncate(2);
+   }
+   root
+}
+
+/// A read-only notice: `title` heads the section and `value` wraps below,
+/// with both in the error tint when `danger`. Tinting the title keeps a notice
+/// that has no description distinct from a normal section heading.
+pub fn notice_section(title: &str, value: &str, danger: bool) -> Tree {
+   let color = danger.then(|| Color::Error.argb());
+   let rows = if value.is_empty() {
+      Vec::new()
+   } else {
+      vec![notice_row(value, danger)]
+   };
+   section_with_title(title, rows, color)
+}
+
+/// A notice's body, left-aligned and wrapping across the full row width, with
+/// the error tint when `danger`.
+fn notice_row(value: &str, danger: bool) -> Tree {
+   let mut root = value_row(value, "");
+   root.set(Prop::ACCESSIBILITY_LABEL, Some(text(value)));
+   if let Some(row) = root.kids.first_mut() {
+      row.kids.truncate(1);
+      if let Some(node) = row.kids.first_mut() {
+         let color = if danger { Color::Error } else { Color::Muted };
+         node.set(Prop::COLOR, Some(Value::I64(color.argb())));
+         node.set(Prop::FONT_SIZE, Some(Value::F64(14.0)));
+         node.set(Prop::LINE_HEIGHT, Some(Value::F64(18.0)));
+      }
    }
    root
 }

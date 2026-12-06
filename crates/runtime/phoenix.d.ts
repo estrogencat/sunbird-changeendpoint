@@ -993,9 +993,12 @@ declare namespace Phoenix {
         onChange?(value: string[]): void;
       })
     | (SpecBase & { type: "number"; default?: number; onChange?(value: number): void })
-    | (SpecBase & { type: "button"; onPress(): void });
+    | (SpecBase & { type: "button"; onPress(): void })
+    /// Read-only text in the plugin's settings. A danger notice is visually emphasized on desktop
+    /// and mobile.
+    | (SpecBase & { type: "notice"; variant?: "danger" });
 
-  /// The value a setting reads as. Buttons have none.
+  /// The value a setting reads as. Buttons and notices have none.
   type SettingValue<S> = S extends { type: "switch" }
     ? boolean
     : S extends { type: "select"; options: readonly { value: infer V }[] }
@@ -1009,7 +1012,7 @@ declare namespace Phoenix {
         : never;
 
   type SettingValues<S> = {
-    readonly [K in keyof S as S[K] extends { type: "button" | "select" } ? never : K]: SettingValue<S[K]>;
+    readonly [K in keyof S as S[K] extends { type: "button" | "select" | "notice" } ? never : K]: SettingValue<S[K]>;
   } & {
     -readonly [K in keyof S as S[K] extends { type: "select" } ? K : never]: SettingValue<S[K]>;
   };
@@ -1314,6 +1317,20 @@ declare namespace Phoenix {
     message?: Message;
   }
 
+  /// What an `addMenuAction` row's menu was opened on. The id is under `id`
+  /// and under the name its own kind carries, so a row registered for one
+  /// menu can read either. Unlike `UiContext.channelId`, a channel menu's
+  /// `channelId` is the channel that was right clicked, not the open one.
+  interface MenuContext {
+    target: "user" | "channel" | "guild";
+    id: string;
+    userId?: string;
+    channelId?: string;
+    guildId?: string;
+    /// The signed-in user's snowflake id, when available from Phoenix's cache.
+    currentUserId: string | null;
+  }
+
   type NodeMatch = string | { exact: string } | { prefix: string };
 
   interface NodeInfo {
@@ -1612,6 +1629,28 @@ declare namespace Phoenix {
       /// build without one to copy; phones ignore it for now and need `onPress`.
       children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MessageContext): void }[];
     }): Remover;
+    /// A row in the context menu on a person (the member list, a message's
+    /// author, a voice channel, a DM), on a channel in the channel list, or on
+    /// a server in the server list, under Discord's own rows. The menu closes
+    /// on press. Desktop only.
+    addMenuAction?(options: {
+      target: "user" | "channel" | "guild";
+      label: string;
+      icon?: Icon;
+      danger?: boolean;
+      priority?: number;
+      /// Asked once each time the menu opens, and never awaited: a promise
+      /// counts as shown.
+      visible?(ctx: MenuContext): boolean | Promise<boolean>;
+      /// Required unless `children` is given.
+      onPress?(ctx: MenuContext): void;
+      /// Makes the row a submenu of these.
+      children?: { label: string; icon?: Icon; danger?: boolean; onPress(ctx: MenuContext): void }[];
+      /// Asked as the submenu opens, so a row can say what pressing it will do
+      /// for what the menu is on ("Unfavorite" rather than "Favorite"). Return
+      /// one entry per `children` row; anything else leaves them as registered.
+      relabel?(ctx: MenuContext): (string | { label: string; icon?: Icon; danger?: boolean })[];
+    }): Remover;
     /// A section at the end of a profile's main tab.
     addProfileSection(options: {
       title: string;
@@ -1685,10 +1724,10 @@ declare namespace Phoenix {
     /// "Message forwarded!" toast instead. Available on Desktop Phoenix builds with a
     /// recognized forward dialog.
     stayAfterForward?(): Remover;
-    /// Runs `run` when `key` (one letter or digit) is pressed with the given modifiers while
-    /// Discord is focused, and keeps the key from Discord. `ctrl` or `alt` is required.
-    /// Desktop Phoenix only. On macOS `ctrl` is Command and `alt` is Option. Linux and macOS
-    /// match the key by its place on a US QWERTY keyboard, whatever the layout.
+    /// Runs `run` and consumes the key while Discord is focused. `ctrl` or `alt` is required.
+    /// Desktop supports letters and digits. Where the GPUI shortcut hook is available, use
+    /// Discord's key names such as `up`, `f9` and `escape`. On macOS `ctrl` is Command and `alt`
+    /// is Option.
     addShortcut?(options: {
       key: string;
       ctrl?: boolean;

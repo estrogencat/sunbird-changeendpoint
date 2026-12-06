@@ -133,9 +133,14 @@ fn element_placement(ix: &Index<'_>, into_any: &Func<'_>) -> Found<(usize, usize
    let new = built
       .into_iter()
       .filter_map(|(callee, count)| Some((ix.function(callee)?, count)))
+      // A plain `Div` builder copies one too, but sets no byte past it.
       .filter(|(func, _)| {
-         inner_copy(ix, func).is_some_and(|(_, size)| size == div)
-            && !unset_bytes(ix.isa, func).is_empty()
+         inner_copy(ix, func).is_some_and(|(inner, size)| {
+            size == div
+               && unset_bytes(ix.isa, func)
+                  .iter()
+                  .any(|&byte| byte >= inner + size)
+         })
       })
       .max_by_key(|&(_, count)| count)
       .map(|(func, _)| func)

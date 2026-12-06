@@ -128,10 +128,8 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
 
-   let (text_input_into_any, text_input_size) =
-      into_any(ix, b"mana_html::hosted::text_input::TextInput")?;
-   let (text_area_into_any, text_area_size) =
-      into_any(ix, b"mana_html::hosted::text_area::TextArea")?;
+   let (text_input_into_any, text_input_size) = into_any(ix, "text_input::TextInput")?;
+   let (text_area_into_any, text_area_size) = into_any(ix, "text_area::TextArea")?;
    let placeholders = placeholders(
       ix,
       slots,
@@ -603,7 +601,9 @@ fn pick_set_value(
       }
    };
    let tail = |func: usize, flat: bool| -> Option<(Vec<Step>, usize)> {
-      let most = if flat { 0x40 } else { 0x20 };
+      // An `Arc` decrement through an outline-atomics helper needs a frame,
+      // 0x44 bytes.
+      let most = if flat { 0x60 } else { 0x20 };
       let func = ix.func(func).ok().filter(|func| func.size() <= most)?;
       let steps = if flat { func.flat_steps() } else { func.steps() };
       let target = steps.iter().find_map(|step| {
@@ -680,10 +680,9 @@ fn pick_set_value(
 /// `<T as IntoElement>::into_any_element`, the one small loader of the name
 /// `T` that copies `T` once (its size in the third argument right before a
 /// `memcpy` call, through the GOT on Linux), and that size.
-fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
+fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
    let len = ix.isa.arg(2).ok_or("no third argument register")?;
-   let found = ix
-      .text(type_name)
+   let found = super::hosted_type(ix, hosted)
       .into_iter()
       .flat_map(|hit| ix.loaders(hit..hit + 1))
       .filter(|func| func.size() <= 0x100)
@@ -706,11 +705,10 @@ fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
          (sizes.len() == 1).then(|| (func.start, sizes[0]))
       })
       .collect::<Vec<_>>();
-   let label = std::str::from_utf8(type_name).unwrap_or("into_any");
-   let (func, size) = only(found, label)?;
+   let (func, size) = only(found, hosted)?;
    if size > layout::SCRATCH_CAP {
       return Err(format!(
-         "{label} is {size:#x} bytes, the runtime reserves {:#x}",
+         "{hosted} is {size:#x} bytes, the runtime reserves {:#x}",
          layout::SCRATCH_CAP
       ));
    }

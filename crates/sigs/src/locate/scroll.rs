@@ -506,7 +506,18 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    );
    wrappers.sort_unstable();
    wrappers.dedup();
-   let left = left_button(ix, &wrappers, pressed_button)?;
+   let mut left = left_button(ix, &wrappers, pressed_button)?;
+   if left.is_none() {
+      // Intel macOS keeps a `push` copy per crate, and the drag wrappers
+      // pushed through this one never compare the button themselves.
+      let mut copied = push_copies(ix, push)
+         .into_iter()
+         .flat_map(|copy| pushed_wrappers(ix, copy, listeners))
+         .collect::<Vec<usize>>();
+      copied.sort_unstable();
+      copied.dedup();
+      left = left_button(ix, &copied, pressed_button)?;
+   }
    Ok(MouseMove {
       listeners: usize::try_from(listeners).map_err(|err| err.to_string())?,
       push,
@@ -632,6 +643,24 @@ fn pushed_wrappers(ix: &Index<'_>, push: usize, listeners: isize) -> Vec<usize> 
    found
 }
 
+/// Functions as long as `push` making the same calls, its identical copies,
+/// found through the growth routine it calls first.
+fn push_copies(ix: &Index<'_>, push: usize) -> Vec<usize> {
+   let Ok(func) = ix.func(push) else {
+      return Vec::new();
+   };
+   let calls = func.calls();
+   let Some(grow) = calls.first().and_then(|&grow| ix.func(grow).ok()) else {
+      return Vec::new();
+   };
+   grow
+      .callers()
+      .iter()
+      .filter(|copy| copy.size() == func.size() && copy.calls() == calls)
+      .map(|copy| copy.start)
+      .collect()
+}
+
 /// The value move listeners compare `pressed_button` with most: Discord's drag
 /// handlers only follow the left button.
 fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Found<Option<u8>> {
@@ -645,6 +674,8 @@ fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Fou
       let steps = wrapper.steps();
       let events = holders(ix.isa, &steps, event);
       for (step, events) in steps.iter().zip(events) {
+         // 0xFF is `None`: a listener that only checks some button is down
+         // compares with it before matching the button another way.
          if let Op::CmpMem {
             base,
             offset,
@@ -652,6 +683,7 @@ fn left_button(ix: &Index<'_>, wrappers: &[usize], pressed_button: usize) -> Fou
             value,
          } = step.op
             && offset == button
+            && value != 0xFF
             && events & 1 << base != 0
          {
             *counts.entry(value).or_default() += 1;

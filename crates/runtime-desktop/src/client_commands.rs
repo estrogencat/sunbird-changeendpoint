@@ -221,10 +221,19 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
    if !client.is_null() {
       // SAFETY: `client` is the live `&Client` the composer passes.
       let arc = unsafe { client.read() };
-      if arc != 0 && arc != ON_SCREEN.load(Ordering::Relaxed) {
-         keep(arc);
-         ON_SCREEN.store(arc, Ordering::Release);
-         log::info!("commands: the account on screen's client took over");
+      if arc != 0 {
+         if arc != ON_SCREEN.load(Ordering::Relaxed) {
+            keep(arc);
+            ON_SCREEN.store(arc, Ordering::Release);
+            log::info!("commands: the account on screen's client took over");
+         }
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         if let Some(entity) = crate::composer::active_view() {
+            crate::redraw::register(
+               crate::redraw::Target::Composer { client: arc, channel },
+               entity,
+            );
+         }
       }
    }
    let orig = *ORIG_GET
@@ -235,10 +244,61 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
 }
 
 /// Runs `request` (`{"type": name, ...args}`) as the account in front and
-/// returns the reply's JSON. Never logs either, since both can hold account
-/// data.
+/// returns the reply JSON. Keep the client through invalidation because a
+/// command can switch the active account.
 pub fn run(request: &str) -> Result<String, Error> {
-   run_on(client().ok_or(Error::Unavailable)?, request)
+   let arc = client().ok_or(Error::Unavailable)?;
+   let reply = run_on(arc, request)?;
+   if let Some(channel) = reply_invalidation(request, &reply) {
+      invalidate_reply(arc, channel);
+   }
+   Ok(reply)
+}
+
+#[cfg(any(x86_desktop, target_os = "macos"))]
+fn invalidate_reply(client: usize, channel: u64) {
+   crate::redraw::invalidate_or_fallback(&[crate::redraw::Target::Composer { client, channel }]);
+}
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+fn invalidate_reply(_client: usize, _channel: u64) {
+   crate::accessories::invalidate_discord_windows();
+}
+
+fn reply_invalidation(request: &str, reply: &str) -> Option<u64> {
+   use serde::Deserialize;
+
+   #[derive(Deserialize)]
+   #[serde(tag = "type")]
+   enum Command {
+      #[serde(rename = "set_pending_reply")]
+      SetPendingReply { channel_id: Snowflake },
+   }
+
+   #[derive(Deserialize)]
+   #[serde(untagged)]
+   enum Snowflake {
+      Number(u64),
+      Text(String),
+   }
+
+   #[derive(Deserialize)]
+   #[serde(deny_unknown_fields)]
+   struct Success {
+      #[serde(rename = "ok")]
+      _ok: serde_json::Value,
+   }
+
+   if !reply.trim_start().starts_with('{') {
+      return None;
+   }
+   let Command::SetPendingReply { channel_id } = serde_json::from_str(request).ok()?;
+   serde_json::from_str::<Success>(reply).ok()?;
+   match channel_id {
+      Snowflake::Number(id) => Some(id),
+      Snowflake::Text(id) if id.bytes().all(|byte| byte.is_ascii_digit()) => id.parse().ok(),
+      Snowflake::Text(_) => None,
+   }
 }
 
 fn run_on(arc: usize, request: &str) -> Result<String, Error> {
@@ -314,4 +374,57 @@ pub fn reply(message: u64) -> bool {
    phoenix_runtime::discord::command("set_pending_reply", &args.to_string())
       .inspect_err(|err| log::warn!("commands: {err}"))
       .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   const REQUEST: &str =
+      r#"{"type":"set_pending_reply","channel_id":"9007199254740993","reply":null}"#;
+
+   #[test]
+   fn reply_invalidation_accepts_success_with_string_or_number_snowflake() {
+      assert_eq!(
+         reply_invalidation(REQUEST, r#"{"ok":null}"#),
+         Some(9_007_199_254_740_993)
+      );
+      let number = r#"{"type":"set_pending_reply","channel_id":18446744073709551615}"#;
+      assert_eq!(
+         reply_invalidation(number, r#" {"ok":{"updated":true}} "#),
+         Some(u64::MAX)
+      );
+   }
+
+   #[test]
+   fn reply_invalidation_rejects_other_commands_and_invalid_channels() {
+      for request in [
+         r#"{"type":"get_pending_reply","channel_id":"1"}"#,
+         r#"{"type":"set_pending_reply"}"#,
+         r#"{"type":"set_pending_reply","channel_id":"+1"}"#,
+         r#"{"type":"set_pending_reply","channel_id":-1}"#,
+         r#"{"type":"set_pending_reply","channel_id":1.0}"#,
+         r#"{"type":"set_pending_reply","channel_id":"18446744073709551616"}"#,
+         r#"{"type":"set_pending_reply","channel_id":"1","channel_id":"2"}"#,
+      ] {
+         assert_eq!(reply_invalidation(request, r#"{"ok":null}"#), None);
+      }
+   }
+
+   #[test]
+   fn reply_invalidation_rejects_failure_and_malformed_envelopes() {
+      for reply in [
+         r#"{"error":"failed"}"#,
+         r#"{"ok":null,"error":"failed"}"#,
+         r#"{"ok":null,"ok":null}"#,
+         r#"{"ok":}"#,
+         r#"{"ok":null}false"#,
+         r#"{"ok":1e400}"#,
+         "[null]",
+         "{}",
+         "null",
+      ] {
+         assert_eq!(reply_invalidation(REQUEST, reply), None);
+      }
+   }
 }

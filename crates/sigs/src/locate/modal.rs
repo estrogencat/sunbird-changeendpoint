@@ -40,7 +40,6 @@ use crate::{
    one,
 };
 
-const MODAL_TYPE: &[u8] = b"mana_html::hosted::modal::Modal";
 const BUTTON_TYPE: &[u8] = b"mana_gpui::components::button::Button";
 
 /// What the native modal overlay builds and hooks.
@@ -91,8 +90,8 @@ pub struct Dismiss {
 /// Locates [`Modal`].
 pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Modal> {
    let modal_new = modal_new(ix)?;
-   let (modal_into_any, size) = into_any(ix, MODAL_TYPE)?;
-   let (button_into_any, _) = into_any(ix, BUTTON_TYPE)?;
+   let (modal_into_any, size) = into_any(ix, super::hosted_type(ix, "modal::Modal"), "Modal")?;
+   let (button_into_any, _) = into_any(ix, ix.text(BUTTON_TYPE), "Button")?;
    // Crates that build their own copy of a modal's setters call it once or
    // twice, where dialogs call the shared one hundreds of times.
    let most_called = |what: &str, found: &[(usize, usize, usize)]| {
@@ -354,15 +353,10 @@ fn copies(isa: Isa, steps: &[Step], size: usize) -> bool {
 
 /// `<T as IntoElement>::into_any_element`, the one small loader of the type
 /// name that copies `T` once, and `T`'s size.
-fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
-   let label = std::str::from_utf8(type_name).unwrap_or("into_any");
+fn into_any(ix: &Index<'_>, names: Vec<usize>, label: &str) -> Found<(usize, usize)> {
    let length = ix.isa.arg(2).ok_or("no argument registers")?;
    let mut found = Vec::new();
-   for func in ix
-      .text(type_name)
-      .into_iter()
-      .flat_map(|hit| ix.loaders(hit..hit + 1))
-   {
+   for func in names.into_iter().flat_map(|hit| ix.loaders(hit..hit + 1)) {
       if func.size() >= 0x100 || found.iter().any(|&(start, _)| start == func.start) {
          continue;
       }
@@ -744,7 +738,7 @@ fn on_mouse_down(
                      && usize::from(phase) == tested.number()
                })
          },
-         Native::Arm64(Insn::Cbz { rt, .. }) => rt == phase,
+         Native::Arm64(Insn::Cbz { rt, .. } | Insn::Tbz { rt, bit: 0, .. }) => rt == phase,
          _ => false,
       }
    };
@@ -900,7 +894,7 @@ fn passes_window(ix: &Index<'_>, func: &Func<'_>, notify: usize) -> bool {
 
 /// Whether `start` is `on_next_frame_notify`: it boxes a 12-byte closure
 /// (`alloc(12, 4)`) and calls through a pointer.
-fn notifies(ix: &Index<'_>, start: usize) -> bool {
+pub(super) fn notifies(ix: &Index<'_>, start: usize) -> bool {
    let (Some(size_arg), Some(align_arg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return false;
    };

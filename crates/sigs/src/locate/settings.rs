@@ -21,7 +21,10 @@ use crate::{
          Val,
       },
    },
-   locate::x86_frame,
+   locate::{
+      stack_arity,
+      x86_frame,
+   },
    one,
    only,
 };
@@ -59,7 +62,8 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
             let names = func
                .loads()
                .into_iter()
-               .filter(|&name| ix.image.read(name, NAME.len()) == Some(NAME));
+               .filter(|&name| ix.image.read(name, NAME.len()) == Some(NAME))
+               .filter(|&name| !continues_prose(ix, name + NAME.len()));
             found.extend(names.map(|name| (name, id, suffix, func.start)));
          }
       }
@@ -71,6 +75,15 @@ pub fn settings_label(ix: &Index<'_>) -> Found<SettingsLabel> {
       suffix,
       func,
    })
+}
+
+/// Whether the byte at `at` carries on a sentence, as in 2.0.3's Phoenix page
+/// blurb "Phoenix is the Discord app rebuilt in Rust", which its page body
+/// loads beside `DESKTOP_PHOENIX`.
+fn continues_prose(ix: &Index<'_>, at: usize) -> bool {
+   ix.image
+      .read(at, 1)
+      .is_some_and(|byte| byte[0] == b' ' || byte[0].is_ascii_lowercase())
 }
 
 /// A `cmp page - 9, 15` that sends pages outside 9 to 24 to "visible".
@@ -98,11 +111,12 @@ impl VisibilityGuard {
 /// lowers so page 24 is always shown.
 ///
 /// Pages 9 to 24 switch on flags through a jump table and the rest are
-/// visible, so each copy opens with `page - 9`, a compare with 15, a branch,
-/// and soon after the table's address.
+/// visible, so each copy has `page - 9`, a compare with 15, a branch, and soon
+/// after the table's address. Builds before 2.0.3 open with it; 2.0.3 first
+/// tests a new flag and handles a few pages, about 20 instructions in.
 pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
-   const HEAD: usize = 12;
-   const OPENS: usize = 4;
+   const HEAD: usize = 32;
+   const OPENS: usize = 24;
    const TABLE: usize = 8;
    // macOS's `push rbp; mov rbp, rsp`.
    const FRAME: usize = 2;
@@ -115,13 +129,19 @@ pub fn settings_visibility(ix: &Index<'_>) -> Found<Vec<VisibilityGuard>> {
          let table = head[at + 2..head.len().min(at + 2 + TABLE)]
             .iter()
             .any(|step| matches!(step.op, Op::Addr { .. }));
-         (matches!(head[at + 1].op, Op::Branch(_))
-            && table
-            && subtracts(ix, &head[at - 1]) == Some((reg, 9)))
-         .then_some(VisibilityGuard {
-            cmp: head[at].at,
-            len: head[at].len,
-         })
+         // arm64 2.0.3 sets a flag between the subtract and the compare.
+         let subtracted = (at.saturating_sub(2)..at).rev().any(|from| {
+            subtracts(ix, &head[from]) == Some((reg, 9))
+               && head[from + 1..at]
+                  .iter()
+                  .all(|step| step.writes & 1 << reg == 0)
+         });
+         (matches!(head[at + 1].op, Op::Branch(_)) && table && subtracted).then_some(
+            VisibilityGuard {
+               cmp: head[at].at,
+               len: head[at].len,
+            },
+         )
       })
    };
    // A compare with 15 among the first instructions rejects nearly every function cheaply.
@@ -232,6 +252,7 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
 pub struct SidebarRows {
    /// The render, with [`settings_section`]'s arguments.
    pub sidebar:       usize,
+   pub sidebar_args:  Option<usize>,
    /// `fn(page: u8) -> u8`, the page whose row is selected for the active one
    /// (a subpage's parent). The render only compares its result with its rows'
    /// pages.
@@ -468,6 +489,7 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
    let (selected, selected_via, selected_call) = one("sidebar selected-page map", &selected)?;
    Ok(SidebarRows {
       sidebar: sidebar.start,
+      sidebar_args: stack_arity(ix, &sidebar),
       selected,
       selected_via,
       selected_call,

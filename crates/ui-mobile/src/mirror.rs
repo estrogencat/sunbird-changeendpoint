@@ -192,6 +192,13 @@ impl Mirror {
       self.kids(id).get(usize::try_from(offset).ok()?).copied()
    }
 
+   /// The list index of `row`, a child of the virtualized list `id`.
+   #[must_use]
+   pub fn row_index(&self, id: i32, row: i32) -> Option<i32> {
+      let at = self.kids(id).iter().position(|kid| *kid == row)?;
+      Some(i32::try_from(at).ok()? + self.firsts.get(&id).copied().unwrap_or(0))
+   }
+
    #[must_use]
    pub fn is_row_list(&self, id: i32) -> bool {
       self.list_on.contains_key(&id) || self.firsts.contains_key(&id)

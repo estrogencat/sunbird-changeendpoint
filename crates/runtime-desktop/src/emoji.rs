@@ -14,8 +14,21 @@ use std::sync::{
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate;
 
-/// `getEmojiUnavailableReason(&Emoji, &EmojiContext) -> u8`.
-type CheckFn = unsafe extern "C" fn(*const u8, *const u8) -> u8;
+/// `getEmojiUnavailableReason(&Emoji, &EmojiContext) -> u8`, or a function
+/// that inlines it and takes up to [`ARGS`] arguments.
+type CheckFn = unsafe extern "C" fn(
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+   usize,
+) -> u8;
+
+/// The arguments the detour forwards, the most `locate::emoji_check` reports.
+const ARGS: usize = 8;
 
 /// `EmojiContext.intention` for the message box.
 const CHAT: u8 = 3;
@@ -24,8 +37,9 @@ const USABLE: u8 = 0xFF;
 
 static UNLOCKED: AtomicBool = AtomicBool::new(false);
 static WASM_UNLOCKED: AtomicBool = AtomicBool::new(false);
-/// The original check and the context's intention offset.
-static CHECK: OnceLock<(CheckFn, usize)> = OnceLock::new();
+/// The original check, the argument holding the context and the context's
+/// intention offset.
+static CHECK: OnceLock<(CheckFn, usize, usize)> = OnceLock::new();
 
 /// Hooks the check from [`crate::prepare`], before Discord's threads run.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
@@ -36,8 +50,16 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   // SAFETY: runs before Discord's threads, and the detour has the check's
-   // ABI.
+   if found.args > ARGS || found.context >= found.args {
+      log::warn!(
+         "emoji check: {} arguments with the context at {}, Nitro-locked emojis stay locked",
+         found.args,
+         found.context
+      );
+      return;
+   }
+   // SAFETY: runs before Discord's threads, and the detour takes and forwards
+   // every integer argument the check reads.
    let trampoline =
       match unsafe { image.hook_entry(found.func, unavailable_reason as *const () as usize) } {
          Ok(trampoline) => trampoline,
@@ -49,7 +71,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // SAFETY: the trampoline replays the displaced instructions and continues
    // in the check.
    let original = unsafe { std::mem::transmute::<usize, CheckFn>(trampoline) };
-   let _ = CHECK.set((original, found.intention));
+   let _ = CHECK.set((original, found.context, found.intention));
    log::info!("emoji check: hooked @ {:#x}", found.func);
 }
 
@@ -64,15 +86,26 @@ pub fn unlock_wasm(on: bool) {
    WASM_UNLOCKED.store(on, Ordering::Release);
 }
 
-extern "C" fn unavailable_reason(emoji: *const u8, context: *const u8) -> u8 {
+extern "C" fn unavailable_reason(
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+) -> u8 {
    // The jump is written just before `CHECK` is set, all before Discord runs.
-   let &(original, intention) = CHECK.wait();
-   // SAFETY: the trampoline runs the original check with Phoenix's arguments.
-   let reason = unsafe { original(emoji, context) };
+   let &(original, slot, intention) = CHECK.wait();
+   // SAFETY: the trampoline runs the original check with Phoenix's arguments,
+   // and the ones past those it reads are never read.
+   let reason = unsafe { original(a0, a1, a2, a3, a4, a5, a6, a7) };
    let unlocked = UNLOCKED.load(Ordering::Acquire) || WASM_UNLOCKED.load(Ordering::Acquire);
    if reason != PREMIUM_LOCKED || !unlocked {
       return reason;
    }
+   let context = [a0, a1, a2, a3, a4, a5, a6, a7][slot] as *const u8;
    // SAFETY: Phoenix passes a live context, and the original just read this
    // byte of it.
    if unsafe { *context.add(intention) } == CHAT {

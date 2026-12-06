@@ -35,7 +35,7 @@ use phoenix_sigs::{
    },
 };
 
-use crate::accessories;
+use crate::server_list;
 
 /// The tile's mask rounds the picture.
 const TILE: u16 = 48;
@@ -162,7 +162,7 @@ pub fn set(id: u64, folder: u64, url: &str) -> bool {
    icons.push((id, key, url.into()));
    ANY.store(true, Ordering::Release);
    drop(icons);
-   accessories::invalidate_discord_windows();
+   server_list::invalidate();
    true
 }
 
@@ -173,7 +173,7 @@ pub fn remove(id: u64) {
    if icons.len() != before {
       ANY.store(!icons.is_empty(), Ordering::Release);
       drop(icons);
-      accessories::invalidate_discord_windows();
+      server_list::invalidate();
    }
 }
 

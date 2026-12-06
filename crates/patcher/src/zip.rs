@@ -221,7 +221,13 @@ pub fn read(archive: &[u8]) -> Result<Vec<Record>, Error> {
    read_from(archive)
 }
 
-pub fn read_from<S: Source + ?Sized>(archive: &S) -> Result<Vec<Record>, Error> {
+/// The central directory as the end record places it.
+pub struct Directory {
+   pub count: u16,
+   pub range: Range<usize>,
+}
+
+pub fn directory<S: Source + ?Sized>(archive: &S) -> Result<Directory, Error> {
    let size = archive.size();
    let tail = archive.read(size.saturating_sub(22 + MAX_COMMENT)..size)?;
    let tail = Bytes(&tail);
@@ -229,9 +235,17 @@ pub fn read_from<S: Source + ?Sized>(archive: &S) -> Result<Vec<Record>, Error> 
       .rev()
       .find(|&at| tail.u32(at).is_ok_and(|magic| magic == END))
       .ok_or_else(|| Error::Zip("not a zip, no end of central directory".into()))?;
-   let count = tail.u16(end + 10)?;
    let start = tail.u32(end + 16)? as usize;
-   let directory = archive.read(start..start.saturating_add(tail.u32(end + 12)? as usize))?;
+   Ok(Directory {
+      count: tail.u16(end + 10)?,
+      range: start..start.saturating_add(tail.u32(end + 12)? as usize),
+   })
+}
+
+pub fn read_from<S: Source + ?Sized>(archive: &S) -> Result<Vec<Record>, Error> {
+   let size = archive.size();
+   let Directory { count, range } = directory(archive)?;
+   let directory = archive.read(range)?;
    let bytes = Bytes(&directory);
    let mut at = 0;
 

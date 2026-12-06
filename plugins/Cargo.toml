@@ -23,12 +23,17 @@ members  = [
   "message-latency",
   "message-logger",
   "more-quick-reactions",
+  "new-guild-settings",
   "no-accidental-calls",
+  "no-animations",
   "no-blocked-messages",
+  "no-f1",
   "no-haptics",
   "no-pending-count",
+  "no-telemetry",
   "no-profile-themes",
   "no-reply-mention",
+  "notification-volume",
   "permissions-viewer",
   "quick-delete",
   "platform-indicators",
@@ -39,6 +44,7 @@ members  = [
   "scroll-speed-fix",
   "send-and-forget",
   "server-list-indicators",
+  "session-notifier",
   "show-timeout-duration",
   "silent-message-toggle",
   "silent-typing",
@@ -52,6 +58,7 @@ members  = [
   "valid-user",
   "view-icons",
   "view-raw",
+  "voice-indicator",
 ]
 resolver = "3"
 

@@ -203,6 +203,8 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
    };
    let steps = ix.func(grid)?.flat_steps();
    let mut puts = Vec::<Put>::new();
+   // `(to, from)` of each frame word stored from another frame slot.
+   let mut moved = Vec::<(isize, isize)>::new();
    let mut found = Vec::new();
    flow::walk(isa, &steps, |_, step, regs| {
       let val = |reg: Reg| regs[usize::from(reg)];
@@ -219,6 +221,11 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
                   size,
                   value: known(value, regs),
                });
+               if let Value::Reg(reg) = value
+                  && let Val::Spilled { slot, bias: 0 } = val(reg)
+               {
+                  moved.push((at + offset, slot));
+               }
             }
          },
          Op::StorePair {
@@ -241,14 +248,23 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
             if let (Val::Stack(_), Val::Stack(_), Val::Stack(slot)) =
                (val(out), val(this), val(arg))
             {
-               let layouts = layer_layouts(&puts, slot);
+               let mut layouts = layer_layouts(&puts, slot);
+               if layouts.is_empty()
+                  && let Some(from) = built_at(&moved, slot)
+               {
+                  layouts = layer_layouts(&puts, from);
+               }
                if !layouts.is_empty() {
                   found.push((callee, layouts));
                }
             }
             puts.clear();
+            moved.clear();
          },
-         _ if flow::calls(step) => puts.clear(),
+         _ if flow::calls(step) => {
+            puts.clear();
+            moved.clear();
+         },
          _ => {},
       }
    });
@@ -266,6 +282,19 @@ fn layer_push(ix: &Index<'_>, grid: usize) -> Found<(usize, LayerLayout)> {
          ))
       },
    }
+}
+
+/// Where the layer pushed from `slot` was built, when every word moved into
+/// it came from the same distance away. Some builds fill the layer in one
+/// frame slot and move it field by field into the one they push.
+fn built_at(moved: &[(isize, isize)], slot: isize) -> Option<isize> {
+   let end = slot.checked_add_unsigned(LAYER_BYTES)?;
+   let mut deltas = moved
+      .iter()
+      .filter(|&&(to, _)| (slot..end).contains(&to))
+      .map(|&(to, from)| to - from);
+   let delta = deltas.next()?;
+   deltas.all(|other| other == delta).then_some(slot - delta)
 }
 
 /// A field holds the last store touching it only when that store covers
