@@ -1197,27 +1197,40 @@ unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> Streamed
    if result.tag == PENDING {
       return result;
    }
-   let Some(in_flight) = take_response(future.addr() as u64).filter(|_| result.tag != ERR) else {
+   let key = future.addr() as u64;
+   let mut login = LOGINS.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+   let mut fix = FIXES.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
+   let in_flight = take_response(key);
+   if result.tag == ERR {
       return result;
-   };
+   }
    // SAFETY: `locate` saw `poll` store the `u16` status at `status`, inside the
    // result.
    let status = i32::from(unsafe { ptr::from_ref(&result).byte_add(status).cast::<u16>().read() });
+   if !(200..300).contains(&status) {
+      login = None;
+      fix = None;
+   }
+   if in_flight.is_none() && login.is_none() && fix.is_none() {
+      return result;
+   }
    if result.body_kind == STREAM_BODY && !result.body.vtable.is_null() {
-      result.body = body_stream::wrap(result.body, in_flight, status);
-   } else if panic::catch_unwind(AssertUnwindSafe(|| {
-      run_response_hooks(in_flight, status, Vec::new())
-   }))
-   .is_err()
+      result.body = body_stream::wrap(result.body, in_flight, login, fix, status);
+   } else if let Some(in_flight) = in_flight
+      && panic::catch_unwind(AssertUnwindSafe(|| {
+         run_response_hooks(in_flight, status, Vec::new())
+      }))
+      .is_err()
    {
       log::error!("discord desktop: streamed_poll_detour panicked");
    }
    result
 }
 
-/// A response body stream that collects Discord's chunks, runs the response
-/// hooks on the whole body when it ends, and yields that as one chunk. The
-/// status is already Discord's by then, so hooks change only the body.
+/// A response body stream that collects Discord's chunks, links a login's
+/// account, reshapes Spacebar's answer and runs the response hooks on the
+/// whole body when it ends, and yields that as one chunk. The status is
+/// already Discord's by then, so hooks change only the body.
 mod body_stream {
    use std::{
       ffi::c_void,
@@ -1239,11 +1252,15 @@ mod body_stream {
       run_response_hooks,
    };
 
-   use crate::discord::{
-      INSTALLED,
-      RawBytes,
-      RawPinnedFuture,
-      make_owned_bytes,
+   use crate::{
+      attachments::Fix,
+      discord::{
+         INSTALLED,
+         RawBytes,
+         RawPinnedFuture,
+         make_owned_bytes,
+         record_login,
+      },
    };
 
    /// `Poll<Option<Result<Bytes, Error>>>`.
@@ -1270,6 +1287,8 @@ mod body_stream {
       inner:     RawPinnedFuture,
       body:      Vec<u8>,
       in_flight: Option<InFlight>,
+      login:     Option<String>,
+      fix:       Option<Fix>,
       status:    i32,
       done:      bool,
    }
@@ -1284,11 +1303,19 @@ mod body_stream {
       size_hint,
    };
 
-   pub fn wrap(inner: RawPinnedFuture, in_flight: InFlight, status: i32) -> RawPinnedFuture {
+   pub fn wrap(
+      inner: RawPinnedFuture,
+      in_flight: Option<InFlight>,
+      login: Option<String>,
+      fix: Option<Fix>,
+      status: i32,
+   ) -> RawPinnedFuture {
       let wrapped = Box::new(Wrapped {
          inner,
          body: Vec::new(),
-         in_flight: Some(in_flight),
+         in_flight,
+         login,
+         fix,
          status,
          done: false,
       });
@@ -1344,7 +1371,13 @@ mod body_stream {
             },
             END => {
                wrapped.done = true;
-               let original = mem::take(&mut wrapped.body);
+               let mut original = mem::take(&mut wrapped.body);
+               if let Some(server) = wrapped.login.take() {
+                  record_login(&original, &server);
+               }
+               if let Some(fixed) = wrapped.fix.take().and_then(|fix| fix.apply(&original)) {
+                  original = fixed;
+               }
                let status = wrapped.status;
                let hooked = wrapped.in_flight.take().and_then(|in_flight| {
                   let body = original.clone();
