@@ -72,7 +72,14 @@ pub fn media_url(url: &str) -> Option<String> {
       }
    }
    if let Some(external) = external_url(url) {
-      return Some(without_proxy_options(&external).unwrap_or(external));
+      return Some(
+         relayed_media(&external)
+            .or_else(|| without_proxy_options(&external))
+            .unwrap_or(external),
+      );
+   }
+   if let Some(relayed) = relayed_media(url) {
+      return Some(relayed);
    }
    if let Some(direct) = without_proxy_options(url) {
       return Some(direct);
@@ -136,6 +143,16 @@ fn external_url(url: &str) -> Option<String> {
    let (_, rest) = rest.split_once('/')?;
    let (scheme, rest) = rest.split_once('/')?;
    matches!(scheme, "http" | "https").then(|| format!("{scheme}://{rest}"))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn relayed_media(url: &str) -> Option<String> {
+   crate::relay::media(url)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+const fn relayed_media(_: &str) -> Option<String> {
+   None
 }
 
 /// Options Phoenix adds for Discord's media proxy. Other hosts may refuse

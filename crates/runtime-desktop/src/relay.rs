@@ -7,6 +7,7 @@
 
 mod feedback;
 mod leave;
+mod media;
 mod sanitise;
 #[cfg(windows)]
 mod upstream;
@@ -36,6 +37,11 @@ static GATEWAY: OnceLock<Option<String>> = OnceLock::new();
 /// refuses any.
 const FORWARDED: [&str; 2] = ["user-agent", "accept-language"];
 const FALLBACK_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DiscordPhoenix";
+
+/// `url` through the relay when its host refuses Phoenix's referer.
+pub fn media(url: &str) -> Option<String> {
+   media::route(url)
+}
 
 /// The relay's `ws://` URL, started on first use.
 pub fn gateway() -> Option<String> {
@@ -75,12 +81,19 @@ struct Upgrade {
    headers: Vec<(String, String)>,
 }
 
-fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<Upgrade> {
+/// What Phoenix opened a connection for.
+enum Incoming {
+   Upgrade(Upgrade),
+   /// An image fetched without Phoenix's Discord referer.
+   Media(String),
+}
+
+fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<Incoming> {
    let mut line = String::new();
    reader.read_line(&mut line)?;
-   let target = line.split(' ').nth(1).unwrap_or("/");
+   let target = line.split(' ').nth(1).unwrap_or("/").to_owned();
    let query = target.find('?').map_or("", |at| &target[at..]).to_owned();
-   let path = target.split('?').next().unwrap_or(target).to_owned();
+   let path = target.split('?').next().unwrap_or(&target).to_owned();
    let mut key = None;
    let mut headers = Vec::new();
    loop {
@@ -103,6 +116,11 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
          headers.push((name, value));
       }
    }
+   if key.is_none()
+      && let Some(url) = target.strip_prefix(media::PREFIX)
+   {
+      return Ok(Incoming::Media(url.to_owned()));
+   }
    let key =
       key.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a websocket upgrade"))?;
    if !headers.iter().any(|(name, _)| name == "user-agent") {
@@ -113,11 +131,11 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
       "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
       wire::accept_key(&key)
    )?;
-   Ok(Upgrade {
+   Ok(Incoming::Upgrade(Upgrade {
       path,
       query,
       headers,
-   })
+   }))
 }
 
 /// The token of an identify (op 2) or resume (op 6). Never logged.
@@ -143,7 +161,10 @@ type Writer = Arc<Mutex<TcpStream>>;
 fn relay(mut stream: TcpStream) -> io::Result<()> {
    stream.set_nodelay(true)?;
    let mut reader = BufReader::new(stream.try_clone()?);
-   let upgrade = handshake(&mut stream, &mut reader)?;
+   let upgrade = match handshake(&mut stream, &mut reader)? {
+      Incoming::Upgrade(upgrade) => upgrade,
+      Incoming::Media(url) => return media::serve(&mut stream, &url),
+   };
    let writer: Writer = Arc::new(Mutex::new(stream));
    if let Some(host) = upgrade.path.strip_prefix("/r/") {
       return voice::bridge(&mut reader, writer, host, &upgrade.headers);
