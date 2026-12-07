@@ -305,8 +305,6 @@ fn each(data: &mut Value, key: &str, fix: fn(&mut Value) -> bool) {
 /// attachment flags, and the Servers page's tweaks), or `None` to pass it as
 /// it is.
 pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
-   let head = &frame[..frame.len().min(64)];
-   let has = |name: &[u8]| head.windows(name.len()).any(|window| window == name);
    let names: [&[u8]; 12] = [
       b"\"t\":\"READY\"",
       b"\"t\":\"GUILD_CREATE\"",
@@ -321,6 +319,13 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
       b"\"t\":\"GUILD_DELETE\"",
       b"\"t\":\"VOICE_STATE_UPDATE\"",
    ];
+   // Servers put the event name before or after `d`, never inside it.
+   let ends = [&frame[..frame.len().min(64)], &frame[frame.len().saturating_sub(64)..]];
+   let has = |name: &[u8]| {
+      ends
+         .iter()
+         .any(|end| end.windows(name.len()).any(|window| window == name))
+   };
    if !names.into_iter().any(has) {
       return None;
    }
@@ -399,6 +404,13 @@ mod tests {
          out,
          serde_json::json!({"op":2,"d":{"token":"t","properties":{"os":"Windows"},"presence":{"status":"online","since":null,"activities":[{"name":"x","type":0,"flags":"3","created_at":5,"timestamps":{"start":1,"end":2}}]}}})
       );
+   }
+
+   #[test]
+   fn reads_the_event_name_after_the_payload() {
+      let frame = br#"{"op":0,"s":3,"d":{"user_id":"1","self_stream":null,"padding":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"t":"VOICE_STATE_UPDATE"}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      assert_eq!(out["d"]["self_stream"], false);
    }
 
    #[test]
