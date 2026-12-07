@@ -119,7 +119,17 @@ const DISCORD_APP_ASSETS: [&str; 2] = [
 ];
 
 fn external_url(url: &str) -> Option<String> {
-   let rest = url.strip_prefix("https://media.discordapp.net/external/")?;
+   let rest = url.strip_prefix("https://")?;
+   let (host, rest) = rest.split_once('/')?;
+   let image_proxy = host == "media.discordapp.net"
+      || host
+         .strip_prefix("images-ext-")
+         .and_then(|shard| shard.strip_suffix(".discordapp.net"))
+         .is_some_and(|shard| !shard.is_empty() && shard.bytes().all(|byte| byte.is_ascii_digit()));
+   if !image_proxy {
+      return None;
+   }
+   let rest = rest.strip_prefix("external/")?;
    let (_, rest) = rest.split_once('/')?;
    let (scheme, rest) = rest.split_once('/')?;
    matches!(scheme, "http" | "https").then(|| format!("{scheme}://{rest}"))
@@ -377,4 +387,38 @@ fn rewrite(out: *mut u8, installed: &Installed) {
       unsafe { ptr::write_unaligned(out.add(slot * SLOT_SIZE).cast::<[usize; 3]>(), fresh) };
    }
    log::info!("endpoints: API {}, gateway {}", target.api, target.gateway);
+}
+
+#[cfg(test)]
+mod tests {
+   use super::external_url;
+
+   #[test]
+   fn unwraps_discord_external_image_proxies() {
+      for host in [
+         "media.discordapp.net",
+         "images-ext-1.discordapp.net",
+         "images-ext-2.discordapp.net",
+      ] {
+         let url = format!(
+            "https://{host}/external/hash/https/images.example.test/image.png?width=320"
+         );
+         assert_eq!(
+            external_url(&url).as_deref(),
+            Some("https://images.example.test/image.png?width=320")
+         );
+      }
+   }
+
+   #[test]
+   fn ignores_unrelated_or_malformed_external_urls() {
+      for url in [
+         "https://cdn.discordapp.com/external/hash/https/example.test/image.png",
+         "https://images-ext-one.discordapp.net/external/hash/https/example.test/image.png",
+         "https://images-ext-1.discordapp.net/external/hash/ftp/example.test/image.png",
+         "http://images-ext-1.discordapp.net/external/hash/https/example.test/image.png",
+      ] {
+         assert_eq!(external_url(url), None);
+      }
+   }
 }
