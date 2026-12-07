@@ -272,7 +272,8 @@ impl Settings {
             | Press::Setting(..)
             | Press::Choose(..)
             | Press::ToggleStaff
-            | Press::ToggleRemoteShell),
+            | Press::ToggleRemoteShell
+            | Press::ToggleChannel),
          ) => self.rerender_all(Some(press)),
          Job::Press(Press::Back) => self.close_top(),
          Job::Press(Press::Uninstall(_)) => {

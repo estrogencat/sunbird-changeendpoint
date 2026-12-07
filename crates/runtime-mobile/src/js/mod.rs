@@ -32,13 +32,22 @@ use crate::{
    },
 };
 
+/// A `phoenix.commands.register` call still in effect.
+pub struct Registered<'js> {
+   pub plugin:     String,
+   pub execute:    Function<'js>,
+   /// The declared `options`, or `None` for a command taking the text after
+   /// its name.
+   pub parameters: Option<Vec<phoenix_runtime::arguments::Parameter>>,
+}
+
 /// What plugins registered with the mobile UI, kept in the runtime's userdata
 /// next to the core's registry.
 #[derive(Default)]
 pub struct Mobile<'js> {
    pub ui:            RefCell<HashMap<ContributionId, Callbacks<'js>>>,
-   /// Slash commands by lowercase name, with the plugin that registered each.
-   pub commands:      RefCell<HashMap<String, (String, Function<'js>)>>,
+   /// Slash commands by lowercase name.
+   pub commands:      RefCell<HashMap<String, Registered<'js>>>,
    /// `phoenix.messages.onEmojiPick` handlers in registration order, by id.
    pub pickers:       RefCell<Vec<(u64, String, Function<'js>)>>,
    /// `phoenix.messages.onStickerPick` handlers in registration order, by id.
@@ -78,7 +87,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry
       .commands
       .borrow_mut()
-      .retain(|_, (plugin, _)| plugin != name);
+      .retain(|_, registered| registered.plugin != name);
    for picker in Picker::ALL {
       let mut handlers = picker.handlers(&registry).borrow_mut();
       handlers.retain(|(_, plugin, _)| plugin != name);

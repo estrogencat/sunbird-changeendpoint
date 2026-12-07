@@ -15,8 +15,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
+  # The github-plugin deletes the branch of a replaced patch set, so a run that
+  # finds its branch gone frees its runners instead of testing a stale commit.
+  fresh:
+    name: Fresh
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --silent && exit 0
+          gh run cancel "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY"
+          sleep 60
+          exit 1
+
   checks:
     name: Checks
+    needs: fresh
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -54,12 +74,16 @@ jobs:
 
   ios:
     name: iOS
+    needs: fresh
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
     uses: ./.github/workflows/ios.yml # zizmor: ignore[self-repository]
     with:
       artifact: ${{ github.event_name == 'merge_group' }}
 
   windows:
     name: Windows
+    needs: fresh
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
     runs-on: windows-latest
     env:
       RUSTFLAGS: -C target-feature=+crt-static
@@ -93,6 +117,8 @@ jobs:
 
   windows-clippy:
     name: Windows Clippy
+    needs: fresh
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -111,6 +137,8 @@ jobs:
 
   wit:
     name: WIT Compatibility
+    needs: fresh
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -131,12 +159,15 @@ jobs:
 
   actions:
     name: Actions Lint
+    needs: fresh
+    if: ${{ !cancelled() && needs.fresh.result != 'failure' }}
     uses: manic-systems/workflows/.github/workflows/actions-lint.yml@02fcd089a850e25bc6eff55f74db80c12b54391e # v2.3.4
 
   required:
     name: Required Checks
-    if: always()
+    if: ${{ !cancelled() }}
     needs:
+      - fresh
       - checks
       - ios
       - windows

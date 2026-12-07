@@ -27,8 +27,8 @@ pub trait DesktopOs {
    /// with the display rather than with a timer. Only Wayland, where GPUI
    /// waits on the compositor between frames, needs it.
    #[cfg_attr(
-      not(target_os = "linux"),
-      expect(dead_code, reason = "only Linux frames chain on Wayland")
+      not(all(x86_desktop, target_os = "linux")),
+      expect(dead_code, reason = "only x86 Linux frames chain on Wayland")
    )]
    fn frame_again() {}
 

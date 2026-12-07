@@ -1,4 +1,5 @@
 pub mod background;
+pub mod commands;
 mod hooks;
 pub mod http;
 mod intercept;

@@ -2,6 +2,7 @@
 //! so the crate links nothing beyond libc.
 
 use std::{
+   collections::HashMap,
    env,
    io::{
       BufRead as _,
@@ -10,19 +11,209 @@ use std::{
    },
    path::PathBuf,
    process::{
+      Child,
       Command,
       Stdio,
    },
-   sync::Once,
+   sync::{
+      Arc,
+      Mutex,
+      MutexGuard,
+      Once,
+      OnceLock,
+      PoisonError,
+   },
    thread,
 };
 
 use crate::{
+   Ask,
    Autostart,
    DesktopHost,
    Error,
+   NotifyCaps,
+   Pick,
+   Progress,
    TrayAction,
 };
+
+/// The servers known to update a notification in place with the `value`
+/// hint: dunst and swaync draw it as a bar, Plasma (6.7) shows only the
+/// changing status text. GNOME Shell ignores the hint, and the rest are
+/// unknown, so they get Sunbird's own bar instead.
+const PROGRESS_SERVERS: [&str; 3] = ["Plasma", "dunst", "swaync"];
+
+/// A shown notification: its id on the server, and the `notify-send` still
+/// waiting for a press on it.
+struct Shown {
+   id:      u32,
+   waiting: Option<Arc<Mutex<Option<Child>>>>,
+}
+
+static SHOWN: Mutex<Option<HashMap<String, Shown>>> = Mutex::new(None);
+
+fn shown() -> MutexGuard<'static, Option<HashMap<String, Shown>>> {
+   SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The server's id for `tag`'s notification, after stopping the `notify-send`
+/// waiting on it, so a press on its replacement reaches only one of them.
+fn replace(tag: &str) -> Option<u32> {
+   let shown = shown().as_mut()?.remove(tag)?;
+   if let Some(waiting) = shown.waiting
+      && let Some(mut child) = waiting
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .take()
+   {
+      let _ = child.kill();
+      let _ = child.wait();
+   }
+   Some(shown.id)
+}
+
+fn remember(tag: &str, id: u32, waiting: Option<Arc<Mutex<Option<Child>>>>) {
+   shown()
+      .get_or_insert_with(HashMap::new)
+      .insert(tag.to_owned(), Shown { id, waiting });
+}
+
+/// `notify-send` 0.7.9 added `--print-id` and `--replace-id` and 0.7.10
+/// `--action`; the server then decides: buttons when it lists `actions`, a
+/// bar when it is one of [`PROGRESS_SERVERS`].
+fn notify_caps() -> NotifyCaps {
+   static CAPS: OnceLock<NotifyCaps> = OnceLock::new();
+   *CAPS.get_or_init(|| {
+      let output = |command: &mut Command| {
+         command
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+      };
+      let help = output(Command::new("notify-send").arg("--help")).unwrap_or_default();
+      if !["--action", "--print-id", "--replace-id"]
+         .iter()
+         .all(|flag| help.contains(flag))
+      {
+         log::info!("notifications: notify-send has no buttons or ids, Sunbird's pages show them");
+         return NotifyCaps::default();
+      }
+      let call = |method: &str| {
+         output(Command::new("gdbus").args([
+            "call",
+            "--session",
+            "--dest",
+            "org.freedesktop.Notifications",
+            "--object-path",
+            "/org/freedesktop/Notifications",
+            "--method",
+            &format!("org.freedesktop.Notifications.{method}"),
+         ]))
+         .unwrap_or_default()
+      };
+      // `(['body', 'actions', ...],)` and `('Plasma', 'KDE', '6.2.0', '1.2')`.
+      let listed = call("GetCapabilities");
+      let server = call("GetServerInformation");
+      let name = server
+         .trim_start_matches(['(', '\''])
+         .split('\'')
+         .next()
+         .unwrap_or_default();
+      let caps = NotifyCaps {
+         actions:  listed.contains("'actions'"),
+         progress: PROGRESS_SERVERS.contains(&name),
+      };
+      log::info!("notifications: {name:?} server, {caps:?}");
+      caps
+   })
+}
+
+/// `notify-send` with `flags`, in place of `tag`'s notification if it shows.
+fn notify_send(tag: &str, flags: Vec<String>, title: &str, body: &str) -> Command {
+   let mut send = Command::new("notify-send");
+   send.args(["--app-name=Sunbird", "--print-id"]).args(flags);
+   if let Some(id) = replace(tag) {
+      send.arg(format!("--replace-id={id}"));
+   }
+   send.args(["--", title, body]);
+   send
+}
+
+/// Shows `ask` and reads the pressed button's id from `notify-send`, which
+/// waits for it. The id comes first.
+fn ask(ask: &Ask<'_>) -> bool {
+   let mut flags = vec!["--expire-time=0".to_owned()];
+   flags.extend(
+      ask.buttons
+         .iter()
+         .map(|(id, label)| format!("--action={id}={label}")),
+   );
+   let Ok(mut child) = notify_send(ask.tag, flags, ask.title, ask.body)
+      .stdin(Stdio::null())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null())
+      .spawn()
+   else {
+      return false;
+   };
+   let Some(stdout) = child.stdout.take() else {
+      let _ = child.kill();
+      let _ = child.wait();
+      return false;
+   };
+   let waiting = Arc::new(Mutex::new(Some(child)));
+   let tag = ask.tag.to_owned();
+   let held = Arc::clone(&waiting);
+   thread::Builder::new()
+      .name("sunbird-ask".to_owned())
+      .spawn(move || {
+         let mut lines = BufReader::new(stdout).lines().map_while(Result::ok);
+         if let Some(id) = lines.next().and_then(|line| line.trim().parse().ok()) {
+            remember(&tag, id, Some(Arc::clone(&held)));
+         }
+         for line in lines {
+            let button = line.trim();
+            if !button.is_empty() {
+               crate::pressed(&tag, button);
+            }
+         }
+         let child = held.lock().unwrap_or_else(PoisonError::into_inner).take();
+         if let Some(mut child) = child {
+            let _ = child.wait();
+         }
+      })
+      .is_ok()
+}
+
+/// Shows or updates `progress` with the `value` hint. Transient, so the
+/// server's history keeps none of its steps.
+fn progress(progress: &Progress<'_>) -> bool {
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "a percentage, clamped to 0..=100"
+   )]
+   let percent = (progress.fraction.clamp(0.0, 1.0) * 100.0).round() as u8;
+   let flags = vec![
+      format!("--hint=int:value:{percent}"),
+      "--hint=boolean:transient:true".to_owned(),
+   ];
+   let Ok(output) = notify_send(progress.tag, flags, progress.title, progress.status)
+      .stdin(Stdio::null())
+      .stderr(Stdio::null())
+      .output()
+   else {
+      return false;
+   };
+   let id = String::from_utf8_lossy(&output.stdout).trim().parse().ok();
+   if let Some(id) = id {
+      remember(progress.tag, id, None);
+   }
+   output.status.success() && id.is_some()
+}
 
 /// The tray icon as an `AppIndicator` (`StatusNotifierItem`, which KDE shows
 /// natively and GNOME with its `AppIndicator` extension), run by the system
@@ -209,21 +400,22 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("xdg-open").arg(target))
    }
 
-   fn pick_plugin_path() -> Option<PathBuf> {
+   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+      let patterns = pick.patterns().join(" ");
       let mut zenity = Command::new("zenity");
       zenity.args([
-         "--file-selection",
-         "--title=Install Sunbird Plugin (.js, .wasm)",
-         "--file-filter=Sunbird Plugins | *.js *.wasm",
-         "--file-filter=All Files | *",
+         "--file-selection".to_owned(),
+         format!("--title={}", pick.title),
+         format!("--file-filter={} | {patterns}", pick.label),
+         "--file-filter=All Files | *".to_owned(),
       ]);
       let mut kdialog = Command::new("kdialog");
       kdialog.args([
          "--title",
-         "Install Sunbird Plugin (.js, .wasm)",
+         pick.title,
          "--getopenfilename",
          ".",
-         "*.js *.wasm|Sunbird Plugins",
+         &format!("{patterns}|{}", pick.label),
       ]);
       // The first dialog that starts decides; a cancel there is final.
       let output = [zenity, kdialog]
@@ -240,6 +432,18 @@ impl DesktopHost for Host {
       if let Err(err) = spawn_reaped(&mut send) {
          log::debug!("notify: {err}");
       }
+   }
+
+   fn notify_caps() -> NotifyCaps {
+      notify_caps()
+   }
+
+   fn ask(ask: &Ask<'_>) -> bool {
+      self::ask(ask)
+   }
+
+   fn progress(progress: &Progress<'_>) -> bool {
+      self::progress(progress)
    }
 
    fn start_tray() {

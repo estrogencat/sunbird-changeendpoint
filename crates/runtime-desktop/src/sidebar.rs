@@ -190,6 +190,11 @@ pub fn collapse(hold: bool) -> bool {
    true
 }
 
+/// Whether a plugin holds the sidebar collapsed.
+pub fn collapsed() -> bool {
+   COLLAPSED.load(Ordering::Acquire)
+}
+
 pub fn ready() -> bool {
    READY.load(Ordering::Acquire)
 }

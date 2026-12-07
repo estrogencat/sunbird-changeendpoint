@@ -194,7 +194,15 @@ impl<'img> Index<'img> {
                return Some(steps);
             },
             Op::Call(_) | Op::Branch(_) => return None,
-            _ if step.writeback.is_some() => return None,
+            // Linux saves d8-d15 through a stub that moves `sp` and no general
+            // register.
+            _ if step.writeback.is_some()
+               && !(step.op == Op::Other
+                  && step.writes == 0
+                  && matches!(step.writeback, Some((31, _)))) =>
+            {
+               return None;
+            },
             _ => steps.push(step),
          }
       }
@@ -901,7 +909,8 @@ impl<'ix> Func<'ix> {
 
    /// [`Func::steps`] with each arm64 outlined stub's instructions in place of
    /// the call or tail jump to it. A stub a call reaches that ends in `b T`
-   /// becomes a call to `T`, and one ending in `ret` returns to the caller.
+   /// becomes a call to `T`, one ending in `br xN` a call through `xN`, and one
+   /// ending in `ret` returns to the caller.
    /// macOS setters open with a 7-instruction stub saving their arguments.
    #[must_use]
    pub fn flat_steps(&self) -> Vec<Step> {
@@ -925,6 +934,9 @@ impl<'ix> Func<'ix> {
                Op::Jump(tail) if called => last.op = Op::Call(tail),
                Op::Ret if called => {
                   stub.pop();
+               },
+               _ if called && let Native::Arm64(Insn::Br { rn }) = last.native => {
+                  last.native = Native::Arm64(Insn::Blr { rn });
                },
                _ => {},
             }

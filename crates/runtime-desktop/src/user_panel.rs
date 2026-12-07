@@ -118,6 +118,7 @@ const CURSOR_POINTING_HAND: u8 = 5;
 const ALIGN_CENTER: u8 = 4;
 const POSITION_ABSOLUTE: u8 = 1;
 const OVERFLOW_HIDDEN: u8 = 2;
+const DISPLAY_NONE: u8 = 3;
 const WHITE_SPACE_NOWRAP: u8 = 1;
 /// A panel's padding and line, its title over its subtitle, and the gap before
 /// each part after them. Spacers hold this much room, so the parts have fixed
@@ -240,6 +241,17 @@ unsafe extern "C" fn wrap_detour(slot: usize, stack: *mut u8, rc: usize, ret: us
       let _ = ret;
       true
    };
+   if ours && crate::sidebar::collapsed() && !stack.is_null() {
+      // Discord sizes the panel from the sidebar's width and never lays its
+      // row out narrower than the 264 px the resize handle allows, so at the
+      // rail's width the mic, headset and gear spill over the message box.
+      // SAFETY: as below, `stack` is the render's finished stack `Div`.
+      unsafe {
+         let mut div = stack.cast::<RawDiv>().read_unaligned();
+         style_div(&mut div, |s| s.set(s.at.display, DISPLAY_NONE));
+         stack.cast::<RawDiv>().write_unaligned(div);
+      }
+   }
    let cards = if ours { CARDS.take() } else { Vec::new() };
    if !cards.is_empty() && !stack.is_null() {
       // SAFETY: `stack` is the render's finished stack `Div`, which the locator

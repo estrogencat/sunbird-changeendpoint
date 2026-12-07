@@ -8,13 +8,9 @@
 
 use std::{
    collections::BTreeMap,
-   path::{
-      Path,
-      PathBuf,
-   },
+   path::Path,
    sync::{
       Mutex,
-      OnceLock,
       PoisonError,
       atomic::{
          AtomicBool,
@@ -32,6 +28,8 @@ use phoenix_ui_desktop::{
    alert,
    confirm,
 };
+
+use crate::managed;
 
 const TITLE: &str = "Sunbird - Patch Error";
 
@@ -60,6 +58,20 @@ fn run() {
       })
       .collect::<Vec<_>>()
       .join("\n");
+   if let managed::Loader::Development(path) = managed::loader() {
+      let from = path
+         .as_ref()
+         .map_or_else(String::new, |path| format!(" ({})", path.display()));
+      alert(
+         TITLE,
+         &format!(
+            "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nThis is a \
+             development build{from}, which Sunbird does not update. Build a newer one, or start \
+             Discord through the installed Sunbird launcher."
+         ),
+      );
+      return;
+   }
    let asked = format!(
       "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
        updated before Sunbird did. Check for a Sunbird update and install it now?"
@@ -180,8 +192,7 @@ pub fn refresh_launcher() {
 }
 
 /// Replaces the installed launcher when the site lists a different one.
-/// True when it did. A loader without the launcher's version file beside it
-/// is a dev build, whose launcher is left alone.
+/// True when it did. A development build's launcher is left alone.
 pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
    // The background check and recovery may both get here, and they share the
    // temporary file names.
@@ -189,16 +200,12 @@ pub fn update_launcher(crcs: &BTreeMap<String, u32>) -> Result<bool, String> {
    let Some(&expected) = crcs.get(LAUNCHER) else {
       return Ok(false);
    };
-   // A macOS dev build's loader has no path to report.
-   let Ok(loader) = loaded_path() else {
+   let Some(loader) = managed::managed() else {
       return Ok(false);
    };
    let home = loader
       .parent()
       .ok_or("the loader path has no parent directory")?;
-   if !home.join(STAMP).is_file() {
-      return Ok(false);
-   }
    let launcher = phoenix_ui_desktop::launcher().ok_or("the Sunbird launcher is not installed")?;
    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
    replace_launcher(home, &launcher, expected)
@@ -298,7 +305,7 @@ const fn writable(_dir: &Path) -> bool {
 /// `key`'s value in a launcher `sunbird-{linux,macos}.sh` generated, where
 /// it is written single-quoted, with `'\''` for each quote inside.
 #[cfg(any(unix, test))]
-fn script_value(script: &str, key: &str) -> Option<String> {
+pub fn script_value(script: &str, key: &str) -> Option<String> {
    let mut rest = script
       .lines()
       .find_map(|line| line.strip_prefix(key)?.strip_prefix('='))?;
@@ -341,33 +348,35 @@ fn swap_in(
    swapped
 }
 
-/// Downloads loader `version` and puts it where the running one was loaded
-/// from, stamping the version file the launcher reads. A loader without that
-/// file was not installed by a launcher (a dev build), so it is left alone.
+/// Downloads loader `version` and puts it over the launcher's copy, stamping
+/// the version file the launcher reads. Only the launcher's own copy is
+/// replaced: a development build is loaded again from where it is on every
+/// restart, so it is left alone.
 pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
-   let dest = loaded_path()?;
-   let dir = dest
-      .parent()
-      .ok_or("the loader path has no parent directory")?;
-   let stamp = dir.join(STAMP);
-   if !stamp.is_file() {
-      return Err(format!(
-         "{} was not installed by the Sunbird launcher, so it is left alone",
-         dest.display()
-      ));
-   }
+   let Some(dest) = managed::managed() else {
+      return Err(match managed::loader() {
+         managed::Loader::Development(Some(path)) => {
+            format!(
+               "{} was not installed by the Sunbird launcher, so it is left alone",
+               path.display()
+            )
+         },
+         _ => "this loader was not installed by the Sunbird launcher".to_owned(),
+      });
+   };
+   let stamp = dest.with_file_name(managed::STAMP);
    let bytes = update::download_loader(ASSET, MAGIC, version, update)?;
-   swap(&dest, &bytes)?;
+   swap(dest, &bytes)?;
    std::fs::write(&stamp, format!("{version}\n"))
-      .map_err(|err| format!("write {}: {err}", stamp.display()))
+      .map_err(|err| format!("write {}: {err}", stamp.display()))?;
+   managed::record_installed(dest, version);
+   Ok(())
 }
 
 /// Whether the running loader is one a launcher installed, so an in-app
 /// update can replace it.
 pub fn installs_loader() -> bool {
-   static INSTALLS: OnceLock<bool> = OnceLock::new();
-
-   *INSTALLS.get_or_init(|| loaded_path().is_ok_and(|path| path.with_file_name(STAMP).is_file()))
+   managed::managed().is_some()
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -376,9 +385,6 @@ const ASSET: &str = "phoenix-windows-x86_64.dll";
 const ASSET: &str = "phoenix-windows-aarch64.dll";
 #[cfg(windows)]
 const MAGIC: &[u8] = b"MZ";
-/// `crates/inject` keeps the installed loader's version here.
-#[cfg(windows)]
-const STAMP: &str = "version.txt";
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const ASSET: &str = "libphoenix-linux-x86_64.so";
@@ -394,10 +400,6 @@ const ASSET: &str = "libphoenix-macos-x86_64.dylib";
 /// A 64-bit Mach-O.
 #[cfg(target_os = "macos")]
 const MAGIC: &[u8] = &[0xCF, 0xFA, 0xED, 0xFE];
-
-/// `sunbird-{linux,macos}.sh` keep the installed loader's version here.
-#[cfg(unix)]
-const STAMP: &str = "version";
 
 #[cfg(target_os = "linux")]
 fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -452,79 +454,6 @@ fn swap(dest: &Path, bytes: &[u8]) -> Result<(), String> {
       ));
    }
    Ok(())
-}
-
-/// The file this loader was mapped from.
-#[cfg(windows)]
-fn loaded_path() -> Result<PathBuf, String> {
-   use std::{
-      ffi::{
-         OsString,
-         c_void,
-      },
-      os::windows::ffi::OsStringExt as _,
-   };
-
-   const FROM_ADDRESS: u32 = 0x4;
-   const UNCHANGED_REFCOUNT: u32 = 0x2;
-
-   #[link(name = "kernel32")]
-   unsafe extern "system" {
-      fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
-      fn GetModuleFileNameW(module: *mut c_void, name: *mut u16, size: u32) -> u32;
-   }
-
-   let mut module = std::ptr::null_mut();
-   // SAFETY: with `FROM_ADDRESS` the name is an address inside this module,
-   // and `UNCHANGED_REFCOUNT` takes no reference that would need releasing.
-   let found = unsafe {
-      GetModuleHandleExW(
-         FROM_ADDRESS | UNCHANGED_REFCOUNT,
-         (loaded_path as *const ()).cast::<u16>(),
-         &raw mut module,
-      )
-   } != 0;
-   if !found {
-      return Err(format!(
-         "GetModuleHandleExW: {}",
-         std::io::Error::last_os_error()
-      ));
-   }
-   let mut name = vec![0u16; 32_768];
-   let capacity = u32::try_from(name.len()).unwrap_or(u32::MAX);
-   // SAFETY: `module` is this loaded module and `name` holds `capacity` units.
-   let len = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), capacity) };
-   if len == 0 || len >= capacity {
-      return Err(format!(
-         "GetModuleFileNameW: {}",
-         std::io::Error::last_os_error()
-      ));
-   }
-   name.truncate(len as usize);
-   Ok(PathBuf::from(OsString::from_wide(&name)))
-}
-
-#[cfg(target_os = "linux")]
-fn loaded_path() -> Result<PathBuf, String> {
-   use std::os::unix::ffi::OsStrExt as _;
-
-   let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
-   // SAFETY: queries the shared object that holds this function.
-   let ok = unsafe { libc::dladdr(loaded_path as *const libc::c_void, info.as_mut_ptr()) };
-   // SAFETY: `info` was zeroed, so every field reads either way.
-   let info = unsafe { info.assume_init() };
-   if ok == 0 || info.dli_fname.is_null() {
-      return Err("dladdr found no file for the loader".to_owned());
-   }
-   // SAFETY: `dli_fname` is a NUL-terminated path from the dynamic linker.
-   let path = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
-   Ok(PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
-}
-
-#[cfg(target_os = "macos")]
-fn loaded_path() -> Result<PathBuf, String> {
-   crate::macos_loader_path()
-      .ok_or_else(|| "could not locate the loaded libphoenix.dylib".to_owned())
 }
 
 #[cfg(test)]

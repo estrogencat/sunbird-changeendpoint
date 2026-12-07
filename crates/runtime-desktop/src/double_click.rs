@@ -326,6 +326,12 @@ unsafe fn row_press(
          return;
       }
       if pane::run(&item, message, window, app) {
+         // The chat pane focuses the message box on a press that bubbles up
+         // to it, which would take focus straight back from the editor the
+         // edit just opened. Discord's menu items run off the pane, so nothing
+         // takes it there.
+         // SAFETY: `app` is the live `&mut App` GPUI handed this listener.
+         unsafe { modal::stop_propagation(app) };
          return;
       }
       *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(Pending {

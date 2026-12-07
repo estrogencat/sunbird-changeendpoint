@@ -1,12 +1,20 @@
-name: site
+name: build-site
+# Builds one update channel's site.tar.gz: stable from main, which this
+# attaches to its v<version> release (beside the Windows launchers), and
+# prerelease from the prerelease branch, which prerelease.yml attaches to the
+# prerelease-build release. Neither deploys; deploy-site.yml publishes both
+# channels from their releases. A manual run on main reattaches stable's
+# archive, built at main's head, for the next deploy-site.yml run to serve.
 on:
   workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: site
-  cancel-in-progress: false
+env:
+  CHANNEL: ${{ github.ref == 'refs/heads/prerelease' && 'prerelease' || 'stable' }}
+  # crates/runtime/build.rs appends -pre.<run> to prerelease builds' version,
+  # so they never match stable or another prerelease run.
+  SUNBIRD_PRERELEASE: ${{ github.ref == 'refs/heads/prerelease' && github.run_number || '' }}
 jobs:
   ios:
     uses: ./.github/workflows/ios.yml # zizmor: ignore[self-repository]
@@ -14,7 +22,7 @@ jobs:
       clippy: false
   # The desktop launchers and loaders. Ubuntu 22.04 links the Linux loaders
   # against an older glibc than Discord's AppImage needs, so they load anywhere
-  # Discord runs, and its arm64 runner builds the arm64 one natively. macos-26
+  # Discord runs, and its arm64 runner builds the arm64 one natively. macos-15
   # builds the arm64 macOS loader natively and cross-builds the Intel one.
   desktop:
     strategy:
@@ -36,7 +44,7 @@ jobs:
           - os: ubuntu-22.04-arm
             toolchain: stable
             files: target/release/libphoenix.so
-          - os: macos-26
+          - os: macos-15
             toolchain: stable
             files: |
               target/release/libphoenix.dylib
@@ -145,7 +153,19 @@ jobs:
           cp scripts/sunbird-linux.sh web/plugins/sunbird-linux.sh
           cp scripts/sunbird-macos.sh web/plugins/sunbird-macos.sh
           cp scripts/install-discord.sh web/plugins/install-discord.sh
+      # The Windows launcher updates itself only from the latest release, which
+      # is always stable, so prerelease's version.json lists none and Windows
+      # keeps the stable launcher.
+      - if: env.CHANNEL == 'prerelease'
+        run: rm web/plugins/sunbird-windows-*.exe
       - run: gh release download v0.5.1 --repo "$GITHUB_REPOSITORY" --dir web/plugins --pattern 'libphoenix-arm*.so'
+        env:
+          GH_TOKEN: ${{ github.token }}
+      # bundle-plugins.ts lists the loaders of the releases web/discord.json
+      # maps the Discord builds this one dropped to. deploy-site.yml serves
+      # them from those releases (scripts/assemble-site.sh), so they stay out
+      # of site.tar.gz.
+      - run: jq -r '.loaders // {} | [.[]] | unique | .[]' web/discord.json | xargs sh scripts/old-loaders.sh web/loaders
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -156,37 +176,35 @@ jobs:
       - run: nix develop --command node web/tools/bundle-plugins.ts
         env:
           ESBUILD: node_modules/.bin/esbuild
+      # discord.json goes beside version.json, so each channel's runtime reads
+      # the Discord builds its own release is tested with.
+      - run: |
+          mkdir launchers
+          if [ "$CHANNEL" = stable ]; then mv web/plugins/sunbird-windows-*.exe launchers/; fi
+          tar czf site.tar.gz -C web pkg plugins version.json discord.json
       # Google Safe Browsing flagged the whole site for serving the unsigned
       # Windows launchers, so until they are signed they ship as release assets
-      # only. version.json above keeps their CRCs.
-      - run: |
+      # only (version.json above keeps their CRCs). The archive goes up with
+      # them: the release is already published, and deploy-site.yml takes
+      # stable from the latest release only once it holds one. The Linux
+      # loaders go up too, since the site overwrites its copies every release
+      # and Nix fetches need a URL whose bytes never change.
+      - if: env.CHANNEL == 'stable'
+        run: |
           version=$(nix run nixpkgs#fq -- -r .workspace.package.version Cargo.toml)
-          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null; then
-            gh release upload "v$version" --clobber --repo "$GITHUB_REPOSITORY" \
-              web/plugins/sunbird-windows-x86_64.exe web/plugins/sunbird-windows-aarch64.exe
-          else
-            echo "::warning::v$version has no release, so its Windows launchers are not published"
+          if ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+            echo "::error::v$version has no release to hold stable's site.tar.gz"
+            exit 1
           fi
-          rm web/plugins/sunbird-windows-*.exe
+          gh release upload "v$version" --clobber --repo "$GITHUB_REPOSITORY" \
+            launchers/sunbird-windows-x86_64.exe launchers/sunbird-windows-aarch64.exe site.tar.gz \
+            web/plugins/libphoenix-linux-x86_64.so web/plugins/libphoenix-linux-aarch64.so
         env:
           GH_TOKEN: ${{ github.token }}
-      - run: |
-          mkdir -p dist
-          touch dist/.nojekyll
-          cp -r web/pkg web/plugins web/version.json dist/
-          tar czf dist/site.tar.gz -C web pkg plugins version.json
-      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+      # prerelease.yml attaches it to the prerelease-build release.
+      - if: env.CHANNEL == 'prerelease'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: dist
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+          name: archive-prerelease
+          path: site.tar.gz
+          if-no-files-found: error

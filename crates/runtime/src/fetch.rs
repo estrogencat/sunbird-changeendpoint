@@ -132,7 +132,7 @@ fn origin(url: &str) -> String {
 }
 
 /// `location` read against `base`, per RFC 3986's reference forms.
-fn resolve(base: &str, location: &str) -> String {
+pub(crate) fn resolve(base: &str, location: &str) -> String {
    if location.starts_with("http://") || location.starts_with("https://") {
       return location.to_owned();
    }

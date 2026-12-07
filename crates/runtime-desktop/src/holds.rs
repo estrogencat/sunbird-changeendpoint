@@ -10,7 +10,7 @@ use std::sync::{
    },
 };
 
-#[cfg(target_os = "linux")] use crate::wheel;
+#[cfg(all(target_os = "linux", x86_desktop))] use crate::wheel;
 use crate::{
    account_limit,
    account_pings,
@@ -79,9 +79,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::ExpandRoles => roles::acquire(),
       Hold::StayAfterForward => forward::acquire(),
       Hold::OpenUnloadedUsers => user_link::acquire(),
-      #[cfg(target_os = "linux")]
+      #[cfg(all(target_os = "linux", x86_desktop))]
       Hold::WheelLineHeight => wheel::acquire(),
-      #[cfg(not(target_os = "linux"))]
+      #[cfg(not(all(target_os = "linux", x86_desktop)))]
       Hold::WheelLineHeight => false,
       #[cfg(x86_desktop)]
       Hold::NoMessageFade => crate::message_fade::ready(),
@@ -151,9 +151,9 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          Hold::StayAfterForward => forward::release(),
          Hold::OpenUnloadedUsers => user_link::release(),
          Hold::ExpandRoles => roles::release(),
-         #[cfg(target_os = "linux")]
+         #[cfg(all(target_os = "linux", x86_desktop))]
          Hold::WheelLineHeight => wheel::release(),
-         #[cfg(not(target_os = "linux"))]
+         #[cfg(not(all(target_os = "linux", x86_desktop)))]
          Hold::WheelLineHeight => {},
          Hold::HiddenGift => {
             composer::hide_gift(false);

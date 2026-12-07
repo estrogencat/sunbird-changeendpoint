@@ -392,7 +392,11 @@ pub fn submit(input: i32, text: &str, frame: &[u8]) -> Vec<Op> {
          return None;
       }
       let channel = context.channel_id.as_deref().and_then(|id| id.parse().ok());
-      phoenix_runtime::wasm::commands::run(name, args.trim(), channel)
+      phoenix_runtime::wasm::commands::run(
+         name,
+         phoenix_runtime::arguments::Input::Typed(args),
+         channel,
+      )
    });
    let sent = match wasm_command {
       Some(phoenix_runtime::CommandOutcome::Send(outgoing)) => {

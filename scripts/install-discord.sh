@@ -7,27 +7,44 @@
 #   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh
 #   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- [--no-sunbird] [dir]
 #   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- --uninstall [dir]
+#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- --channel prerelease
 #
 # --uninstall removes the folder and Sunbird, and keeps Discord's data and
 # login.
 #
+# --channel stable|prerelease (or SUNBIRD_CHANNEL) recommends the build that
+# Sunbird channel is tested with and installs Sunbird on it. Without one, an
+# install keeps the channel its launcher.conf names.
+#
 # Needs curl, tar, and `brotli` or node to unpack Discord's package. SUNBIRD_SITE
-# points the Sunbird install at a local server for testing.
+# points the pins and the Sunbird install at a local server for testing.
 set -eu
 
 main() {
-   builds=https://update.sunbird.tools/discord.json
    site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
    sunbird=1
    uninstall=
+   channel=${SUNBIRD_CHANNEL:-}
    while :; do
       case ${1:-} in
          --no-sunbird) sunbird= ;;
          --uninstall) uninstall=1 ;;
+         --channel=*) channel=${1#--channel=} ;;
+         --channel)
+            channel=${2:-}
+            [ $# -ge 2 ] && shift
+            ;;
          *) break ;;
       esac
       shift
    done
+   case $channel in
+      '' | stable | prerelease) ;;
+      *)
+         echo "There is no Sunbird channel named '$channel'. Use stable or prerelease." >&2
+         exit 1
+         ;;
+   esac
 
    case $(uname -s) in
       Linux) os=linux platform=linux ;;
@@ -69,6 +86,22 @@ main() {
          ;;
    esac
    dir=${1:-$dir}
+
+   # The channel an existing Sunbird install updates from (`launcher.conf`, as
+   # sunbird-linux.sh and sunbird-macos.sh read it).
+   if [ -z "$channel" ]; then
+      case $os in
+         linux) conf=${LIBDISCORD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/discord-phoenix} ;;
+         macos) conf=${LIBDISCORD_DATA_DIR:-$HOME/Library/Application Support/libdiscord} ;;
+         windows) conf=$(cygpath -u "$LOCALAPPDATA")/DiscordPhoenix ;;
+      esac
+      channel=$(sed -n 's/^ *channel *= *//p' "$conf/sunbird/launcher.conf" 2>/dev/null | tail -n 1 | tr -d ' \r')
+   fi
+   [ "$channel" = prerelease ] || channel=stable
+   # Each channel's build publishes the pins its release is tested with.
+   # Stable's archives from before that have none, so stable then takes main's.
+   builds=$site/discord.json
+   [ "$channel" = stable ] || builds=$site/$channel/discord.json
    # Marks folders this script made, the only ones it replaces or removes, with the
    # version.
    stamp=.install-discord
@@ -101,7 +134,7 @@ main() {
       esac
       script=$(curl -fsSL "$site/plugins/sunbird-$os.sh") ||
          { echo "Couldn't download Sunbird's installer from $site" >&2; exit 1; }
-      printf '%s\n' "$script" | sh -s -- "$@"
+      printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel sh -s -- "$@"
    }
 
    if [ -n "$uninstall" ]; then
@@ -146,7 +179,11 @@ main() {
       fi
    }
    trap cleanup EXIT
-   pin=$(curl -fsSL "$builds" | tr -d '\n' | sed -n "s/.*\"$os-$arch\": *{\([^}]*\)}.*/\1/p") || true
+   pins=$(curl -fsSL "$builds" 2>/dev/null) || {
+      [ "$channel" = stable ] && builds=https://update.sunbird.tools/discord.json &&
+         pins=$(curl -fsSL "$builds")
+   } || pins=
+   pin=$(printf '%s' "$pins" | tr -d '\n' | sed -n "s/.*\"$os-$arch\": *{\([^}]*\)}.*/\1/p")
    pinned=
    if [ -n "$pin" ]; then
       url=$(echo "$pin" | field url)
@@ -154,13 +191,14 @@ main() {
       allowed "$url" && pinned=1 &&
          echo "$version (recommended, Sunbird supported)|$version|$url|$(echo "$pin" | field sha256)|$(echo "$pin" | field size)" >>"$list"
    fi
-   for channel in stable ptb canary development; do
-      manifest=$(curl -fsS "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel=$channel&platform=$platform&arch=$cdn_arch" 2>/dev/null) || continue
+   # Discord's release channels, kept apart from the Sunbird `channel`.
+   for release in stable ptb canary development; do
+      manifest=$(curl -fsS "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel=$release&platform=$platform&arch=$cdn_arch" 2>/dev/null) || continue
       full=$(echo "$manifest" | sed -n 's/.*"full": *{\([^}]*\)}.*/\1/p')
       url=$(echo "$full" | field url)
       allowed "$url" || continue
       version=$(echo "$full" | sed -n 's/.*"host_version": *\[\([^]]*\)\].*/\1/p' | tr -d ' ' | tr , .)
-      echo "$channel $version (latest)|$version|$url|$(echo "$full" | field package_sha256)|" >>"$list"
+      echo "$release $version (latest)|$version|$url|$(echo "$full" | field package_sha256)|" >>"$list"
    done
    [ -s "$list" ] || { echo "No Discord Phoenix builds found for $os-$arch" >&2; exit 1; }
    if [ -n "$installed" ]; then

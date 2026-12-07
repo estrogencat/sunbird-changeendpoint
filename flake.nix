@@ -7,12 +7,14 @@
       url = "github:nix-community/fenix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
     {
       nixpkgs,
       fenix,
+      crane,
       ...
     }:
     let
@@ -79,6 +81,19 @@
           };
         }
       );
+
+      # Circus builds these on every patch set.
+      checks.x86_64-linux = import ./nix/checks.nix {
+        pkgs = import nixpkgs {
+          system = "x86_64-linux";
+          config = {
+            allowUnfree = true;
+            android_sdk.accept_license = true;
+          };
+        };
+        crane = crane;
+        fenix = fenix.packages.x86_64-linux;
+      };
 
       formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
     };

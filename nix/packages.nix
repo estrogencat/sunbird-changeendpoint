@@ -12,13 +12,7 @@ let
   };
   workspace = (lib.importTOML ../Cargo.toml).workspace;
   inherit (workspace.package) version;
-  sunhookCrate = lib.findFirst (
-    crate: crate.name == "sunhook-sys"
-  ) null (lib.importTOML ../Cargo.lock).package;
-  sunhook = builtins.fetchGit {
-    url = workspace.dependencies.sunhook-sys.git;
-    rev = lib.last (lib.splitString "#" sunhookCrate.source);
-  };
+  sunhook = import ./sunhook.nix { inherit lib; };
   cargoDeps = rustPlatform.importCargoLock {
     lockFile = ../Cargo.lock;
     allowBuiltinFetchGit = true;

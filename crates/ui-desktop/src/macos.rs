@@ -32,6 +32,7 @@ use crate::{
    Autostart,
    DesktopHost,
    Error,
+   Pick,
    TrayAction,
 };
 
@@ -189,16 +190,17 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
-   fn pick_plugin_path() -> Option<PathBuf> {
+   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+      let (title, extensions) = (pick.title, pick.extensions);
       // SAFETY: only reads the calling thread's identity.
       if unsafe { pthread_main_np() } != 0 {
          // SAFETY: on the main thread inside its run loop's autorelease pool.
-         return unsafe { pick_plugin_open_panel() };
+         return unsafe { open_panel(title, extensions) };
       }
       let (tx, rx) = mpsc::channel();
       on_main(move || {
          // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { pick_plugin_open_panel() };
+         let picked = unsafe { open_panel(title, extensions) };
          let _ = tx.send(picked);
       });
       rx.recv().ok().flatten()
@@ -310,7 +312,7 @@ unsafe fn write_pasteboard(text: &str) -> bool {
 /// # Safety
 ///
 /// Must run on the main thread inside an autorelease pool.
-unsafe fn pick_plugin_open_panel() -> Option<PathBuf> {
+unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
    const MODAL_OK: isize = 1;
    // SAFETY: on the main thread; every AppKit object is checked for nil.
    unsafe {
@@ -322,18 +324,15 @@ unsafe fn pick_plugin_open_panel() -> Option<PathBuf> {
       if panel.is_null() {
          return None;
       }
-      send_id(
-         panel,
-         sel(c"setTitle:"),
-         ns_string("Install Sunbird Plugin (.js, .wasm)"),
-      );
+      send_id(panel, sel(c"setTitle:"), ns_string(title));
       send_bool(panel, sel(c"setCanChooseFiles:"), true);
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
       let types = send(class(c"NSMutableArray"), sel(c"array"));
       if !types.is_null() {
-         send_id(types, sel(c"addObject:"), ns_string("js"));
-         send_id(types, sel(c"addObject:"), ns_string("wasm"));
+         for ext in extensions {
+            send_id(types, sel(c"addObject:"), ns_string(ext));
+         }
          send_id(panel, sel(c"setAllowedFileTypes:"), types);
       }
       let app = send(class(c"NSApplication"), sel(c"sharedApplication"));

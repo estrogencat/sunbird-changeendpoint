@@ -5,13 +5,17 @@ use std::sync::{
    OnceLock,
 };
 
-use phoenix_runtime::update;
+use phoenix_runtime::update::{
+   self,
+   Channel,
+};
 
 use super::{
    Action,
    BtnSize,
    BtnVariant,
    Builder,
+   ChannelStep,
    RawDiv,
    RELEASE,
 };
@@ -197,6 +201,7 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          action,
       ),
    );
+   card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
    #[cfg(any(windows, target_os = "linux"))]
    {
       card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
@@ -204,8 +209,143 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
       }
    }
+   #[cfg(target_os = "macos")]
+   if let Some(row) = discord_info_row(b) {
+      card = b.push_div(b.push_div(card, b.divider()), row);
+   }
    card = b.push_div(b.push_div(card, b.divider()), server_row(b));
    card
+}
+
+/// The Stable/Prerelease switch. The launcher fetches the chosen channel's
+/// loader when it next starts Discord, and this run keeps the channel it
+/// started with until then, so a switch shows a restart. A switch to
+/// prerelease waits for the Discord build prerelease needs
+/// (`channel_gate`), and the switch stays off meanwhile.
+fn channel_row(b: &Builder) -> RawDiv {
+   use crate::channel_gate::Gate;
+
+   let chosen = crate::config::load().channel;
+   let active = update::channel();
+   let gate = crate::channel_gate::gate();
+   let desc = match (&gate, chosen, active) {
+      (Gate::Checking, ..) => "Checking which Discord build Prerelease needs...".to_owned(),
+      (_, Channel::Stable, Channel::Stable) => {
+         "Get Sunbird builds from the prerelease branch before they reach a release. They can \
+          break: if one won't start, run Sunbird's installer or launcher with --channel stable."
+            .to_owned()
+      },
+      (_, Channel::Prerelease, Channel::Prerelease) => {
+         format!(
+            "On the prerelease channel (build {}). Turn this off to go back to Stable.",
+            update::VERSION
+         )
+      },
+      _ => {
+         format!(
+            "On {} until Discord restarts, then {}.",
+            active.label(),
+            chosen.label()
+         )
+      },
+   };
+   let switch = b.switch_row(
+      "sunbird-prerelease",
+      "Prerelease Channel",
+      Some(&desc),
+      chosen == Channel::Prerelease,
+      Action::SetPrerelease,
+   );
+   let mut stack = b.v_stack(8.0);
+   stack = b.push_div(stack, switch);
+   stack = channel_prompt(b, stack, &gate);
+   if chosen == active {
+      return stack;
+   }
+   // A Discord staged for the switch goes in through the launcher's own
+   // restart, which a stale launcher wouldn't do.
+   #[cfg(any(windows, target_os = "linux"))]
+   let restart = if matches!(
+      crate::discord_update::state(),
+      crate::discord_update::State::Ready(_)
+   ) {
+      Action::DiscordUpdate(DiscordStep::Restart)
+   } else {
+      Action::RestartSunbird
+   };
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let restart = Action::RestartSunbird;
+   b.push_div(
+      stack,
+      b.action_row(
+         "sunbird-channel-restart",
+         "Restart Needed",
+         &format!(
+            "The launcher fetches Sunbird from {} when it starts Discord again.",
+            chosen.label()
+         ),
+         "Restart Discord",
+         BtnVariant::Primary,
+         BtnSize::Medium,
+         restart,
+      ),
+   )
+}
+
+/// What a switch to prerelease waits on or found, under the switch.
+fn channel_prompt(b: &Builder, mut stack: RawDiv, gate: &crate::channel_gate::Gate) -> RawDiv {
+   use crate::channel_gate::Gate;
+
+   match gate {
+      Gate::Offer(pin) => {
+         let (title, body) = crate::channel_gate::offer_text(pin);
+         stack = b.push_div(stack, b.text_block(&title, &body));
+         let mut buttons = b.h_row(8.0, false);
+         buttons = b.push_button(
+            buttons,
+            "sunbird-channel-download",
+            "Download",
+            BtnVariant::Primary,
+            BtnSize::Medium,
+            Action::ChannelStep(ChannelStep::Download),
+         );
+         buttons = b.push_button(
+            buttons,
+            "sunbird-channel-cancel",
+            "Cancel",
+            BtnVariant::Secondary,
+            BtnSize::Medium,
+            Action::ChannelStep(ChannelStep::Cancel),
+         );
+         stack = b.push_div(stack, buttons);
+      },
+      #[cfg(any(windows, target_os = "linux"))]
+      Gate::Staging(pin) => {
+         let (line, fraction) =
+            crate::discord_update::describe(&crate::discord_update::state());
+         stack = b.push_div(
+            stack,
+            b.action_row(
+               "sunbird-channel-staging",
+               &format!("Downloading Discord {} for Prerelease", pin.version),
+               &line,
+               "Cancel",
+               BtnVariant::Secondary,
+               BtnSize::Medium,
+               Action::ChannelStep(ChannelStep::Cancel),
+            ),
+         );
+         stack = b.push_div(stack, b.progress_bar(fraction.unwrap_or(0.0)));
+      },
+      Gate::Refused(why) => {
+         stack = b.push_div(stack, b.text_block("Channel not switched", why));
+      },
+      Gate::Note(note) => {
+         stack = b.push_div(stack, b.text_block("Discord", note));
+      },
+      _ => {},
+   }
+   stack
 }
 
 /// Asks for explicit confirmation before enabling Sunbird Developer Mode.
@@ -476,6 +616,26 @@ fn discord_row(b: &Builder) -> RawDiv {
    b.push_div(stack, b.progress_bar(fraction))
 }
 
+/// The installed Discord and the builds Sunbird is tested with. Discord's
+/// own updater keeps it current on macOS, so there is nothing to download.
+#[cfg(target_os = "macos")]
+fn discord_info_row(b: &Builder) -> Option<RawDiv> {
+   static FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+   let Some(pins) = crate::discord_pins::last() else {
+      if !FETCHING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+         std::thread::spawn(|| {
+            if crate::discord_pins::fetch().is_ok() {
+               crate::settings::refresh();
+            }
+         });
+      }
+      return None;
+   };
+   let line = pins.summary(crate::discord_version::installed().as_deref());
+   (!line.is_empty()).then(|| b.text_block("Discord", &line))
+}
+
 fn server_row(b: &Builder) -> RawDiv {
    b.action_row(
       "sunbird-join-server",
@@ -509,25 +669,42 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
             Action::RestartSunbird,
          );
       }
+      if let Some(version) = &found.loader
+         && let Some(why) = crate::managed::kept(version)
+         && !crate::loader_is_installed(version)
+      {
+         return (
+            status.unwrap_or_else(|| {
+               format!(
+                  "Sunbird {version} was installed, but the restart did not load it: {}.",
+                  why.describe()
+               )
+            }),
+            "Apply Updates",
+            BtnVariant::Primary,
+            Action::ApplyUpdates,
+         );
+      }
       if !found.plugins.is_empty() {
-         let desc = match &found.loader {
-            Some(version) => {
-               let updates_loader = phoenix_runtime::platform()
-                  .is_some_and(<dyn phoenix_runtime::Platform>::updates_loader);
+         let plugins = found.plugins.join(", ");
+         let desc = found.loader.as_ref().map_or_else(
+            || {
+               development_note().map_or_else(
+                  || format!("Plugin updates ready: {plugins}"),
+                  |note| format!("Plugin updates ready: {plugins} · {note}"),
+               )
+            },
+            |version| {
                let hint = if crate::loader_is_installed(version) {
                   " (restart to apply)"
-               } else if updates_loader {
+               } else if crate::recovery::installs_loader() {
                   ""
                } else {
                   " (restart to update)"
                };
-               format!(
-                  "Plugin updates ready: {} · Sunbird {version} available{hint}",
-                  found.plugins.join(", ")
-               )
+               format!("Plugin updates ready: {plugins} · Sunbird {version} available{hint}")
             },
-            None => format!("Plugin updates ready: {}", found.plugins.join(", ")),
-         };
+         );
          return (
             desc,
             "Apply Updates",
@@ -554,10 +731,24 @@ fn update_state() -> (String, &'static str, BtnVariant, Action) {
    }
    (
       status.unwrap_or_else(|| {
-         format!("Sunbird {RELEASE} is up to date (build {}).", update::VERSION)
+         development_note().map_or_else(
+            || {
+               format!(
+                  "Sunbird {RELEASE} is up to date (build {}).",
+                  update::VERSION
+               )
+            },
+            |note| format!("{note}. Sunbird {RELEASE} (build {}).", update::VERSION),
+         )
       }),
       "Check for Updates",
       BtnVariant::Secondary,
       Action::CheckUpdates,
    )
+}
+
+/// The update page's line for a development build, which never takes the
+/// site's loader.
+fn development_note() -> Option<String> {
+   crate::managed::loader().updates().development_note()
 }

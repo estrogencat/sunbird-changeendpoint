@@ -153,7 +153,9 @@ fn header_row(ix: &Index<'_>, render: &Func<'_>, bar: usize) -> Found<usize> {
 /// render. Older builds return the finished bar from one builder. 2498 only
 /// styles the bar there and adds the input and icon after it through two
 /// `Div::child` copies (two calls each, where the builder makes more), so the
-/// last of those in the render returns the finished bar.
+/// last of those in the render returns the finished bar. Only calls before
+/// the first exit count, since arm64 copies tail-jump to `memcpy` and macOS
+/// puts unwind cleanup after that jump.
 fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
    let calls = render.calls();
    let found = calls
@@ -181,9 +183,26 @@ fn search_bar(ix: &Index<'_>, render: &Func<'_>) -> Found<(usize, bool)> {
          })
       })
       .collect::<std::collections::BTreeSet<_>>();
-   let (children, builders): (Vec<usize>, Vec<usize>) = found
-      .into_iter()
-      .partition(|&callee| ix.function(callee).is_some_and(|func| func.calls().len() <= 2));
+   let (children, builders): (Vec<usize>, Vec<usize>) = found.into_iter().partition(|&callee| {
+      ix.function(callee).is_some_and(|func| {
+         let steps = func.flat_steps();
+         let exit = steps
+            .iter()
+            .position(|step| {
+               match step.op {
+                  Op::Ret => true,
+                  Op::Jump(to) => !(func.start..func.end).contains(&to),
+                  _ => false,
+               }
+            })
+            .unwrap_or(steps.len());
+         steps[..exit]
+            .iter()
+            .filter(|step| matches!(step.op, Op::Call(_)))
+            .count()
+            <= 2
+      })
+   });
    let in_render = |callee: usize| {
       ix.call_sites(callee)
          .iter()

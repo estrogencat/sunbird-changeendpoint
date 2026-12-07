@@ -1,15 +1,19 @@
 use std::cell::RefCell;
 
 use exports::sunbird::plugin::{
-   commands_handler::Outcome,
    messages_handler::Verdict as SendVerdict,
    rewrite_handler::Verdict,
    ui_handler::Event,
 };
 use sunbird::plugin::{
    commands::{
+      Argument,
       Command,
-      register,
+      Outcome,
+      Parameter,
+      ParameterKind,
+      Value as CommandValue,
+      declare,
    },
    entities::Message,
    gateway::{
@@ -178,11 +182,17 @@ impl Plugin for Example {
          })
          .ok(),
          _profile:  add_profile_section(Hook::Profile.into(), "Phoenix", 0).ok(),
-         _echo:     register(
+         _echo:     declare(
             Hook::Echo.into(),
             "echo",
             "Sends its arguments back to you only",
             None,
+            &[Parameter {
+               name:        "text".to_owned(),
+               description: "What to send back".to_owned(),
+               kind:        ParameterKind::Text,
+               required:    false,
+            }],
          )
          .ok(),
          _send:     hook_send(Hook::Send.into()),
@@ -248,8 +258,14 @@ impl Plugin for Example {
       let _ = insert_composer(&format!("message {id} by {author}"));
    }
 
-   async fn command(_tag: Hook, args: String, _place: Place) -> Outcome {
-      Outcome::Reply(if args.is_empty() { "(nothing)".to_owned() } else { args })
+   async fn command_with(_tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
+      let text = arguments.into_iter().find_map(|argument| {
+         match argument.value {
+            CommandValue::Text(text) => Some(text),
+            _ => None,
+         }
+      });
+      Outcome::Reply(text.unwrap_or_else(|| "(nothing)".to_owned()))
    }
 
    fn send(_tag: Hook, text: String, _place: Place) -> SendVerdict {

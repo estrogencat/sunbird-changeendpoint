@@ -6,6 +6,7 @@
 pub mod aliases;
 pub mod color;
 pub mod css;
+pub mod import;
 pub mod manifest;
 pub mod spec;
 pub mod store;

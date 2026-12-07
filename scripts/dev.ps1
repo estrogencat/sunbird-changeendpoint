@@ -131,8 +131,14 @@ if ($Sigscan) {
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
    # Package 2.0.2 renamed the executable; the newer one wins when both are there.
+   # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so the
+   # FileVersion string decides when it parses.
    $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe |
-      Sort-Object { $_.VersionInfo.FileVersionRaw }, Name | Select-Object -Last 1 -ExpandProperty FullName
+      Sort-Object {
+         $parsed = $null
+         $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
+         if ([version]::TryParse($text, [ref]$parsed)) { $parsed } else { $_.VersionInfo.FileVersionRaw }
+      }, Name | Select-Object -Last 1 -ExpandProperty FullName
    $sigscanArgs = @($exe)
    if ($Arg) { $sigscanArgs += $Arg }
    if ($Rest) { $sigscanArgs += $Rest }
@@ -226,9 +232,23 @@ if ($Desktop) {
          }
          $env:PATH = "$tools;$env:PATH"
          if (-not (Get-Command gcc.exe -ErrorAction SilentlyContinue) -and (Test-Path "C:\Program Files\Git\mingw64\bin\gcc.exe")) {
+            # Newer Git for Windows keeps gcc's libiconv and libwinpthread only
+            # beside cc1, so gcc.exe fails to start (0xc0000135) without it.
             $env:PATH = "$env:PATH;C:\Program Files\Git\mingw64\bin"
+            Get-ChildItem "C:\Program Files\Git\mingw64\libexec\gcc\x86_64-w64-mingw32" -Directory -ErrorAction SilentlyContinue |
+               ForEach-Object { $env:PATH = "$env:PATH;$($_.FullName)" }
          }
+         # wasm-opt for the plugin bundler.
+         $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
+         if (Test-Path $buildBin) { $env:PATH = "$buildBin;$env:PATH" }
          $env:CARGO_TARGET_DIR = $TargetDir
+         # A running Phoenix maps the DLL, so cargo can't replace it, but Windows
+         # lets a mapped file be renamed.
+         $dll = Join-Path $TargetDir "$profileName\phoenix.dll"
+         if (Test-Path $dll) {
+            Remove-Item "$dll.old" -Force -ErrorAction SilentlyContinue
+            Move-Item $dll "$dll.old" -Force -ErrorAction SilentlyContinue
+         }
          Write-Host "Building phoenix-loader and phoenix-inject (windows, profile=$profileName)..."
          $cargoArgs = @("+stable-x86_64-pc-windows-gnu", "build", "-p", "phoenix-loader", "-p", "phoenix-inject")
          if ($Release) { $cargoArgs += "--release" } else { $cargoArgs += @("--profile", "dev-fast") }

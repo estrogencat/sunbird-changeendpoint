@@ -227,6 +227,7 @@ pub struct Exports {
    discord_write: Option<handlers::discord_write_handler::Guest>,
    messages:      Option<handlers::messages_handler::Guest>,
    commands:      Option<handlers::commands_handler::Guest>,
+   arguments:     Option<handlers::arguments_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
 }
 
@@ -257,6 +258,7 @@ impl Exports {
          discord_write: optional!(discord_write_handler),
          messages:      optional!(messages_handler),
          commands:      optional!(commands_handler),
+         arguments:     optional!(arguments_handler),
          gif:           optional!(gif_handler),
       })
    }
@@ -1272,6 +1274,11 @@ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
       });
    }
    Ok(manifest)
+}
+
+/// The `min-sunbird` component `bytes` declare.
+pub(crate) fn min_sunbird(bytes: &[u8]) -> Option<String> {
+   manifest(bytes)?.min_sunbird
 }
 
 /// Reads the `sunbird:manifest` custom section, which the core module carries

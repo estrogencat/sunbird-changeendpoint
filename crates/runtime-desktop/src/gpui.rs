@@ -59,6 +59,7 @@ mod general;
 mod page;
 mod plugin_page;
 mod plugins;
+mod themes;
 
 use crate::sret_wrap;
 
@@ -378,6 +379,7 @@ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
    Plugins,
+   Themes,
    Catalog,
    Servers,
    General,
@@ -385,23 +387,41 @@ pub enum Tab {
 }
 
 impl Tab {
-   pub(crate) const ALL: [Self; 5] =
-      [Self::General, Self::Plugins, Self::Catalog, Self::Servers, Self::Updater];
+   pub(crate) const ALL: [Self; 6] = [
+      Self::General,
+      Self::Plugins,
+      Self::Themes,
+      Self::Catalog,
+      Self::Servers,
+      Self::Updater,
+   ];
 
    pub(crate) const fn title(self) -> &'static str {
       match self {
          Self::General => "Sunbird",
          Self::Plugins => "Plugins",
+         Self::Themes => "Themes",
          Self::Catalog => "Plugin Catalog",
          Self::Servers => "Servers",
          Self::Updater => "Updater",
       }
    }
 
+   /// Whether the tab is listed: Themes only while a theme plugin is on.
+   pub(crate) fn shown(self) -> bool {
+      self != Self::Themes || crate::looks::themes_shown()
+   }
+
+   /// The tab, or General in place of one that is hidden.
+   fn or_general(self) -> Self {
+      if self.shown() { self } else { Self::General }
+   }
+
    pub(crate) const fn id(self) -> &'static str {
       match self {
          Self::General => "sunbird-settings",
          Self::Plugins => "sunbird-plugins",
+         Self::Themes => "sunbird-themes",
          Self::Catalog => "sunbird-catalog",
          Self::Servers => "sunbird-servers",
          Self::Updater => "sunbird-updater",
@@ -410,7 +430,11 @@ impl Tab {
 }
 
 pub fn selected_tab() -> Tab {
-   UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab
+   UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .tab
+      .or_general()
 }
 
 pub fn select_tab(tab: Tab) {
@@ -488,6 +512,9 @@ enum Action {
    ToggleStaff,
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
+   /// The Prerelease Channel switch, which `channel_gate` may hold back.
+   SetPrerelease,
+   ChannelStep(ChannelStep),
    ReloadAll,
    SetAllPlugins(bool),
    OpenDevTools,
@@ -508,8 +535,25 @@ enum Action {
    ServerActivity(String),
    ServerTweak(servers_tab::Tweak),
    Servers(servers_tab::Press),
+   /// A plugin a repository lists: the repository's index URL and the name.
+   InstallFromRepo(String, String),
+   AddRepository,
+   RemoveRepository(String),
+   ToggleTheme(String),
+   ImportThemeFile,
+   ImportThemeUrl,
+   DeleteTheme(String),
+   OpenThemesFolder,
+   OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
    Choose(Vec<Self>),
+}
+
+/// What the channel switch's prompt buttons do.
+#[derive(Clone, Copy)]
+enum ChannelStep {
+   Download,
+   Cancel,
 }
 
 /// What the Discord row's button does.
@@ -581,8 +625,20 @@ unsafe fn switch_callback(
             // The login entry is the registry or a file, so it is written off
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
+            // The channel switch shows a restart row once it differs.
+            crate::settings::refresh();
+         },
+         Action::SetPrerelease => {
+            crate::channel_gate::request(if on {
+               phoenix_runtime::update::Channel::Prerelease
+            } else {
+               phoenix_runtime::update::Channel::Stable
+            });
+            // Redrawn either way, so a held-back switch shows off again.
+            crate::settings::refresh();
          },
          Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
+         Action::ToggleTheme(file) => themes::toggle(file, on),
          _ => {},
       }
    });
@@ -637,9 +693,7 @@ unsafe extern "C" fn button_callback(
 fn run(action: Action, window: *mut c_void, app: *mut c_void) {
    let _ = std::panic::catch_unwind(move || {
       match action {
-         Action::SetTab(tab) => {
-            select_tab(tab);
-         },
+         Action::SetTab(tab) => select_tab(tab),
          Action::SetFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
             ui.filter = filter;
@@ -667,6 +721,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                log::warn!("sunbird: open invite: {err}");
             }
          },
+         Action::ChannelStep(ChannelStep::Download) => crate::channel_gate::download(),
+         Action::ChannelStep(ChannelStep::Cancel) => crate::channel_gate::cancel(),
          Action::CheckUpdates => update::check_now(),
          Action::ApplyUpdates => update::apply(),
          Action::RestartSunbird => crate::restart_after_update(),
@@ -676,7 +732,17 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          #[cfg(any(windows, target_os = "linux"))]
          Action::DiscordUpdate(step) => general::run_discord_step(step),
-         Action::RefreshCatalog => update::fetch_catalog(),
+         Action::RefreshCatalog => {
+            update::fetch_catalog();
+            phoenix_runtime::repos::fetch_all(true);
+         },
+         Action::AddRepository => open_add_repository(),
+         Action::RemoveRepository(url) => {
+            if let Err(err) = phoenix_runtime::repos::remove(&url) {
+               log::warn!("sunbird settings: remove repository {url}: {err}");
+               phoenix_ui_desktop::toast(&format!("Could not remove repository: {err}"));
+            }
+         },
          Action::EditPluginCode(name) => {
             let Some(source) = phoenix_runtime::source(&name) else {
                phoenix_ui_desktop::toast(&format!("Could not read source for {name}"));
@@ -711,23 +777,65 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             }
          },
          Action::Servers(press) => servers_tab::press(press),
+         Action::ImportThemeFile => themes::import_file(),
+         Action::ImportThemeUrl => themes::import_url(),
+         Action::DeleteTheme(file) => themes::delete(file),
+         Action::OpenThemesFolder => themes::open_folder(),
+         Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {
-            std::thread::spawn(move || {
-               match update::install_listed(&name) {
-                  Ok(installed) => {
-                     log::info!("sunbird settings: {installed}");
-                     phoenix_ui_desktop::toast(&installed.to_string());
-                  },
-                  Err(err) => {
-                     log::warn!("sunbird settings: install {name}: {err}");
-                     phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
-                  },
-               }
-            });
+            std::thread::spawn(move || announce_install(&name, update::install_listed(&name)));
+         },
+         Action::InstallFromRepo(repo, name) => {
+            std::thread::spawn(move || install_from_repo(&repo, &name));
          },
          _ => {},
       }
    });
+}
+
+/// Asks for a plugin repository to add to the catalog.
+fn open_add_repository() {
+   crate::modal::open_prompt(crate::modal::Prompt {
+      title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
+      on_submit: Arc::new(|text| {
+         match phoenix_runtime::repos::add(&text) {
+            Ok(url) => {
+               let label = phoenix_runtime::repos::label(&url);
+               phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+            },
+            Err(err) => {
+               log::warn!("sunbird settings: add repository: {err}");
+               phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+            },
+         }
+      }),
+   });
+}
+
+/// Installs plugin `name` as repository `repo` last listed it.
+fn install_from_repo(repo: &str, name: &str) {
+   let Some(item) = phoenix_runtime::repos::find(repo, name) else {
+      phoenix_ui_desktop::toast(&format!("{name} is no longer in that repository"));
+      return;
+   };
+   announce_install(name, update::install_item(&item));
+}
+
+/// Logs and toasts how a catalog install of `name` went.
+fn announce_install(
+   name: &str,
+   result: Result<phoenix_runtime::installer::Installed, phoenix_runtime::Error>,
+) {
+   match result {
+      Ok(installed) => {
+         log::info!("sunbird settings: {installed}");
+         phoenix_ui_desktop::toast(&installed.to_string());
+      },
+      Err(err) => {
+         log::warn!("sunbird settings: install {name}: {err}");
+         phoenix_ui_desktop::toast(&format!("Install failed: {err}"));
+      },
+   }
 }
 
 /// Whether [`locate()`] resolved the builders.
@@ -2531,10 +2639,11 @@ pub fn render_sunbird_page(
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
 
-   let ui = UI_STATE
+   let mut ui = UI_STATE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
+   ui.tab = ui.tab.or_general();
    let plugins = phoenix_runtime::plugins();
    page::render(&b, &ui, &plugins, sret, window, app);
    true
@@ -2604,6 +2713,7 @@ mod tests {
          plugins:     vec!["example".to_owned()],
          plugin_crcs: [("example".to_owned(), 42)].into(),
          wasm:        BTreeSet::new(),
+         origins:     BTreeMap::new(),
       };
       let mut installed = crate::InstalledUpdate {
          version: "1".to_owned(),

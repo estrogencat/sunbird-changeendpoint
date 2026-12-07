@@ -37,6 +37,8 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
+!crates/inject/testdata/
+!crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
 !crates/ui-desktop/src/dashboard.html
 !crates/ui-mobile/src/props.in

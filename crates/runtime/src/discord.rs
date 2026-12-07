@@ -385,9 +385,22 @@ pub struct InFlight {
    hooks:   Vec<u64>,
    /// The platform's own change to the body, made before the hooks run.
    rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
+   /// The status delivered in place of the one that arrived, for a request
+   /// the platform answers itself.
+   status:  Option<u16>,
+   /// Runs once the hooks are done with that answer.
+   after:   Option<Box<dyn FnOnce() + Send>>,
    at:      Instant,
    /// Its id in the debug shell's network log.
    logged:  Option<u64>,
+}
+
+impl InFlight {
+   /// The status the platform delivers in place of the one that arrived.
+   #[must_use]
+   pub const fn status(&self) -> Option<u16> {
+      self.status
+   }
 }
 
 /// By the platform's id for the request.
@@ -491,6 +504,8 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          path: path.to_owned(),
          hooks,
          rewrite: None,
+         status: None,
+         after: None,
          at: Instant::now(),
          logged: None,
       }
@@ -511,9 +526,27 @@ pub fn watch_rewritten(
       path:    path.to_owned(),
       hooks:   matching_response_hooks(method, path),
       rewrite: Some(rewrite),
+      status:  None,
+      after:   None,
       at:      Instant::now(),
       logged:  None,
    })
+}
+
+/// The response to `method url` once the platform answers it itself with
+/// `status` and no body, which the hooks see in place of what arrived.
+/// `delivered` runs once they are done with it.
+#[must_use]
+pub fn watch_answered(
+   method: &str,
+   url: &str,
+   status: u16,
+   delivered: Box<dyn FnOnce() + Send>,
+) -> Option<InFlight> {
+   let mut in_flight = watch_rewritten(method, url, |_| Vec::new())?;
+   in_flight.status = Some(status);
+   in_flight.after = Some(delivered);
+   Some(in_flight)
 }
 
 /// Logs one of Discord's own requests in the debug shell's network log.
@@ -541,6 +574,8 @@ pub fn watch_logged(
          path:    path.to_owned(),
          hooks:   Vec::new(),
          rewrite: None,
+         status:  None,
+         after:   None,
          at:      Instant::now(),
          logged:  None,
       }
@@ -585,7 +620,17 @@ pub fn take_response(id: u64) -> Option<InFlight> {
 /// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
-pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+pub fn run_response_hooks(mut in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+   let after = in_flight.after.take();
+   let answer = hooked_response(in_flight, status, body);
+   if let Some(after) = after {
+      after();
+   }
+   answer
+}
+
+fn hooked_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
+   let status = in_flight.status.map_or(status, i32::from);
    if let Some(id) = in_flight.logged {
       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
    }

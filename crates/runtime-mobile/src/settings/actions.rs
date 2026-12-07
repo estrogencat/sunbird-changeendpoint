@@ -178,6 +178,7 @@ fn press(pressed: Press) {
       Press::ToggleRemoteShell => {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
+      Press::ToggleChannel => toggle_channel(),
       Press::OpenInstall => phoenix_runtime::update::fetch_catalog(),
       Press::StartDiscordUpdate => {
          #[cfg(target_os = "android")]
@@ -189,6 +190,26 @@ fn press(pressed: Press) {
       | Press::OpenDiscordUpdate
       | Press::Measure
       | Press::Back => {},
+   }
+}
+
+/// Saves the other update channel and asks it for updates, which offer its
+/// loader even when it is older than this one.
+fn toggle_channel() {
+   use phoenix_runtime::update::{
+      self,
+      Channel,
+   };
+   let next = match update::channel() {
+      Channel::Stable => Channel::Prerelease,
+      Channel::Prerelease => Channel::Stable,
+   };
+   match update::select_channel(next) {
+      Ok(()) => update::check_now(),
+      Err(err) => {
+         log::error!("switching to {}: {err}", next.name());
+         let _ = crate::picker::toast(&format!("Couldn't switch channels: {err}"));
+      },
    }
 }
 

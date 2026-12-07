@@ -271,12 +271,13 @@ fn setter(ix: &Index<'_>, wrapper: usize) -> Found<(usize, usize, usize)> {
    let [_, first, _, fourth] = args(ix)?;
    let steps = seeded_steps(ix, ix.func(wrapper)?.flat_steps(), &[(first, 0)]);
    let regs = regs_of(ix, &steps);
+   let copied = copies(ix, &steps, &regs);
    let (entry, size, boxer) = calls(&steps)
       .into_iter()
       .find_map(|(at, callee)| {
          let local = val(&regs[at], first);
          let local = slot(local).filter(|_| arg_offset(local).is_none())?;
-         let (field, from) = stores_into(&steps, &regs, 0..at, local)
+         let last = stores_into(&steps, &regs, 0..at, local)
             .into_iter()
             .filter_map(|word| {
                let Val::Spilled { slot, bias: 0 } = word.held else {
@@ -285,9 +286,19 @@ fn setter(ix: &Index<'_>, wrapper: usize) -> Found<(usize, usize, usize)> {
                let from = arg_offset(Val::Stack(slot))?;
                (word.size == 8 && word.field >= 0).then_some((word.field, from))
             })
-            .max()?;
-         let entry = usize::try_from(from - field).ok()?;
-         Some((entry, usize::try_from(field).ok()? + 8, callee))
+            .max();
+         if let Some((field, from)) = last {
+            let entry = usize::try_from(from - field).ok()?;
+            return Some((entry, usize::try_from(field).ok()? + 8, callee));
+         }
+         // macOS x64 copies the whole entry with `rep movsb`.
+         copied
+            .iter()
+            .filter(|copy| copy.step < at && slot(copy.dest) == Some(local))
+            .find_map(|copy| {
+               let entry = usize::try_from(arg_offset(copy.src)?).ok()?;
+               Some((entry, copy.len, callee))
+            })
       })
       .ok_or("GIF picker menu: on_click copies no entry")?;
    let steps = ix.func(boxer)?.flat_steps();

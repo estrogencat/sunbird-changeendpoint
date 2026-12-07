@@ -40,6 +40,7 @@ use phoenix_sigs::{
 
 use crate::permissions::Permissions;
 
+pub mod arguments;
 mod atomic_file;
 pub mod console;
 pub mod debug;
@@ -57,6 +58,7 @@ pub mod permissions;
 mod platform;
 mod plugin_platform;
 pub mod remote;
+pub mod repos;
 pub mod store;
 pub mod traffic;
 pub mod update;
@@ -177,6 +179,12 @@ pub enum Error {
    Fetch(#[from] fetch::FetchError),
    #[error("update Sunbird to {version} first, the site's plugins need it")]
    LoaderOutdated { version: String },
+   #[error("{url}: SHA-256 {actual} is not the {expected} the repository lists")]
+   HashMismatch {
+      url:      String,
+      expected: String,
+      actual:   String,
+   },
 }
 
 pub struct State {
@@ -556,6 +564,15 @@ pub fn code_crc(name: &str) -> Option<u32> {
    source(name).map(|source| crc32fast::hash(source.as_bytes()))
 }
 
+/// The SHA-256 of the code plugin `name` runs, as lowercase hex.
+#[must_use]
+pub fn code_sha256(name: &str) -> Option<String> {
+   if let Some(host) = wasm_owner(name) {
+      return host.code(name).map(|code| repos::sha256(&code));
+   }
+   source(name).map(|source| repos::sha256(source.as_bytes()))
+}
+
 /// Whether plugin `name` runs as a wasm component.
 #[must_use]
 pub fn runs_wasm(name: &str) -> bool {
@@ -782,9 +799,21 @@ fn try_set_enabled(name: &str, enabled: bool) -> Result<(), ToggleError> {
    if let Some(host) = wasm_owner(name) {
       host.set_enabled(name, enabled)?;
       save_choices();
-      return Ok(());
+   } else {
+      engine()
+         .ok_or(ToggleError::Missing)?
+         .set_enabled(name, enabled)?;
    }
-   engine().ok_or(ToggleError::Missing)?.set_enabled(name, enabled)
+   plugins_changed();
+   Ok(())
+}
+
+/// Tells the platform the plugin list or a plugin's switch changed. Callers
+/// hold no engine lock, as the platform may list the plugins.
+fn plugins_changed() {
+   if let Some(platform) = platform() {
+      platform.plugins_changed();
+   }
 }
 
 /// Sets one of a plugin's settings and remembers it across restarts.
@@ -836,7 +865,7 @@ pub fn install(url: &str) -> Result<installer::Installed, Error> {
       installer::Link::Gist { id, anchor } => installer::gist(url, &id, anchor.as_deref())?,
    };
    let bytes = fetch::get(&download)?;
-   add(name, bytes, &download)
+   add(name, bytes, &download, None)
 }
 
 /// Installs a bundle the user picked from the device, named by its file name.
@@ -851,18 +880,24 @@ pub fn install_file(file: &str, bytes: Vec<u8>) -> Result<installer::Installed, 
          other => other,
       }
    })?;
-   add(name, bytes, file)
+   add(name, bytes, file, None)
 }
 
 /// Saves `bytes` from `origin` as plugin `name`, a wasm component by its magic
-/// bytes or else JS source.
-fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installed, Error> {
+/// bytes or else JS source, and records `repo` as where its updates come from.
+fn add(
+   name: String,
+   bytes: Vec<u8>,
+   origin: &str,
+   repo: Option<&str>,
+) -> Result<installer::Installed, Error> {
    native::forget(&name);
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
          let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
          save_wasm(&name, bytes)?;
+         repos::record(&name, repo);
          return Ok(installer::Installed { name, replaced });
       }
    }
@@ -874,6 +909,7 @@ fn add(name: String, bytes: Vec<u8>, origin: &str) -> Result<installer::Installe
    installer::check(&name, &source)?;
    let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
    save_source(&name, source)?;
+   repos::record(&name, repo);
    Ok(installer::Installed { name, replaced })
 }
 
@@ -901,6 +937,7 @@ fn save_wasm_locked(name: &str, bytes: Vec<u8>) -> Result<(), Error> {
       engine.hand_over(name);
    }
    host.load_checked(name, bytes, choices, checked, state.storage_path(name));
+   plugins_changed();
    std::fs::rename(&pending, &file).map_err(io_error(&file))?;
    let js = dir.join(format!("{name}.js"));
    if js.exists() {
@@ -940,6 +977,7 @@ fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<()
          error,
       });
    }
+   plugins_changed();
    std::fs::rename(&pending, &file).map_err(io_error(&file))?;
    if let Some(host) = wasm_owner(name) {
       host.unload(name);
@@ -987,6 +1025,12 @@ pub enum Uninstalled {
 /// Deletes a plugin installed into `home/plugins` and unloads it, putting
 /// back the bundled plugin it replaced.
 pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
+   let uninstalled = remove_installed(name);
+   plugins_changed();
+   uninstalled
+}
+
+fn remove_installed(name: &str) -> Result<Uninstalled, Error> {
    let _guard = initial_plugins::file_lock();
    let state = STATE.get().ok_or(Error::NotStarted)?;
    initial_plugins::finish_pending(&state.home, name)?;
@@ -995,6 +1039,7 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    if let Some(host) = wasm_owner(name) {
       let file = state.plugins_dir().join(format!("{name}.wasm"));
       std::fs::remove_file(&file).map_err(io_error(&file))?;
+      repos::record(name, None);
       host.unload(name);
       let Some(bundled) = host.bundled(name) else {
          return Ok(Uninstalled::Removed);
@@ -1007,6 +1052,7 @@ pub fn uninstall(name: &str) -> Result<Uninstalled, Error> {
    }
    let file = state.plugins_dir().join(format!("{name}.js"));
    std::fs::remove_file(&file).map_err(io_error(&file))?;
+   repos::record(name, None);
    Ok(engine().map_or(Uninstalled::Removed, |mut engine| engine.uninstall(name)))
 }
 

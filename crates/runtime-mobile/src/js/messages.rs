@@ -26,6 +26,7 @@ use rquickjs::{
 use crate::{
    js::{
       Mobile,
+      Registered,
       ui::{
          context_object,
          remover,
@@ -72,12 +73,15 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
       let invoked = text.strip_prefix('/').and_then(|rest| {
          let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
          let commands = registry.commands.borrow();
-         let (plugin, execute) = commands.get(&name.to_lowercase())?;
+         let command = commands.get(&name.to_lowercase())?;
          Some((
             name.to_owned(),
-            args.trim().to_owned(),
-            plugin.clone(),
-            execute.clone(),
+            phoenix_runtime::js::commands::arguments_of(
+               command.parameters.as_deref(),
+               phoenix_runtime::arguments::Input::Typed(args),
+            ),
+            command.plugin.clone(),
+            command.execute.clone(),
          ))
       });
       let builtin = text
@@ -93,29 +97,10 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
          }
          return Sent::Cancel;
       }
-      if let Some((name, args, plugin, execute)) = invoked {
-         let result = match execute
-            .call::<_, Value<'_>>((args, argument.clone()))
-            .catch(&ctx)
-         {
-            Ok(result) => result,
-            Err(err) => {
-               log::error!("[{plugin}] /{name}: {err}");
-               return Sent::Cancel;
-            },
-         };
-         if result.is_promise() {
-            return Sent::Cancel;
-         }
-         let outgoing = match result.as_object() {
-            Some(object) if !result.is_string() => {
-               object.get::<_, Option<String>>("content").ok().flatten()
-            },
-            _ => result.as_string().and_then(|text| text.to_string().ok()),
-         };
-         match outgoing {
-            Some(outgoing) if !outgoing.is_empty() => value = outgoing,
-            _ => return Sent::Cancel,
+      if let Some((name, parsed, plugin, execute)) = invoked {
+         match run_command(&ctx, &argument, &name, parsed, &plugin, &execute) {
+            Some(outgoing) => value = outgoing,
+            None => return Sent::Cancel,
          }
       }
       let interceptors = core
@@ -146,6 +131,53 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
          Sent::Text(value)
       }
    })
+}
+
+/// Runs the plugin command `name` with its parsed input, returning the text it
+/// sends, or `None` when it sends nothing.
+fn run_command<'js>(
+   ctx: &Ctx<'js>,
+   argument: &Object<'js>,
+   name: &str,
+   parsed: Result<(String, Option<Vec<phoenix_runtime::arguments::Argument>>), String>,
+   plugin: &str,
+   execute: &Function<'js>,
+) -> Option<String> {
+   let args = match parsed {
+      Ok((args, None)) => args,
+      Ok((args, Some(arguments))) => {
+         let options = phoenix_runtime::js::commands::options_object(ctx, &arguments);
+         if let Err(err) = options.and_then(|options| argument.set("options", options)) {
+            log::error!("[{plugin}] /{name}: {err}");
+            return None;
+         }
+         args
+      },
+      Err(why) => {
+         phoenix_runtime::toast(&format!("/{name}: {why}"));
+         return None;
+      },
+   };
+   let result = match execute
+      .call::<_, Value<'_>>((args, argument.clone()))
+      .catch(ctx)
+   {
+      Ok(result) => result,
+      Err(err) => {
+         log::error!("[{plugin}] /{name}: {err}");
+         return None;
+      },
+   };
+   if result.is_promise() {
+      return None;
+   }
+   let outgoing = match result.as_object() {
+      Some(object) if !result.is_string() => {
+         object.get::<_, Option<String>>("content").ok().flatten()
+      },
+      _ => result.as_string().and_then(|text| text.to_string().ok()),
+   };
+   outgoing.filter(|outgoing| !outgoing.is_empty())
 }
 
 /// Asks the `onEmojiPick` handlers about a press on custom emoji `id` in
@@ -262,11 +294,16 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
                "commands.register({name, execute}) expected, with a name without spaces",
             ));
          };
+         let parameters = phoenix_runtime::js::commands::parameters(&ctx, &options)?;
          ctx.userdata::<Mobile<'js>>()
             .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
             .commands
             .borrow_mut()
-            .insert(name.clone(), (owner.clone(), execute.clone()));
+            .insert(name.clone(), Registered {
+               plugin: owner.clone(),
+               execute: execute.clone(),
+               parameters,
+            });
          patches::commands::add_command(Command {
             name:        name.clone(),
             description: options
@@ -282,7 +319,7 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
                   let mut commands = registry.commands.borrow_mut();
                   if commands
                      .get(&name)
-                     .is_some_and(|(_, current)| *current == execute)
+                     .is_some_and(|current| current.execute == execute)
                   {
                      commands.remove(&name);
                      patches::commands::remove_command(&name);

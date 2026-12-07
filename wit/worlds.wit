@@ -70,6 +70,7 @@ world plugin {
    export ui-handler;
    export menu-handler;
    export commands-handler;
+   export arguments-handler;
    export gateway-handler;
    export rewrite-handler;
    export discord-handler;

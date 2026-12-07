@@ -1850,17 +1850,43 @@ declare namespace Phoenix {
     plugin: string;
   }
 
+  /// One value a command takes. Desktop lists it as an option in Discord's command UI; mobile
+  /// reads it from the words typed after `/name` (a `"quoted run"` counts as one word, and a last
+  /// `text` option takes the rest of the line).
+  interface CommandOption {
+    /// Lowercase, without spaces, at most 32 characters.
+    name: string;
+    description?: string;
+    /// `text` when left out.
+    type?: "text" | "integer" | "number" | "boolean" | "user" | "channel" | "role";
+    /// Required options come before optional ones.
+    required?: boolean;
+  }
+
+  /// What `execute` gets besides the `UiContext`: the declared options' values by name, numbers and
+  /// booleans as themselves, users, channels and roles as id strings. Options left out are missing.
+  interface CommandContext extends UiContext {
+    options?: Record<string, string | number | boolean>;
+  }
+
   /// Slash commands typed in the message box. Matching ones are listed first in Discord's `/`
   /// suggestions, and picking one fills in `/name `. Desktop lists them as a Sunbird app's
-  /// commands with one `args` option.
+  /// commands, with the declared `options` and none when a command declares none.
   interface Commands {
-    /// `execute` runs when `/name args` is sent. Return text to send that instead, or nothing
-    /// (or a promise) to send nothing.
+    /// `execute` runs when `/name ...` is sent, with the text after the name as `args` (the
+    /// options' values in order, on desktop) and the declared options in `ctx.options`. Values
+    /// that don't fit the options show why instead of running it. Return text to send that
+    /// instead, or nothing (or a promise) to send nothing. `ctx.reply` shows text only to the
+    /// user.
     register(options: {
       name: string;
       description?: string;
       icon?: Icon;
-      execute(args: string, ctx: UiContext): string | { content: string } | void | Promise<unknown>;
+      options?: CommandOption[];
+      execute(
+        args: string,
+        ctx: CommandContext,
+      ): string | { content: string } | void | Promise<unknown>;
     }): Remover;
     list(): CommandInfo[];
   }

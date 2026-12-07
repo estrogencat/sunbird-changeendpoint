@@ -75,7 +75,32 @@ pub struct Notice {
    /// Whether it has an Open button, which runs the plugin's `onPress`.
    pub pressable: bool,
    pub picture:   Option<Picture>,
+   /// Sunbird's own buttons, each closing the banner as it runs.
+   pub actions:   Vec<NoticeAction>,
 }
+
+/// A button on one of Sunbird's own banners.
+#[derive(Clone)]
+pub struct NoticeAction {
+   pub label:   String,
+   pub primary: bool,
+   /// Runs off the render thread.
+   pub run:     Arc<dyn Fn() + Send + Sync>,
+}
+
+impl NoticeAction {
+   pub fn new(label: &str, primary: bool, run: impl Fn() + Send + Sync + 'static) -> Self {
+      Self {
+         label: label.to_owned(),
+         primary,
+         run: Arc::new(run),
+      }
+   }
+}
+
+/// A button's banner ID and its index in [`Notice::actions`], in the one
+/// `u64` a button carries. Banner IDs count up from 1, far below 2^56.
+const ACTION_BITS: u32 = 8;
 
 impl Notice {
    /// A title and body from `source`, gone after [`DURATION`].
@@ -88,6 +113,7 @@ impl Notice {
          duration:  Some(DURATION),
          pressable: false,
          picture:   None,
+         actions:   Vec::new(),
       }
    }
 }
@@ -119,6 +145,16 @@ pub fn enable(native_animation: bool) {
    phoenix_ui_desktop::show_in_app(|title, body| {
       show(Notice::plain("Sunbird", title, body)).is_some()
    });
+}
+
+/// [`show`] once banners can draw, waiting up to `wait` for the overlay hook,
+/// which a check at startup can beat. `None` when they still can't.
+pub fn show_when_ready(notice: Notice, wait: Duration) -> Option<u64> {
+   let until = Instant::now() + wait;
+   while !READY.load(Ordering::Acquire) && Instant::now() < until {
+      std::thread::sleep(Duration::from_millis(250));
+   }
+   show(notice)
 }
 
 /// Shows `notice` and returns its ID, or `None` when banners cannot be drawn
@@ -232,6 +268,42 @@ unsafe extern "C" fn button_callback(
       dismiss(id);
       // Off the render thread, as modal page buttons do.
       std::thread::spawn(move || crate::js::ui::press_notice(id));
+   });
+}
+
+static ACTION_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: std::ptr::null(),
+   size:          size_of::<u64>(),
+   align:         align_of::<u64>(),
+   call_once:     action_callback as *const c_void,
+   call_mut:      action_callback as *const c_void,
+   call:          action_callback as *const c_void,
+   extra:         std::ptr::null(),
+};
+
+/// A press on one of [`Notice::actions`], with [`BUTTON_VTBL`]'s signature.
+unsafe extern "C" fn action_callback(
+   self_ptr: *const u64,
+   _event: *const c_void,
+   _window: *mut c_void,
+   _app: *mut c_void,
+) {
+   if self_ptr.is_null() {
+      return;
+   }
+   let _ = std::panic::catch_unwind(|| {
+      // SAFETY: `self_ptr` points to the `u64` in the button's `RcInner`.
+      let packed = unsafe { *self_ptr };
+      let (id, index) = (packed >> ACTION_BITS, packed & ((1 << ACTION_BITS) - 1));
+      let run = shown()
+         .iter()
+         .find(|shown| shown.id == id)
+         .and_then(|shown| shown.notice.actions.get(usize::try_from(index).ok()?))
+         .map(|action| Arc::clone(&action.run));
+      dismiss(id);
+      if let Some(run) = run {
+         std::thread::spawn(move || run());
+      }
    });
 }
 
@@ -386,6 +458,29 @@ fn banner(slot: usize, id: u64, notice: &Notice, left: Option<f32>) -> Option<Ra
       // An empty first child pushes the button to the right.
       let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
       card = gpui::push_div(card, gpui::push_raw_button(row, open));
+   }
+   if !notice.actions.is_empty() {
+      let mut buttons = gpui::h_row(8.0, false)?;
+      for (index, action) in notice.actions.iter().enumerate().take(1 << ACTION_BITS) {
+         let variant = if action.primary {
+            BtnVariant::Primary
+         } else {
+            BtnVariant::Secondary
+         };
+         if let Some(button) = gpui::build_raw_button(
+            &format!("sunbird-notice-{slot}-action-{index}"),
+            &action.label,
+            variant,
+            BtnSize::Small,
+            &raw const ACTION_VTBL,
+            (id << ACTION_BITS) | index as u64,
+         ) {
+            buttons = gpui::push_raw_button(buttons, button);
+         }
+      }
+      // An empty first child pushes the buttons to the right.
+      let row = gpui::push_div(gpui::h_row(0.0, true)?, gpui::raw_div()?);
+      card = gpui::push_div(card, gpui::push_div(row, buttons));
    }
    // What is left of a timed banner, shrinking toward its close.
    if let Some(left) = left {

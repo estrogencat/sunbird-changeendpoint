@@ -11,7 +11,9 @@ use exports::sunbird::plugin::{
 use sunbird::plugin::{
    commands::{
       Command,
-      register,
+      Parameter,
+      ParameterKind,
+      declare,
    },
    entities::Message,
    json::{
@@ -752,7 +754,7 @@ struct GifNames;
 #[sunbird_sdk::plugin(
    grants: [messages, http],
    description: "Names your GIFs so :name: in a message sends them, with a library of every name",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "vimjoyer",
 )]
 impl Plugin for GifNames {
@@ -799,8 +801,8 @@ impl Plugin for GifNames {
       })
       .ok();
       let send = hook_send(Hook::Sending.into());
-      let command = |tag: Hook, name: &str, description: &str| {
-         register(tag.into(), name, description, None)
+      let command = |tag: Hook, name: &str, description: &str, parameters: &[Parameter]| {
+         declare(tag.into(), name, description, None, parameters)
             .inspect_err(|err| {
                sunbird::plugin::log::write(
                   sunbird::plugin::log::Level::Warn,
@@ -809,8 +811,18 @@ impl Plugin for GifNames {
             })
             .ok()
       };
-      let gif = command(Hook::GifCommand, "gif", "Sends one of your named GIFs");
-      let gifs = command(Hook::LibraryCommand, "gifs", "Opens your named GIFs");
+      let gif = command(
+         Hook::GifCommand,
+         "namedgif",
+         "Sends one of your named GIFs",
+         &[Parameter {
+            name:        "name".to_owned(),
+            description: "The GIF's name".to_owned(),
+            kind:        ParameterKind::Text,
+            required:    true,
+         }],
+      );
+      let gifs = command(Hook::LibraryCommand, "gifs", "Opens your named GIFs", &[]);
       HELD.with_borrow_mut(|held| {
          held._name = name;
          held._picker = picker;

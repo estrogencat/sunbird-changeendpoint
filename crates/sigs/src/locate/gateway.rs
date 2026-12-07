@@ -134,6 +134,14 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
          (pushes && vtables_passed(ix, &func) >= MIN_OBSERVERS).then_some((func.start, lock))
       })
       .collect::<Vec<(usize, isize)>>();
+   // macOS x64 takes its locks from the dispatcher, where a lock word at 8
+   // belongs to a list that 119 generic functions push to. The observers'
+   // list has one registration.
+   let found = found
+      .iter()
+      .copied()
+      .filter(|&(_, lock)| found.iter().filter(|other| other.1 == lock).count() == 1)
+      .collect::<Vec<(usize, isize)>>();
    let (register, lock) = one("dispatch observer registration", &found)?;
    entry_hookable(ix, register)?;
    Ok(DispatchObservers { register, lock })

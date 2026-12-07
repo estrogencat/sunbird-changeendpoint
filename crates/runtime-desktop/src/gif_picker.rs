@@ -70,7 +70,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   if let Some(site) = found.header_row {
+   // Call-site hooks only rewrite x86 calls, and arm64 keeps the bar hook.
+   if let Some(site) = found.header_row.filter(|_| crate::X86_CODE) {
       // SAFETY: runs from `prepare` before Discord's threads, and `row` takes
       // `Div::child`'s return slot, parent and child.
       if let Some(orig) = unsafe {

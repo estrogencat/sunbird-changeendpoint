@@ -111,7 +111,7 @@ fn listed(version: &str, update: &Update) -> Result<patcher::Library, String> {
 
 /// The site's loader for this phone's ABI, whatever version it is.
 pub fn download() -> Result<patcher::Library, String> {
-   let url = format!("{}plugins/{LOADER_ASSET}", update::ASSETS);
+   let url = format!("{}plugins/{LOADER_ASSET}", update::assets());
    let bytes =
       phoenix_runtime::fetch::get(&url).map_err(|err| format!("Download failed: {err}"))?;
    if !bytes.starts_with(ELF) || memmem::find(&bytes, b"phoenix-version:").is_none() {

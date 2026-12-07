@@ -81,7 +81,17 @@ pub(super) fn render_tab(
    b.push_div(root, grid(b, "Plugins", cards, empty))
 }
 
-/// The install buttons and the bulk switches beside the filter.
+/// Shows Sunbird's plugins folder in the file manager. The opener waits for
+/// its child, so it runs off Discord's UI thread.
+pub(super) fn open_folder() {
+   let Some(dir) = phoenix_runtime::state().map(phoenix_runtime::State::plugins_dir) else {
+      return;
+   };
+   std::thread::spawn(move || crate::gpui_theme::open_dir(&dir));
+}
+
+/// The install buttons, the folder button and the bulk switches beside the
+/// filter.
 fn toolbar_actions(b: &Builder) -> RawDiv {
    let mut actions = b.h_row(6.0, false);
    actions = b.push_button(
@@ -99,6 +109,14 @@ fn toolbar_actions(b: &Builder) -> RawDiv {
       BtnVariant::Secondary,
       BtnSize::Small,
       Action::InstallFromFile,
+   );
+   actions = b.push_button(
+      actions,
+      "sunbird-plugins-folder",
+      "Open Folder",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::OpenPluginsFolder,
    );
 
    actions = b.push_button(

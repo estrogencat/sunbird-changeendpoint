@@ -42,6 +42,7 @@
       "size": 333262964
     }
   },
+  "loaders": {},
   "android": {
     "versionCode": 358207,
     "versionName": "358.7 - Alpha",

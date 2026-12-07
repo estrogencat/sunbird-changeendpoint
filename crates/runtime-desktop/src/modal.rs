@@ -1405,6 +1405,24 @@ pub fn hovered(hitbox: *const c_void, window: *const c_void) -> bool {
       .is_some_and(|sym| unsafe { (sym.is_hovered)(hitbox, window) })
 }
 
+/// Ends the mouse event `app` is dispatching (`cx.stop_propagation()`), so no
+/// later listener sees it. False when `propagate_event` was not located.
+///
+/// # Safety
+/// `app` is the live `&mut App` GPUI handed a mouse listener.
+pub unsafe fn stop_propagation(app: *mut u8) -> bool {
+   let Some(sym) = DISMISS_SYM.get() else {
+      return false;
+   };
+   if app.is_null() {
+      return false;
+   }
+   // SAFETY: `propagate_event` is a `bool` in `App`, located by `sigs`, and
+   // `app` is live per this function's contract.
+   unsafe { app.add(sym.propagate_event).write(0) };
+   true
+}
+
 /// `div`'s `Box<Interactivity>`, once the dismiss locators found where it is.
 pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
    let sym = DISMISS_SYM.get()?;
@@ -1519,6 +1537,10 @@ unsafe extern "C" fn modal_button_callback(
 /// Runs the open modal's main action for Enter, as its primary button would:
 /// a field modal's submit, or a page's primary footer button. Pages holding a
 /// multiline field keep Enter for new lines. Returns whether it ran.
+#[cfg_attr(
+   not(any(x86_desktop, target_os = "macos")),
+   expect(dead_code, reason = "only the GPUI key dispatch hook presses Enter")
+)]
 pub fn submit_on_enter(app: *mut c_void) -> bool {
    let action = match active_modal().active.as_ref() {
       Some(ActiveModal::InstallUrl(inst)) if !matches!(inst.status, FieldStatus::Working(_)) => {
@@ -1542,6 +1564,10 @@ pub fn submit_on_enter(app: *mut c_void) -> bool {
 }
 
 /// Whether `section` holds a multiline field.
+#[cfg_attr(
+   not(any(x86_desktop, target_os = "macos")),
+   expect(dead_code, reason = "only the GPUI key dispatch hook presses Enter")
+)]
 fn multiline(section: &ModalSection) -> bool {
    fn holds(node: &PageNode) -> bool {
       matches!(node.kind, PageKind::Input { multiline: true, .. })

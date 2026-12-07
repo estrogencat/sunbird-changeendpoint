@@ -1,6 +1,9 @@
 //! Bakes the build's version into `PHOENIX_VERSION`: the commit's UTC date and
 //! short hash, `2026.11.22.2049-146126e`, so versions sort by date. Without
-//! git it is `0`, older than any site build.
+//! git it is `0`, older than any site build. A prerelease build
+//! (`SUNBIRD_PRERELEASE`, the workflow's run number) appends `-pre.<run>`, so
+//! it never matches a stable build or another prerelease run, and the
+//! launchers and `update::Channel::of_build` can tell which channel it is.
 
 use std::process::Command;
 
@@ -10,6 +13,7 @@ fn main() {
    platform::aliases();
    // Moves on every commit, checkout and reset.
    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
+   println!("cargo:rerun-if-env-changed=SUNBIRD_PRERELEASE");
    let version = Command::new("git")
       .args([
          "log",
@@ -26,5 +30,17 @@ fn main() {
       .map(|version| version.trim().to_owned())
       .filter(|version| !version.is_empty())
       .unwrap_or_else(|| "0".to_owned());
+   let version = match std::env::var("SUNBIRD_PRERELEASE") {
+      Ok(run) if !run.is_empty() => {
+         // The site reads the version back with `[\w.-]+` and the stepping
+         // stone loaders keep a 47-byte slot for it.
+         assert!(
+            run.len() <= 10 && run.bytes().all(|byte| byte.is_ascii_digit()),
+            "SUNBIRD_PRERELEASE must be a run number, not {run:?}"
+         );
+         format!("{version}-pre.{run}")
+      },
+      _ => version,
+   };
    println!("cargo:rustc-env=PHOENIX_VERSION={version}");
 }

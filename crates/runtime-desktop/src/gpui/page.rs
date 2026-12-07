@@ -31,6 +31,7 @@ use super::{
    plugins,
    register_action,
    servers_tab,
+   themes,
 };
 use crate::modal::PageField;
 
@@ -72,6 +73,7 @@ pub(super) fn render(
          catalog::render_tab(b, column, &installed, ui, search)
       },
       Tab::Servers => servers_tab::render(b, column),
+      Tab::Themes => themes::render_tab(b, column),
       Tab::General => general::render_tab(b, column),
       Tab::Updater => b.push_div(column, general::updater_card(b)),
    };
@@ -169,7 +171,7 @@ fn hero(b: &Builder, all: &[PluginInfo]) -> RawDiv {
 /// The tab row shown when the native sidebar cannot host Sunbird's pages.
 fn tabs(b: &Builder, ui: &UiState) -> RawDiv {
    let mut bar = b.h_row(8.0, false);
-   for tab in Tab::ALL {
+   for tab in Tab::ALL.into_iter().filter(|tab| tab.shown()) {
       let variant = if ui.tab == tab {
          BtnVariant::Primary
       } else {

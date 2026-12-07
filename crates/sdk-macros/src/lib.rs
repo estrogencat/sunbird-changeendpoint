@@ -500,6 +500,37 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "arguments-handler",
+         grant:   None,
+         methods: &["command_with"],
+         items:   quote! {
+            /// A command registered with `commands::declare`, run with its
+            /// parameters' values in declared order. Without it, such a
+            /// command reaches `command` with the values as one line.
+            async fn command_with(
+               _tag: Tag,
+               _arguments: Vec<#imports::commands::Argument>,
+               _place: #imports::types::Place,
+            ) -> #imports::commands::Outcome {
+               #imports::commands::Outcome::None
+            }
+         },
+         forward: quote! {
+            impl #handlers::arguments_handler::Guest for SunbirdExports {
+               async fn run(
+                  tag: u32,
+                  arguments: Vec<#imports::commands::Argument>,
+                  place: #imports::types::Place,
+               ) -> #imports::commands::Outcome {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #imports::commands::Outcome::None;
+                  };
+                  <#ty as Plugin>::command_with(tag, arguments, place).await
+               }
+            }
+         },
+      },
+      Handler {
          export:  "gateway-handler",
          grant:   Some(("gateway", gateway)),
          methods: &["gateway_event"],

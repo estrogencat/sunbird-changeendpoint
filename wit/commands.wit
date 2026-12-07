@@ -1,18 +1,46 @@
 package sunbird:plugin@0.1.0;
 
 interface commands {
-   use types.{icon};
+   use types.{icon, snowflake};
 
    enum command-error { not-on-this-platform, taken }
 
-   resource command;
+   /// Why `declare` refused a command.
+   variant declare-error {
+      not-on-this-platform,
+      taken,
+      /// A parameter Discord would refuse, and why.
+      invalid-parameter(string),
+   }
 
-   /// Dropping the handle unregisters it.
-   register: func(tag: u32, name: string, description: string, icon: option<icon>) -> result<command, command-error>;
-}
+   enum parameter-kind { text, integer, number, boolean, user, channel, role }
 
-interface commands-handler {
-   use types.{place};
+   /// One value a command takes. Desktop lists it as an option in Discord's command UI; mobile
+   /// reads it from the words typed after `/name`, the last `text` parameter taking the rest.
+   record parameter {
+      /// Lowercase, without spaces, at most 32 characters.
+      name: string,
+      description: string,
+      kind: parameter-kind,
+      /// Required parameters come before optional ones.
+      required: bool,
+   }
+
+   variant value {
+      text(string),
+      integer(s64),
+      number(f64),
+      boolean(bool),
+      user(snowflake),
+      channel(snowflake),
+      role(snowflake),
+   }
+
+   /// A parameter's value, in declared order. Optional parameters left out are missing.
+   record argument {
+      name: string,
+      value: value,
+   }
 
    variant outcome {
       none,
@@ -22,5 +50,27 @@ interface commands-handler {
       send(string),
    }
 
+   resource command;
+
+   /// A command taking no parameters, run through `commands-handler.run` with whatever was typed
+   /// after `/name`. Dropping the handle unregisters it.
+   register: func(tag: u32, name: string, description: string, icon: option<icon>) -> result<command, command-error>;
+   /// A command taking `parameters`, run through `arguments-handler.run` with their values when
+   /// the plugin exports it, else through `commands-handler.run` with the values as one line.
+   /// Dropping the handle unregisters it.
+   declare: func(tag: u32, name: string, description: string, icon: option<icon>, parameters: list<parameter>) -> result<command, declare-error>;
+}
+
+interface commands-handler {
+   use types.{place};
+   use commands.{outcome};
+
    run: async func(tag: u32, args: string, place: place) -> outcome;
+}
+
+interface arguments-handler {
+   use types.{place};
+   use commands.{argument, outcome};
+
+   run: async func(tag: u32, arguments: list<argument>, place: place) -> outcome;
 }

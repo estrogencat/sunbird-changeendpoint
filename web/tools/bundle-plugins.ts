@@ -36,6 +36,51 @@ interface Packed {
   manifest: { description: string; warning?: string; unlisted?: boolean; platform?: Phoenix.Manifest['platform'] };
 }
 
+// web/discord.json's `loaders`, a Discord build that this Sunbird no longer runs on mapped to the last release
+// that did, as version.json's `discord_loaders`: the build's release, that release's loader version, and the CRC-32
+// of each desktop loader in it by platform (`linux-x86_64`, `macos-arm64`, `windows-x86_64`). The loaders come from
+// the release's site.tar.gz, which scripts/old-loaders.sh unpacks into web/loaders/<release>/ for the site to serve
+// at loaders/<release>/<file>, and each must match the CRC-32 that release's own version.json listed.
+interface DiscordLoader {
+  release: string;
+  version: string;
+  crcs: Record<string, number>;
+}
+const discordLoaders = (): Record<string, DiscordLoader> => {
+  const web = fileURLToPath(new URL('../', import.meta.url));
+  const builds: {
+    desktop?: Record<string, string>;
+    distros?: Record<string, { version: string; previous?: { version: string } }>;
+    loaders?: Record<string, string>;
+  } = JSON.parse(readFileSync(`${web}discord.json`, 'utf8'));
+  const tested = new Set([
+    ...Object.values(builds.desktop ?? {}),
+    ...Object.values(builds.distros ?? {}).flatMap((pin) => [pin.version, pin.previous?.version ?? []].flat()),
+  ]);
+  const map: Record<string, DiscordLoader> = {};
+  for (const [build, release] of Object.entries(builds.loaders ?? {})) {
+    if (!/^\d+(\.\d+)+$/.test(build)) throw new Error(`discord.json loaders: ${build} is not a dotted build`);
+    if (!/^v\d+\.\d+\.\d+$/.test(release)) throw new Error(`discord.json loaders: ${release} is not a release tag`);
+    if (tested.has(build)) throw new Error(`discord.json loaders: ${build} is pinned, so this release runs on it`);
+    const dir = `${web}loaders/${release}/`;
+    if (!existsSync(`${dir}version.json`)) throw new Error(`no ${dir}version.json, run scripts/old-loaders.sh first`);
+    const site: { loader: string; loader_crcs?: Record<string, number> } = JSON.parse(
+      readFileSync(`${dir}version.json`, 'utf8'),
+    );
+    const crcs: Record<string, number> = {};
+    for (const name of readdirSync(dir).sort()) {
+      const platform = name.match(/^(?:lib)?phoenix-((?:linux|macos|windows)-[\w]+)\.(?:so|dylib|dll)$/)?.[1];
+      if (platform === undefined) continue;
+      const crc = crc32(readFileSync(`${dir}${name}`));
+      if (site.loader_crcs?.[name] !== crc) throw new Error(`${dir}${name} is not the loader ${release} shipped`);
+      crcs[platform] = crc;
+    }
+    if (Object.keys(crcs).length === 0) throw new Error(`${dir} has no desktop loaders`);
+    map[build] = { release, version: site.loader, crcs };
+  }
+  return map;
+};
+
 // The `// @` lines crates/runtime reads in Header and permissions.rs.
 const banner = (manifest: Phoenix.Manifest): string => {
   const { permissions = [] } = manifest;
@@ -248,9 +293,12 @@ if (existsSync(so)) {
   );
   // Older runtimes read only `plugins`, so they never ask for a .wasm.
   const wasm_plugins = Object.fromEntries(wasm.map((name) => [name, crc32(readFileSync(`${out}${name}.wasm`))]));
+  // Last, and keyed by platform rather than file name: older launchers take the first `"loader"` and every
+  // `"<loader file>": <crc>` line of this file, so the map must never repeat either.
+  const discord_loaders = discordLoaders();
   writeFileSync(
     fileURLToPath(new URL('../version.json', import.meta.url)),
-    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins }, null, 2) + '\n',
+    JSON.stringify({ loader, loader_crcs, launcher_crcs, plugins, wasm_plugins, discord_loaders }, null, 2) + '\n',
   );
 } else {
   console.log('no libphoenix-android-arm64.so, leaving web/version.json as it is');

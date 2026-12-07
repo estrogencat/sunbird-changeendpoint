@@ -116,6 +116,8 @@ enum Press {
    Measure,
    ToggleStaff,
    ToggleRemoteShell,
+   /// Switches between the stable and prerelease update channels.
+   ToggleChannel,
    Back,
 }
 

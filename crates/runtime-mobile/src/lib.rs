@@ -40,6 +40,7 @@ use std::{
 use phoenix_hook::image::Image;
 #[cfg(target_os = "android")]
 use phoenix_runtime::update::{
+   LoaderUpdates,
    Slot,
    Update,
 };
@@ -375,7 +376,7 @@ impl Platform for Mobile {
                   )
                },
                |version| {
-                  if self.updates_loader() {
+                  if self.loader_updates().in_app() {
                      format!("Build {version}, tap to update in-app")
                   } else if cfg!(target_os = "ios") {
                      format!("Build {version}, patch a new IPA on the site")
@@ -407,8 +408,12 @@ impl Platform for Mobile {
    }
 
    #[cfg(target_os = "android")]
-   fn updates_loader(&self) -> bool {
-      loader::sunbird_signed()
+   fn loader_updates(&self) -> LoaderUpdates {
+      if loader::sunbird_signed() {
+         LoaderUpdates::InApp
+      } else {
+         LoaderUpdates::ByHand
+      }
    }
 
    #[cfg(target_os = "android")]

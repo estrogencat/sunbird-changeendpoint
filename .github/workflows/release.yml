@@ -16,6 +16,8 @@ jobs:
     name: CI
     permissions:
       contents: read
+      # ci.yml's fresh job cancels its own run when the branch is gone.
+      actions: write
     uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository]
 
   prepare:
@@ -31,12 +33,21 @@ jobs:
       default-branch: main
       version-command: nix run nixpkgs#fq -- -r .workspace.package.version Cargo.toml
 
+  # prepare has already published the release, but deploy-site.yml takes
+  # stable from it only once the build has attached its site.tar.gz.
   site:
     name: Site
     permissions:
       contents: write
-      pages: write
-      id-token: write
     needs: prepare
     if: ${{ needs.prepare.result == 'success' && needs.prepare.outputs.skip != 'true' }}
-    uses: ./.github/workflows/site.yml # zizmor: ignore[self-repository]
+    uses: ./.github/workflows/build-site.yml # zizmor: ignore[self-repository]
+
+  deploy:
+    name: Deploy
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    needs: site
+    uses: ./.github/workflows/deploy-site.yml # zizmor: ignore[self-repository]

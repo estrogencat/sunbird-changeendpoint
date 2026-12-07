@@ -385,12 +385,9 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
          return false;
       };
       steps[start..].iter().take(36).enumerate().any(|(n, step)| {
-         let Op::Offset { reg, base, offset } = step.op else {
+         let Some(reg) = insert_address(ix, step, insert) else {
             return false;
          };
-         if reg != base || usize::try_from(offset) != Ok(insert) {
-            return false;
-         }
          let mut arg = reg == first;
          for next in steps.iter().skip(start + n + 1).take(5) {
             if flow::calls(next) {
@@ -403,6 +400,26 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
          false
       })
    })
+}
+
+/// The register `step` points at an item's insert String: `add reg, insert`
+/// after the item's address, or the `lea reg, [items + index + insert]` macOS
+/// x64 folds that into.
+fn insert_address(ix: &Index<'_>, step: &crate::index::Step, insert: usize) -> Option<Reg> {
+   if let Op::Offset { reg, base, offset } = step.op {
+      return (reg == base && usize::try_from(offset) == Ok(insert)).then_some(reg);
+   }
+   if !matches!(step.native, Native::X86(Mnemonic::Lea)) {
+      return None;
+   }
+   let bytes = ix.image.read(step.at, usize::from(step.len))?;
+   let lea = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
+   if lea.memory_index() == Register::None
+      || lea.memory_displacement64() != u64::try_from(insert).ok()?
+   {
+      return None;
+   }
+   Reg::try_from(lea.op0_register().full_register().number()).ok()
 }
 
 #[cfg(test)]

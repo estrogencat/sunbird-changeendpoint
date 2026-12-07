@@ -1,0 +1,45 @@
+name: deploy-site
+# The only workflow that deploys assets.sunbird.tools. It builds nothing: it
+# serves the latest release's site.tar.gz at the root and the prerelease-build
+# release's under /prerelease/ (scripts/assemble-site.sh), so any run
+# publishes the current state of both channels.
+#
+# release.yml and prerelease.yml call it once their archive is attached. A
+# `release: published` trigger would not work: rust-release's prepare stage
+# creates the release already published with GITHUB_TOKEN, whose events start
+# no workflows, and it does so before the build attaches the archive.
+on:
+  workflow_call:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    # Every run reads the same releases, so the newest one wins.
+    concurrency:
+      group: pages
+      cancel-in-progress: true
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/assemble-site.sh
+            scripts/old-loaders.sh
+          sparse-checkout-cone-mode: false
+      - run: sh scripts/assemble-site.sh dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: dist
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

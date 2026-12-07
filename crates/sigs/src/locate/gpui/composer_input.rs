@@ -67,8 +67,8 @@ pub struct ComposerInput {
 }
 
 /// The caret observes both focus within the editor and window activation.
-/// Before logging the pair it reads the activation cell inline on Linux.
-/// Windows goes through the active-window test and its tracked getter.
+/// Before logging the pair it reads the activation cell inline on Linux x64.
+/// Windows and arm64 go through the active-window test and its tracked getter.
 fn active_window(ix: &Index<'_>) -> Found<usize> {
    let log = b"caret focus state changed";
    let f = ix.literal(log).one("rich-text caret focus change")?;
@@ -80,11 +80,7 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
       if ix.image.read(target, log.len()) == Some(log))
       })
       .ok_or("caret focus log")?;
-   let window = if ix.isa == Isa::Aarch64 {
-      parameter(ix, 1)
-   } else {
-      parameter(ix, 0).field(0, 8).field(0, 8)
-   };
+   let window = parameter(ix, 0).field(0, 8).field(0, 8);
    let mut offsets = Vec::new();
    let mut checks = Vec::new();
    let cell = |step: &crate::index::Step, regs: &Trace, window: &Expr| {
@@ -299,7 +295,7 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       return Err("composer does not draw the mention action's editor".to_owned());
    }
    let mut wrappers = Vec::new();
-   for site in ix.call_sites(update_entity) {
+   for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
       if f.size() > 192 {
          continue;
