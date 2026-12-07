@@ -493,12 +493,22 @@ pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
 /// It lets any version but 0 through. Spacebar's voice servers never speak
 /// DAVE, so with it made a `jmp` version 0 is accepted at session start and
 /// in transitions.
+///
+/// The version is the fourth argument, `r9w` on Win64 and `cx` on `SysV`.
 pub fn dave_downgrade_allow(image: &Image<'_>) -> Found<usize> {
-   let check = match Abi::of(image) {
-      Abi::Win64 => Pattern::new("66 45 85 C9 75 ?? 44 89 C3 48 89 D7 45 84 C0 75 ?? 80 BF ?? ?? 00 00 00 74 ?? C6 06 FF"),
-      Abi::SysV => return Err("the DAVE version check is only located on Windows".into()),
+   let (check, jne) = match Abi::of(image) {
+      Abi::Win64 => (
+         Pattern::new("66 45 85 C9 75 ?? 44 89 C3 48 89 D7 45 84 C0 75 ?? 80 BF ?? ?? 00 00 00 74 ?? C6 06 FF"),
+         4,
+      ),
+      Abi::SysV => (
+         Pattern::new(
+            "66 85 ?? 75 ?? 45 89 ?? 45 89 ?? 89 ?? 49 89 ?? 40 84 ?? 75 ?? 41 80 ?? ?? ?? ?? ?? 00 74 ?? C6 ?? FF",
+         ),
+         3,
+      ),
    };
-   Ok(one("DAVE version check", &image.scan(check))? + 4)
+   Ok(one("DAVE version check", &image.scan(check))? + jne)
 }
 
 /// Page 23's sidebar name, `Developer Options`, and the immediate holding its

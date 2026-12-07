@@ -357,6 +357,7 @@ fn check(
             }),
          );
          report("login form", sunbird::login_form(image).map(at));
+         report("DAVE downgrade allow", sunbird::dave_downgrade_allow(image).map(at));
          report(
             "token user ID",
             sunbird::token_user_id(image).and_then(|found| {
@@ -371,7 +372,6 @@ fn check(
             sunbird::preferred_regions_skip(image).map(at),
          );
          if abi == x86::Abi::Win64 {
-            report("DAVE downgrade allow", sunbird::dave_downgrade_allow(image).map(at));
             report("account switch", sunbird::account_switch(image).map(at));
             report("high-pass coefficients", sunbird::high_pass_coefficients(image).map(at));
          }
