@@ -1,9 +1,6 @@
 use std::{env, fs, path::PathBuf, ptr, sync::OnceLock};
 
-use phoenix_hook::{
-   image::Image,
-   x86::{self, Abi},
-};
+use phoenix_hook::{image::Image, x86};
 use phoenix_sigs::locate::sunbird;
 
 use crate::servers;
@@ -32,15 +29,26 @@ struct Installed {
 static INSTALLED: OnceLock<Installed> = OnceLock::new();
 static ORIGINAL: OnceLock<ForStackFn> = OnceLock::new();
 
+/// Phoenix's data directory, which `sunbird/` sits under.
 pub fn data_dir() -> PathBuf {
-   env::var_os("LIBDISCORD_DATA_DIR").map_or_else(
-      || {
-         env::var_os("LOCALAPPDATA")
-            .map_or_else(env::temp_dir, PathBuf::from)
-            .join("DiscordPhoenix")
-      },
-      PathBuf::from,
-   )
+   env::var_os("LIBDISCORD_DATA_DIR").map_or_else(default_data_dir, PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+fn default_data_dir() -> PathBuf {
+   env::var_os("XDG_DATA_HOME")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from)
+      .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+      .unwrap_or_else(env::temp_dir)
+      .join("discord-phoenix")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_data_dir() -> PathBuf {
+   env::var_os("LOCALAPPDATA")
+      .map_or_else(env::temp_dir, PathBuf::from)
+      .join("DiscordPhoenix")
 }
 
 pub fn media_url(url: &str) -> Option<String> {
@@ -157,9 +165,9 @@ fn relayed() -> Target {
       origin: servers::DISCORD_ORIGIN.to_owned(),
       gateway: String::new(),
    });
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    let relay = crate::relay::gateway();
-   #[cfg(not(windows))]
+   #[cfg(not(any(windows, target_os = "linux")))]
    let relay = None;
    let gateway = relay.unwrap_or_else(|| {
       log::warn!("endpoints: no built-in relay, expecting one at {}", servers::RELAY_GATEWAY);
@@ -175,12 +183,8 @@ fn relayed() -> Target {
 
 pub fn install(image: &Image<'static>) {
    let target = relayed();
-   if Abi::of(image) != Abi::Win64 {
-      log::warn!("endpoints: only Windows builds are supported, staying on Discord");
-      return;
-   }
    let found = match sunbird::endpoints(image) {
-      Ok(found) if sunbird::ENDPOINTS_PROLOGUE.at(image, found.func) => found,
+      Ok(found) if sunbird::endpoints_prologue(image).at(image, found.func) => found,
       Ok(found) => {
          log::warn!(
             "endpoints: prologue changed @ {:#x}, staying on Discord",
@@ -250,7 +254,7 @@ static TOKEN_PARSER: OnceLock<TokenParser> = OnceLock::new();
 
 fn install_token_user_id(image: &Image<'static>) -> Result<(), String> {
    let found = sunbird::token_user_id(image)?;
-   if !sunbird::ENDPOINTS_PROLOGUE.at(image, found.func) {
+   if !sunbird::token_user_id_prologue(image).at(image, found.func) {
       return Err(format!("prologue changed @ {:#x}", found.func));
    }
    let trampoline = unsafe {

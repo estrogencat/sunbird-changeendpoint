@@ -32,6 +32,10 @@ use crate::{
 const FRAME_PROLOGUE: Pattern =
    Pattern::new("55 41 57 41 56 41 55 41 54 56 57 53 48 81 EC ?? ?? ?? ??");
 
+/// `SysV` 6 pushes and `sub rsp, imm32`.
+const FRAME_PROLOGUE_SYSV: Pattern =
+   Pattern::new("55 41 57 41 56 41 55 41 54 53 48 81 EC ?? ?? ?? ??");
+
 /// A function entry [`Image::hook_entry`] can displace: whole instructions
 /// with no RIP-relative operand, at least 14 bytes.
 #[derive(Clone, Copy, Debug)]
@@ -270,6 +274,23 @@ pub const ENDPOINTS_PROLOGUE: Prologue = Prologue {
    len:     18,
 };
 
+/// `SysV` `Endpoints::for_stack` prologue: 2 pushes and `sub rsp, imm32`, ahead
+/// of `mov rbx, rdi`.
+pub const ENDPOINTS_PROLOGUE_SYSV: Prologue = Prologue {
+   pattern: Pattern::new("41 56 53 48 81 EC ?? ?? ?? ?? 48 89 FB"),
+   len:     13,
+};
+
+/// The prologue `Endpoints::for_stack` opens with on this image's ABI.
+#[must_use]
+pub fn endpoints_prologue(image: &Image<'_>) -> Prologue {
+   if Abi::of(image) == Abi::Win64 {
+      ENDPOINTS_PROLOGUE
+   } else {
+      ENDPOINTS_PROLOGUE_SYSV
+   }
+}
+
 /// `libdiscord`'s endpoint table builder, `fn(out, stack: u8) -> out`.
 #[derive(Clone, Copy, Debug)]
 pub struct Endpoints {
@@ -306,6 +327,8 @@ pub fn endpoints(image: &Image<'_>) -> Found<Endpoints> {
 /// The `je` that leaves `preferred_regions` out of the voice state update
 /// (op 4) when it is `None`: `cmp r64, -1; je past_the_field` just before the
 /// field name's load.
+///
+/// The register may be `r8..r15` (REX.B), as on Linux.
 pub fn preferred_regions_skip(image: &Image<'_>) -> Found<usize> {
    let leas = lea_index(image);
    let sites: Vec<usize> = image
@@ -318,11 +341,11 @@ pub fn preferred_regions_skip(image: &Image<'_>) -> Found<usize> {
    let head = image
       .read(start, 0x20)
       .ok_or("preferred_regions load is unmapped")?;
-   let found = Pattern::new("48 83 ?? FF 74 ??").find_in(head);
+   let found = Pattern::new("?? 83 ?? FF 74 ??").find_in(head);
    let &cmp = found
       .iter()
       .rev()
-      .find(|&&at| head[at + 2] & 0xF8 == 0xF8)
+      .find(|&&at| (0x48..=0x4F).contains(&head[at]) && head[at + 2] & 0xF8 == 0xF8)
       .ok_or("preferred_regions has no skip branch")?;
    let je = start + cmp + 4;
    let target = (je + 2).wrapping_add_signed(isize::from(head[cmp + 5].cast_signed()));
@@ -376,13 +399,20 @@ pub fn account_switch(image: &Image<'_>) -> Found<usize> {
 /// `fn(sret: *mut AnyElement, _, step: &u64, u8, _, _)`. Its entry jumps on
 /// the step, which is 0 while it asks for the email and password.
 pub fn login_form(image: &Image<'_>) -> Found<usize> {
-   /// `mov rax, [r8]; lea rcx, [table]; movsxd rax, [rcx + rax*4]; add rax,
-   /// rcx; jmp rax`, the jump on the step. Builds differ in what the frame
-   /// setup before it saves.
-   const DISPATCH: Pattern = Pattern::new("49 8B 00 48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 FF E0");
-   if Abi::of(image) != Abi::Win64 {
-      return Err("the login form is only located on Windows".into());
-   }
+   // `mov rax, [step]; lea table_reg, [table]; movsxd rax, [table_reg +
+   // rax*4]; add rax, table_reg; jmp rax`, the jump on the step, which sits in
+   // `r8` on Win64 and `rdx` on SysV. Builds differ in what the frame setup
+   // before it saves, and in the register that holds the table.
+   let (frame, dispatch) = match Abi::of(image) {
+      Abi::Win64 => (
+         FRAME_PROLOGUE,
+         Pattern::new("49 8B 00 48 8D 0D ?? ?? ?? ?? 48 63 04 81 48 01 C8 FF E0"),
+      ),
+      Abi::SysV => (
+         FRAME_PROLOGUE_SYSV,
+         Pattern::new("48 8B 02 48 8D ?? ?? ?? ?? ?? 48 63 04 ?? 48 01 ?? FF E0"),
+      ),
+   };
    let leas = lea_index(image);
    let mut funcs: Vec<usize> = image
       .find_bytes(b"Forgot your password?")
@@ -391,7 +421,7 @@ pub fn login_form(image: &Image<'_>) -> Found<usize> {
       .filter_map(|site| image.function_containing(site))
       .filter(|&func| {
          image.read(func, 0x60).is_some_and(|head| {
-            FRAME_PROLOGUE.find_in(head).first() == Some(&0) && !DISPATCH.find_in(head).is_empty()
+            frame.find_in(head).first() == Some(&0) && !dispatch.find_in(head).is_empty()
          })
       })
       .collect();
@@ -409,20 +439,47 @@ pub struct TokenUserId {
    pub len:  usize,
 }
 
+/// `SysV` token parser prologue: 4 pushes, `sub rsp, imm8` and `mov rax, [rdi]`.
+pub const TOKEN_USER_ID_PROLOGUE_SYSV: Prologue = Prologue {
+   pattern: Pattern::new("41 57 41 56 41 54 53 48 83 EC ?? 48 8B 07"),
+   len:     14,
+};
+
+/// The prologue the token parser opens with on this image's ABI.
+#[must_use]
+pub fn token_user_id_prologue(image: &Image<'_>) -> Prologue {
+   if Abi::of(image) == Abi::Win64 {
+      ENDPOINTS_PROLOGUE
+   } else {
+      TOKEN_USER_ID_PROLOGUE_SYSV
+   }
+}
+
 /// It splits the token on `.` and base64-decodes the first part as the ID,
 /// which only Discord's token format satisfies.
+///
+/// On `SysV` the compiler keeps the split in a loop, so the parser is found by
+/// its entry: the token's string data and length loaded through `&&Token`.
 pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
-   let parser = match Abi::of(image) {
-      Abi::Win64 => Pattern::new(
+   let (parser, loads) = match Abi::of(image) {
+      Abi::Win64 => (
+         Pattern::new(
          "55 56 57 48 81 EC ?? ?? ?? ?? 48 8D AC 24 ?? ?? ?? ?? 48 C7 45 ?? FE FF FF FF 48 8B 01 \
           48 8B 70 ?? 48 8B 40 ?? 48 C7 45 ?? 00 00 00 00 48 89 45 ?? 48 8D 55 ?? 48 89 75 ?? \
           48 89 45 ?? 48 C7 45 ?? 00 00 00 00 48 89 45 ?? 48 B8 2E 00 00 00 2E 00 00 00",
+         ),
+         32,
       ),
-      Abi::SysV => return Err("the token parser is only located on Windows".into()),
+      Abi::SysV => (
+         Pattern::new(
+            "41 57 41 56 41 54 53 48 83 EC ?? 48 8B 07 48 8B ?? ?? 4C 8B ?? ??",
+         ),
+         17,
+      ),
    };
    let func = one("token user ID parser", &image.scan(parser))?;
    let head = image
-      .read(func + 32, 8)
+      .read(func + loads, 8)
       .ok_or("token user ID parser is unreadable")?;
    Ok(TokenUserId {
       func,

@@ -350,10 +350,20 @@ fn check(
          report(
             "endpoints",
             sunbird::endpoints(image).and_then(|found| {
-               sunbird::ENDPOINTS_PROLOGUE
+               sunbird::endpoints_prologue(image)
                   .at(image, found.func)
                   .then(|| format!("{} (string_from {})", at(found.func), at(found.string_from)))
-                  .ok_or_else(|| "prologue changed".to_owned())
+                  .ok_or_else(|| format!("prologue changed @ {}", at(found.func)))
+            }),
+         );
+         report("login form", sunbird::login_form(image).map(at));
+         report(
+            "token user ID",
+            sunbird::token_user_id(image).and_then(|found| {
+               sunbird::token_user_id_prologue(image)
+                  .at(image, found.func)
+                  .then(|| format!("{} (data +{:#x}, len +{:#x})", at(found.func), found.data, found.len))
+                  .ok_or_else(|| format!("prologue changed @ {}", at(found.func)))
             }),
          );
          report(
@@ -362,8 +372,6 @@ fn check(
          );
          if abi == x86::Abi::Win64 {
             report("DAVE downgrade allow", sunbird::dave_downgrade_allow(image).map(at));
-            report("token user ID", sunbird::token_user_id(image).map(|found| at(found.func)));
-            report("login form", sunbird::login_form(image).map(at));
             report("account switch", sunbird::account_switch(image).map(at));
             report("high-pass coefficients", sunbird::high_pass_coefficients(image).map(at));
          }
