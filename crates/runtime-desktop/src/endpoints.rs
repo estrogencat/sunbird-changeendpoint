@@ -72,7 +72,10 @@ pub fn media_url(url: &str) -> Option<String> {
       }
    }
    if let Some(external) = external_url(url) {
-      return Some(external);
+      return Some(without_proxy_options(&external).unwrap_or(external));
+   }
+   if let Some(direct) = without_proxy_options(url) {
+      return Some(direct);
    }
    if DISCORD_APP_ASSETS
       .iter()
@@ -133,6 +136,42 @@ fn external_url(url: &str) -> Option<String> {
    let (_, rest) = rest.split_once('/')?;
    let (scheme, rest) = rest.split_once('/')?;
    matches!(scheme, "http" | "https").then(|| format!("{scheme}://{rest}"))
+}
+
+/// Options Phoenix adds for Discord's media proxy. Other hosts may refuse
+/// them (fxtwitter answers 530), so they are dropped for any host that is
+/// neither Discord's nor a server's CDN.
+const PROXY_OPTIONS: [&str; 5] = ["format", "quality", "width", "height", "animated"];
+
+fn without_proxy_options(url: &str) -> Option<String> {
+   let (base, query) = url.split_once('?')?;
+   let host = base.strip_prefix("https://")?.split('/').next()?;
+   if host.ends_with(".discordapp.net") || host.ends_with(".discordapp.com") || serves_media(host) {
+      return None;
+   }
+   let kept: Vec<&str> = query
+      .split('&')
+      .filter(|param| !PROXY_OPTIONS.contains(&param.split('=').next().unwrap_or(param)))
+      .collect();
+   if kept.len() == query.split('&').count() {
+      return None;
+   }
+   Some(if kept.is_empty() {
+      base.to_owned()
+   } else {
+      format!("{base}?{}", kept.join("&"))
+   })
+}
+
+/// Whether `host` is a server's CDN, which takes the same options as
+/// Discord's media proxy.
+fn serves_media(host: &str) -> bool {
+   servers::routes().servers().any(|(_, server)| {
+      [&server.cdn, &server.media].into_iter().flatten().any(|url| {
+         let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
+         rest.split('/').next() == Some(host)
+      })
+   })
 }
 
 #[derive(serde::Deserialize)]
@@ -391,7 +430,27 @@ fn rewrite(out: *mut u8, installed: &Installed) {
 
 #[cfg(test)]
 mod tests {
-   use super::external_url;
+   use super::{external_url, without_proxy_options};
+
+   #[test]
+   fn drops_proxy_options_on_other_hosts() {
+      assert_eq!(
+         without_proxy_options(
+            "https://gif.fxtwitter.com/tweet_video/a.webp?format=webp&width=386&height=330"
+         )
+         .as_deref(),
+         Some("https://gif.fxtwitter.com/tweet_video/a.webp")
+      );
+      assert_eq!(
+         without_proxy_options("https://example.test/a.gif?ex=1&hm=2&animated=true").as_deref(),
+         Some("https://example.test/a.gif?ex=1&hm=2")
+      );
+      assert_eq!(without_proxy_options("https://example.test/a.gif?ex=1"), None);
+      assert_eq!(
+         without_proxy_options("https://media.discordapp.net/attachments/1/2/a.png?width=10"),
+         None
+      );
+   }
 
    #[test]
    fn unwraps_discord_external_image_proxies() {
