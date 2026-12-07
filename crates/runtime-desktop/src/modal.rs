@@ -1510,84 +1510,125 @@ unsafe extern "C" fn modal_button_callback(
       }
       // SAFETY: `self_ptr` points to `RcInner.action_id`.
       let id = unsafe { *self_ptr };
-      let Some(action) = lookup_modal_action(id) else {
-         return;
-      };
-      match action {
-         ModalAction::Close => close_active(),
-         ModalAction::PageButton(cb) => page_work(move || cb()),
-         ModalAction::Switch(_) | ModalAction::Select(_) => {},
-         ModalAction::CopyCode => {
-            if let Some(code) = read_field(app, FieldSlot::Code) {
-               match phoenix_ui_desktop::copy(&code) {
-                  Ok(()) => phoenix_ui_desktop::toast("Copied plugin source"),
-                  Err(err) => phoenix_ui_desktop::toast(&format!("Copy failed: {err}")),
-               }
-            }
-         },
-         ModalAction::SaveCode(plugin) => {
-            let Some(code) = read_field(app, FieldSlot::Code) else {
-               set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
-               return;
-            };
-            save_code(&plugin, &code);
-         },
-         ModalAction::TogglePreview => toggle_preview(app),
-         ModalAction::SubmitInstallUrl => {
-            let target = match active_modal().active.as_ref() {
-               Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
-               _ => return,
-            };
-            match target {
-               FieldTarget::Install => {},
-               FieldTarget::Setting(field) => {
-                  save_setting(app, &field);
-                  return;
-               },
-               FieldTarget::Prompt(prompt) => {
-                  let Some(raw) = read_field(app, FieldSlot::Url) else {
-                     set_install_status(FieldStatus::Failed(
-                        "Could not read the text field".to_owned(),
-                     ));
-                     return;
-                  };
-                  let text = raw.trim().to_owned();
-                  if text.is_empty() {
-                     return;
-                  }
-                  close_active();
-                  std::thread::spawn(move || (prompt.on_submit)(text));
-                  return;
-               },
-            }
-            let Some(raw) = read_field(app, FieldSlot::Url) else {
-               set_install_status(FieldStatus::Failed("Could not read URL field".to_owned()));
-               return;
-            };
-            let url = raw.trim().to_owned();
-            if url.is_empty() {
-               set_install_status(FieldStatus::Failed(
-                  "Enter an https:// link to a plugin .js file".to_owned(),
-               ));
-               return;
-            }
-            set_install_status(FieldStatus::Working(
-               "Downloading and installing plugin...".to_owned(),
-            ));
-            std::thread::spawn(move || {
-               match phoenix_runtime::install(&url) {
-                  Ok(installed) => {
-                     close_active();
-                     phoenix_ui_desktop::toast(&installed.to_string());
-                  },
-                  Err(err) => {
-                     set_install_status(FieldStatus::Failed(err.to_string()));
-                  },
-               }
-            });
-         },
+      if let Some(action) = lookup_modal_action(id) {
+         run_action(action, app);
       }
    });
+}
+
+/// Runs the open modal's main action for Enter, as its primary button would:
+/// a field modal's submit, or a page's primary footer button. Pages holding a
+/// multiline field keep Enter for new lines. Returns whether it ran.
+pub fn submit_on_enter(app: *mut c_void) -> bool {
+   let action = match active_modal().active.as_ref() {
+      Some(ActiveModal::InstallUrl(inst)) if !matches!(inst.status, FieldStatus::Working(_)) => {
+         ModalAction::SubmitInstallUrl
+      },
+      Some(ActiveModal::Page { spec, .. }) if !spec.sections.iter().any(multiline) => {
+         let Some(primary) = spec.sections.iter().find_map(|section| {
+            match section {
+               ModalSection::Footer(buttons) => buttons.iter().find(|button| button.primary),
+               _ => None,
+            }
+         }) else {
+            return false;
+         };
+         ModalAction::PageButton(Arc::clone(&primary.on_press))
+      },
+      _ => return false,
+   };
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_action(action, app)));
+   true
+}
+
+/// Whether `section` holds a multiline field.
+fn multiline(section: &ModalSection) -> bool {
+   fn holds(node: &PageNode) -> bool {
+      matches!(node.kind, PageKind::Input { multiline: true, .. })
+         || node.children.iter().any(holds)
+   }
+   match section {
+      ModalSection::Tree { root, .. } => holds(root),
+      _ => false,
+   }
+}
+
+/// What a modal button or Enter does, with the live `app` for reading fields.
+fn run_action(action: ModalAction, app: *mut c_void) {
+   match action {
+      ModalAction::Close => close_active(),
+      ModalAction::PageButton(cb) => page_work(move || cb()),
+      ModalAction::Switch(_) | ModalAction::Select(_) => {},
+      ModalAction::CopyCode => {
+         if let Some(code) = read_field(app, FieldSlot::Code) {
+            match phoenix_ui_desktop::copy(&code) {
+               Ok(()) => phoenix_ui_desktop::toast("Copied plugin source"),
+               Err(err) => phoenix_ui_desktop::toast(&format!("Copy failed: {err}")),
+            }
+         }
+      },
+      ModalAction::SaveCode(plugin) => {
+         let Some(code) = read_field(app, FieldSlot::Code) else {
+            set_editor_status(FieldStatus::Failed("Could not read text field".to_owned()));
+            return;
+         };
+         save_code(&plugin, &code);
+      },
+      ModalAction::TogglePreview => toggle_preview(app),
+      ModalAction::SubmitInstallUrl => {
+         let target = match active_modal().active.as_ref() {
+            Some(ActiveModal::InstallUrl(inst)) => inst.target.clone(),
+            _ => return,
+         };
+         match target {
+            FieldTarget::Install => {},
+            FieldTarget::Setting(field) => {
+               save_setting(app, &field);
+               return;
+            },
+            FieldTarget::Prompt(prompt) => {
+               let Some(raw) = read_field(app, FieldSlot::Url) else {
+                  set_install_status(FieldStatus::Failed(
+                     "Could not read the text field".to_owned(),
+                  ));
+                  return;
+               };
+               let text = raw.trim().to_owned();
+               if text.is_empty() {
+                  return;
+               }
+               close_active();
+               std::thread::spawn(move || (prompt.on_submit)(text));
+               return;
+            },
+         }
+         let Some(raw) = read_field(app, FieldSlot::Url) else {
+            set_install_status(FieldStatus::Failed("Could not read URL field".to_owned()));
+            return;
+         };
+         let url = raw.trim().to_owned();
+         if url.is_empty() {
+            set_install_status(FieldStatus::Failed(
+               "Enter an https:// link to a plugin .js file".to_owned(),
+            ));
+            return;
+         }
+         set_install_status(FieldStatus::Working(
+            "Downloading and installing plugin...".to_owned(),
+         ));
+         std::thread::spawn(move || {
+            match phoenix_runtime::install(&url) {
+               Ok(installed) => {
+                  close_active();
+                  phoenix_ui_desktop::toast(&installed.to_string());
+               },
+               Err(err) => {
+                  set_install_status(FieldStatus::Failed(err.to_string()));
+               },
+            }
+         });
+      },
+   }
 }
 
 // ---------------------------------------------------------------------------
@@ -3766,8 +3807,20 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                _ => None,
             }
          });
+         let buttons = buttons.flatten().collect::<Vec<_>>();
+         // A page with a main action closes on Cancel left of it, as Discord's
+         // own dialogs do; others close on Close, rightmost.
+         let dialog = buttons.iter().any(|button| button.primary);
          let mut footer = Vec::new();
-         for (index, button) in buttons.flatten().enumerate() {
+         if dialog {
+            footer.extend(footer_button(
+               "sunbird-modal-close",
+               "Cancel",
+               BtnVariant::Secondary,
+               ModalAction::Close,
+            ));
+         }
+         for (index, button) in buttons.into_iter().enumerate() {
             let variant = if button.danger {
                BtnVariant::Critical
             } else if button.primary {
@@ -3782,12 +3835,14 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                ModalAction::PageButton(Arc::clone(&button.on_press)),
             ));
          }
-         footer.extend(footer_button(
-            "sunbird-modal-close",
-            "Close",
-            BtnVariant::Secondary,
-            ModalAction::Close,
-         ));
+         if !dialog {
+            footer.extend(footer_button(
+               "sunbird-modal-close",
+               "Close",
+               BtnVariant::Secondary,
+               ModalAction::Close,
+            ));
+         }
          (spec.title, None, 3, body, footer)
       },
       Snapshot::Choice(spec) => {

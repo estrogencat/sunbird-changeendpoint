@@ -63,6 +63,10 @@ stdenv.mkDerivation {
   CARGO_NET_OFFLINE = "true";
   PLUGIN_PACK = lib.getExe pluginPack;
   dontConfigure = true;
+  # The sandbox has no network for web/external.json's downloads, so this package ships only in-tree plugins.
+  postPatch = ''
+    echo '[]' > web/external.json
+  '';
 
   buildPhase = ''
     runHook preBuild

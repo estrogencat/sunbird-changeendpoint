@@ -144,6 +144,7 @@ jobs:
           mv desktop/desktop-macOS-ARM64/x86_64-apple-darwin/release/libphoenix.dylib web/plugins/libphoenix-macos-x86_64.dylib
           cp scripts/sunbird-linux.sh web/plugins/sunbird-linux.sh
           cp scripts/sunbird-macos.sh web/plugins/sunbird-macos.sh
+          cp scripts/install-discord.sh web/plugins/install-discord.sh
       - run: gh release download v0.5.1 --repo "$GITHUB_REPOSITORY" --dir web/plugins --pattern 'libphoenix-arm*.so'
         env:
           GH_TOKEN: ${{ github.token }}

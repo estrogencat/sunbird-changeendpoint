@@ -14,7 +14,7 @@ wasmtime::component::bindgen!({
    },
    with: {
       "sunbird:plugin/appearance.look": crate::wasm::appearance::Look,
-      "sunbird:plugin/commands.command": crate::wasm::imports::Command,
+      "sunbird:plugin/commands.command": crate::wasm::commands::Command,
       "sunbird:plugin/discord.interceptor": crate::wasm::imports::Interceptor,
       "sunbird:plugin/entities.attachment": crate::wasm::entities::Entity,
       "sunbird:plugin/entities.body": crate::wasm::entities::Body,
@@ -31,7 +31,9 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/regex.pattern": crate::wasm::regex::Pattern,
       "sunbird:plugin/tweaks.held": crate::wasm::imports::Held,
       "sunbird:plugin/ui.action": crate::wasm::actions::Action,
+      "sunbird:plugin/ui.completions": crate::wasm::completions::Completions,
       "sunbird:plugin/ui.decorator": crate::wasm::decorations::Decorator,
+      "sunbird:plugin/ui.gif-action": crate::wasm::actions::GifAction,
       "sunbird:plugin/ui.mounted": crate::wasm::imports::Mounted,
       "sunbird:plugin/ui.node": crate::wasm::imports::Node,
       "sunbird:plugin/ui.profile-tab": crate::wasm::tabs::ProfileTab,

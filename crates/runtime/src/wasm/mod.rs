@@ -14,7 +14,9 @@
 
 pub mod actions;
 pub mod appearance;
+pub mod completions;
 mod bindings;
+pub mod commands;
 pub mod decorations;
 pub mod endpoint;
 pub mod entities;
@@ -155,7 +157,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 21] = [
+const GRANTED: [(&str, Option<Permission>); 22] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -175,6 +177,7 @@ const GRANTED: [(&str, Option<Permission>); 21] = [
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
    ("messages", Some(Permission::Messages)),
+   ("native", Some(Permission::Native)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -187,6 +190,7 @@ pub struct Guest {
    table:    ResourceTable,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
+   gif_handler: bool,
    blocking: bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -222,6 +226,8 @@ pub struct Exports {
    discord:       Option<handlers::discord_handler::Guest>,
    discord_write: Option<handlers::discord_write_handler::Guest>,
    messages:      Option<handlers::messages_handler::Guest>,
+   commands:      Option<handlers::commands_handler::Guest>,
+   gif:           Option<handlers::gif_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -250,6 +256,8 @@ impl Exports {
          discord:       optional!(discord_handler),
          discord_write: optional!(discord_write_handler),
          messages:      optional!(messages_handler),
+         commands:      optional!(commands_handler),
+         gif:           optional!(gif_handler),
       })
    }
 }
@@ -694,6 +702,7 @@ impl Host {
          session:  Arc::downgrade(&session),
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
+         gif_handler: false,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
@@ -721,6 +730,7 @@ impl Host {
          if now != token {
             return;
          }
+         store.data_mut().gif_handler = instance.gif.is_some();
          session.start(Live { store, instance });
          *state = Lifecycle::Running {
             session: Arc::clone(&session),
@@ -1001,6 +1011,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(&self.shared.name);
    }
 
    /// Marks a start under `token` failed, unless something overtook it.
@@ -1024,6 +1035,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(&self.shared.name);
    }
 
    /// Restarts after a backoff when `session`, which trapped, still runs the

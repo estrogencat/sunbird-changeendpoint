@@ -44,9 +44,41 @@ pub struct Entry {
 }
 
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+static WASM_ENTRIES: Mutex<Vec<(u64, Entry)>> = Mutex::new(Vec::new());
 
 pub fn sync(entries: Vec<Entry>) {
    *ENTRIES.lock().unwrap_or_else(PoisonError::into_inner) = entries;
+}
+
+/// Registers a wasm plugin's slash command for Discord's `/` list.
+pub fn add_wasm(
+   command: &phoenix_runtime::WasmCommand,
+) -> Result<(), phoenix_runtime::CommandRefusal> {
+   let js = ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut wasm = WASM_ENTRIES.lock().unwrap_or_else(PoisonError::into_inner);
+   if js.iter().any(|entry| entry.name == command.name)
+      || wasm.iter().any(|(_, entry)| entry.name == command.name)
+   {
+      return Err(phoenix_runtime::CommandRefusal::Taken);
+   }
+   drop(js);
+   wasm.push((
+      command.id,
+      Entry {
+         name:        command.name.clone(),
+         description: command.description.clone(),
+         plugin:      command.plugin.clone(),
+      },
+   ));
+   drop(wasm);
+   Ok(())
+}
+
+pub fn remove_wasm(id: u64) {
+   WASM_ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|(entry_id, _)| *entry_id != id);
 }
 
 /// The plugins' commands, and `/debug` unless a plugin took its name.
@@ -55,6 +87,16 @@ pub fn entries() -> Vec<Entry> {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
+   for (_, entry) in WASM_ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+   {
+      if !entries.iter().any(|existing| existing.name == entry.name) {
+         entries.push(entry.clone());
+      }
+   }
+   entries.sort_by(|left, right| left.name.cmp(&right.name));
    if !entries
       .iter()
       .any(|entry| entry.name == phoenix_runtime::debug::COMMAND)

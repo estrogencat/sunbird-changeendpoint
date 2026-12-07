@@ -24,8 +24,10 @@ use crate::{
    Gesture,
    IconSpec,
    MenuTarget,
+   PickedGif,
    TapModifiers,
    WasmAction,
+   WasmGifAction,
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
@@ -35,6 +37,7 @@ use crate::{
       },
       imports::{
          icon_uri,
+         next_id,
          refusal,
       },
       lock,
@@ -64,6 +67,27 @@ impl Drop for Action {
 
 impl ui::HostAction for Guest {
    fn drop(&mut self, action: Resource<Action>) -> wasmtime::Result<()> {
+      self.table.delete(action)?;
+      Ok(())
+   }
+}
+
+static GIF_REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+
+/// A plugin's row in the GIF picker's menu, which it takes down when dropped.
+pub struct GifAction(WasmGifAction);
+
+impl Drop for GifAction {
+   fn drop(&mut self) {
+      lock(&GIF_REGISTRATIONS).retain(|registration| registration.id != self.0.id);
+      if let Some(platform) = crate::platform() {
+         platform.gif_action_removed(&self.0);
+      }
+   }
+}
+
+impl ui::HostGifAction for Guest {
+   fn drop(&mut self, action: Resource<GifAction>) -> wasmtime::Result<()> {
       self.table.delete(action)?;
       Ok(())
    }
@@ -135,6 +159,32 @@ impl Guest {
       action: ui::MenuAction,
    ) -> Result<Resource<Action>, ui::UiError> {
       self.register_action(tag, from_wit(target), action)
+   }
+
+   pub(crate) fn add_gif_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<GifAction>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      if !self.gif_handler {
+         return Err(ui::UiError::Refused);
+      }
+      let action = WasmGifAction {
+         id:     next_id(),
+         plugin: self.plugin.name.clone(),
+         row:    self.choice(row)?,
+      };
+      platform.gif_action_added(&action).map_err(refusal)?;
+      lock(&GIF_REGISTRATIONS).push(Registration {
+         id:      action.id,
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(GifAction(action))
+         .map_err(|_| ui::UiError::Failed)
    }
 
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {
@@ -391,6 +441,30 @@ pub fn press(id: u64, child: Option<u32>, message: &str) {
          accessor.with(|mut access| access.get().table.delete(message))?;
          lease.end();
          pressed
+      })
+   }));
+}
+
+pub fn gif_press(id: u64, gif: PickedGif) {
+   let Some((session, tag)) = lock(&GIF_REGISTRATIONS)
+      .iter()
+      .find(|registration| registration.id == id)
+      .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
+   else {
+      return;
+   };
+   let gif = ui::PickedGif {
+      url:    gif.url,
+      src:    gif.src,
+      width:  gif.width,
+      height: gif.height,
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         match instance.gif.as_ref() {
+            Some(handler) => handler.call_on_gif_action(accessor, tag, gif).await,
+            None => Ok(()),
+         }
       })
    }));
 }

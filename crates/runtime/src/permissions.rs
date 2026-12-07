@@ -31,7 +31,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, discord, discord-read, discord-write, \
-       http, messages, hooks"
+       http, messages, hooks, native"
    )]
    Unknown(String),
 }
@@ -53,8 +53,11 @@ pub enum Permission {
    /// Reading and rewriting message and composer text.
    Messages,
    /// Host modules, the raw view tree and outgoing gateway frames. Implies the
-   /// rest.
+   /// rest but `Native`.
    Hooks,
+   /// `phoenix.native` and the plugin's own native library, which reaches
+   /// anything. Granted only once the user accepts it (`crate::native`).
+   Native,
 }
 
 impl Permission {
@@ -68,6 +71,7 @@ impl Permission {
          Self::Http => "Web requests",
          Self::Messages => "Messages",
          Self::Hooks => "Hooks",
+         Self::Native => "Native code",
       }
    }
 
@@ -81,6 +85,7 @@ impl Permission {
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
          Self::Hooks => "full access",
+         Self::Native => "runs its own code, unchecked",
       }
    }
 }
@@ -95,6 +100,7 @@ impl fmt::Display for Permission {
          Self::Http => "http",
          Self::Messages => "messages",
          Self::Hooks => "hooks",
+         Self::Native => "native",
       })
    }
 }
@@ -111,6 +117,7 @@ impl FromStr for Permission {
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
          "hooks" => Ok(Self::Hooks),
+         "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
       }
    }
@@ -437,7 +444,8 @@ impl Permissions {
       match self {
          Self::Console => true,
          Self::Declared(declared) => {
-            declared.contains(&permission) || declared.contains(&Permission::Hooks)
+            declared.contains(&permission)
+               || (permission != Permission::Native && declared.contains(&Permission::Hooks))
          },
       }
    }
@@ -588,6 +596,17 @@ mod tests {
          );
       }
       assert!(Permissions::Console.points_anywhere());
+   }
+
+   #[test]
+   fn hooks_do_not_imply_native_code() {
+      let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
+      assert!(hooks.allows(Permission::Http));
+      assert!(!hooks.allows(Permission::Native));
+      assert_eq!(
+         hooks.widened(&"// @permissions hooks native".parse().unwrap()),
+         [Permission::Native]
+      );
    }
 
    #[test]

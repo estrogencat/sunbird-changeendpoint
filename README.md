@@ -15,7 +15,7 @@ A client modification and plugin platform for Discord Phoenix.
 
 Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Underneath is a sandboxed TypeScript runtime with its own typed plugin API.
 
-Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is needed, and on desktop Discord's own files stay untouched, so a Discord update does not undo the mod.
+Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is needed, and on desktop the mod never patches Discord's files, so a Discord update does not undo it.
 
 Phoenix is still an unreleased alpha, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Alpha bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
@@ -61,11 +61,11 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 |---|---|
 | [`clear-urls`](plugins/clear-urls) | Removes tracking parameters from links you send and receive |
 | [`dearrow`](plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
-| [`fakenitro`](plugins/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
+| [`fakenitro`](https://github.com/sunbird-tools/plugins/tree/main/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
 | [`fix-embeds`](plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
-| [`keyword-notify`](plugins/keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
+| [`keyword-notify`](https://github.com/sunbird-tools/plugins/tree/main/keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
 | [`message-latency`](plugins/message-latency) | Flags messages with high send latency |
-| [`message-logger`](plugins/message-logger) | Keeps deleted messages and edit history |
+| [`message-logger`](https://github.com/sunbird-tools/plugins/tree/main/message-logger) | Keeps deleted messages and edit history |
 | [`no-reply-mention`](plugins/no-reply-mention) | Stops your replies from pinging the person you reply to |
 | [`quick-delete`](plugins/quick-delete) | Adds a message action that deletes your message without asking to confirm |
 | [`silent-message-toggle`](plugins/silent-message-toggle) | Sends messages without notifying anyone, always or when they start with a prefix |
@@ -82,10 +82,10 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 |---|---|
 | [`global-badges`](plugins/global-badges) | Shows user badges from other Discord client mods on profiles |
 | [`member-count`](plugins/member-count) | Shows how many members a server has, and how many are online, in its tooltip in the server list (Desktop) |
-| [`permissions-viewer`](plugins/permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |
-| [`platform-indicators`](plugins/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
+| [`permissions-viewer`](https://github.com/sunbird-tools/plugins/tree/main/permissions-viewer) | Shows someone's roles and permissions on a server and in a channel |
+| [`platform-indicators`](https://github.com/sunbird-tools/plugins/tree/main/platform-indicators) | Shows which devices people are online from: desktop, mobile, web or console |
 | [`read-all`](plugins/read-all) | Adds a button under Home in the server list that marks every server as read (Desktop) |
-| [`reviewdb`](plugins/reviewdb) | Adds a ReviewDB tab to user profiles |
+| [`reviewdb`](https://github.com/sunbird-tools/plugins/tree/main/reviewdb) | Adds a ReviewDB tab to user profiles |
 | [`server-list-indicators`](plugins/server-list-indicators) | Shows online friend and server counts under Home in the desktop server list |
 | [`session-notifier`](plugins/session-notifier) | Notifies you when your account signs in on a new device |
 | [`show-timeout-duration`](plugins/show-timeout-duration) | Shows remaining timeout duration beside usernames |

@@ -83,7 +83,8 @@ pub(crate) fn imm_of(value: Value, regs: &Regs) -> Option<u64> {
 
 /// A direct call, or one [`Op`] leaves as [`Op::Other`] since its target
 /// is only in a register or memory.
-pub(crate) const fn calls(step: &Step) -> bool {
+#[must_use]
+pub const fn calls(step: &Step) -> bool {
    match step.native {
       _ if matches!(step.op, Op::Call(_)) => true,
       #[cfg(desktop_locators)]

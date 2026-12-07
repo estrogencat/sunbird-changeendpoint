@@ -63,7 +63,7 @@ dependencies = [
 
 [[package]]
 name = "clear-urls"
-version = "0.2.0"
+version = "0.4.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -110,13 +110,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fakenitro"
-version = "0.7.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
 name = "favorite-anything"
 version = "0.4.2"
 dependencies = [
@@ -144,8 +137,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "gif-provider-switcher"
-version = "0.4.0"
+name = "gif-names"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -204,13 +197,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "keyword-notify"
-version = "1.0.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -258,13 +244,6 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "message-latency"
 version = "0.2.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
-name = "message-logger"
-version = "0.4.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -354,20 +333,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "permissions-viewer"
-version = "1.0.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
-name = "platform-indicators"
-version = "1.0.1"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
 name = "prettyplease"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -410,22 +375,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "relationship-notifier"
-version = "1.0.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
 name = "reverse-image-search"
 version = "1.0.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
-name = "reviewdb"
-version = "0.2.2"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -550,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -559,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -16,6 +16,12 @@ use phoenix_hook::image::Image;
 mod geometry;
 mod radius;
 
+/// Whether native libraries' draw callbacks run, as the renderer draw is
+/// hooked.
+pub fn draw_hooked() -> bool {
+   radius::DRAW_HOOKED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Installs the cross-platform `--radius-scale` Scene hook during `prepare()`.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    radius::install(image, ix);

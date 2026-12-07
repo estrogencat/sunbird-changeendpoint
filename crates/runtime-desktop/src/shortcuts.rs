@@ -157,7 +157,10 @@ pub mod linux {
          NonNull,
       },
       sync::{
+         Mutex,
+         MutexGuard,
          OnceLock,
+         PoisonError,
          atomic::{
             AtomicPtr,
             AtomicU32,
@@ -332,6 +335,8 @@ pub mod linux {
             MODIFIERS.store(state, Ordering::Relaxed);
          }
          if !key {
+            // SAFETY: `event` is a live xcb event returned by `next`.
+            unsafe { input::x11_event(event) };
             return event;
          }
          // SAFETY: xcb hands the caller each event to free.
@@ -359,22 +364,30 @@ pub mod linux {
       let original = unsafe {
          std::mem::transmute::<*mut c_void, AddDispatcher>(ADD_DISPATCHER.load(Ordering::Acquire))
       };
-      let keyboard = GET_CLASS.get().is_some_and(|get_class| {
+      let class = GET_CLASS.get().and_then(|get_class| {
          // SAFETY: `proxy` is live and has its interface from creation, whose
          // name is a static NUL-terminated string.
          unsafe {
             let class = get_class(proxy);
-            !class.is_null() && CStr::from_ptr(class) == c"wl_keyboard"
+            (!class.is_null()).then(|| CStr::from_ptr(class))
          }
       });
-      let wrapped = keyboard && ptr::fn_addr_eq(*KEYBOARD.get_or_init(|| dispatcher), dispatcher);
-      let dispatcher = if wrapped { keyboard_detour } else { dispatcher };
+      let dispatcher = match class {
+         Some(class)
+            if class == c"wl_keyboard"
+               && ptr::fn_addr_eq(*KEYBOARD.get_or_init(|| dispatcher), dispatcher) =>
+         {
+            keyboard_detour
+         },
+         Some(class) => input::wayland_detour(class, dispatcher).unwrap_or(dispatcher),
+         None => dispatcher,
+      };
       // SAFETY: forwards the caller's arguments.
       unsafe { original(proxy, dispatcher, implementation, data) }
    }
 
-   /// Tracks `wl_keyboard.modifiers` and drops `wl_keyboard.key` events that
-   /// [`filter`] takes.
+   /// Tracks `wl_keyboard.modifiers` and which surface has focus, and drops
+   /// `wl_keyboard.key` events that [`filter`] takes.
    unsafe extern "C" fn keyboard_detour(
       implementation: *const c_void,
       proxy: *mut c_void,
@@ -382,17 +395,24 @@ pub mod linux {
       message: *const c_void,
       args: *const u64,
    ) -> c_int {
+      const ENTER: u32 = 1;
       const LEAVE: u32 = 2;
       const KEY: u32 = 3;
       const MODIFIERS_EVENT: u32 = 4;
 
       // SAFETY: libwayland passes the event's arguments, `key(serial, time,
-      // key, state)` or `modifiers(serial, depressed, latched, locked,
-      // group)`, each a word whose low half is the `u32`.
+      // key, state)`, `enter(serial, surface, keys)` or `modifiers(serial,
+      // depressed, latched, locked, group)`, each a word whose low half is
+      // the `u32`.
       let word = |at: usize| unsafe { args.add(at).cast::<u32>().read() };
       match opcode {
          MODIFIERS_EVENT => MODIFIERS.store(word(1) | word(2), Ordering::Relaxed),
-         LEAVE => MODIFIERS.store(0, Ordering::Relaxed),
+         // SAFETY: `enter(serial, surface, keys)`, whose surface is a word.
+         ENTER => input::keyboard_focus(usize::try_from(unsafe { args.add(1).read() }).ok()),
+         LEAVE => {
+            MODIFIERS.store(0, Ordering::Relaxed);
+            input::keyboard_focus(None);
+         },
          KEY if filter(word(2), word(3) != 0, MODIFIERS.load(Ordering::Relaxed)) => {
             return 0;
          },
@@ -403,5 +423,328 @@ pub mod linux {
       };
       // SAFETY: forwards the event to the dispatcher it was meant for.
       unsafe { dispatcher(implementation, proxy, opcode, message, args) }
+   }
+
+   /// Formats the last observed pointer, left-button, focus and scale for a
+   /// Wayland surface (`wayland:<addr>`) or X11 window (`x11:<id>`), for
+   /// `Api::query("window-input:...")`.
+   pub fn query_window_input(target: &str) -> Option<String> {
+      let window = if let Some(addr) = target.strip_prefix("wayland:") {
+         input::Window::Wayland(addr.parse().ok()?)
+      } else {
+         let id = target.strip_prefix("x11:")?;
+         input::Window::X11(id.parse().ok()?)
+      };
+      let read = input::read(window);
+      let down = u8::from(read.down);
+      let focused = u8::from(read.focused);
+      let scale = read.scale;
+      Some(match read.mouse {
+         Some([x, y]) => format!("{x},{y},{down},{focused},{scale}"),
+         None => format!("none,{down},{focused},{scale}"),
+      })
+   }
+
+   /// Tracks pointer, focus and buffer scale across Discord's Linux windows
+   /// from the Wayland and XCB hooks above.
+   mod input {
+      use super::{
+         CStr,
+         Dispatcher,
+         Mutex,
+         MutexGuard,
+         OnceLock,
+         PoisonError,
+         c_int,
+         c_void,
+      };
+
+      #[derive(Clone, Copy, PartialEq, Eq)]
+      pub enum Window {
+         Wayland(usize),
+         X11(u32),
+      }
+
+      pub struct Input {
+         pub mouse:   Option<[f32; 2]>,
+         pub down:    bool,
+         pub focused: bool,
+         pub scale:   f32,
+      }
+
+      /// Windows remembered at once: the main one, and popups.
+      const REMEMBERED: usize = 8;
+
+      struct State {
+         over:          Option<Window>,
+         down:          bool,
+         places:        Vec<(Window, [f32; 2])>,
+         focus_seen:    bool,
+         focus:         Option<Window>,
+         fractional:    u32,
+         buffer_scales: Vec<(usize, i32)>,
+      }
+
+      impl State {
+         fn moved(&mut self, window: Window, at: [f32; 2]) {
+            self.places.retain(|(known, _)| *known != window);
+            if self.places.len() >= REMEMBERED {
+               self.places.remove(0);
+            }
+            self.places.push((window, at));
+         }
+
+         const fn focused(&mut self, window: Option<Window>) {
+            self.focus_seen = true;
+            self.focus = window;
+         }
+      }
+
+      static STATE: Mutex<State> = Mutex::new(State {
+         over:          None,
+         down:          false,
+         places:        Vec::new(),
+         focus_seen:    false,
+         focus:         None,
+         fractional:    0,
+         buffer_scales: Vec::new(),
+      });
+      static DISPATCHER: OnceLock<Dispatcher> = OnceLock::new();
+
+      fn state() -> MutexGuard<'static, State> {
+         STATE.lock().unwrap_or_else(PoisonError::into_inner)
+      }
+
+      pub fn read(window: Window) -> Input {
+         let state = state();
+         let scale = match window {
+            Window::Wayland(_) if state.fractional > 0 => {
+               u16::try_from(state.fractional).map_or(1.0, |scale| f32::from(scale) / 120.0)
+            },
+            Window::Wayland(surface) => {
+               state
+                  .buffer_scales
+                  .iter()
+                  .find(|(known, _)| *known == surface)
+                  .and_then(|(_, factor)| i16::try_from(*factor).ok())
+                  .map_or(1.0, f32::from)
+            },
+            Window::X11(_) => 1.0,
+         };
+         let mouse = state
+            .places
+            .iter()
+            .find(|(known, _)| *known == window)
+            .map(|(_, [x, y])| [x * scale, y * scale]);
+         Input {
+            mouse,
+            down: state.down && state.over == Some(window),
+            focused: !state.focus_seen || state.focus == Some(window),
+            scale,
+         }
+      }
+
+      pub fn keyboard_focus(surface: Option<usize>) {
+         state().focused(surface.filter(|surface| *surface != 0).map(Window::Wayland));
+      }
+
+      pub fn wayland_detour(class: &CStr, dispatcher: Dispatcher) -> Option<Dispatcher> {
+         let detour: Dispatcher = match class.to_bytes() {
+            b"wl_pointer" => pointer_detour,
+            b"wl_surface" => surface_detour,
+            b"wp_fractional_scale_v1" => fractional_detour,
+            _ => return None,
+         };
+         std::ptr::fn_addr_eq(*DISPATCHER.get_or_init(|| dispatcher), dispatcher).then_some(detour)
+      }
+
+      #[expect(
+         clippy::cast_precision_loss,
+         reason = "surface coordinates are far below 2^24"
+      )]
+      fn fixed(word: u64) -> f32 {
+         word_i32(word) as f32 / 256.0
+      }
+
+      #[expect(
+         clippy::cast_possible_truncation,
+         reason = "a 32-bit argument fills the word's low half"
+      )]
+      const fn word_i32(word: u64) -> i32 {
+         (word as u32).cast_signed()
+      }
+
+      unsafe fn forward(
+         implementation: *const c_void,
+         proxy: *mut c_void,
+         opcode: u32,
+         message: *const c_void,
+         args: *const u64,
+      ) -> c_int {
+         let Some(dispatcher) = DISPATCHER.get() else {
+            return 0;
+         };
+         // SAFETY: forwarded from the caller.
+         unsafe { dispatcher(implementation, proxy, opcode, message, args) }
+      }
+
+      unsafe extern "C" fn pointer_detour(
+         implementation: *const c_void,
+         proxy: *mut c_void,
+         opcode: u32,
+         message: *const c_void,
+         args: *const u64,
+      ) -> c_int {
+         const ENTER: u32 = 0;
+         const LEAVE: u32 = 1;
+         const MOTION: u32 = 2;
+         const BUTTON: u32 = 3;
+         const BTN_LEFT: i32 = 0x110;
+
+         // SAFETY: libwayland passes as many words as the event has arguments,
+         // and each arm reads only those.
+         let word = |at: usize| unsafe { args.add(at).read() };
+         {
+            let mut state = state();
+            match opcode {
+               ENTER => {
+                  let surface = usize::try_from(word(1)).unwrap_or(0);
+                  state.over = (surface != 0).then_some(Window::Wayland(surface));
+                  state.down = false;
+                  if let Some(window) = state.over {
+                     state.moved(window, [fixed(word(2)), fixed(word(3))]);
+                  }
+               },
+               LEAVE => {
+                  state.over = None;
+                  state.down = false;
+               },
+               MOTION => {
+                  if let Some(window) = state.over {
+                     state.moved(window, [fixed(word(1)), fixed(word(2))]);
+                  }
+               },
+               BUTTON if word_i32(word(2)) == BTN_LEFT => state.down = word_i32(word(3)) == 1,
+               _ => {},
+            }
+         }
+         // SAFETY: forwarding the event to the dispatcher it was meant for.
+         unsafe { forward(implementation, proxy, opcode, message, args) }
+      }
+
+      unsafe extern "C" fn surface_detour(
+         implementation: *const c_void,
+         proxy: *mut c_void,
+         opcode: u32,
+         message: *const c_void,
+         args: *const u64,
+      ) -> c_int {
+         const PREFERRED_BUFFER_SCALE: u32 = 2;
+
+         if opcode == PREFERRED_BUFFER_SCALE {
+            // SAFETY: the event has one argument.
+            let factor = word_i32(unsafe { args.read() });
+            let surface = proxy.addr();
+            let mut state = state();
+            state.buffer_scales.retain(|(known, _)| *known != surface);
+            if state.buffer_scales.len() >= REMEMBERED {
+               state.buffer_scales.remove(0);
+            }
+            state.buffer_scales.push((surface, factor));
+         }
+         // SAFETY: forwarding the event to the dispatcher it was meant for.
+         unsafe { forward(implementation, proxy, opcode, message, args) }
+      }
+
+      unsafe extern "C" fn fractional_detour(
+         implementation: *const c_void,
+         proxy: *mut c_void,
+         opcode: u32,
+         message: *const c_void,
+         args: *const u64,
+      ) -> c_int {
+         const PREFERRED_SCALE: u32 = 0;
+
+         if opcode == PREFERRED_SCALE {
+            // SAFETY: the event has one argument.
+            let scale = word_i32(unsafe { args.read() });
+            state().fractional = u32::try_from(scale).unwrap_or(0);
+         }
+         // SAFETY: forwarding the event to the dispatcher it was meant for.
+         unsafe { forward(implementation, proxy, opcode, message, args) }
+      }
+
+      /// # Safety
+      ///
+      /// `event` is an event xcb returned: 32 bytes, and for a generic event 4
+      /// more for its full sequence and the 4-byte words its length counts.
+      pub unsafe fn x11_event(event: *const u8) {
+         const BUTTON_PRESS: u8 = 4;
+         const BUTTON_RELEASE: u8 = 5;
+         const MOTION: u8 = 6;
+         const ENTER: u8 = 7;
+         const LEAVE: u8 = 8;
+         const FOCUS_IN: u8 = 9;
+         const FOCUS_OUT: u8 = 10;
+         const GENERIC: u8 = 35;
+         const LEFT: u32 = 1;
+         const NOTIFY_POINTER: u8 = 5;
+
+         // SAFETY: forwarded from the caller; each kind below reads only within
+         // its own size.
+         let read_u8 = |at: usize| unsafe { *event.add(at) };
+         // SAFETY: as above.
+         let read_u16 = |at: usize| unsafe { event.add(at).cast::<u16>().read_unaligned() };
+         // SAFETY: as above.
+         let read_u32 = |at: usize| unsafe { event.add(at).cast::<u32>().read_unaligned() };
+         let kind = read_u8(0) & 0x7F;
+         let (ty, window, at, detail) = match kind {
+            BUTTON_PRESS..=LEAVE => {
+               let x = f32::from(read_u16(24).cast_signed());
+               let y = f32::from(read_u16(26).cast_signed());
+               (kind, read_u32(12), [x, y], u32::from(read_u8(1)))
+            },
+            FOCUS_IN | FOCUS_OUT => (kind, read_u32(4), [0.0; 2], u32::from(read_u8(1))),
+            GENERIC if read_u32(4) >= 4 => {
+               let ty = read_u16(8);
+               let Ok(ty @ BUTTON_PRESS..=FOCUS_OUT) = u8::try_from(ty) else {
+                  return;
+               };
+               let x = i16::try_from(read_u32(44).cast_signed() >> 16).map_or(0.0, f32::from);
+               let y = i16::try_from(read_u32(48).cast_signed() >> 16).map_or(0.0, f32::from);
+               let detail = if matches!(ty, FOCUS_IN | FOCUS_OUT) {
+                  u32::from(read_u8(19))
+               } else {
+                  read_u32(16)
+               };
+               (ty, read_u32(24), [x, y], detail)
+            },
+            _ => return,
+         };
+         let window = Window::X11(window);
+         let mut state = state();
+         match ty {
+            BUTTON_PRESS | BUTTON_RELEASE => {
+               state.over = Some(window);
+               state.moved(window, at);
+               if detail == LEFT {
+                  state.down = ty == BUTTON_PRESS;
+               }
+            },
+            MOTION | ENTER => {
+               state.over = Some(window);
+               state.moved(window, at);
+            },
+            LEAVE if state.over == Some(window) => {
+               state.over = None;
+               state.down = false;
+            },
+            FOCUS_IN if detail != u32::from(NOTIFY_POINTER) => state.focused(Some(window)),
+            FOCUS_OUT if detail != u32::from(NOTIFY_POINTER) && state.focus == Some(window) => {
+               state.focused(None);
+            },
+            _ => {},
+         }
+      }
    }
 }

@@ -14,6 +14,7 @@ use std::{
    sync::{
       Arc,
       Condvar,
+      LazyLock,
       Mutex,
       PoisonError,
       Weak,
@@ -84,7 +85,6 @@ use crate::{
             ui_handler::Event as UiEvent,
          },
          sunbird::plugin::{
-            commands,
             discord,
             discord_write,
             gateway,
@@ -92,6 +92,7 @@ use crate::{
             http,
             log as guest_log,
             messages,
+            native,
             rewrite,
             settings,
             storage,
@@ -136,6 +137,21 @@ pub(crate) fn next_id() -> u64 {
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The URLs in Discord's replies to plugins' own GETs, which vouch for a
+/// rewrite handing them back, like a message fetched to fill a page.
+static SEEN: LazyLock<Mutex<crate::js::SeenUrls>> = LazyLock::new(Mutex::default);
+
+fn seen(url: &str) -> bool {
+   lock(&SEEN).contains(url)
+}
+
+fn remember(links: &Links) {
+   let mut seen = lock(&SEEN);
+   for url in links.urls() {
+      seen.insert(url);
+   }
 }
 
 fn snowflake(json: Option<&Json>) -> Option<u64> {
@@ -748,7 +764,7 @@ impl Vouched {
       }
       let vouched = self.0.get_or_insert_with(before);
       let proposed = Links::scan(after);
-      let host = permissions.added(vouched, &proposed, |_| false);
+      let host = permissions.added(vouched, &proposed, seen);
       if host.is_none() {
          self.0 = Some(proposed);
       }
@@ -1200,9 +1216,15 @@ async fn api(
    })
    .await
    .ok_or(discord::RequestError::Network)??;
+   let body = String::from_utf8_lossy(&sent.body).into_owned();
+   // Not an error reply, which quotes back whatever the plugin sent, and not a
+   // write's.
+   if method == "GET" && (200..300).contains(&sent.status) {
+      remember(&Links::scan(&body));
+   }
    Ok(discord::Response {
       status: u16::try_from(sent.status).unwrap_or(0),
-      body:   String::from_utf8_lossy(&sent.body).into_owned(),
+      body,
    })
 }
 
@@ -1616,24 +1638,32 @@ impl<T: Send> http::HostWithStore<T> for HasSelf<Guest> {
    }
 }
 
-pub struct Command;
-
-impl commands::Host for Guest {
-   fn register(
+impl native::Host for Guest {
+   fn call(
       &mut self,
-      _tag: u32,
-      _name: String,
-      _description: String,
-      _icon: Option<Icon>,
-   ) -> Result<Resource<Command>, commands::CommandError> {
-      Err(commands::CommandError::NotOnThisPlatform)
+      library: u32,
+      name: String,
+      arg: Vec<u8>,
+   ) -> Result<Option<Vec<u8>>, String> {
+      crate::native::call(&self.plugin.name, library, &name, &arg)
    }
 }
 
-impl commands::HostCommand for Guest {
-   fn drop(&mut self, command: Resource<Command>) -> wasmtime::Result<()> {
-      self.table.delete(command)?;
-      Ok(())
+impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
+   async fn load(
+      accessor: &Accessor<T, Self>,
+      url: String,
+      sha256: String,
+   ) -> Result<u32, String> {
+      let plugin = owner(accessor);
+      if !crate::native::allowed(&plugin.name) {
+         return Err("waiting for the user to allow native code".to_owned());
+      }
+      let name = plugin.name.clone();
+      off_thread(&plugin, move || crate::native::load(&name, &url, &sha256))
+         .await
+         .ok_or_else(|| "no thread for the download".to_owned())?
+         .and_then(|id| u32::try_from(id).map_err(|err| err.to_string()))
    }
 }
 
@@ -2309,6 +2339,21 @@ impl ui::Host for Guest {
       self.add_menu_row(tag, target, action)
    }
 
+   fn add_gif_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<crate::wasm::actions::GifAction>, ui::UiError> {
+      self.add_gif_action(tag, row)
+   }
+
+   fn add_completions(
+      &mut self,
+      rows: Vec<ui::Completion>,
+   ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
+      self.add_completions(rows)
+   }
+
    fn current_place(&mut self) -> Place {
       place_here()
    }
@@ -2419,10 +2464,12 @@ mod tests {
       Draft,
       Json,
       Lease,
+      Links,
       PanelButtonId,
       Permissions,
       Vouched,
       button_ids,
+      remember,
       written,
    };
 
@@ -2488,6 +2535,34 @@ mod tests {
          vouched
             .gateway_added(&permissions, before, r#""https://kept.example""#)
             .is_none()
+      );
+   }
+
+   #[test]
+   fn urls_a_plugin_fetched_from_discord_vouch_for_its_rewrite() {
+      let before = r#"[{"content":"https://discord.com/old"}]"#;
+      let after = r#"[{"content":"https://refill.example/page"}]"#;
+      let permissions = Permissions::Declared(std::collections::BTreeSet::new());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched.gateway_added(&permissions, before, after).is_some(),
+         "a host nothing from Discord carried is refused"
+      );
+      remember(&Links::scan(
+         r#"[{"content":"https://refill.example/page"}]"#,
+      ));
+      let mut vouched = Vouched::default();
+      assert!(vouched.gateway_added(&permissions, before, after).is_none());
+      let mut vouched = Vouched::default();
+      assert!(
+         vouched
+            .gateway_added(
+               &permissions,
+               before,
+               r#"[{"content":"https://refill.example/other"}]"#
+            )
+            .is_some(),
+         "only the exact URL Discord sent is vouched for"
       );
    }
 

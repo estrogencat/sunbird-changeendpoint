@@ -4,7 +4,10 @@
 
 use std::process::Command;
 
+#[path = "../platform.rs"] mod platform;
+
 fn main() {
+   platform::aliases();
    // Moves on every commit, checkout and reset.
    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
    let version = Command::new("git")

@@ -1559,9 +1559,8 @@ fn observe(
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
    let sent = channel.map_or(RequestAction::Pass, |channel| {
-      phoenix_runtime::engine().map_or(RequestAction::Pass, |engine| {
-         crate::js::ui::intercept_send_body(&engine, channel, body)
-      })
+      let engine = phoenix_runtime::engine();
+      crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
    });
    let sent = match sent {
       RequestAction::Pass => None,

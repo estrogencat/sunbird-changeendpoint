@@ -51,7 +51,7 @@ pub fn check() {
       Some(Ordering::Less) => {
          (
             "Discord is older than Sunbird supports",
-            if cfg!(windows) {
+            if cfg!(any(windows, target_os = "linux")) {
                "Update it from Sunbird's Updater tab in User Settings."
             } else {
                "Update Discord."
@@ -110,9 +110,14 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 }
 
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
-/// `APPDIR`.
+/// `APPDIR`, or the version `scripts/install-discord.sh` recorded.
 #[cfg(target_os = "linux")]
 pub fn installed() -> Option<String> {
+   appimage_version().or_else(crate::discord_update::managed_version)
+}
+
+#[cfg(target_os = "linux")]
+fn appimage_version() -> Option<String> {
    let dir = std::env::var_os("APPDIR")?;
    std::fs::read_dir(dir)
       .ok()?

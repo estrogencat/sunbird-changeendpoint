@@ -2843,17 +2843,27 @@ fn parse_choice_options<'js>(options: &Object<'js>) -> rquickjs::Result<Vec<moda
 }
 
 /// Runs a plugin command the message types out, then the
-/// `phoenix.messages.onSend` hooks, against the JSON payload of an outgoing
-/// `POST /channels/<channel_id>/messages` request on desktop.
-pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> RequestAction {
-   engine.with(|ctx| {
-      let hooked = ctx
-         .userdata::<Registry<'_>>()
-         .is_some_and(|registry| !registry.interceptors.borrow().is_empty());
-      let commanded = ctx
-         .userdata::<Desktop<'_>>()
-         .is_some_and(|registry| !registry.commands.borrow().is_empty());
-      if !hooked && !commanded && !phoenix_runtime::wasm_intercepts_sends() {
+/// `phoenix.messages.onSend` hooks and slash commands, against the JSON payload
+/// of an outgoing `POST /channels/<channel_id>/messages` request on desktop.
+pub fn intercept_send_body(
+   engine: Option<&Engine>,
+   channel_id: &str,
+   body: &[u8],
+) -> RequestAction {
+   let run_body = |ctx: Option<&Ctx<'_>>| {
+      let hooked = ctx.is_some_and(|ctx| {
+         ctx.userdata::<Registry<'_>>()
+            .is_some_and(|registry| !registry.interceptors.borrow().is_empty())
+      });
+      let commanded = ctx.is_some_and(|ctx| {
+         ctx.userdata::<Desktop<'_>>()
+            .is_some_and(|registry| !registry.commands.borrow().is_empty())
+      });
+      if !hooked
+         && !commanded
+         && !phoenix_runtime::wasm_intercepts_sends()
+         && !phoenix_runtime::wasm::commands::has_commands()
+      {
          return RequestAction::Pass;
       }
       let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -2867,7 +2877,21 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          return RequestAction::Pass;
       };
       let typed = match commands::typed(&original) {
-         Some((name, args)) => commands::run(&ctx, name, args, channel_id),
+         Some((name, args)) => {
+            let js = ctx.map_or(Outcome::Unknown, |ctx| {
+               commands::run(ctx, name, args, channel_id)
+            });
+            match js {
+               Outcome::Unknown => {
+                  match phoenix_runtime::wasm::commands::run(name, args, channel_id.parse().ok()) {
+                     Some(phoenix_runtime::CommandOutcome::Send(text)) => Outcome::Send(text),
+                     Some(phoenix_runtime::CommandOutcome::Nothing) => Outcome::Nothing,
+                     None => Outcome::Unknown,
+                  }
+               },
+               other => other,
+            }
+         },
          None => Outcome::Unknown,
       };
       let value = match typed {
@@ -2875,8 +2899,11 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          Outcome::Nothing => return RequestAction::Drop,
          Outcome::Send(text) => text,
       };
-      let Some(value) = intercept_text(&ctx, channel_id, value)
-         .and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
+      let value = match ctx {
+         Some(ctx) => intercept_text(ctx, channel_id, value),
+         None => Some(value),
+      };
+      let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
       else {
          return RequestAction::Drop;
       };
@@ -2887,7 +2914,8 @@ pub fn intercept_send_body(engine: &Engine, channel_id: &str, body: &[u8]) -> Re
          obj.insert("content".to_owned(), serde_json::Value::String(value));
       }
       serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
-   })
+   };
+   engine.map_or_else(|| run_body(None), |engine| engine.with(|ctx| run_body(Some(&ctx))))
 }
 
 /// The context `onSend` hooks and commands get for a message to `channel_id`.

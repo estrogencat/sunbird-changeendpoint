@@ -20,12 +20,13 @@ mod channel_order;
 mod channels;
 mod client_commands;
 mod commands;
+mod completions;
 mod composer;
 mod config;
 mod context_menu;
 mod counts;
 mod discord;
-#[cfg(windows)] mod discord_update;
+#[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
 mod discover;
 mod edge_scroll;
@@ -37,7 +38,9 @@ mod favorite_media;
 mod fetch;
 mod folder_icons;
 mod forward;
+mod frames;
 mod gateway_send;
+mod gif_menu;
 mod gif_picker;
 mod gifs;
 mod gpui;
@@ -115,6 +118,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
    ButtonSpec,
+   ButtonStyle,
    ChoiceSpec,
    Decoration,
    Error,
@@ -126,6 +130,7 @@ use phoenix_runtime::{
    MountSlot,
    Notice,
    PageEvent,
+   PageKind,
    PageSpec,
    PanelSpec,
    Picker,
@@ -137,7 +142,9 @@ use phoenix_runtime::{
    Tweak,
    UiRefusal,
    WasmAction,
+   WasmCompletions,
    WasmDecorator,
+   WasmGifAction,
    WasmTab,
    discord::{
       Authorization,
@@ -148,7 +155,10 @@ use phoenix_runtime::{
       Request,
       Response,
    },
-   permissions::Permissions,
+   permissions::{
+      Permission,
+      Permissions,
+   },
    remote::{
       self,
       Done,
@@ -186,13 +196,40 @@ static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default)
 
 /// Wasm page `id` as a modal page holding its tree.
 fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+   let mut root = page.root.clone();
+   let mut sections = Vec::with_capacity(2);
+   // A page's last child, when it is a primary button, is its main action:
+   // drawn in the footer as Discord's dialogs do, and run by Enter.
+   let main = root.children.last().and_then(|last| {
+      match &last.kind {
+         PageKind::Button {
+            label,
+            style: ButtonStyle::Primary,
+            disabled: false,
+            ..
+         } => Some((last.key, label.clone())),
+         _ => None,
+      }
+   });
+   if let Some((key, label)) = main {
+      root.children.pop();
+      sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
+         label,
+         danger: false,
+         primary: true,
+         on_press: Arc::new(move || {
+            phoenix_runtime::wasm_page_event(id, PageEvent::Pressed(key));
+         }),
+      }]));
+   }
+   sections.insert(0, modal::ModalSection::Tree {
+      page: id,
+      root,
+      on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+   });
    modal::PageModalSpec {
-      title:    page.title.clone(),
-      sections: vec![modal::ModalSection::Tree {
-         page:     id,
-         root:     page.root.clone(),
-         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
-      }],
+      title: page.title.clone(),
+      sections,
    }
 }
 
@@ -401,6 +438,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("channel_icons", || channel_icons::install(&image));
    }
    feature("context_menu", || context_menu::install(&image, &ix));
+   feature("gif_menu", || gif_menu::install(&image, &ix));
+   feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
@@ -453,6 +492,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+   feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
@@ -984,11 +1024,17 @@ impl Platform for Desktop {
       else {
          return Here::default();
       };
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      let drawn = composer::input::drawn_channel();
+      #[cfg(not(any(x86_desktop, arm64_desktop)))]
+      let drawn = None::<u64>;
       let meta = |key| store::meta(&database, key).ok().flatten();
       Here {
-         channel: meta("selected")
-            .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
-            .map(|selected| selected.channel_id),
+         channel: drawn.map(|channel| channel.to_string()).or_else(|| {
+            meta("selected")
+               .and_then(|raw| serde_json::from_str::<Selected>(&raw).ok())
+               .map(|selected| selected.channel_id)
+         }),
          guild:   None,
          me:      meta("me")
             .and_then(|raw| serde_json::from_str::<Me>(&raw).ok())
@@ -996,9 +1042,25 @@ impl Platform for Desktop {
       }
    }
 
+   #[cfg(any(x86_desktop, arm64_desktop))]
+   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+      composer::input::insert(self, text)
+   }
+
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       double_click::set_wasm_active(on);
       Ok(())
+   }
+
+   fn command_added(
+      &self,
+      command: &phoenix_runtime::WasmCommand,
+   ) -> Result<(), phoenix_runtime::CommandRefusal> {
+      commands::add_wasm(command)
+   }
+
+   fn command_removed(&self, id: u64) {
+      commands::remove_wasm(id);
    }
 
    fn themes(&self) -> Result<Vec<ThemeInfo>, LookError> {
@@ -1061,6 +1123,30 @@ impl Platform for Desktop {
       recovery::restart().map_err(LookError::Failed)
    }
 
+   fn native_query(&self, what: &str) -> Option<String> {
+      #[cfg(target_os = "linux")]
+      if let Some(target) = what.strip_prefix("window-input:") {
+         return shortcuts::linux::query_window_input(target);
+      }
+      match what {
+         "draw-hooked" => Some(gpui_theme::draw_hooked().to_string()),
+         "frames" => Some(frames::available().to_string()),
+         _ => None,
+      }
+   }
+
+   fn request_frames(&self) {
+      Os::request_frames();
+   }
+
+   fn animate_frames(&self, on: bool) -> bool {
+      frames::set_animating(on)
+   }
+
+   fn present_again(&self, pace_with_display: bool) {
+      frames::present_again(pace_with_display);
+   }
+
    fn copy(&self, text: &str) -> Result<(), UiRefusal> {
       phoenix_ui_desktop::copy(text).map_err(|err| {
          log::warn!("copy: {err}");
@@ -1085,15 +1171,15 @@ impl Platform for Desktop {
       &self,
       ctx: &Ctx<'js>,
       plugin: &str,
-      _permissions: &Permissions,
+      permissions: &Permissions,
       api: &Object<'js>,
       messages: &Object<'js>,
    ) -> rquickjs::Result<()> {
+      // The console holds every permission, so it gets this too.
+      if permissions.allows(Permission::Native) {
+         api.set("native", js::native::object(ctx)?)?;
+      }
       js::ui::desktop_patch_api(ctx, plugin, api, messages)
-   }
-
-   fn console<'js>(&self, ctx: &Ctx<'js>, phoenix: &Object<'js>) -> rquickjs::Result<()> {
-      phoenix.set("native", js::native::object(ctx)?)
    }
 
    fn unload(&self, ctx: &Ctx<'_>, plugin: &str) {
@@ -1435,6 +1521,22 @@ impl Platform for Desktop {
 
    fn action_removed(&self, action: &WasmAction) {
       context_menu::wasm_removed(action.id);
+   }
+
+   fn gif_action_added(&self, action: &WasmGifAction) -> Result<(), UiRefusal> {
+      gif_menu::added(action)
+   }
+
+   fn gif_action_removed(&self, action: &WasmGifAction) {
+      gif_menu::removed(action.id);
+   }
+
+   fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {
+      completions::added(rows)
+   }
+
+   fn completions_removed(&self, id: u64) {
+      completions::removed(id);
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {

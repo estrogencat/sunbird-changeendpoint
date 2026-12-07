@@ -22,7 +22,9 @@ use sunbird::plugin::{
 };
 use sunbird_sdk::Event;
 
-const TRACKERS: [&str; 21] = [
+/// Tracking parameters on every host. A trailing `*` matches any suffix.
+const EVERYWHERE: &[&str] = &[
+   "utm_*",
    "ref_src",
    "ref_url",
    "fbclid",
@@ -44,31 +46,206 @@ const TRACKERS: [&str; 21] = [
    "oly_anon_id",
    "oly_enc_id",
    "vero_id",
+   "wickedid",
+   "__s",
 ];
-const MORE_TRACKERS: [&str; 2] = ["wickedid", "__s"];
-const SOCIAL: [&str; 3] = ["twitter.com", "x.com", "tiktok.com"];
-const YOUTUBE: [&str; 2] = ["youtube.com", "youtu.be"];
-const SHARED: [&str; 4] = ["youtube.com", "youtu.be", "spotify.com", "soundcloud.com"];
 
-/// Whether `host` is one of `domains` or under one.
+/// X and TikTok with their embed mirrors (fix-embeds' presets among them), so
+/// links are cleaned whichever plugin's send hook runs first.
+const TWITTER: &[&str] = &[
+   "twitter.com",
+   "x.com",
+   "fixupx.com",
+   "fixvx.com",
+   "fxtwitter.com",
+   "vxtwitter.com",
+   "goyimx.com",
+];
+const TIKTOK: &[&str] = &["tiktok.com", "tnktok.com", "vxtiktok.com", "tfxktok.com"];
+const AMAZON: &[&str] = &["amazon.*"];
+
+/// Parameters that track only on some hosts. Elsewhere short names like `t`
+/// are often real, such as a YouTube start time.
+struct Site {
+   domains: &'static [&'static str],
+   params:  &'static [&'static str],
+}
+
+const SITES: &[Site] = &[
+   Site {
+      domains: TWITTER,
+      params:  &["s", "t"],
+   },
+   Site {
+      domains: TIKTOK,
+      params:  &["s", "t"],
+   },
+   Site {
+      domains: &["youtube.com", "youtu.be"],
+      params:  &["feature", "pp", "si"],
+   },
+   Site {
+      domains: &["spotify.com", "soundcloud.com"],
+      params:  &["si"],
+   },
+   Site {
+      domains: AMAZON,
+      params:  &[
+         "ref",
+         "ref_*",
+         "tag",
+         "psc",
+         "th",
+         "content-id",
+         "pd_rd_*",
+         "pf_rd_*",
+         "crid",
+         "dib",
+         "dib_tag",
+         "sprefix",
+         "qid",
+         "sr",
+         "linkCode",
+         "linkId",
+         "camp",
+         "creative",
+         "creativeASIN",
+         "_encoding",
+         "__mk_*",
+         "ascsubtag",
+         "social_share",
+         "dchild",
+         "rnid",
+         "aaxitk",
+         "hsa_cr_id",
+         "colid",
+         "coliid",
+         "refRID",
+         "spIA",
+         "skipTwisterOG",
+         "starsLeft",
+      ],
+   },
+   Site {
+      domains: &["reddit.com"],
+      params:  &["share_id", "rdt", "ref_campaign", "ref_source"],
+   },
+   Site {
+      domains: &["instagram.com", "threads.net", "threads.com"],
+      params:  &["xmt", "slof"],
+   },
+   Site {
+      domains: &["facebook.com", "fb.watch"],
+      params:  &[
+         "mibextid",
+         "__cft__*",
+         "__tn__",
+         "rdid",
+         "share_url",
+         "sfnsn",
+      ],
+   },
+   Site {
+      domains: &["google.*"],
+      params:  &[
+         "ved", "ei", "sca_esv", "sca_upv", "sxsrf", "gs_*", "oq", "aqs", "sourceid", "ie", "rlz",
+         "uact", "sclient", "bih", "biw", "client",
+      ],
+   },
+   Site {
+      domains: &["linkedin.com"],
+      params:  &[
+         "trk",
+         "trkInfo",
+         "trackingId",
+         "rcm",
+         "lipi",
+         "refId",
+         "midToken",
+         "midSig",
+         "eid",
+         "originalSubdomain",
+      ],
+   },
+   Site {
+      domains: &["ebay.*"],
+      params:  &[
+         "_trkparms",
+         "_trksid",
+         "hash",
+         "amdata",
+         "mkcid",
+         "mkevt",
+         "mkrid",
+         "campid",
+         "customid",
+         "toolid",
+         "_from",
+      ],
+   },
+   Site {
+      domains: &["aliexpress.*", "aliexpress.us"],
+      params:  &[
+         "spm",
+         "scm",
+         "aff_*",
+         "algo_*",
+         "pdp_*",
+         "utparam",
+         "gps-id",
+         "pvid",
+         "btsid",
+         "sk",
+         "gatewayAdapt",
+      ],
+   },
+];
+
+/// Whether `host` is one of `domains` or under one. `name.*` stands for
+/// `name` under any country domain, such as `amazon.co.jp`.
 fn on(host: &str, domains: &[&str]) -> bool {
    domains.iter().any(|domain| {
-      host == *domain
-         || host
-            .strip_suffix(domain)
-            .is_some_and(|rest| rest.ends_with('.'))
+      let Some(name) = domain.strip_suffix(".*") else {
+         return host == *domain
+            || host
+               .strip_suffix(domain)
+               .is_some_and(|rest| rest.ends_with('.'));
+      };
+      let labels = host.split('.').collect::<Vec<_>>();
+      labels
+         .iter()
+         .rposition(|label| *label == name)
+         .is_some_and(|at| {
+            let tld = &labels[at + 1..];
+            (1..=2).contains(&tld.len()) && tld.iter().all(|label| (2..=3).contains(&label.len()))
+         })
    })
 }
 
-/// Short parameter names are tracking only on some hosts. Elsewhere they are
-/// often real parameters, such as a YouTube start time.
+fn matches(pattern: &str, key: &str) -> bool {
+   pattern
+      .strip_suffix('*')
+      .map_or(pattern == key, |prefix| key.starts_with(prefix))
+}
+
 fn tracker(key: &str, host: &str) -> bool {
-   match key {
-      "s" | "t" => on(host, &SOCIAL),
-      "feature" | "pp" => on(host, &YOUTUBE),
-      "si" => on(host, &SHARED),
-      _ => key.starts_with("utm_") || TRACKERS.contains(&key) || MORE_TRACKERS.contains(&key),
-   }
+   EVERYWHERE.iter().any(|pattern| matches(pattern, key))
+      || SITES
+         .iter()
+         .filter(|site| on(host, site.domains))
+         .any(|site| site.params.iter().any(|pattern| matches(pattern, key)))
+}
+
+/// Whether `path` is a post on X or TikTok. Those take no query, so every
+/// parameter is a share tracker, including ones added after this list.
+fn post(host: &str, path: &str) -> bool {
+   let id_after = |marker: &str| {
+      path
+         .split_once(marker)
+         .is_some_and(|(_, id)| id.starts_with(|c: char| c.is_ascii_digit()))
+   };
+   (on(host, TWITTER) && id_after("/status/"))
+      || (on(host, TIKTOK) && (id_after("/video/") || id_after("/photo/")))
 }
 
 /// `%XX` escapes decoded, or `None` for a malformed escape or bad UTF-8.
@@ -90,19 +267,16 @@ fn percent_decoded(text: &str) -> Option<String> {
 }
 
 fn clean(url: &str) -> String {
-   let query = url.find('?');
-   let hash = url.find('#');
-   let Some(query) = query.filter(|query| hash.is_none_or(|hash| hash > *query)) else {
-      return url.to_owned();
-   };
-   let end = hash.unwrap_or(url.len());
-   let authority = url
-      .find("//")
-      .map_or("", |start| &url[start + 2..])
-      .split(['/', '?', '#'])
-      .next()
-      .unwrap_or_default();
-   let host = authority
+   let (before, fragment) = url.split_at(url.find('#').unwrap_or(url.len()));
+   let (base, query) = before
+      .split_once('?')
+      .map_or((before, None), |(base, query)| (base, Some(query)));
+   let authority_at = base.find("//").map_or(base.len(), |start| start + 2);
+   let path_at = base[authority_at..]
+      .find('/')
+      .map_or(base.len(), |at| authority_at + at);
+   let (origin, path) = base.split_at(path_at);
+   let host = origin[authority_at..]
       .rsplit('@')
       .next()
       .unwrap_or_default()
@@ -111,26 +285,40 @@ fn clean(url: &str) -> String {
       .unwrap_or_default()
       .to_ascii_lowercase();
    let host = host.trim_end_matches('.');
-   let pairs = url[query + 1..end].split('&').collect::<Vec<_>>();
+   // Amazon puts a `ref=` segment last in product and search paths.
+   let path = if on(host, AMAZON) {
+      path.split_once("/ref=").map_or(path, |(kept, _)| kept)
+   } else {
+      path
+   };
+   let post = post(host, path);
+   let pairs = query.map_or_else(Vec::new, |query| query.split('&').collect());
    let kept = pairs
       .iter()
       .filter(|pair| {
-         !pair.is_empty()
+         !post
+            && !pair.is_empty()
             && percent_decoded(pair.split('=').next().unwrap_or_default())
                .is_none_or(|key| !tracker(&key, host))
       })
       .copied()
       .collect::<Vec<_>>();
-   if kept.len() == pairs.len() {
+   if kept.len() == pairs.len() && path.len() + origin.len() == base.len() {
       return url.to_owned();
    }
-   let mut cleaned = url[..query].to_owned();
+   let mut cleaned = format!("{origin}{path}");
    if !kept.is_empty() {
       cleaned.push('?');
       cleaned.push_str(&kept.join("&"));
    }
-   cleaned.push_str(&url[end..]);
+   cleaned.push_str(fragment);
    cleaned
+}
+
+/// Whether `text` has a query or an Amazon `ref=` segment to clean, so most
+/// messages skip [`clean_links`].
+fn may_track(text: &str) -> bool {
+   text.contains('?') || text.contains("/ref=")
 }
 
 const fn stops(byte: u8) -> bool {
@@ -213,7 +401,7 @@ struct ClearUrls;
 #[sunbird_sdk::plugin(
    grants: [rewrite, messages],
    description: "Removes tracking parameters from links you send and receive",
-   version: "0.2.0",
+   version: "0.4.0",
    author: "amaanq",
 )]
 impl Plugin for ClearUrls {
@@ -235,7 +423,7 @@ impl Plugin for ClearUrls {
    }
 
    fn rewrite(_tag: u32, payload: &Payload) -> rewrite_handler::Verdict {
-      if let Some(content) = payload.content().filter(|content| content.contains('?')) {
+      if let Some(content) = payload.content().filter(|content| may_track(content)) {
          let cleaned = clean_links(&content);
          if cleaned != content {
             let _ = set_content(payload, &cleaned);
@@ -245,7 +433,7 @@ impl Plugin for ClearUrls {
    }
 
    fn send(_tag: u32, text: String, _place: Place) -> messages_handler::Verdict {
-      if !text.contains('?') {
+      if !may_track(&text) {
          return messages_handler::Verdict::Keep;
       }
       let cleaned = clean_links(&text);

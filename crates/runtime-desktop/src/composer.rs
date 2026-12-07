@@ -15,6 +15,9 @@ use phoenix_sigs::locate::{
    composer::composer_gift,
 };
 
+#[cfg(any(x86_desktop, arm64_desktop))]
+pub mod input;
+
 static GIFT: OnceLock<CodePatch> = OnceLock::new();
 /// Plugins holding the gift button hidden.
 static HIDERS: Mutex<usize> = Mutex::new(0);
@@ -198,7 +201,7 @@ pub mod buttons {
       }
    }
 
-   fn invalidate_composers() {
+   pub(super) fn invalidate_composers() {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       crate::redraw::invalidate_composers_or_fallback();
       #[cfg(not(any(x86_desktop, target_os = "macos")))]
@@ -232,6 +235,10 @@ pub mod buttons {
       let _ = ORIG.set(orig);
       log::info!("composer buttons: hooked the button row @ {func:#x}");
       install_ids(image);
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      if ids_hooked() {
+         super::input::install(ix);
+      }
       install_tooltips(ix);
    }
 
@@ -300,6 +307,10 @@ pub mod buttons {
       if (in_bar || in_panel) && !out.is_null() && !id.is_null() {
          // SAFETY: the id, `len` bytes.
          let id = unsafe { std::slice::from_raw_parts(id, len) };
+         #[cfg(any(x86_desktop, arm64_desktop))]
+         if in_bar && id == b"composer-field" {
+            super::input::FIELD_DRAWN.set(true);
+         }
          if in_bar && id == ANCHOR {
             let _ = panic::catch_unwind(AssertUnwindSafe(|| join(out)));
          } else if in_panel && id == crate::user_panel::ANCHOR {
@@ -559,6 +570,8 @@ pub mod buttons {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
       // The emoji button's wrapper is named while the bar renders.
       let in_bar = IN_BAR.replace(true);
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      let previous_field = super::input::FIELD_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: these are the original arguments in the slots checked by view_notify.
       let previous_view = unsafe { scope_view(a3, a4) };
@@ -567,6 +580,12 @@ pub mod buttons {
       #[cfg(any(x86_desktop, target_os = "macos"))]
       super::ACTIVE_VIEW.set(previous_view);
       IN_BAR.set(in_bar);
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      if super::input::FIELD_DRAWN.replace(previous_field) {
+         // SAFETY: the render has released its child borrows. Its pane,
+         // Window and Context stay live until this detour returns.
+         unsafe { super::input::apply(a0, a1, a3, a4) };
+      }
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(&raw mut out)));
       out
    }

@@ -255,12 +255,18 @@ fn named(window: &[Step], abi: Abi, is_name: impl Fn(usize, usize) -> bool) -> b
          _ => None,
       }
    });
+   let mut len_reg = abi.key_len;
    let len = window.iter().rev().find_map(|s| {
       match s.op {
-         Op::Imm { reg, value } if reg == abi.key_len => usize::try_from(value).ok(),
+         Op::Imm { reg, value } if reg == len_reg => Some(usize::try_from(value).ok()),
+         Op::Move { dst, src } if dst == len_reg => {
+            len_reg = src;
+            None
+         },
          _ => None,
       }
    });
+   let len = len.flatten();
    matches!((target, len), (Some(target), Some(len)) if is_name(target, len))
 }
 

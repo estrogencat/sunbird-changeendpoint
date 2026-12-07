@@ -1062,6 +1062,8 @@ declare namespace Phoenix {
     readonly discord: Discord;
     /// Raw access to Phoenix's Android host modules (`GuestHost.invoke`). Present with `hooks`.
     readonly bridge: Bridge;
+    /// The plugin's own native library. Present with `native` once the user accepted it.
+    readonly native?: Native;
     /// `.theme.css` themes on Desktop Phoenix.
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
@@ -1151,11 +1153,33 @@ declare namespace Phoenix {
   /// - `http` `fetch` to any host, and images and links Discord draws from any host.
   /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
   /// - `hooks` `bridge`, the raw view tree and `gateway.onSend`, plus everything above.
-  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks";
+  /// - `native` `phoenix.native`, which loads the plugin's own native library. Not implied by
+  ///   `hooks`: the user accepts it in a warning dialog first, and until then `native` is missing.
+  type Permission = "gateway" | "discord" | "http" | "messages" | "hooks" | "native";
 
   type Platform = "android" | "ios" | "windows" | "linux" | "macos";
   type PluginPlatform = "mobile" | "desktop" | Platform
     | `${Platform}-${"x86" | "arm" | "i686" | "x86_64" | "armv7" | "arm64" | "aarch64"}`;
+
+  /// A library exports `int sunbird_native_init(const SunbirdApi *api)` (0 on success) and may
+  /// export `void sunbird_native_unload(void)`. `api` is `Api` in `crates/runtime/src/native.rs`
+  /// (version 1): `u32 version`, `usize context`, then `log`, `hook`, `unhook`, `query`,
+  /// `observe_draw`, `redraw`, `index`, `cached`, `cache`, `keep_frames` and `present_again`,
+  /// each taking `context` first. Hooks go through Sunbird's ShadowHook, so they don't collide
+  /// with Sunbird's own, and come off when the plugin unloads. The library stays mapped after
+  /// that, and a reload calls `init` again.
+  /// A library may also export `int sunbird_native_early(const SunbirdApi *api)`: from the next
+  /// start on, while its plugin stays on, it runs from Sunbird's constructor before Discord's own
+  /// code, and the first `load` of such a library asks the user to restart.
+  /// On Desktop the debug console's inspection methods (`strings`, `read`, `dis`, ...) are here too.
+  interface Native {
+    /// Downloads the library for this platform from `url` (https) unless a copy is saved, checks
+    /// its SHA-256 against `sha256`, loads it and runs its `init`. Resolves to its id.
+    load(url: string, sha256: string): Promise<number>;
+    /// Runs export `name`, `void name(const u8 *arg, usize len, void (*reply)(void *slot, const u8
+    /// *bytes, usize len), void *slot)`, on the calling thread. Returns what it passed to `reply`.
+    call(library: number, name: string, arg?: string): string | undefined;
+  }
 
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see

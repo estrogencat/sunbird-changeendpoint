@@ -254,6 +254,21 @@ impl Platform for Mobile {
       patches::here()
    }
 
+   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+      patches::commands::queue_insert_composer(text)
+   }
+
+   fn command_added(
+      &self,
+      command: &phoenix_runtime::WasmCommand,
+   ) -> Result<(), phoenix_runtime::CommandRefusal> {
+      patches::commands::add_wasm_command(command)
+   }
+
+   fn command_removed(&self, id: u64) {
+      patches::commands::remove_wasm_command(id);
+   }
+
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       match tweak {
          Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),

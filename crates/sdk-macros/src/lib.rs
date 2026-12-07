@@ -51,6 +51,7 @@ enum Grant {
    DiscordWrite,
    Http,
    Messages,
+   Native,
 }
 
 impl Grant {
@@ -62,10 +63,11 @@ impl Grant {
          "discord_write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "native" => Ok(Self::Native),
          _ => {
             Err(syn::Error::new(
                ident.span(),
-               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages",
+               "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, native",
             ))
          },
       }
@@ -79,6 +81,7 @@ impl Grant {
          Self::DiscordWrite => "with-discord-write",
          Self::Http => "with-http",
          Self::Messages => "with-messages",
+         Self::Native => "with-native",
       }
    }
 }
@@ -445,6 +448,25 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                      return;
                   };
                   <#ty as Plugin>::menu_action(tag, child, target, id).await;
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "gif-handler",
+         grant:   None,
+         methods: &["gif_action"],
+         items:   quote! {
+            /// A press on this plugin's row in the GIF picker's menu.
+            async fn gif_action(_tag: Tag, _gif: #imports::ui::PickedGif) {}
+         },
+         forward: quote! {
+            impl #handlers::gif_handler::Guest for SunbirdExports {
+               async fn on_gif_action(tag: u32, gif: #imports::ui::PickedGif) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::gif_action(tag, gif).await;
                }
             }
          },

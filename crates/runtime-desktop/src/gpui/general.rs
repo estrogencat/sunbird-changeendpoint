@@ -15,9 +15,9 @@ use super::{
    RawDiv,
    RELEASE,
 };
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::sync::PoisonError;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use super::{
    DiscordStep,
    SELECT_FN_VTBL,
@@ -180,7 +180,7 @@ fn startup_card(b: &Builder) -> RawDiv {
    start_card
 }
 
-/// Sunbird's own update check, Discord's own update on Windows, then the
+/// Sunbird's own update check, Discord's own update on Windows and Linux, then the
 /// server invite.
 pub(super) fn updater_card(b: &Builder) -> RawDiv {
    let (desc, button, variant, action) = update_state();
@@ -197,7 +197,7 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
          action,
       ),
    );
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    {
       card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
       if crate::config::load().developer_mode {
@@ -248,7 +248,7 @@ pub(super) fn confirm_developer_mode() {
    let _ = page_id.set(id);
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(super) fn run_discord_step(step: DiscordStep) {
    use crate::discord_update as discord;
    match step {
@@ -275,9 +275,9 @@ pub(super) fn run_discord_step(step: DiscordStep) {
    }
 }
 
-/// Developer-mode inline select and controls to install any Windows Discord
+/// Developer-mode inline select and controls to install any Discord
 /// build from live manifests or a custom channel/version.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn discord_manifest_row(b: &Builder) -> RawDiv {
    use crate::discord_update::{
       self as discord,
@@ -298,7 +298,7 @@ fn discord_manifest_row(b: &Builder) -> RawDiv {
             b.action_row(
                "sunbird-discord-manifest-loading",
                "Discord Manifest Builds",
-               "Fetching live Windows manifests (canary, development, ptb, stable) and Sunbird's \
+               "Fetching live Discord manifests (canary, development, ptb, stable) and Sunbird's \
                 pinned build...",
                "Loading...",
                BtnVariant::Secondary,
@@ -308,7 +308,7 @@ fn discord_manifest_row(b: &Builder) -> RawDiv {
          )
       },
       ManifestState::Loaded { catalog, selected } => {
-         let desc = "Developer Mode: select any Windows build from live manifests (including \
+         let desc = "Developer Mode: select any Discord build from live manifests (including \
                      downgrades and channel switches) or enter a custom channel and version.";
          stack = b.push_div(stack, b.text_block("Discord Manifest Builds", desc));
          let actions = discord_manifest_actions(b, !catalog.entries.is_empty(), busy);
@@ -320,7 +320,7 @@ fn discord_manifest_row(b: &Builder) -> RawDiv {
    }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn discord_manifest_actions(b: &Builder, has_entries: bool, busy: bool) -> RawDiv {
    let mut actions = b.h_row(8.0, true);
    if has_entries {
@@ -352,7 +352,7 @@ fn discord_manifest_actions(b: &Builder, has_entries: bool, busy: bool) -> RawDi
    )
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn discord_manifest_picker(
    b: &Builder,
    mut stack: RawDiv,
@@ -413,7 +413,7 @@ fn discord_manifest_picker(
    stack
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn open_custom_manifest_prompt() {
    use crate::modal::Prompt;
 
@@ -435,7 +435,7 @@ fn open_custom_manifest_prompt() {
 
 /// Discord's own update: the pinned build, downloaded only on a press, with
 /// a bar while it downloads.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn discord_row(b: &Builder) -> RawDiv {
    use crate::discord_update::{
       self as discord,
@@ -451,6 +451,8 @@ fn discord_row(b: &Builder) -> RawDiv {
          ("Checking...", BtnVariant::Secondary, DiscordStep::Check)
       },
       State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
+      #[cfg(target_os = "linux")]
+      State::Unmanaged => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
       State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
       State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),

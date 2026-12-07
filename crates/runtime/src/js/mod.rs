@@ -138,21 +138,21 @@ const SEEN_URLS: usize = 32_768;
 /// Discord sent. Kept by keyed hash in two generations of [`SEEN_URLS`], so a
 /// flood ages old URLs out without locking new ones out.
 #[derive(Default)]
-struct SeenUrls {
+pub(crate) struct SeenUrls {
    keys:     RandomState,
    current:  HashSet<u64>,
    previous: HashSet<u64>,
 }
 
 impl SeenUrls {
-   fn insert(&mut self, url: &str) {
+   pub(crate) fn insert(&mut self, url: &str) {
       if self.current.len() >= SEEN_URLS {
          self.previous = std::mem::take(&mut self.current);
       }
       self.current.insert(self.keys.hash_one(url));
    }
 
-   fn contains(&self, url: &str) -> bool {
+   pub(crate) fn contains(&self, url: &str) -> bool {
       let key = self.keys.hash_one(url);
       self.current.contains(&key) || self.previous.contains(&key)
    }
@@ -527,6 +527,7 @@ impl Engine {
             }
             source
                .parse::<Permissions>()
+               .map(|permissions| crate::native::grant(name, permissions))
                .map_err(|err| Error::Js(err.to_string()))
          })
          .map_err(|err| SourceError::nowhere(err.to_string()))
@@ -589,6 +590,7 @@ impl Engine {
             .borrow_mut()
             .retain(|_, (plugin, _)| plugin != name);
          discord::forget_request_hooks(name);
+         crate::native::unload(name);
          registry
             .response_hooks
             .borrow_mut()
@@ -987,6 +989,16 @@ fn api<'js>(
    }
    if permissions.allows(Permission::Messages) {
       api.set("messages", messages)?;
+   }
+   if permissions.allows(Permission::Native) {
+      // The platform's inspection methods, when it added them, plus the
+      // plugin's own library.
+      let native = match api.get::<_, Option<Object<'js>>>("native")? {
+         Some(native) => native,
+         None => Object::new(ctx.clone())?,
+      };
+      crate::native::add_api(ctx, plugin, &native)?;
+      api.set("native", native)?;
    }
    api.set("platform", PLATFORM)?;
    api.set("log", log_object(ctx, plugin)?)?;

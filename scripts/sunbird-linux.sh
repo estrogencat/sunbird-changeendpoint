@@ -216,6 +216,26 @@ if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
       sleep 0.5
    done
 fi
+# A build Sunbird's Updater tab staged beside the folder install-discord.sh
+# made replaces that folder while no Discord with Sunbird runs from it. Both
+# carry the script's marker, so nothing else is ever moved or removed.
+root=\${discord%/bin/*}
+if [ -z "\$sunbird" ] && [ "\$root" != "\$discord" ] && [ -f "\$root/.install-discord" ]; then
+   for staged in "\$root.update"/*/; do
+      staged=\${staged%/}
+      case \$staged in *.partial) continue ;; esac
+      [ -f "\$staged/.install-discord" ] && [ -x "\$staged\${discord#"\$root"}" ] || continue
+      rm -rf "\$root.old"
+      if mv "\$root" "\$root.old"; then
+         if mv "\$staged" "\$root"; then
+            rm -rf "\$root.old" "\$root.update"
+         else
+            mv "\$root.old" "\$root"
+         fi
+      fi
+      break
+   done
+fi
 export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 EOF
 if [ -n "$runner" ]; then

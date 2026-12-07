@@ -93,7 +93,7 @@ jobs:
           GERRIT_HOST_KEY: '[review-ssh.sunbird.tools]:67 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBnsUBEEJthyF0w7/y+jomCFzeCyqOOhJCL1nKOqZtR1'
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
-          remote=ssh://sunbird-bot@review-ssh.sunbird.tools:67/sunbird
+          remote=ssh://sunbird-bot@review-ssh.sunbird.tools:67/sunbird-tools/sunbird
           (umask 077; printf '%s\n' "$GERRIT_SSH_KEY" > "$RUNNER_TEMP/key")
           printf '%s\n' "$GERRIT_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
           ssh=(ssh -p 67 -i "$RUNNER_TEMP/key" -o IdentitiesOnly=yes -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts")

@@ -433,7 +433,7 @@ struct UiState {
    catalog_filter_open: bool,
    servers_open:        Option<String>,
    servers_confirm:     Option<String>,
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    manifest_open:       bool,
 }
 
@@ -459,7 +459,7 @@ impl Default for UiState {
          catalog_filter_open: false,
          servers_open:        None,
          servers_confirm:     None,
-         #[cfg(windows)]
+         #[cfg(any(windows, target_os = "linux"))]
          manifest_open:       false,
       }
    }
@@ -496,7 +496,7 @@ enum Action {
    ApplyUpdates,
    RestartSunbird,
    RestartWithoutPlugins,
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
    TogglePlugin(String),
@@ -513,7 +513,7 @@ enum Action {
 }
 
 /// What the Discord row's button does.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone, Copy)]
 enum DiscordStep {
    Check,
@@ -674,7 +674,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::RestartWithoutPlugins => {
             std::thread::spawn(crate::safe_mode::restart_without_plugins);
          },
-         #[cfg(windows)]
+         #[cfg(any(windows, target_os = "linux"))]
          Action::DiscordUpdate(step) => general::run_discord_step(step),
          Action::RefreshCatalog => update::fetch_catalog(),
          Action::EditPluginCode(name) => {
@@ -1037,7 +1037,7 @@ impl Builder {
 
    /// A full-width bar in the border color, filled to `done` in the
    /// accent color.
-   #[cfg(windows)]
+   #[cfg(any(windows, target_os = "linux"))]
    fn progress_bar(&self, done: f32) -> RawDiv {
       const BAR_PX: f32 = 6.0;
       let pal = crate::mana_theme::sunbird_palette();
@@ -1677,6 +1677,14 @@ pub fn argb_to_hsla(argb: u32) -> [f32; 4] {
       (h, s)
    };
    [h, s, l, a]
+}
+
+/// Stores a closure's boxed capture in a host Rc. The supplied vtable must drop the Box.
+pub fn alloc_rc_box<T>(capture: Box<T>) -> Option<*mut RcInner> {
+   let rc = alloc_rc_u64(0)?;
+   // SAFETY: the newly allocated Rc has one pointer-sized, aligned data word.
+   unsafe { (&raw mut (*rc).action_id).cast::<*mut T>().write(Box::into_raw(capture)) };
+   Some(rc)
 }
 
 /// Allocates an `RcInner { strong: 1, weak: 1, action_id: value }` on

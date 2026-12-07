@@ -186,6 +186,20 @@ pub fn current_user(files: &Path) -> Option<u64> {
    Some(id)
 }
 
+/// The guild `channel` is in, from the `<guild>:<channel>` key Phoenix keeps
+/// it under, where DMs have guild 0.
+#[must_use]
+pub fn channel_guild(files: &Path, channel: u64) -> Option<u64> {
+   let rows = query(
+      &database(files).ok()?,
+      "SELECT k FROM channels WHERE k LIKE ? LIMIT 1",
+      &[format!("%:{channel:0>20}")],
+   )
+   .ok()?;
+   let guild = rows.first("k")?.text()?.split_once(':')?.0.parse().ok()?;
+   (guild != 0).then_some(guild)
+}
+
 /// Runs `sql` with `args` bound to its `?`s.
 pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
    crate::platform()

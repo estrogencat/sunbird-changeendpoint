@@ -100,6 +100,7 @@ extern "C" fn init() {
    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]
    {
       logging();
+      phoenix_runtime::native::load_early(&home());
       run();
    }
 }
@@ -131,6 +132,7 @@ fn desktop() {
       Ok(Err(err)) => log::error!("phoenix could not hook Discord: {err}"),
       Err(_) => log::error!("phoenix panicked while hooking Discord"),
    }
+   phoenix_runtime::native::load_early(&home());
    log::info!("hooked Discord in {:?}", started.elapsed());
    let _ = std::thread::Builder::new()
       .name("sunbird-init".to_owned())

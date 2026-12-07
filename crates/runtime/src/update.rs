@@ -158,17 +158,13 @@ fn allowed(plugin: &str, adds: &[Permission]) -> bool {
       "The update for {plugin} also asks for {reach}. Allow it only if you trust {plugin}, or it \
        keeps running the copy you have."
    );
-   let option = |label: &str, danger| {
-      ChoiceSpec {
-         label: label.to_owned(),
-         icon: None,
-         danger,
-      }
-   };
    let picked = platform.choose(
       Some(&format!("Allow {plugin}'s update?")),
       Some(&message),
-      &[option("Allow and Update", true), option("Not Now", false)],
+      &[
+         ChoiceSpec::new("Allow and Update", true),
+         ChoiceSpec::new("Not Now", false),
+      ],
    );
    log::info!("{plugin}'s update asks for {adds:?}: {picked:?}");
    matches!(picked, Ok(Some(0)))
@@ -675,6 +671,7 @@ fn install_update(
    if crate::reach(name).is_none() {
       return Err(format!("{name} was uninstalled"));
    }
+   crate::native::pin(name);
    match fetched {
       Fetched::Js(source) => crate::save_source_locked(name, source, true),
       Fetched::Wasm(bytes) => crate::save_wasm_locked(name, bytes),

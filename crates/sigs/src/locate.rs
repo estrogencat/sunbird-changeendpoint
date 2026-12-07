@@ -4,6 +4,8 @@
 #[cfg(desktop_locators)]
 pub mod accounts;
 #[cfg(desktop_locators)]
+pub mod autocomplete;
+#[cfg(desktop_locators)]
 pub mod call_idle;
 #[cfg(desktop_locators)]
 pub mod build_expiry;
@@ -34,7 +36,11 @@ pub mod folder_icon;
 #[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
+pub mod frames;
+#[cfg(desktop_locators)]
 pub mod gateway;
+#[cfg(desktop_locators)]
+pub mod gif_menu;
 #[cfg(desktop_locators)]
 pub mod gif_picker;
 #[cfg(desktop_locators)]
@@ -557,6 +563,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "composer insertion",
+      families: DESKTOP,
+      run:      |ix| gpui::composer_input::locate(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "message header",
       families: DESKTOP,
       run:      |ix| header::message_header(ix).map(|found| format!("{found:x?}")),
@@ -880,8 +892,11 @@ pub const LOCATORS: &[Locator] = &[
          if ix.image.format == phoenix_hook::image::Format::MachO
             || matches!(ix.isa, crate::index::Isa::X86_64 { .. })
          {
-            gpui::keystroke_dispatch(ix).map(|(dispatch, drop)| {
-               format!("dispatch {dispatch:#x}, drop {drop:#x}")
+            gpui::keystroke_dispatch(ix).map(|found| {
+               format!(
+                  "dispatch {:#x}, drop {:#x}",
+                  found.dispatch, found.drop_event
+               )
             })
          } else {
             Ok("legacy shortcuts on this platform".to_owned())
@@ -1096,6 +1111,27 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "window frames",
+      families: DESKTOP,
+      run:      |ix| {
+         if matches!(ix.isa, crate::index::Isa::X86_64 { .. })
+            && ix.image.format != phoenix_hook::image::Format::MachO
+         {
+            frames::window_frames(ix).and_then(|found| {
+               Ok(format!(
+                  "present {}, needs_present +{:#x}, damage_switch {:#x}",
+                  hookable(ix, found.present)?,
+                  found.needs_present,
+                  found.damage_switch
+               ))
+            })
+         } else {
+            Ok("Windows and Linux x86-64 only".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "optimistic delete",
       families: DESKTOP,
       run:      |ix| {
@@ -1287,6 +1323,45 @@ pub const LOCATORS: &[Locator] = &[
          }
          let found = favorite_media::favorite_media(ix)?;
          Ok(format!("{:x?}", favorite_media::poster(ix, &found)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gif menu",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = gif_menu::gif_menu(ix)?;
+         hookable(ix, found.build)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "gif item",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = gif_menu::gif_item(ix)?;
+         hookable(ix, found.clone)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "autocomplete",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = autocomplete::autocomplete(ix)?;
+         hookable(ix, found.build)?;
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

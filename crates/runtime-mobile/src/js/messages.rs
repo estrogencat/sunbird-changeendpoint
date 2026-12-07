@@ -40,6 +40,18 @@ use crate::{
    },
 };
 
+/// Whether a JS plugin registered the slash command `name`.
+pub fn has_command(engine: &Engine, name: &str) -> bool {
+   engine.with(|ctx| {
+      ctx.userdata::<Mobile<'_>>().is_some_and(|registry| {
+         registry
+            .commands
+            .borrow()
+            .contains_key(&name.to_lowercase())
+      })
+   })
+}
+
 /// Runs the slash command `text` names, if any, then every send
 /// interceptor.
 pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {

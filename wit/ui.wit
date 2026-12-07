@@ -192,6 +192,30 @@ interface ui {
    /// Dropping it takes the row down.
    resource action;
 
+   /// A GIF in Discord's GIF picker.
+   record picked-gif {
+      /// What sending it posts, like a Tenor page.
+      url: string,
+      /// The animated picture the picker draws, when the host saw it drawn.
+      src: option<string>,
+      width: u32,
+      height: u32,
+   }
+
+   /// Dropping it takes the row down.
+   resource gif-action;
+
+   /// A row in the message box's `:` autocomplete.
+   record completion {
+      /// What the text after `:` matches by prefix, like `jolly`.
+      name: string,
+      /// What picking it puts in the message box, like `:jolly:`.
+      insert: string,
+   }
+
+   /// Dropping it takes the rows down.
+   resource completions;
+
    /// A bar filled to `value` (0 to 1) in the theme's accent color, with `start` and `end` under
    /// its ends, like a song's elapsed and total time.
    record panel-progress {
@@ -249,6 +273,13 @@ interface ui {
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
    add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
+   /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
+   /// `gif-handler.on-gif-action`. Desktop only.
+   add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   /// Rows in the message box's `:` autocomplete, matched by name. Desktop only.
+   /// Up to 1024 rows per plugin, with nonempty names of at most 256 bytes and inserts
+   /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.
+   add-completions: func(rows: list<completion>) -> result<completions, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
    /// Desktop draws none.
@@ -260,7 +291,8 @@ interface ui {
 
    /// The channel open on screen, which composer and header buttons act on.
    current-place: func() -> place;
-   /// Types `text` at the cursor in the open channel's message box.
+   /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
+   /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;
    /// Sends `press` to `tag` when `shortcut` is pressed while Discord is focused, which Discord then
    /// never sees. Desktop only.
@@ -289,6 +321,12 @@ interface ui {
    notify-picture: func(title: string, body: option<string>, sticky: bool, url: string, shape: picture-shape);
    copy: func(text: string);
    open-url: func(url: string) -> result<_, ui-error>;
+}
+
+interface gif-handler {
+   use ui.{picked-gif};
+
+   on-gif-action: async func(tag: u32, gif: picked-gif);
 }
 
 interface ui-handler {

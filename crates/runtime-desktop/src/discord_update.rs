@@ -1,9 +1,11 @@
 //! The Updater tab's Discord row: downloads the Discord build that
-//! `web/discord.json` pins for this Windows (`distros`), only when asked and
-//! with its progress. The package is Discord's own, checked against the
-//! pinned size and SHA-256 and unpacked into the launcher's home, and the
-//! launcher moves it into Discord's folder on the next start
-//! (`crates/inject/src/discord.rs`).
+//! `web/discord.json` pins for this OS (`distros`), only when asked and with
+//! its progress. The package is Discord's own, checked against the pinned size
+//! and SHA-256 and unpacked beside Discord, and the launcher puts it in place
+//! on the next start: on Windows into Discord's folder
+//! (`crates/inject/src/discord.rs`), on Linux in place of the folder
+//! `scripts/install-discord.sh` made (`scripts/sunbird-linux.sh`), the only
+//! Linux install that can be updated in place.
 
 use std::{
    collections::HashMap,
@@ -47,13 +49,20 @@ use sha2::{
    Sha256,
 };
 
-/// This Windows' key in `distros`.
-const KEY: &str = if cfg!(target_arch = "aarch64") {
-   "windows-aarch64"
-} else {
-   "windows-x86_64"
+/// This OS's key in `distros`.
+const KEY: &str = match (cfg!(windows), cfg!(target_arch = "aarch64")) {
+   (true, true) => "windows-aarch64",
+   (true, false) => "windows-x86_64",
+   (false, true) => "linux-aarch64",
+   (false, false) => "linux-x86_64",
 };
-/// Discord's Phoenix manifest arch parameter for this Windows.
+/// Discord's Phoenix manifest platform parameter for this OS.
+const PLATFORM: &str = if cfg!(windows) { "win" } else { "linux" };
+/// The marker `scripts/install-discord.sh` leaves in the folder it installed,
+/// holding the version. A staged Linux build carries one too.
+#[cfg(target_os = "linux")]
+const STAMP: &str = ".install-discord";
+/// Discord's Phoenix manifest arch parameter for this OS.
 const ARCH: &str = if cfg!(target_arch = "aarch64") {
    "arm64"
 } else {
@@ -117,7 +126,7 @@ pub struct Distro {
    manual:      bool,
 }
 
-/// A selectable Windows Discord build pulled from live manifests or
+/// A selectable Discord build pulled from live manifests or
 /// `discord.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestEntry {
@@ -136,7 +145,7 @@ pub struct ManifestCatalog {
    pub entries: Vec<ManifestEntry>,
 }
 
-/// Cached state of the Windows manifest picker in Developer Mode.
+/// Cached state of the manifest picker in Developer Mode.
 #[derive(Clone, Default)]
 pub enum ManifestState {
    #[default]
@@ -155,6 +164,10 @@ pub enum State {
    Checking,
    /// Discord is the pinned build or newer, or nothing is pinned for it.
    Current,
+   /// Discord isn't in a folder `scripts/install-discord.sh` made, so it
+   /// can't be replaced (an `AppImage` is read-only).
+   #[cfg(target_os = "linux")]
+   Unmanaged,
    Available(Distro),
    Downloading {
       distro:  Distro,
@@ -185,7 +198,7 @@ pub fn manifests() -> ManifestState {
    lock_manifests().clone()
 }
 
-/// Fetches live Windows manifests in the background and refreshes settings.
+/// Fetches live manifests in the background and refreshes settings.
 pub fn refresh_manifests() {
    let previous_url = {
       let mut state = lock_manifests();
@@ -288,6 +301,10 @@ pub fn check() {
 }
 
 fn pinned() -> Result<State, String> {
+   #[cfg(target_os = "linux")]
+   if managed_root().is_none() {
+      return Ok(State::Unmanaged);
+   }
    let dir = staging()?;
    if dir.join(MANUAL).is_dir() {
       let label = fs::read_to_string(dir.join(MANUAL_LABEL))
@@ -351,7 +368,7 @@ pub fn download() {
    });
 }
 
-/// Queries live Windows Phoenix manifests for all channels plus `discord.json`.
+/// Queries live Phoenix manifests for all channels plus `discord.json`.
 #[must_use]
 pub fn fetch_manifests() -> ManifestCatalog {
    let mut entries = Vec::new();
@@ -395,7 +412,7 @@ pub fn fetch_manifests() -> ManifestCatalog {
 
 fn fetch_channel_manifest(channel: &str) -> Result<Vec<ManifestEntry>, String> {
    let url = format!(
-      "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel={channel}&platform=win&arch={ARCH}"
+      "https://discord.com/api/updates/distributions/phoenix/manifests/latest?channel={channel}&platform={PLATFORM}&arch={ARCH}"
    );
    let body = fetch::get(&url).map_err(|err| err.to_string())?;
    parse_manifest_entries(channel, &body)
@@ -594,7 +611,7 @@ fn head_size(url: &str, label: &str) -> Result<u64, String> {
 
 fn distro_url(channel: &str, version: &str) -> String {
    format!(
-      "https://{channel}.dl2.discordapp.net/distro/phoenix/{channel}/win/{ARCH}/{version}/full.distro"
+      "https://{channel}.dl2.discordapp.net/distro/phoenix/{channel}/{PLATFORM}/{ARCH}/{version}/full.distro"
    )
 }
 
@@ -636,6 +653,7 @@ pub fn restart() {
 }
 
 /// Where the launcher looks for staged builds.
+#[cfg(windows)]
 fn staging() -> Result<PathBuf, String> {
    std::env::var_os("LOCALAPPDATA")
       .filter(|dir| !dir.is_empty())
@@ -643,9 +661,46 @@ fn staging() -> Result<PathBuf, String> {
       .ok_or_else(|| "LOCALAPPDATA is unset".to_owned())
 }
 
+/// Beside the folder `scripts/install-discord.sh` made, on its filesystem, so
+/// the launcher's swap is two renames.
+#[cfg(target_os = "linux")]
+fn staging() -> Result<PathBuf, String> {
+   let root = managed_root()
+      .ok_or("Sunbird can only update a Discord installed with install-discord.sh")?;
+   let mut dir = root.into_os_string();
+   dir.push(".update");
+   Ok(PathBuf::from(dir))
+}
+
+/// The folder `scripts/install-discord.sh` installed this Discord in, found by
+/// its marker above the running executable.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn managed_root() -> Option<PathBuf> {
+   let exe = std::env::current_exe().ok()?;
+   exe.ancestors()
+      .skip(1)
+      .take(3)
+      .find(|dir| dir.join(STAMP).is_file())
+      .map(Path::to_path_buf)
+}
+
+/// The version in the managed folder's marker.
+#[cfg(target_os = "linux")]
+#[must_use]
+pub fn managed_version() -> Option<String> {
+   let text = fs::read_to_string(managed_root()?.join(STAMP)).ok()?;
+   Some(text.trim().to_owned()).filter(|version| !version.is_empty())
+}
+
 fn stage(distro: &Distro) -> Result<(), String> {
    if !allowed_url(&distro.url) || distro.size == 0 || distro.size > MAX_SIZE {
       return Err("Discord package URL or size is invalid".to_owned());
+   }
+   // Another OS's package unpacks fine and would replace this Discord with
+   // files it can't run.
+   if !distro.url.contains(&format!("/{PLATFORM}/{ARCH}/")) {
+      return Err(format!("{} isn't a build for this computer", distro.label));
    }
    let dir = staging()?;
    fs::create_dir_all(&dir).map_err(|err| format!("{}: {err}", dir.display()))?;
@@ -675,6 +730,11 @@ fn stage(distro: &Distro) -> Result<(), String> {
       fetch_package(distro, &package)?;
       set(State::Unpacking(distro.clone()));
       unpack(&package, &partial)?;
+      // The launcher only swaps in a folder carrying the marker, and
+      // install-discord.sh reads the version from it.
+      #[cfg(target_os = "linux")]
+      fs::write(partial.join(STAMP), format!("{}\n", distro.version))
+         .map_err(|err| err.to_string())?;
       let _ = fs::remove_dir_all(&ready);
       fs::rename(&partial, &ready).map_err(|err| err.to_string())
    })();
@@ -797,6 +857,16 @@ pub fn describe(state: &State) -> (String, Option<f32>) {
          )
       },
       State::Current => (format!("Discord {installed} is up to date."), None),
+      #[cfg(target_os = "linux")]
+      State::Unmanaged => {
+         (
+            "Sunbird updates Discord when it was installed with \
+             `curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh`. An \
+             AppImage can't be updated in place."
+               .to_owned(),
+            None,
+         )
+      },
       State::Available(distro) => {
          (
             format!(

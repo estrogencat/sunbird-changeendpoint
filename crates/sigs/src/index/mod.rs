@@ -16,6 +16,8 @@ pub mod op;
 mod thumb;
 
 use std::{
+   borrow::Cow,
+   marker::PhantomData,
    ops::Range,
    sync::OnceLock,
 };
@@ -47,8 +49,9 @@ pub(crate) const LITERAL_REACH: usize = 512;
 /// The longest `&str` the string table records.
 const MAX_STR: usize = 4096;
 
-/// `(target << 32 | site)` as offsets from the image base, sorted.
-struct Refs(Vec<u64>);
+/// `(target << 32 | site)` as offsets from the image base, sorted. Borrowed
+/// only from [`Parts`], which live for good.
+struct Refs(Cow<'static, [u64]>);
 
 struct Tables {
    calls: Refs,
@@ -58,10 +61,52 @@ struct Tables {
 /// A `&'static str` stored in data: the slot holding its pointer, and the
 /// bytes it points at.
 #[derive(Clone, Copy, Debug)]
+#[repr(C)]
 pub struct StrSlot {
    pub slot: usize,
    pub ptr:  usize,
    pub len:  usize,
+}
+
+/// Bumped when [`Parts`] or what its arrays hold changes.
+pub const PARTS_VERSION: u32 = 1;
+
+/// An [`Index`]'s tables as plain arrays, which cross between two copies of
+/// this crate built apart (Sunbird's and a native plugin library's) in one
+/// process. Addresses are absolute.
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Parts {
+   /// [`PARTS_VERSION`]. Nothing else is read when it differs.
+   pub version:       u32,
+   /// The image's lowest address, which the references are offsets from.
+   pub base:          usize,
+   /// `[start, end)` of every function, sorted.
+   pub functions:     *const [usize; 2],
+   pub functions_len: usize,
+   /// Calls as `(target << 32 | site)` offsets from `base`, sorted.
+   pub calls:         *const u64,
+   pub calls_len:     usize,
+   /// Address loads, laid out as `calls`.
+   pub addrs:         *const u64,
+   pub addrs_len:     usize,
+   /// Every stored `&str`, sorted by `ptr`.
+   pub strs:          *const StrSlot,
+   pub strs_len:      usize,
+}
+
+/// The [`Parts`] of an index, valid while this lives.
+pub struct Shared<'ix> {
+   _spans: Vec<[usize; 2]>,
+   parts:  Parts,
+   _index: PhantomData<&'ix ()>,
+}
+
+impl Shared<'_> {
+   #[must_use]
+   pub const fn parts(&self) -> &Parts {
+      &self.parts
+   }
 }
 
 pub struct Index<'img> {
@@ -70,7 +115,7 @@ pub struct Index<'img> {
    functions: Vec<(usize, usize)>,
    base:      usize,
    tables:    OnceLock<Tables>,
-   strs:      OnceLock<Vec<StrSlot>>,
+   strs:      OnceLock<Cow<'static, [StrSlot]>>,
    registry:  OnceLock<Found<GatewayRegistry>>,
 }
 
@@ -185,7 +230,7 @@ impl<'img> Index<'img> {
       // The calls are sorted by target, so one walk along the sorted functions
       // finds each target's function.
       let (mut leaves, mut listed, mut previous) = (Vec::new(), 0, None);
-      for r in &tables.calls.0 {
+      for r in tables.calls.0.iter() {
          let target = self.base + (r >> 32) as usize;
          if previous.replace(target) == Some(target) {
             continue;
@@ -229,8 +274,14 @@ impl<'img> Index<'img> {
       }
       let more = self.build_tables(&added);
       let tables = Tables {
-         calls: Refs(sorted::join(vec![tables.calls.0, more.calls.0])),
-         addrs: Refs(sorted::join(vec![tables.addrs.0, more.addrs.0])),
+         calls: Refs(Cow::Owned(sorted::join(vec![
+            tables.calls.0.into_owned(),
+            more.calls.0.into_owned(),
+         ]))),
+         addrs: Refs(Cow::Owned(sorted::join(vec![
+            tables.addrs.0.into_owned(),
+            more.addrs.0.into_owned(),
+         ]))),
       };
       self.functions.extend(added);
       self.functions.sort_unstable();
@@ -331,8 +382,8 @@ impl<'img> Index<'img> {
       .into_iter()
       .unzip();
       Tables {
-         calls: Refs(sorted::join(calls)),
-         addrs: Refs(sorted::join(addrs)),
+         calls: Refs(Cow::Owned(sorted::join(calls))),
+         addrs: Refs(Cow::Owned(sorted::join(addrs))),
       }
    }
 
@@ -340,6 +391,108 @@ impl<'img> Index<'img> {
    pub fn warm(&self) {
       self.tables();
       self.strs();
+   }
+
+   /// Lends the index's tables as [`Parts`], for a native plugin library
+   /// with its own copy of this crate, which [`Index::from_parts`] reads.
+   #[must_use]
+   pub fn share(&self) -> Shared<'_> {
+      self.warm();
+      let spans = self
+         .functions
+         .iter()
+         .map(|&span| <[usize; 2]>::from(span))
+         .collect::<Vec<_>>();
+      let tables = self.tables();
+      let strs = self.strs();
+      let parts = Parts {
+         version:       PARTS_VERSION,
+         base:          self.base,
+         functions:     spans.as_ptr(),
+         functions_len: spans.len(),
+         calls:         tables.calls.0.as_ptr(),
+         calls_len:     tables.calls.0.len(),
+         addrs:         tables.addrs.0.as_ptr(),
+         addrs_len:     tables.addrs.0.len(),
+         strs:          strs.as_ptr(),
+         strs_len:      strs.len(),
+      };
+      Shared {
+         _spans: spans,
+         parts,
+         _index: PhantomData,
+      }
+   }
+
+   /// An index of `image` over tables another copy of this crate built and
+   /// lent through [`Index::share`]. Errs when they come from an incompatible
+   /// version or another image.
+   ///
+   /// # Safety
+   ///
+   /// `parts` came from [`Index::share`] on an index of `image`, in this
+   /// process, and the [`Shared`] holding them is never dropped.
+   pub unsafe fn from_parts(
+      image: &'img Image<'img>,
+      isa: Isa,
+      parts: &'static Parts,
+   ) -> Found<Self> {
+      /// # Safety
+      ///
+      /// `ptr` holds `len` `T`s for good, or `len` is 0.
+      const unsafe fn slice<T>(ptr: *const T, len: usize) -> &'static [T] {
+         if len == 0 || ptr.is_null() {
+            return &[];
+         }
+         // SAFETY: the caller's.
+         unsafe { std::slice::from_raw_parts(ptr, len) }
+      }
+      if parts.version != PARTS_VERSION {
+         return Err(format!(
+            "the index is version {}, this copy reads {PARTS_VERSION}",
+            parts.version
+         ));
+      }
+      let base = image
+         .segments
+         .iter()
+         .map(|segment| segment.addr)
+         .min()
+         .unwrap_or(0);
+      if parts.base != base {
+         return Err(format!(
+            "the index covers {:#x}, not this image at {base:#x}",
+            parts.base
+         ));
+      }
+      // SAFETY: `share` laid these arrays out with these lengths, and they
+      // are never freed.
+      let (functions, calls, addrs, strs) = unsafe {
+         (
+            slice(parts.functions, parts.functions_len),
+            slice(parts.calls, parts.calls_len),
+            slice(parts.addrs, parts.addrs_len),
+            slice(parts.strs, parts.strs_len),
+         )
+      };
+      let index = Self {
+         image,
+         isa,
+         functions: functions
+            .iter()
+            .map(|&span| <(usize, usize)>::from(span))
+            .collect(),
+         base,
+         tables: OnceLock::new(),
+         strs: OnceLock::new(),
+         registry: OnceLock::new(),
+      };
+      drop(index.tables.set(Tables {
+         calls: Refs(Cow::Borrowed(calls)),
+         addrs: Refs(Cow::Borrowed(addrs)),
+      }));
+      drop(index.strs.set(Cow::Borrowed(strs)));
+      Ok(index)
    }
 
    /// `(site, target)` for every reference in `refs` landing in `targets`.
@@ -502,7 +655,7 @@ impl<'img> Index<'img> {
             }
          }
          found.sort_unstable_by_key(|slot| (slot.ptr, slot.slot));
-         found
+         Cow::Owned(found)
       })
    }
 
@@ -933,4 +1086,66 @@ fn borrows_frame(steps: &[Step]) -> bool {
       written |= step.writes;
       borrowed
    })
+}
+
+#[cfg(test)]
+mod share_tests {
+   use std::borrow::Cow;
+
+   use phoenix_hook::image::{
+      Format,
+      Image,
+      Segment,
+   };
+
+   use super::*;
+
+   /// A code segment and a data segment holding one `&str` to "hello".
+   fn image() -> Image<'static> {
+      const BASE: usize = 0x1000;
+      const TEXT: usize = BASE + 0x100;
+      let mut data = Vec::new();
+      data.extend_from_slice(&TEXT.to_le_bytes());
+      data.extend_from_slice(&5usize.to_le_bytes());
+      let mut text = vec![0xC3u8; 0x100];
+      text.extend_from_slice(b"hello");
+      Image {
+         path:            "test".to_owned(),
+         format:          Format::Elf,
+         build_id:        None,
+         segments:        vec![
+            Segment {
+               addr:       BASE,
+               bytes:      Cow::Owned(text),
+               executable: true,
+               writable:   false,
+            },
+            Segment {
+               addr:       0x4000,
+               bytes:      Cow::Owned(data),
+               executable: false,
+               writable:   false,
+            },
+         ],
+         eh_frame_hdr:    None,
+         arm_exidx:       None,
+         pdata:           None,
+         pointer_width:   size_of::<usize>(),
+         function_starts: None,
+         data_hits:       phoenix_hook::image::DataHits::default(),
+      }
+   }
+
+   #[test]
+   fn an_index_rebuilt_from_its_parts_holds_the_same_tables() {
+      let image = Box::leak(Box::new(image()));
+      let index = Box::leak(Box::new(Index::new(image, Isa::HOST)));
+      let shared = Box::leak(Box::new(index.share()));
+      // SAFETY: the parts come from an index of `image` and are never freed.
+      let copy = unsafe { Index::from_parts(image, Isa::HOST, shared.parts()) }.unwrap();
+      assert_eq!(copy.strs().len(), 1);
+      assert_eq!(copy.strs()[0].ptr, index.strs()[0].ptr);
+      assert_eq!(copy.functions, index.functions);
+      assert_eq!(copy.base, index.base);
+   }
 }
