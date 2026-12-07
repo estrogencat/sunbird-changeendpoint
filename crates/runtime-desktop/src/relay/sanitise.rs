@@ -205,7 +205,8 @@ pub fn sanitise(frame: &[u8], activities: bool, tweaks: Tweaks) -> Option<Vec<u8
 
 /// Harmony sends a guild's `version` as a string where Discord sends a
 /// number, and Phoenix drops a READY whose guilds don't decode. Spacebar
-/// also sends `null` for some flags Phoenix reads as true or false.
+/// also sends `null` for some flags Phoenix reads as true or false, and `-1`
+/// for a guild's AFK timeout, which Phoenix reads as a count of seconds.
 fn guild(guild: &mut Value) {
    if let Some(version) = guild.get_mut("version")
       && let Value::String(text) = version
@@ -213,15 +214,29 @@ fn guild(guild: &mut Value) {
       *version = text.parse::<u64>().map_or(Value::Null, Value::from);
    }
    let flags = ["premium_progress_bar_enabled"];
-   if guild.get("properties").is_some_and(Value::is_object) {
-      force_bools(&mut guild["properties"], &flags);
+   let fields = if guild.get("properties").is_some_and(Value::is_object) {
+      &mut guild["properties"]
    } else {
-      force_bools(guild, &flags);
-   }
+      &mut *guild
+   };
+   force_bools(fields, &flags);
+   afk_timeout(fields);
    if let Some(Value::Array(states)) = guild.get_mut("voice_states") {
       for state in states {
          force_bools(state, &VOICE_FLAGS);
       }
+   }
+}
+
+/// Discord's default AFK timeout, in seconds.
+const AFK_TIMEOUT: u64 = 300;
+
+/// Sets a negative `afk_timeout` to Discord's default.
+fn afk_timeout(fields: &mut Value) {
+   if let Some(timeout) = fields.get_mut("afk_timeout")
+      && timeout.as_i64().is_some_and(i64::is_negative)
+   {
+      *timeout = Value::from(AFK_TIMEOUT);
    }
 }
 
@@ -292,7 +307,7 @@ fn each(data: &mut Value, key: &str, fix: fn(&mut Value) -> bool) {
 pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
    let head = &frame[..frame.len().min(64)];
    let has = |name: &[u8]| head.windows(name.len()).any(|window| window == name);
-   let names: [&[u8]; 11] = [
+   let names: [&[u8]; 12] = [
       b"\"t\":\"READY\"",
       b"\"t\":\"GUILD_CREATE\"",
       b"\"t\":\"GUILD_UPDATE\"",
@@ -304,6 +319,7 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
       b"\"t\":\"CHANNEL_UPDATE\"",
       b"\"t\":\"CHANNEL_DELETE\"",
       b"\"t\":\"GUILD_DELETE\"",
+      b"\"t\":\"VOICE_STATE_UPDATE\"",
    ];
    if !names.into_iter().any(has) {
       return None;
@@ -349,6 +365,11 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
             return None;
          }
       },
+      Some("VOICE_STATE_UPDATE") => {
+         if !force_bools(&mut payload.d, &VOICE_FLAGS) {
+            return None;
+         }
+      },
       Some(event @ ("CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" | "GUILD_DELETE")) => {
          crate::channel_order::follow(event, &payload.d);
          return None;
@@ -378,6 +399,25 @@ mod tests {
          out,
          serde_json::json!({"op":2,"d":{"token":"t","properties":{"os":"Windows"},"presence":{"status":"online","since":null,"activities":[{"name":"x","type":0,"flags":"3","created_at":5,"timestamps":{"start":1,"end":2}}]}}})
       );
+   }
+
+   #[test]
+   fn fixes_negative_afk_timeouts() {
+      let frame = br#"{"t":"READY","s":1,"op":0,"d":{"guilds":[{"id":"1","properties":{"afk_timeout":-1}},{"id":"2","afk_timeout":-1},{"id":"3","properties":{"afk_timeout":900}}]}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      assert_eq!(out["d"]["guilds"][0]["properties"]["afk_timeout"], 300);
+      assert_eq!(out["d"]["guilds"][1]["afk_timeout"], 300);
+      assert_eq!(out["d"]["guilds"][2]["properties"]["afk_timeout"], 900);
+   }
+
+   #[test]
+   fn fixes_voice_state_updates() {
+      let frame = br#"{"t":"VOICE_STATE_UPDATE","s":3,"op":0,"d":{"user_id":"1","self_stream":null,"self_mute":true}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      assert_eq!(out["d"]["self_stream"], false);
+      assert_eq!(out["d"]["self_mute"], true);
+      let frame = br#"{"t":"VOICE_STATE_UPDATE","s":4,"op":0,"d":{"user_id":"1","self_mute":true}}"#;
+      assert!(dispatch(frame, OFF).is_none());
    }
 
    #[test]
