@@ -8,7 +8,10 @@
 mod feedback;
 mod leave;
 mod sanitise;
+#[cfg(windows)]
 mod upstream;
+#[cfg(target_os = "linux")]
+mod upstream_curl;
 mod voice;
 mod wire;
 
@@ -18,6 +21,9 @@ use std::{
    sync::{Arc, Mutex, OnceLock, PoisonError},
    thread,
 };
+
+#[cfg(target_os = "linux")]
+use upstream_curl as upstream;
 
 use upstream::Socket;
 use wire::Message;

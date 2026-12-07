@@ -68,7 +68,7 @@ mod os;
 mod reactions;
 mod ready;
 mod recovery;
-#[cfg(windows)] mod relay;
+#[cfg(any(windows, target_os = "linux"))] mod relay;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod redraw;
 #[cfg(windows)]

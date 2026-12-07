@@ -945,7 +945,7 @@ impl Media {
          .as_ref()
          .and_then(|d| d.get("streams"))
          .and_then(Value::as_array)
-         .map(|streams| {
+         .map_or_else(Vec::new, |streams| {
             streams
                .iter()
                .map(|stream| {
@@ -957,8 +957,7 @@ impl Media {
                   stream
                })
                .collect()
-         })
-         .unwrap_or_default();
+         });
       json!({ "audio_ssrc": audio, "video_ssrc": video, "rtx_ssrc": rtx, "streams": streams })
    }
 
