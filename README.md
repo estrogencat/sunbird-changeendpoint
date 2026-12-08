@@ -59,6 +59,26 @@ Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open it
 
 The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts)) and publishes them to the same site, so installed copies can update in place.
 
+### ChangeEndpoint on Linux
+
+The Spacebar compatibility plugin is unlisted, so it is not in the plugin catalog. From the repository root, with the project Node.js toolchain and esbuild available, build it with:
+
+```sh
+plugin_build=$(mktemp -d)
+node web/tools/bundle-plugins.ts --out "$plugin_build" spacebar
+```
+
+Install `$plugin_build/spacebar.js` from Settings → Sunbird → Plugins → Install from file. To install it directly for the current Linux user instead, copy it into Phoenix's plugin directory and restart Discord Phoenix:
+
+```sh
+data_dir="${LIBDISCORD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/discord-phoenix}"
+plugin_dir="$data_dir/sunbird/plugins"
+mkdir -p "$plugin_dir"
+install -m 600 "$plugin_build/spacebar.js" "$plugin_dir/spacebar.js"
+```
+
+The bundled filename must stay `spacebar.js` so Sunbird recognizes it as the `spacebar` plugin.
+
 <details>
 <summary>Bundled plugins</summary>
 
