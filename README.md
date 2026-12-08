@@ -64,15 +64,29 @@ The bundled plugins live in [`plugins/`](plugins/). CI bundles them with esbuild
 The Spacebar compatibility plugin is unlisted, so it is not in the plugin catalog. From the repository root, with the project Node.js toolchain and esbuild available, build it with:
 
 ```sh
-plugin_build=$(mktemp -d)
+plugin_build="${XDG_CACHE_HOME:-$HOME/.cache}/sunbird/spacebar"
+mkdir -p "$plugin_build"
 node web/tools/bundle-plugins.ts --out "$plugin_build" spacebar
 ```
+
+Some Linux Node.js packages cannot run `.ts` entry points directly. In that case, bundle it through `tsx` and esbuild:
+
+```sh
+plugin_build="${XDG_CACHE_HOME:-$HOME/.cache}/sunbird/spacebar"
+mkdir -p "$plugin_build"
+printf '{"type":"module"}\n' > web/tools/package.json
+trap 'rm -f web/tools/package.json' EXIT
+npm exec --yes --package=tsx --package=esbuild -- tsx web/tools/bundle-plugins.ts --out "$plugin_build" spacebar
+```
+
+The fallback temporarily marks `web/tools` as ESM for its top-level `await`; the shell removes that marker when it exits.
 
 Install `$plugin_build/spacebar.js` from Settings → Sunbird → Plugins → Install from file. To install it directly for the current Linux user instead, copy it into Phoenix's plugin directory and restart Discord Phoenix:
 
 ```sh
 data_dir="${LIBDISCORD_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/discord-phoenix}"
 plugin_dir="$data_dir/sunbird/plugins"
+plugin_build="${XDG_CACHE_HOME:-$HOME/.cache}/sunbird/spacebar"
 mkdir -p "$plugin_dir"
 install -m 600 "$plugin_build/spacebar.js" "$plugin_dir/spacebar.js"
 ```
