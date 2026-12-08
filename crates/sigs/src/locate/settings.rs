@@ -11,6 +11,7 @@ use crate::{
       Func,
       Funcs,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -198,6 +199,16 @@ fn subtracts(ix: &Index<'_>, step: &Step) -> Option<(Reg, u64)> {
 pub struct Section {
    pub func:        usize,
    pub page_offset: usize,
+   #[serde(default)]
+   pub page_source: SectionPage,
+}
+
+/// where the active page is stored.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SectionPage {
+   #[default]
+   HostState,
+   App,
 }
 
 /// The one function that loads `account-loading`, and its first byte read
@@ -206,6 +217,54 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    const HEAD: usize = 96;
 
    let func = ix.literal(b"account-loading").one("account-loading load")?;
+   #[cfg(desktop_locators)]
+   if ix.isa == (Isa::X86_64 { win64: false }) && ix.image.format == Format::Elf {
+      let context = ix.isa.slot_arg(4).ok_or("no context register")?;
+      let steps = func.flat_steps();
+      let app = steps
+         .iter()
+         .find_map(|step| {
+            match step.op {
+               Op::Load {
+                  reg,
+                  base,
+                  offset: 0,
+                  size: 8,
+               } if base == context => Some(reg),
+               _ => None,
+            }
+         })
+         .ok_or("settings context has no app pointer")?;
+      let mut pages = Vec::new();
+      for step in &steps {
+         if let Op::CmpMem {
+            base,
+            offset,
+            size: 1,
+            value,
+         } = step.op
+            && base == app
+            && matches!(value, 0x19 | 0x1B)
+         {
+            pages.push((offset, value));
+         }
+      }
+      let mut offsets = pages
+         .iter()
+         .filter_map(|&(offset, value)| {
+            (value == 0x19 && pages.contains(&(offset, 0x1B))).then_some(offset)
+         })
+         .collect::<Vec<_>>();
+      offsets.sort_unstable();
+      offsets.dedup();
+      let page_offset = usize::try_from(only(offsets, "active settings page on app")?)
+         .map_err(|err| err.to_string())?;
+      return Ok(Section {
+         func: func.start,
+         page_offset,
+         page_source: SectionPage::App,
+      });
+   }
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
    let this = ix.isa.slot_arg(0).ok_or("no self register")?;
@@ -240,6 +299,7 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    Ok(Section {
       func: func.start,
       page_offset,
+      page_source: SectionPage::HostState,
    })
 }
 

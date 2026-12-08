@@ -6,12 +6,12 @@
 
 use std::{
    cell::Cell,
-   collections::HashSet,
+   collections::{HashMap, HashSet},
    sync::{Mutex, Once, OnceLock, PoisonError, RwLock},
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::sunbird;
+use phoenix_sigs::{index::Index, locate::sunbird};
 use serde_json::Value;
 
 /// The row kind that draws a group DM's own picture.
@@ -32,7 +32,14 @@ type LookupFn = unsafe extern "C" fn(
 
 static ORIGINAL: OnceLock<LookupFn> = OnceLock::new();
 type PaintFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type MaskFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 type MaskFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+type PaintImageFn =
+   unsafe extern "C" fn(usize, usize, usize, *const f32, usize, usize, usize) -> usize;
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 type PaintImageFn =
    unsafe extern "C" fn(usize, usize, usize, *const f32, usize, usize, usize, usize) -> usize;
 
@@ -45,8 +52,8 @@ static PAINT: OnceLock<(usize, PaintFn)> = OnceLock::new();
 static PAINT_HOOK: Once = Once::new();
 static MASK: OnceLock<MaskFn> = OnceLock::new();
 static PAINT_IMAGE: OnceLock<PaintImageFn> = OnceLock::new();
-/// Pictures built for channel rows this frame, by element.
-static ROW_PICTURES: Mutex<Option<HashSet<usize>>> = Mutex::new(None);
+/// Pictures built for channel rows this frame, by element and animation state.
+static ROW_PICTURES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 
 thread_local! {
    /// How deep this thread is in painting a channel row's picture.
@@ -55,6 +62,8 @@ thread_local! {
 
 /// Channels whose server gave them a picture.
 static WITH_ICON: RwLock<Option<HashSet<u64>>> = RwLock::new(None);
+/// channels whose icon hash asks Discord's CDN for an animation.
+static WITH_ANIMATED_ICON: RwLock<Option<HashSet<u64>>> = RwLock::new(None);
 
 /// Notes whether a channel the gateway described has a picture.
 pub fn note(channel: &Value) {
@@ -65,13 +74,23 @@ pub fn note(channel: &Value) {
    else {
       return;
    };
-   let has = channel
+   let icon = channel
       .get("icon")
-      .and_then(Value::as_str)
-      .is_some_and(|icon| !icon.is_empty());
+      .and_then(Value::as_str);
    let mut guard = WITH_ICON.write().unwrap_or_else(PoisonError::into_inner);
    let set = guard.get_or_insert_default();
-   if has {
+   if icon.is_some_and(|icon| !icon.is_empty()) {
+      set.insert(id);
+   } else {
+      set.remove(&id);
+   }
+   drop(guard);
+
+   let mut guard = WITH_ANIMATED_ICON
+      .write()
+      .unwrap_or_else(PoisonError::into_inner);
+   let set = guard.get_or_insert_default();
+   if icon.is_some_and(|icon| icon.starts_with("a_")) {
       set.insert(id);
    } else {
       set.remove(&id);
@@ -87,8 +106,16 @@ fn has_icon(id: u64) -> bool {
       .is_some_and(|set| set.contains(&id))
 }
 
-pub fn install(image: &Image<'static>) {
-   let found = sunbird::channel_row_picture(image);
+fn has_animated_icon(id: u64) -> bool {
+   WITH_ANIMATED_ICON
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()
+      .is_some_and(|set| set.contains(&id))
+}
+
+pub fn install(image: &Image<'static>, ix: &Index<'_>) {
+   let found = sunbird::channel_row_picture(image, ix);
    let found = match found {
       Ok(found) => found,
       Err(err) => {
@@ -120,7 +147,7 @@ pub fn install(image: &Image<'static>) {
    // function.
    let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, LookupFn>(trampoline) });
    log::info!("channel icons: hooked @ {:#x}", found.lookup);
-   unmask(image);
+   unmask(image, ix);
 }
 
 fn hook(image: &Image<'static>, func: usize, detour: usize) -> Result<usize, String> {
@@ -130,8 +157,8 @@ fn hook(image: &Image<'static>, func: usize, detour: usize) -> Result<usize, Str
       .map_err(|err| err.to_string())
 }
 
-fn unmask(image: &Image<'static>) {
-   let hooked = sunbird::picture_mask(image).and_then(|found| {
+fn unmask(image: &Image<'static>, ix: &Index<'_>) {
+   let hooked = sunbird::picture_mask(image, ix).and_then(|found| {
       let mask = hook(image, found.mask, mask_detour as *const () as usize)?;
       let paint = hook(image, found.paint_image, paint_image_detour as *const () as usize)?;
       Ok((mask, paint))
@@ -170,7 +197,7 @@ fn hook_paint(vtable: usize) {
    });
 }
 
-fn row_pictures<T>(f: impl FnOnce(&mut HashSet<usize>) -> T) -> T {
+fn row_pictures<T>(f: impl FnOnce(&mut HashMap<usize, bool>) -> T) -> T {
    f(ROW_PICTURES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -178,7 +205,8 @@ fn row_pictures<T>(f: impl FnOnce(&mut HashSet<usize>) -> T) -> T {
 }
 
 unsafe extern "C" fn paint_detour(element: usize, arg2: usize, arg3: usize, arg4: usize) -> usize {
-   let ours = row_pictures(|set| set.remove(&element));
+   let animated = row_pictures(|pictures| pictures.remove(&element));
+   let ours = animated.is_some();
    if ours {
       PAINTING.with(|depth| depth.set(depth.get() + 1));
    }
@@ -188,6 +216,16 @@ unsafe extern "C" fn paint_detour(element: usize, arg2: usize, arg3: usize, arg4
    if ours {
       PAINTING.with(|depth| depth.set(depth.get().saturating_sub(1)));
    }
+   if animated == Some(true) {
+      // SAFETY: GPUI calls `ElementObject::paint` on the UI thread with the
+      // live Window and App after the element.
+      unsafe {
+         crate::modal::request_animation_frame(
+            arg2 as *mut std::ffi::c_void,
+            arg3 as *mut std::ffi::c_void,
+         );
+      }
+   }
    result
 }
 
@@ -195,6 +233,23 @@ fn painting_row() -> bool {
    PAINTING.with(|depth| depth.get() > 0)
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" fn mask_detour(
+   arg1: usize,
+   arg2: usize,
+   arg3: usize,
+   arg4: usize,
+   arg5: usize,
+   arg6: usize,
+) -> usize {
+   if painting_row() {
+      return 0;
+   }
+   // SAFETY: forwards every argument to the original.
+   unsafe { MASK.wait()(arg1, arg2, arg3, arg4, arg5, arg6) }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 unsafe extern "C" fn mask_detour(arg1: usize, arg2: usize, arg3: usize, arg4: usize) -> usize {
    if painting_row() {
       return 0;
@@ -203,6 +258,22 @@ unsafe extern "C" fn mask_detour(arg1: usize, arg2: usize, arg3: usize, arg4: us
    unsafe { MASK.wait()(arg1, arg2, arg3, arg4) }
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe extern "C" fn paint_image_detour(
+   window: usize,
+   bounds: usize,
+   mask_bounds: usize,
+   radii: *const f32,
+   arg5: usize,
+   arg6: usize,
+   arg7: usize,
+) -> usize {
+   let radii = if painting_row() { SQUARE.as_ptr() } else { radii };
+   // SAFETY: forwards every argument to the original, with square corners during row paint.
+   unsafe { PAINT_IMAGE.wait()(window, bounds, mask_bounds, radii, arg5, arg6, arg7) }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 unsafe extern "C" fn paint_image_detour(
    window: usize,
    bounds: usize,
@@ -230,6 +301,7 @@ unsafe extern "C" fn detour(
    arg8: usize,
 ) -> *mut u8 {
    let ours = !matches!(kind & 0xFFFF, 1 | 3) && has_icon(channel);
+   let animated = ours && has_animated_icon(channel);
    let kind = if ours { GROUP_PICTURE } else { kind };
    // SAFETY: forwards every argument to the original.
    let result = unsafe { ORIGINAL.wait()(out, channel, kind, arg4, arg5, arg6, arg7, arg8) };
@@ -241,11 +313,11 @@ unsafe extern "C" fn detour(
       if first != 0 && element != 0 && vtable != 0 {
          hook_paint(vtable);
          if PAINT.get().is_some_and(|&(hooked, _)| hooked == vtable) {
-            row_pictures(|set| {
-               if set.len() > 4096 {
-                  set.clear();
+            row_pictures(|pictures| {
+               if pictures.len() > 4096 {
+                  pictures.clear();
                }
-               set.insert(element);
+               pictures.insert(element, animated);
             });
          }
       }

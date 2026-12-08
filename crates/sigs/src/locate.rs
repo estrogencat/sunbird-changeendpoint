@@ -961,7 +961,14 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          settings::settings_section(ix)
-            .map(|section| format!("{:#x} (page +{:#x})", section.func, section.page_offset))
+            .map(|section| {
+               format!(
+                  "{:#x} (page {:?} +{:#x})",
+                  section.func,
+                  section.page_source,
+                  section.page_offset
+               )
+            })
       },
    },
    #[cfg(desktop_locators)]

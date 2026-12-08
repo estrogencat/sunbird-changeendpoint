@@ -13,20 +13,13 @@ use std::{
       PoisonError,
    },
 };
+#[cfg(desktop_locators)] use std::collections::VecDeque;
 
-use phoenix_hook::{
-   image::Image,
-   pattern::Pattern,
-   x86::{
-      Abi,
-      call_target,
-   },
-};
+use phoenix_hook::{image::Image, pattern::Pattern, x86::{Abi, call_target}};
+#[cfg(desktop_locators)] use phoenix_hook::image::Format;
 
-use crate::{
-   Found,
-   one,
-};
+use crate::{Found, index::Index, one};
+#[cfg(desktop_locators)] use crate::index::{Isa, Native, Op, Value, flow};
 
 /// Win64 8 pushes and `sub rsp, imm32`.
 const FRAME_PROLOGUE: Pattern =
@@ -616,13 +609,19 @@ pub struct UploadLimit {
 /// Two functions pick the limit by Nitro tier (`mov <reg>, 50 MiB; jmp; mov
 /// <reg>, 10 MiB`): the perks builder, and the one caller that copies its
 /// answer out unchanged. The caller is hooked, the builder names the field.
-pub fn upload_limit(image: &Image<'_>) -> Found<UploadLimit> {
+pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
    const TIERS: Pattern = Pattern::new("?? 00 00 20 03 EB ?? ?? 00 00 A0 00");
    let sites: Vec<(usize, usize)> = image
       .scan(TIERS)
       .into_iter()
       .filter_map(|site| Some((image.function_bounds(site)?.0, site)))
       .collect();
+   #[cfg(desktop_locators)]
+   if ix.isa == (Isa::X86_64 { win64: false }) && image.format == Format::Elf {
+      return upload_limit_sysv(ix, &sites);
+   }
+   #[cfg(not(desktop_locators))]
+   let _ = ix;
    let [(a, a_site), (b, b_site)] = sites[..] else {
       return Err(format!("upload limit tiers matched {} times", sites.len()));
    };
@@ -668,6 +667,251 @@ pub fn upload_limit(image: &Image<'_>) -> Found<UploadLimit> {
       .or_else(through_slot)
       .ok_or("perks builder upload limit store not found")?;
    Ok(UploadLimit { func: outer, field })
+}
+
+#[cfg(desktop_locators)]
+fn upload_limit_sysv(ix: &Index<'_>, sites: &[(usize, usize)]) -> Found<UploadLimit> {
+   let mut funcs = sites.iter().map(|&(func, _)| func).collect::<Vec<_>>();
+   funcs.sort_unstable();
+   funcs.dedup();
+   let [func] = funcs.as_slice() else {
+      return Err(format!("upload limit tiers are in {} functions", funcs.len()));
+   };
+   if sites.len() != 2 {
+      return Err(format!("upload limit tiers matched {} times", sites.len()));
+   }
+   let function = ix.func(*func)?;
+   let steps = function.steps();
+   let returns = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| (step.op == Op::Ret).then_some(at))
+      .collect::<Vec<_>>();
+   let [ret] = returns.as_slice() else {
+      return Err(format!("upload limit builder returns {} times", returns.len()));
+   };
+   let result = steps[..*ret]
+      .iter()
+      .rev()
+      .find_map(|step| {
+         if flow::calls(step) || step.writes & 1 != 0 {
+            match step.op {
+               Op::Move { dst: 0, src } => Some(src),
+               _ => Some(u8::MAX),
+            }
+         } else {
+            None
+         }
+      })
+      .filter(|&reg| reg != u8::MAX)
+      .ok_or("upload limit builder return pointer not found")?;
+   let mut stack = vec![None; steps.len()];
+   let sp = usize::from(ix.isa.sp());
+   flow::walk(ix.isa, &steps, |at, _, regs| {
+      if let flow::Val::Stack(offset) = regs[sp] {
+         stack[at] = Some(offset);
+      }
+   });
+   let mut fields = sites
+      .iter()
+      .map(|&(_, site)| upload_limit_field(ix, &steps, &stack, site, result))
+      .collect::<Result<Vec<_>, _>>()?;
+   fields.sort_unstable();
+   fields.dedup();
+   let field = one("upload limit output field", &fields)?;
+   Ok(UploadLimit {
+      func:  function.start,
+      field,
+   })
+}
+
+#[cfg(desktop_locators)]
+#[derive(Clone, Default, PartialEq, Eq)]
+struct UploadAliases {
+   regs:  [bool; 32],
+   stack: HashSet<isize>,
+}
+
+#[cfg(desktop_locators)]
+impl UploadAliases {
+   fn merge(&mut self, other: &Self) -> bool {
+      let before = self.clone();
+      for (mine, theirs) in self.regs.iter_mut().zip(other.regs) {
+         *mine |= theirs;
+      }
+      self.stack.extend(other.stack.iter().copied());
+      *self != before
+   }
+}
+
+#[cfg(desktop_locators)]
+#[expect(
+   clippy::too_many_lines,
+   reason = "one CFG walk carries the tier value through stack slots"
+)]
+fn upload_limit_field(
+   ix: &Index<'_>,
+   steps: &[crate::index::Step],
+   stack: &[Option<isize>],
+   site: usize,
+   result: u8,
+) -> Found<usize> {
+   let at = steps
+      .binary_search_by_key(&site, |step| step.at)
+      .map_err(|_| "upload limit tier instruction was not decoded")?;
+   let Op::Imm {
+      reg: source,
+      value: 0x0320_0000,
+   } = steps[at].op
+   else {
+      return Err("upload limit tier value was not decoded".to_owned());
+   };
+   let start = at
+      .checked_add(1)
+      .filter(|&start| start < steps.len())
+      .ok_or("upload limit tier has no following instructions")?;
+   let mut initial = UploadAliases::default();
+   initial.regs[usize::from(source)] = true;
+   let mut states = vec![None; steps.len()];
+   states[start] = Some(initial);
+   let mut pending = VecDeque::from([start]);
+   let mut fields = HashSet::new();
+   let sp = ix.isa.sp();
+   let caller_saved = ix.isa.caller_saved();
+   while let Some(at) = pending.pop_front() {
+      let mut state = states[at].clone().unwrap_or_default();
+      let before = state.regs;
+      let step = steps[at];
+      match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } if before[usize::from(reg)] => {
+            if base == result {
+               if let Ok(field) = usize::try_from(offset) {
+                  fields.insert(field);
+               }
+            } else if base == sp
+               && let Some(slot) = stack[at].and_then(|base| base.checked_add(offset))
+            {
+               state.stack.insert(slot);
+            }
+         },
+         Op::Store {
+            base,
+            offset,
+            size: 8,
+            ..
+         } if base == sp => {
+            if let Some(slot) = stack[at].and_then(|base| base.checked_add(offset)) {
+               state.stack.remove(&slot);
+            }
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size,
+         } => {
+            for (index, reg) in values.into_iter().enumerate() {
+               let field = offset + isize::from(size) * index.cast_signed();
+               if base == result && before[usize::from(reg)] {
+                  if let Ok(field) = usize::try_from(field) {
+                     fields.insert(field);
+                  }
+               } else if base == sp
+                  && let Some(slot) = stack[at].and_then(|base| base.checked_add(field))
+               {
+                  if before[usize::from(reg)] {
+                     state.stack.insert(slot);
+                  } else {
+                     state.stack.remove(&slot);
+                  }
+               }
+            }
+         },
+         _ => {},
+      }
+      for (reg, alias) in state.regs.iter_mut().enumerate() {
+         if step.writes & (1 << reg) != 0 {
+            *alias = false;
+         }
+      }
+      match step.op {
+         Op::Move { dst, src } => state.regs[usize::from(dst)] = before[usize::from(src)],
+         Op::Load {
+            reg,
+            base,
+            offset,
+            size: 8,
+         } if base == sp => {
+            state.regs[usize::from(reg)] = stack[at]
+               .and_then(|base| base.checked_add(offset))
+               .is_some_and(|slot| state.stack.contains(&slot));
+         },
+         Op::LoadPair {
+            regs,
+            base,
+            offset,
+            size,
+         } if base == sp => {
+            for (index, reg) in regs.into_iter().enumerate() {
+               state.regs[usize::from(reg)] = stack[at]
+                  .and_then(|base| {
+                     base.checked_add(offset + isize::from(size) * index.cast_signed())
+                  })
+                  .is_some_and(|slot| state.stack.contains(&slot));
+            }
+         },
+         _ => {},
+      }
+      if flow::calls(&step) {
+         for (reg, alias) in state.regs.iter_mut().enumerate() {
+            if caller_saved & (1 << reg) != 0 {
+               *alias = false;
+            }
+         }
+      }
+      let mut enqueue = |next: usize, next_state: &UploadAliases| {
+         if next < states.len() {
+            let changed = if states[next].is_none() {
+               states[next] = Some(next_state.clone());
+               true
+            } else {
+               states[next]
+                  .as_mut()
+                  .is_some_and(|existing| existing.merge(next_state))
+            };
+            if changed {
+               pending.push_back(next);
+            }
+         }
+      };
+      match step.op {
+         Op::Ret => {},
+         Op::Jump(target) => {
+            if let Ok(next) = steps.binary_search_by_key(&target, |step| step.at) {
+               enqueue(next, &state);
+            }
+         },
+         Op::Branch(target) => {
+            if let Ok(next) = steps.binary_search_by_key(&target, |step| step.at) {
+               enqueue(next, &state);
+            }
+            if at + 1 < steps.len() {
+               enqueue(at + 1, &state);
+            }
+         },
+         Op::Other if matches!(step.native, Native::X86(iced_x86::Mnemonic::Jmp)) => {},
+         _ if at + 1 < steps.len() => enqueue(at + 1, &state),
+         _ => {},
+      }
+   }
+   let mut fields = fields.into_iter().collect::<Vec<_>>();
+   fields.sort_unstable();
+   one("upload limit output field", &fields)
 }
 
 /// Phoenix's network watcher.
@@ -736,13 +980,22 @@ pub struct ChannelRowPicture {
    pub kind_check: usize,
 }
 
-pub fn channel_row_picture(image: &Image<'_>) -> Found<ChannelRowPicture> {
+pub fn channel_row_picture(image: &Image<'_>, ix: &Index<'_>) -> Found<ChannelRowPicture> {
    /// `cmp r8w, 1; je ...; movzx eax, r8w; cmp eax, 3; jne ...`
-   const KINDS: Pattern = Pattern::new("66 41 83 F8 01 74 ?? 41 0F B7 C0 83 F8 03 0F 85");
+   const WIN_KINDS: Pattern = Pattern::new("66 41 83 F8 01 74 ?? 41 0F B7 C0 83 F8 03 0F 85");
+   /// sysv passes the kind through `dx`.
+   const SYSV_KINDS: Pattern = Pattern::new("66 83 FA 01 74 ?? 0F B7 C2 83 F8 03 0F 85");
    /// `or ecx, 2; cmp ecx, 3; jne ...`
    const CHECK: Pattern = Pattern::new("83 C9 02 83 F9 03 0F 85");
+   let (kinds, sysv) = match (Abi::of(image), image.format) {
+      (Abi::Win64, _) => (WIN_KINDS, false),
+      (Abi::SysV, Format::Elf) => (SYSV_KINDS, true),
+      (Abi::SysV, _) => {
+         return Err("channel row pictures are not decoded for this format".to_owned());
+      },
+   };
    let sites: Vec<usize> = image
-      .scan(KINDS)
+      .scan(kinds)
       .into_iter()
       .filter_map(|site| Some(image.function_bounds(site)?.0))
       .collect();
@@ -750,13 +1003,66 @@ pub fn channel_row_picture(image: &Image<'_>) -> Found<ChannelRowPicture> {
    let checks: Vec<usize> = call_index(image)
       .sites(lookup)
       .filter_map(|call| {
-         let after = image.read(call, 0x60)?;
-         let at = *CHECK.find_in(after).first()?;
-         Some(call + at + 6)
+         if sysv {
+            channel_row_kind_check(ix, call)
+         } else {
+            let after = image.read(call, 0x60)?;
+            let at = *CHECK.find_in(after).first()?;
+            Some(call + at + 6)
+         }
       })
       .collect();
    let kind_check = one("channel row picture kind check", &checks)?;
    Ok(ChannelRowPicture { lookup, kind_check })
+}
+
+#[cfg(desktop_locators)]
+fn channel_row_kind_check(ix: &Index<'_>, call: usize) -> Option<usize> {
+   let function = ix.function(call)?;
+   let steps = function.steps();
+   let call_at = steps.binary_search_by_key(&call, |step| step.at).ok()?;
+   let end = call.checked_add(0x60)?;
+   for at in call_at + 1..steps.len() {
+      let step = &steps[at];
+      if step.at >= end {
+         break;
+      }
+      let Some(reg) = or_two(ix.image, step) else {
+         continue;
+      };
+      let (Some(cmp), Some(branch)) = (steps.get(at + 1), steps.get(at + 2)) else {
+         continue;
+      };
+      if matches!(cmp.op, Op::Cmp { reg: compared, value: 3 } if compared == reg)
+         && matches!(branch.native, Native::X86(iced_x86::Mnemonic::Jne))
+      {
+         return Some(branch.at);
+      }
+   }
+   None
+}
+
+#[cfg(not(desktop_locators))]
+fn channel_row_kind_check(_: &Index<'_>, _: usize) -> Option<usize> {
+   None
+}
+
+#[cfg(desktop_locators)]
+fn or_two(image: &Image<'_>, step: &crate::index::Step) -> Option<u8> {
+   if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Or)) {
+      return None;
+   }
+   let bytes = image.read(step.at, usize::from(step.len))?;
+   let (rex, modrm) = match bytes {
+      [0x83, modrm, 2] => (0, *modrm),
+      [rex, 0x83, modrm, 2] if rex & 0xF0 == 0x40 => (*rex, *modrm),
+      _ => return None,
+   };
+   if modrm & 0xC0 != 0xC0 || modrm & 0x38 != 0x08 {
+      return None;
+   }
+   let reg = (modrm & 7) | ((rex & 1) << 3);
+   (step.writes == 1 << reg).then_some(reg)
 }
 
 /// What masks an avatar's picture into a circle.
@@ -804,11 +1110,23 @@ fn paint_image(image: &Image<'_>) -> Found<usize> {
    one("paint_image", &callers(image, cache).into_iter().collect::<Vec<_>>())
 }
 
-pub fn picture_mask(image: &Image<'_>) -> Found<PictureMask> {
+pub fn picture_mask(image: &Image<'_>, ix: &Index<'_>) -> Found<PictureMask> {
    /// `cmp r8, 0x1b; sete r8; cmove r64, rax`, right before the mask call.
    const BEFORE_MASK: Pattern = Pattern::new("80 ?? 1B ?? 0F 94 ?? ?? 0F 44");
+   /// sysv's mask-kind check before the builder call.
+   const SYSV_BEFORE_MASK: Pattern = Pattern::new("80 FB 1B 40 0F 94 C7");
    let paint_image = paint_image(image)?;
-   let site = one("picture mask call", &image.scan(BEFORE_MASK))?;
+   #[cfg(desktop_locators)]
+   let site = if ix.isa == (Isa::X86_64 { win64: false }) && image.format == Format::Elf {
+      one("picture mask call", &image.scan(SYSV_BEFORE_MASK))?
+   } else {
+      one("picture mask call", &image.scan(BEFORE_MASK))?
+   };
+   #[cfg(not(desktop_locators))]
+   let site = {
+      let _ = ix;
+      one("picture mask call", &image.scan(BEFORE_MASK))?
+   };
    let mask = calls_in(image, site, 0x40)
       .first()
       .map(|&(_, callee)| callee)

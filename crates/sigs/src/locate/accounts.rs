@@ -24,8 +24,15 @@ use crate::{
       Reg,
       Step,
       Value,
+      flow,
    },
 };
+
+fn x86_desktop(ix: &Index<'_>) -> bool {
+   ix.isa == (Isa::X86_64 { win64: true })
+      || (ix.isa == (Isa::X86_64 { win64: false })
+         && ix.image.format == phoenix_hook::image::Format::Elf)
+}
 
 /// How many bytes an account record takes in the app global's `Vec`.
 pub const RECORD_SIZE: usize = 0x30;
@@ -80,8 +87,8 @@ pub struct AccountPings {
 }
 
 pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err("account pings are only decoded on Windows".to_owned());
+   if !x86_desktop(ix) {
+      return Err("account pings are only decoded on Windows and Linux x86-64".to_owned());
    }
    let poll = command_poll(ix)?;
    let steps = poll.steps();
@@ -92,7 +99,12 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
       .find_map(|(at, &(site, callee))| {
          store_reader(ix, callee).map(|field| (at, site, callee, field))
       })
-      .ok_or("total_mentions never reads a store")?;
+      .ok_or_else(|| {
+         format!(
+            "total_mentions store reader not found among {:x?}",
+            calls.iter().map(|&(site, callee)| (site, callee)).collect::<Vec<_>>()
+         )
+      })?;
    let (Some(out), Some(location_reg)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
       return Err("no argument registers".to_owned());
    };
@@ -105,14 +117,14 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
          }
       })
       .ok_or("total_mentions hands read_store no location")?;
-   let guard =
-      frame_arg(&steps, read_site, out).ok_or("read_store's guard is not on the stack")?;
+   let guard = frame_arg(ix, &steps, read_site, out)
+      .ok_or("read_store's guard is not on the stack")?;
    let &(_, mentions) = calls.get(read_at + 1).ok_or("total_mentions counts nothing")?;
    let release = calls
       .get(read_at + 2..)
       .unwrap_or_default()
       .iter()
-      .find(|&&(site, _)| frame_arg(&steps, site, out) == Some(guard))
+      .find(|&&(site, _)| frame_arg(ix, &steps, site, out) == Some(guard))
       .map(|&(_, callee)| callee)
       .ok_or("total_mentions never releases its store")?;
    let (global, records) = accounts_global(ix)?;
@@ -192,34 +204,78 @@ fn future_poll<'ix>(ix: &'ix Index<'_>, builder: &Func<'_>) -> Option<Func<'ix>>
       })
 }
 
-/// `mov rax, [rdx]; mov rdx, [rax + field]; add rdx, 0x10; jmp`, the client's
-/// store read, as the field. It has no unwind entry, so its bytes are read.
+/// the client's store field loader, as the offset to the store's lock. Windows
+/// leaves this reader without unwind data, so its opening is read directly.
 fn store_reader(ix: &Index<'_>, at: usize) -> Option<usize> {
-   let code = ix.image.read(at, 18)?;
-   match *code {
-      [0x48, 0x8B, 0x02, 0x48, 0x8B, 0x90, d0, d1, d2, d3, 0x48, 0x83, 0xC2, 0x10, 0xE9, ..] => {
-         usize::try_from(u32::from_le_bytes([d0, d1, d2, d3])).ok()
-      },
-      _ => None,
+   if ix.isa == (Isa::X86_64 { win64: true }) {
+      let code = ix.image.read(at, 18)?;
+      return match *code {
+         [0x48, 0x8B, 0x02, 0x48, 0x8B, 0x90, d0, d1, d2, d3, 0x48, 0x83, 0xC2, 0x10, 0xE9, ..] => {
+            usize::try_from(u32::from_le_bytes([d0, d1, d2, d3])).ok()
+         },
+         _ => None,
+      };
    }
+   let client = ix.isa.arg(1)?;
+   let steps = ix.func(at).ok()?.steps();
+   steps.windows(3).find_map(|window| {
+      let (
+         Op::Load {
+            reg: object,
+            base,
+            offset: 0,
+            size: 8,
+         },
+         Op::Load {
+            reg: store,
+            base: loaded,
+            offset: field,
+            size: 8,
+         },
+         Op::Offset {
+            base: moved,
+            offset: 0x10,
+            ..
+         },
+      ) = (window[0].op, window[1].op, window[2].op)
+      else {
+         return None;
+      };
+      (base == client && loaded == object && moved == store)
+         .then(|| usize::try_from(field).ok())
+         .flatten()
+   })
 }
 
 fn before(steps: &[Step], site: usize) -> impl DoubleEndedIterator<Item = &Step> {
    steps[..steps.partition_point(|step| step.at < site)].iter()
 }
 
-/// The `rbp` slot whose address the call at `site` gets in `reg`.
-fn frame_arg(steps: &[Step], site: usize, reg: Reg) -> Option<isize> {
-   before(steps, site).rev().take(8).find_map(|step| {
-      match step.op {
-         Op::Offset {
-            reg: to,
-            base: RBP,
-            offset,
-         } if to == reg => Some(offset),
-         _ => None,
+/// the stack slot whose address the call at `site` gets in `reg`.
+fn frame_arg(ix: &Index<'_>, steps: &[Step], site: usize, reg: Reg) -> Option<isize> {
+   if ix.isa == (Isa::X86_64 { win64: true }) {
+      return before(steps, site).rev().take(8).find_map(|step| {
+         match step.op {
+            Op::Offset {
+               reg: to,
+               base: RBP,
+               offset,
+            } if to == reg => Some(offset),
+            _ => None,
+         }
+      });
+   }
+   let at = steps.binary_search_by_key(&site, |step| step.at).ok()?;
+   let mut slot = None;
+   flow::walk(ix.isa, steps, |index, _, regs| {
+      if index == at {
+         slot = match regs[usize::from(reg)] {
+            flow::Val::Stack(offset) => Some(offset),
+            _ => None,
+         };
       }
-   })
+   });
+   slot
 }
 
 /// The app global holding the account records, as the function looking it up
@@ -314,8 +370,8 @@ const MOST_SIGNED_IN: u64 = 5;
 /// under: cmp rsi, 5; setb al
 /// ```
 pub fn account_limit(ix: &Index<'_>) -> Found<usize> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err("the account limit is only decoded on Windows".to_owned());
+   if !x86_desktop(ix) {
+      return Err("the account limit is only decoded on Windows and Linux x86-64".to_owned());
    }
    let (Some(notice), Some(accounts)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Err("no argument registers".to_owned());
@@ -374,8 +430,8 @@ const SAVED_ACCOUNT: u64 = 0x68;
 /// (copy the tail into out)
 /// ```
 pub fn account_overflow(ix: &Index<'_>) -> Found<usize> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return Err("the account overflow is only decoded on Windows".to_owned());
+   if !x86_desktop(ix) {
+      return Err("the account overflow is only decoded on Windows and Linux x86-64".to_owned());
    }
    let Some(saved) = ix.isa.arg(1) else {
       return Err("no argument registers".to_owned());

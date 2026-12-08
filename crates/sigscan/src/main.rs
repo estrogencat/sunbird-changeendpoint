@@ -257,6 +257,13 @@ fn check(
       }
    };
    let at = |addr: usize| format!("{addr:#x}");
+   let registers = (0..16).take_while(|&index| ix.isa.arg(index).is_some()).count();
+   let args = |func| {
+      ix.func(func)
+         .ok()
+         .and_then(|func| locate::stack_arity(ix, &func))
+         .unwrap_or(registers)
+   };
    let registry = ix.registry();
    report(
       "gateway registry",
@@ -371,8 +378,12 @@ fn check(
             "preferred_regions skip",
             sunbird::preferred_regions_skip(image).map(at),
          );
-         if abi == x86::Abi::Win64 {
-            report("account switch", sunbird::account_switch(image).map(at));
+         if abi == x86::Abi::Win64 || (abi == x86::Abi::SysV && !macho) {
+            report(
+               "account switch",
+               sunbird::account_switch(image)
+                  .map(|func| format!("{} ({} args)", at(func), args(func))),
+            );
             report("high-pass coefficients", sunbird::high_pass_coefficients(image).map(at));
          }
          report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
@@ -382,31 +393,6 @@ fn check(
                locate::video::va_scaler(ix).map(|skip| at(skip.site)),
             );
          }
-         report(
-            "spare settings page",
-            sunbird::settings_spare_page(image)
-               .map(|page| format!("{} (length {})", at(page.name), at(page.len))),
-         );
-         report(
-            "sidebar sections",
-            sunbird::settings_sections(image).map(|sections| {
-               sections
-                  .staff
-                  .iter()
-                  .zip(&sections.other)
-                  .map(|(staff, other)| {
-                     format!(
-                        "staff {:?} @ {}, other {:?} @ {}",
-                        staff.pages,
-                        at(staff.pages_field),
-                        other.pages,
-                        at(other.pages_field)
-                     )
-                  })
-                  .collect::<Vec<_>>()
-                  .join("; ")
-            }),
-         );
          if abi == x86::Abi::Win64 {
             report(
                "network watch",
@@ -423,18 +409,33 @@ fn check(
          }
          report(
             "upload limit",
-            sunbird::upload_limit(image)
+            sunbird::upload_limit(image, ix)
                .map(|limit| format!("{} (field +{:#x})", at(limit.func), limit.field)),
          );
          report(
             "channel row picture",
-            sunbird::channel_row_picture(image)
-               .map(|found| format!("{} (kind check {})", at(found.lookup), at(found.kind_check))),
+            sunbird::channel_row_picture(image, ix)
+               .map(|found| {
+                  format!(
+                     "{} ({} args, kind check {})",
+                     at(found.lookup),
+                     args(found.lookup),
+                     at(found.kind_check)
+                  )
+               }),
          );
          report(
             "picture mask",
-            sunbird::picture_mask(image)
-               .map(|found| format!("paint {} mask {}", at(found.paint_image), at(found.mask))),
+            sunbird::picture_mask(image, ix)
+               .map(|found| {
+                  format!(
+                     "paint {} ({} args), mask {} ({} args)",
+                     at(found.paint_image),
+                     args(found.paint_image),
+                     at(found.mask),
+                     args(found.mask)
+                  )
+               }),
          );
          let gpui = locate::gpui::gpui(ix);
          let layouts = gpui

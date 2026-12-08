@@ -15,7 +15,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::fetch::Request;
-use phoenix_sigs::locate::sunbird;
+use phoenix_sigs::{index::Index, locate::sunbird};
 
 use crate::servers::{self, Identity};
 
@@ -30,8 +30,8 @@ static STARTED: AtomicBool = AtomicBool::new(false);
 /// Each server's limit by API, `None` while it is being asked.
 static LIMITS: Mutex<Option<HashMap<String, Option<u64>>>> = Mutex::new(None);
 
-pub fn install(image: &Image<'static>) {
-   let found = sunbird::upload_limit(image);
+pub fn install(image: &Image<'static>, ix: &Index<'_>) {
+   let found = sunbird::upload_limit(image, ix);
    let found = match found {
       Ok(found) => found,
       Err(err) => {

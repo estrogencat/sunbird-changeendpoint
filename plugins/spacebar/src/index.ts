@@ -124,19 +124,25 @@ async function fetchMissingMembers() {
     const res = await phoenix.discord.get(`/guilds/${guildId}/members/${userId}`).catch(() => null);
     const member = res?.ok ? res.json() : null;
     if (!member) continue;
-    fixDeep(member);
+    fixDeep(member, guildId);
     phoenix.enqueue(phoenix.gateway.guildMembersChunk, { guild_id: guildId, members: [member], not_found: [], chunk_index: 0, chunk_count: 1 });
   }
   fetchingMembers = false;
 }
 
+function guildIdOf(guild) {
+  return typeof guild.id === "string" ? guild.id : guild.properties?.id;
+}
+
 function fixGuild(guild) {
-  guildRoles.set(guild.id, new Map(guild.roles.filter(Boolean).map(role => [role.id, BigInt(role.permissions ?? 0)])));
+  const guildId = guildIdOf(guild);
+  if (typeof guildId !== "string" || !Array.isArray(guild.roles)) return false;
+  guildRoles.set(guildId, new Map(guild.roles.filter(Boolean).map(role => [role.id, BigInt(role.permissions ?? 0)])));
   const owner = guild.owner_id ?? guild.properties?.owner_id;
-  if (owner) guildOwners.set(guild.id, owner);
-  if (Array.isArray(guild.channels)) for (const channel of guild.channels) rememberList(guild.id, channel);
-  const everyone = guild.roles.find(role => role?.id === guild.id);
-  if (!everyone || !rememberColor(guild.id, everyone) || guild.roles.some(role => role?.id === colorRoles.get(guild.id))) return false;
+  if (owner) guildOwners.set(guildId, owner);
+  if (Array.isArray(guild.channels)) for (const channel of guild.channels) rememberList(guildId, channel);
+  const everyone = guild.roles.find(role => role?.id === guildId);
+  if (!everyone || !rememberColor(guildId, everyone) || guild.roles.some(role => role?.id === colorRoles.get(guildId))) return false;
   guild.roles.push(colorRoleOf(everyone));
   note("guild.everyone_color");
   return true;
@@ -152,7 +158,7 @@ function rememberColor(guildId, everyone) {
   return Boolean(everyone.color);
 }
 
-function fixObject(object) {
+function fixObject(object, guildId) {
   let changed = false;
   if (Array.isArray(object.activities)) {
     for (const activity of object.activities) {
@@ -164,9 +170,10 @@ function fixObject(object) {
       changed = true;
     }
   }
-  if (typeof object.id === "string" && Array.isArray(object.roles) && typeof object.roles[0] === "object") changed = fixGuild(object) || changed;
-  if (typeof object.guild_id === "string" && typeof object.id === "string") rememberList(object.guild_id, object);
-  const memberGuild = "joined_at" in object && Array.isArray(object.roles) && (typeof object.guild_id === "string" ? object.guild_id : object.roles.find(id => colorRoles.has(id)));
+  if (typeof guildIdOf(object) === "string" && Array.isArray(object.roles) && typeof object.roles[0] === "object") changed = fixGuild(object) || changed;
+  const objectGuild = typeof object.guild_id === "string" ? object.guild_id : guildId;
+  if (typeof objectGuild === "string" && typeof object.id === "string") rememberList(objectGuild, object);
+  const memberGuild = "joined_at" in object && Array.isArray(object.roles) && (typeof object.guild_id === "string" ? object.guild_id : guildId ?? object.roles.find(id => colorRoles.has(id)));
   const colorRole = memberGuild && colorRoles.get(memberGuild);
   if (colorRole && !object.roles.includes(colorRole)) {
     object.roles = [...object.roles.filter(id => id !== memberGuild), colorRole];
@@ -231,15 +238,18 @@ function fixObject(object) {
   return changed;
 }
 
-function fixDeep(value) {
+function fixDeep(value, guildId) {
   if (Array.isArray(value)) {
     let changed = false;
-    for (const item of value) changed = fixDeep(item) || changed;
+    for (const item of value) changed = fixDeep(item, guildId) || changed;
     return changed;
   }
   if (!value || typeof value !== "object") return false;
-  let changed = fixObject(value);
-  for (const key in value) changed = fixDeep(value[key]) || changed;
+  const objectGuild = typeof value.guild_id === "string" ? value.guild_id : guildId;
+  const isGuild = typeof guildIdOf(value) === "string" && Array.isArray(value.roles) && typeof value.roles[0] === "object";
+  const childGuild = isGuild ? guildIdOf(value) : objectGuild;
+  let changed = fixObject(value, objectGuild);
+  for (const key in value) changed = fixDeep(value[key], childGuild) || changed;
   return changed;
 }
 
@@ -338,5 +348,6 @@ phoenix.discord.onResponse({ method: "POST", pathSuffix: "/external-assets" }, r
 phoenix.discord.onResponse({ pathIncludes: "/" }, res => {
   if (res.status >= 300 || !FIXABLE.test(res.body)) return;
   const body = res.json();
-  if (body && fixDeep(body)) return { body };
+  const guildId = /(?:^|\/)guilds\/(\d+)(?:\/|$)/.exec(res.path)?.[1];
+  if (body && fixDeep(body, guildId)) return { body };
 });

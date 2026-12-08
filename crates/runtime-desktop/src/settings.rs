@@ -253,6 +253,7 @@ static SELECTED_CALL: OnceLock<SelectedCall> = OnceLock::new();
 static ROWS: OnceLock<Rows> = OnceLock::new();
 static ORIG_PAGE_CHANGED: OnceLock<PageChangedFn> = OnceLock::new();
 static PAGE_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static PAGE_IN_APP: AtomicBool = AtomicBool::new(false);
 /// [`locate::SettingsTitle::state_arg`].
 static HEADER_STATE_ARG: AtomicUsize = AtomicUsize::new(0);
 
@@ -368,6 +369,7 @@ fn hook_section(image: &Image<'static>, section: Found<locate::Section>) -> Opti
    }?;
    let _ = ORIG_SECTION.set(orig);
    PAGE_OFFSET.store(section.page_offset, Ordering::Release);
+   PAGE_IN_APP.store(section.page_source == locate::SectionPage::App, Ordering::Release);
    log::info!(
       "desktop settings: hooked section render @ {:#x} (page offset {:#x})",
       section.func,
@@ -959,11 +961,15 @@ unsafe extern "C" fn section_detour(
       // SAFETY: `app` is a live `&mut gpui::App` on the UI thread.
       unsafe { crate::mana_theme::flush_pending(app) };
    }
-   if !host_state.is_null() && !sret.is_null() {
+   let page_state = if PAGE_IN_APP.load(Ordering::Acquire) {
+      app
+   } else {
+      host_state
+   };
+   if !page_state.is_null() && !sret.is_null() {
       let offset = PAGE_OFFSET.load(Ordering::Acquire);
-      // SAFETY: `host_state` is Discord's live `&mut HostState` for this render
-      // call.
-      let page = unsafe { *host_state.cast::<u8>().add(offset) };
+      // SAFETY: `page_state` is the live App or HostState for this render.
+      let page = unsafe { *page_state.cast::<u8>().add(offset) };
       let show = match MODE.get().copied() {
          Some(Mode::Entry) => OPEN.load(Ordering::Acquire),
          Some(Mode::TakeOver) => page == PHOENIX_PAGE,

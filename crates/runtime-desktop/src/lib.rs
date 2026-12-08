@@ -441,8 +441,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
    if X86_CODE {
-      feature("upload_limit", || upload_limit::install(&image));
-      feature("channel_icons", || channel_icons::install(&image));
+      feature("upload_limit", || upload_limit::install(&image, &ix));
+      feature("channel_icons", || channel_icons::install(&image, &ix));
    }
    feature("context_menu", || context_menu::install(&image, &ix));
    feature("gif_menu", || gif_menu::install(&image, &ix));
