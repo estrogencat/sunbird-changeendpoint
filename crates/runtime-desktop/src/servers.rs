@@ -141,7 +141,7 @@ pub fn is_builtin(key: &str) -> bool {
 
 /// Built-in servers known to take activities. Stricter ones like Harmony close
 /// the gateway over them.
-const ACTIVITY_SERVERS: [&str; 2] = ["spacebar", "hazletbar"];
+const ACTIVITY_SERVERS: [&str; 3] = ["spacebar", "hazletbar", "itchat"];
 
 pub fn activity_default(key: &str) -> bool {
    ACTIVITY_SERVERS.contains(&key)
