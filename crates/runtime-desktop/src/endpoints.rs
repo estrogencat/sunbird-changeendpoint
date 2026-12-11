@@ -320,7 +320,7 @@ static TOKEN_PARSER: OnceLock<TokenParser> = OnceLock::new();
 
 fn install_token_user_id(image: &Image<'static>) -> Result<(), String> {
    let found = sunbird::token_user_id(image)?;
-   if !sunbird::token_user_id_prologue(image).at(image, found.func) {
+   if !found.prologue.at(image, found.func) {
       return Err(format!("prologue changed @ {:#x}", found.func));
    }
    let trampoline = unsafe {

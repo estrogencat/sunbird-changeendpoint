@@ -427,9 +427,11 @@ pub fn login_form(image: &Image<'_>) -> Found<usize> {
 /// where the token's string data and length sit in `Token`.
 #[derive(Clone, Copy, Debug)]
 pub struct TokenUserId {
-   pub func: usize,
-   pub data: usize,
-   pub len:  usize,
+   pub func:     usize,
+   /// The entry a hook displaces, which differs between builds.
+   pub prologue: Prologue,
+   pub data:     usize,
+   pub len:      usize,
 }
 
 /// `SysV` token parser prologue: 4 pushes, `sub rsp, imm8` and `mov rax, [rdi]`.
@@ -438,15 +440,12 @@ pub const TOKEN_USER_ID_PROLOGUE_SYSV: Prologue = Prologue {
    len:     14,
 };
 
-/// The prologue the token parser opens with on this image's ABI.
-#[must_use]
-pub fn token_user_id_prologue(image: &Image<'_>) -> Prologue {
-   if Abi::of(image) == Abi::Win64 {
-      ENDPOINTS_PROLOGUE
-   } else {
-      TOKEN_USER_ID_PROLOGUE_SYSV
-   }
-}
+/// Win64 token parser prologue on 2.0.100825: 4 pushes, `sub rsp, imm8`,
+/// `lea rbp` and the unwind marker store.
+pub const TOKEN_USER_ID_PROLOGUE_100825: Prologue = Prologue {
+   pattern: Pattern::new("55 56 57 53 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 00 FE FF FF FF"),
+   len:     21,
+};
 
 /// It splits the token on `.` and base64-decodes the first part as the ID,
 /// which only Discord's token format satisfies.
@@ -454,6 +453,23 @@ pub fn token_user_id_prologue(image: &Image<'_>) -> Prologue {
 /// On `SysV` the compiler keeps the split in a loop, so the parser is found by
 /// its entry: the token's string data and length loaded through `&&Token`.
 pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
+   // 100825 loads the token the same way, after a smaller frame, and splits
+   // it in an inline loop.
+   const WIN64_100825: Pattern = Pattern::new(
+      "55 56 57 53 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 00 FE FF FF FF 48 8B 01 48 8B 70 ?? \
+       48 8B 78 ?? 31 DB",
+   );
+   if Abi::of(image) == Abi::Win64
+      && let [func] = image.scan(WIN64_100825)[..]
+   {
+      let head = image.read(func + 27, 8).ok_or("token user ID parser is unreadable")?;
+      return Ok(TokenUserId {
+         func,
+         prologue: TOKEN_USER_ID_PROLOGUE_100825,
+         data: usize::from(head[0]),
+         len: usize::from(head[4]),
+      });
+   }
    let (parser, loads) = match Abi::of(image) {
       Abi::Win64 => (
          Pattern::new(
@@ -476,6 +492,11 @@ pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
       .ok_or("token user ID parser is unreadable")?;
    Ok(TokenUserId {
       func,
+      prologue: if Abi::of(image) == Abi::Win64 {
+         ENDPOINTS_PROLOGUE
+      } else {
+         TOKEN_USER_ID_PROLOGUE_SYSV
+      },
       data: usize::from(head[0]),
       len: usize::from(head[4]),
    })

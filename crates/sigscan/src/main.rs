@@ -382,7 +382,8 @@ fn check(
          report(
             "token user ID",
             sunbird::token_user_id(image).and_then(|found| {
-               sunbird::token_user_id_prologue(image)
+               found
+                  .prologue
                   .at(image, found.func)
                   .then(|| format!("{} (data +{:#x}, len +{:#x})", at(found.func), found.data, found.len))
                   .ok_or_else(|| format!("prologue changed @ {}", at(found.func)))
