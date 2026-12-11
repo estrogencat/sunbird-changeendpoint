@@ -252,7 +252,11 @@ fn read_udp(
                return;
             }
          },
-         Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {},
+         Err(err)
+            if matches!(
+               err.kind(),
+               io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) => {},
          Err(err) if err.kind() == io::ErrorKind::ConnectionReset => {},
          Err(err) => {
             log::warn!("voice: udp: {err}");
@@ -432,6 +436,14 @@ impl VideoCodec {
    }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VideoState {
+   Never,
+   On,
+   /// Was on before, so turning it on again needs a fresh SSRC.
+   Off,
+}
+
 struct Webrtc {
    rtc: Rtc,
    socket: UdpSocket,
@@ -461,6 +473,7 @@ struct Media {
    outgoing: Option<Value>,
    phoenix_video: u32,
    our_video: (u32, u32),
+   video: VideoState,
    last_keyframe: Option<Instant>,
    fir_seq: u8,
    announce_at: Vec<Instant>,
@@ -491,6 +504,7 @@ impl Media {
          outgoing: None,
          phoenix_video: 0,
          our_video: (0, 0),
+         video: VideoState::Never,
          last_keyframe: None,
          fir_seq: 0,
          announce_at: Vec::new(),
@@ -916,17 +930,59 @@ impl Media {
    }
 
    fn outgoing_video(&mut self, d: Value) {
-      let was_on = self.phoenix_video != 0;
+      let before = self.video;
       self.phoenix_video = ssrc_field(&d, "video_ssrc").unwrap_or(0);
+      let on = self.phoenix_video != 0 && streams_active(&d);
       self.outgoing = Some(d);
+      let turning_on = on && before != VideoState::On;
+      if turning_on && before == VideoState::Off {
+         self.fresh_video_ssrc();
+      }
+      if on {
+         self.video = VideoState::On;
+      } else if before == VideoState::On {
+         self.video = VideoState::Off;
+      }
       if !self.published || !self.webrtc.as_ref().is_some_and(|webrtc| webrtc.connected) {
          return;
       }
       let ours = self.shared.our_ssrc.load(Ordering::Relaxed);
-      let turning_on = !was_on && self.phoenix_video != 0;
       self.shared.to_server(12, &self.media_state(ours, !turning_on));
       if turning_on {
          self.announce_at.push(Instant::now() + Duration::from_millis(400));
+      }
+   }
+
+   /// Medooze rebuilds each viewer's copy of a republished track with the same
+   /// SSRC and restarted sequence numbers, which SRTP then drops as replays
+   /// until everyone rejoins, so every restart of our video gets a new SSRC.
+   fn fresh_video_ssrc(&mut self) {
+      let Some(mid) = self.webrtc.as_ref().and_then(|webrtc| webrtc.video).map(|(mid, _)| mid) else {
+         return;
+      };
+      let (old, old_rtx) = self.our_video;
+      let pick = |taken: &[u32]| loop {
+         let ssrc = OsRng.next_u32();
+         if ssrc != 0 && !taken.contains(&ssrc) {
+            break ssrc;
+         }
+      };
+      let audio = self.shared.our_ssrc.load(Ordering::Relaxed);
+      let ssrc = pick(&[old, old_rtx, audio]);
+      let rtx = if old_rtx == 0 { 0 } else { pick(&[old, old_rtx, audio, ssrc]) };
+      let mut changed = false;
+      self.mutate(|rtc| {
+         let mut direct = rtc.direct_api();
+         if direct.stream_tx_by_mid(mid, None).is_none() {
+            return Ok(());
+         }
+         direct.remove_stream_tx(Ssrc::from(old));
+         direct.declare_stream_tx(Ssrc::from(ssrc), (rtx != 0).then(|| Ssrc::from(rtx)), mid, None);
+         changed = true;
+         Ok(())
+      });
+      if changed {
+         self.our_video = (ssrc, rtx);
       }
    }
 
@@ -935,7 +991,7 @@ impl Media {
    /// before, and a Go Live connection starts out with it on, so turning video
    /// on sends it off first.
    fn media_state(&self, audio: u32, video_on: bool) -> Value {
-      let (video, rtx) = if !video_on || self.phoenix_video == 0 {
+      let (video, rtx) = if !video_on || self.video != VideoState::On {
          (0, 0)
       } else {
          self.our_video
@@ -1034,6 +1090,17 @@ impl Media {
          0
       };
       self.shared.to_server(12, &self.media_state(audio, audio != 0));
+   }
+}
+
+/// Phoenix on Linux turns its camera off by marking the stream inactive and
+/// keeps the SSRC, which Spacebar also treats as off.
+fn streams_active(d: &Value) -> bool {
+   match d.get("streams").and_then(Value::as_array) {
+      Some(streams) if !streams.is_empty() => streams
+         .iter()
+         .any(|stream| stream.get("active").and_then(Value::as_bool).unwrap_or(true)),
+      _ => true,
    }
 }
 
