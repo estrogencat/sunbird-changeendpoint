@@ -60,6 +60,8 @@
 !vendor/dimpl/src/
 !vendor/dimpl/src/**/
 !vendor/dimpl/src/**/*.rs
+!vendor/dimpl/src/**/*.bin
+!vendor/dimpl/src/**/*.der
 
 !docs/
 !docs/phoenix-*.json
