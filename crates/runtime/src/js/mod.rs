@@ -306,6 +306,8 @@ pub struct Registry<'js> {
    /// `phoenix.onUnload` callbacks, run when the plugin is turned off,
    /// reloaded or removed.
    unloads:            RefCell<HashMap<String, Vec<Function<'js>>>>,
+   /// `phoenix.onAccountSwitch` handlers, by plugin.
+   switches:           RefCell<HashMap<String, Vec<Function<'js>>>>,
    /// The plugin, resolve and reject of each promise a worker thread will
    /// settle, by id.
    pending:            RefCell<HashMap<u64, (String, Function<'js>, Function<'js>)>>,
@@ -563,6 +565,29 @@ impl Engine {
       }
    }
 
+   /// Runs every `phoenix.onAccountSwitch` handler with `user`'s id.
+   pub fn account_switched(&self, user: u64) {
+      self.with(|ctx| {
+         let Some(registry) = ctx.userdata::<Registry<'_>>() else {
+            return;
+         };
+         // Copied out, so a handler may register another while they run.
+         let handlers = registry
+            .switches
+            .borrow()
+            .iter()
+            .flat_map(|(plugin, list)| list.iter().map(|handler| (plugin.clone(), handler.clone())))
+            .collect::<Vec<_>>();
+         drop(registry);
+         let user = user.to_string();
+         for (plugin, handler) in handlers {
+            if let Err(err) = handler.call::<_, ()>((user.as_str(),)).catch(&ctx) {
+               log::error!("[{plugin}] onAccountSwitch: {err}");
+            }
+         }
+      });
+   }
+
    /// Drops every hook `name` registered, and turns off events nobody else
    /// listens to.
    pub(super) fn unload(&self, name: &str) {
@@ -580,6 +605,7 @@ impl Engine {
                log::error!("[{name}] onUnload: {err}");
             }
          }
+         registry.switches.borrow_mut().remove(name);
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
          registry
@@ -941,6 +967,7 @@ fn registry<'js>(
       defined: RefCell::default(),
       chosen: RefCell::default(),
       unloads: RefCell::default(),
+      switches: RefCell::default(),
       pending: RefCell::default(),
       request_hooks: RefCell::default(),
       response_hooks: RefCell::default(),
@@ -1016,6 +1043,20 @@ fn api<'js>(
             .entry(name.clone())
             .or_default()
             .push(cleanup);
+         Ok::<_, rquickjs::Error>(())
+      })?,
+   )?;
+   let name = plugin.to_owned();
+   api.set(
+      "onAccountSwitch",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, handler: Function<'js>| {
+         ctx.userdata::<Registry<'js>>()
+            .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+            .switches
+            .borrow_mut()
+            .entry(name.clone())
+            .or_default()
+            .push(handler);
          Ok::<_, rquickjs::Error>(())
       })?,
    )?;

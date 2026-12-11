@@ -11,6 +11,11 @@ use serde::{
    Serialize,
 };
 
+use crate::params::{
+   self,
+   Param,
+};
+
 /// Whether a theme or block targets Discord's dark or light mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -35,6 +40,9 @@ pub struct ThemeMeta {
    pub source:      Option<String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub mode:        Option<ThemeMode>,
+   /// The settings its `@param` tags give.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub params:      Vec<Param>,
 }
 
 /// Raw custom properties extracted from a `.theme.css` stylesheet, split by
@@ -147,7 +155,7 @@ fn classify_selector(selector_list: &str) -> Option<Scope> {
    }
 }
 /// Strips `/* ... */` comments while reading `@name`, `@description`,
-/// `@author`, `@version`, `@source`, and `@mode` tags.
+/// `@author`, `@version`, `@source`, `@mode` and `@param` tags.
 fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
    let mut clean = String::with_capacity(css.len());
    let mut meta = ThemeMeta::default();
@@ -186,6 +194,11 @@ fn strip_comments_and_meta(css: &str) -> (String, ThemeMeta) {
                   "light" => Some(ThemeMode::Light),
                   _ => None,
                };
+            },
+            "param" => {
+               if let Some(param) = params::parse(value) {
+                  params::push(&mut meta.params, param);
+               }
             },
             _ => {},
          }
@@ -305,6 +318,22 @@ fn classify_media(selector: &str) -> Option<Scope> {
 }
 
 const MAX_MEDIA_DEPTH: usize = 8;
+
+/// Whether `css` declares a `@shader background` block outside comments.
+/// Strings and nested blocks aren't told apart, which only matters for a
+/// sheet quoting that text.
+#[must_use]
+pub fn has_background_shader(css: &str) -> bool {
+   let (clean, _) = strip_comments_and_meta(css);
+   clean.match_indices("@shader").any(|(at, rule)| {
+      let rest = &clean[at + rule.len()..];
+      let name = rest.trim_start();
+      name.len() < rest.len()
+         && name
+            .strip_prefix("background")
+            .is_some_and(|after| after.starts_with(|c: char| c.is_ascii_whitespace() || c == '{'))
+   })
+}
 
 /// Parses `.theme.css` into header metadata and scoped custom property maps.
 #[must_use]

@@ -1,9 +1,6 @@
 use std::{
    cell::RefCell,
-   collections::{
-      HashMap,
-      HashSet,
-   },
+   collections::HashMap,
 };
 
 use sunbird::plugin::{
@@ -12,7 +9,6 @@ use sunbird::plugin::{
    host::{
       defer,
       now,
-      sleep,
    },
    json::Value,
    log::{
@@ -68,36 +64,34 @@ const SEPARATORS: [(&str, char); 23] = [
    ("vi", '.'),
 ];
 
-/// How long an online count is kept before the tooltip asks again.
+/// How long the counts are kept before a tooltip asks for them again.
 const FRESH_MS: u64 = 5 * 60_000;
-/// How long the pointer stays on a server before its online count is asked for.
-const HOVER_MS: u32 = 1000;
+/// The most servers `/users/@me/guilds` returns at once.
+const PAGE: usize = 200;
 
 #[derive(Clone, Default)]
 struct Counts {
-   members:   Option<u64>,
-   online:    Option<u64>,
-   /// When `online` came, 0 before it has.
-   online_at: u64,
+   members: Option<u64>,
+   online:  Option<u64>,
 }
 
 struct State {
-   counts:    HashMap<u64, Counts>,
-   /// Servers being counted, so a tooltip opening again does not count twice.
-   counting:  HashSet<u64>,
-   /// The server whose tooltip opened last.
-   latest:    Option<u64>,
-   separator: Option<char>,
-   tooltip:   Option<Decorator>,
+   counts:     HashMap<u64, Counts>,
+   /// When `counts` came, 0 before they have.
+   fetched_at: u64,
+   /// Whether a fetch is running, so tooltips opening meanwhile start none.
+   fetching:   bool,
+   separator:  Option<char>,
+   tooltip:    Option<Decorator>,
 }
 
 thread_local! {
    static STATE: RefCell<State> = RefCell::new(State {
-      counts:    HashMap::new(),
-      counting:  HashSet::new(),
-      latest:    None,
-      separator: None,
-      tooltip:   None,
+      counts:     HashMap::new(),
+      fetched_at: 0,
+      fetching:   false,
+      separator:  None,
+      tooltip:    None,
    });
 }
 
@@ -178,55 +172,48 @@ async fn localize() {
    STATE.with_borrow_mut(|state| state.separator = Some(separator));
 }
 
-fn update(guild: u64, change: impl FnOnce(&mut Counts)) {
-   STATE.with_borrow_mut(|state| {
-      change(state.counts.entry(guild).or_default());
-      if let Some(tooltip) = &state.tooltip {
-         tooltip.invalidate(Some(guild));
-      }
-   });
-}
-
-/// The total from the client's own store at once, then the online count from
-/// the server's profile, which Discord's own Server Profile settings read, once
-/// the pointer stays on the server for [`HOVER_MS`].
-async fn count(guild: u64) -> Result<(), String> {
+/// Every server's counts from `/users/@me/guilds`, one request per
+/// [`PAGE`] servers, so the first tooltip draws both counts together and the
+/// rest draw at once.
+async fn fetch() -> Result<(), String> {
    if STATE.with_borrow(|state| state.separator.is_none()) {
       localize().await;
    }
-   let local = command(
-      "guild_member_counts".to_owned(),
-      format!("{{\"guild_id\":\"{guild}\"}}"),
-   )
-   .await?;
-   let local = Value::parse(&local).ok_or("guild member counts are not JSON")?;
-   // The store knows who is online only in servers whose member list is open.
-   let online = number_of(&local, "online");
-   update(guild, |found| {
-      found.members = number_of(&local, "members").or(found.members);
-      if online.is_some() {
-         found.online = online;
-         found.online_at = now();
+   let mut counts = HashMap::new();
+   let mut after = String::new();
+   loop {
+      let res = get(format!("/users/@me/guilds?with_counts=true&limit={PAGE}{after}"))
+         .await
+         .map_err(|err| err.name().to_owned())?;
+      if res.status != 200 {
+         return Err(format!("HTTP {}", res.status));
       }
-   });
-   if online.is_some() {
-      return Ok(());
+      let page = Value::parse(&res.body).ok_or("guild list is not JSON")?.items();
+      let mut last = None;
+      for guild in &page {
+         let Some(id) = guild.get("id").and_then(|id| id.text()) else {
+            continue;
+         };
+         let Ok(id) = id.parse::<u64>() else {
+            continue;
+         };
+         counts.insert(id, Counts {
+            members: number_of(guild, "approximate_member_count"),
+            online:  number_of(guild, "approximate_presence_count"),
+         });
+         last = Some(id);
+      }
+      match last {
+         Some(last) if page.len() == PAGE => after = format!("&after={last}"),
+         _ => break,
+      }
    }
-   sleep(HOVER_MS).await;
-   if STATE.with_borrow(|state| state.latest != Some(guild)) {
-      return Ok(());
-   }
-   let res = get(format!("/guilds/{guild}/profile"))
-      .await
-      .map_err(|err| err.name().to_owned())?;
-   if res.status != 200 {
-      return Err(format!("HTTP {}", res.status));
-   }
-   let profile = Value::parse(&res.body).ok_or("server profile is not JSON")?;
-   update(guild, |found| {
-      found.members = number_of(&profile, "member_count").or(found.members);
-      found.online = number_of(&profile, "online_count").or(found.online);
-      found.online_at = now();
+   STATE.with_borrow_mut(|state| {
+      state.counts = counts;
+      state.fetched_at = now();
+      if let Some(tooltip) = &state.tooltip {
+         tooltip.invalidate(None);
+      }
    });
    Ok(())
 }
@@ -250,21 +237,20 @@ impl Plugin for MemberCount {
 
    fn render(_tag: Hook, id: u64) -> Option<Rendered> {
       let stale = STATE.with_borrow_mut(|state| {
-         state.latest = Some(id);
-         let fetched = state.counts.get(&id).map_or(0, |found| found.online_at);
-         !state.counting.contains(&id) && now().saturating_sub(fetched) > FRESH_MS
+         let stale = !state.fetching && now().saturating_sub(state.fetched_at) > FRESH_MS;
+         state.fetching |= stale;
+         stale
       });
       if stale {
-         STATE.with_borrow_mut(|state| state.counting.insert(id));
          defer(Hook::Tooltip.into(), id);
       }
       tooltip_row(id)
    }
 
-   async fn deferred(_tag: Hook, id: u64) {
-      if let Err(err) = count(id).await {
+   async fn deferred(_tag: Hook, _id: u64) {
+      if let Err(err) = fetch().await {
          write(Level::Warn, &format!("member-count: {err}"));
       }
-      STATE.with_borrow_mut(|state| state.counting.remove(&id));
+      STATE.with_borrow_mut(|state| state.fetching = false);
    }
 }

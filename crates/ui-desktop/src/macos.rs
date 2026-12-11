@@ -329,7 +329,8 @@ unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
       send_bool(panel, sel(c"setCanChooseDirectories:"), false);
       send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
       let types = send(class(c"NSMutableArray"), sel(c"array"));
-      if !types.is_null() {
+      // No extensions allow any file, which an empty list would not.
+      if !types.is_null() && !extensions.is_empty() {
          for ext in extensions {
             send_id(types, sel(c"addObject:"), ns_string(ext));
          }

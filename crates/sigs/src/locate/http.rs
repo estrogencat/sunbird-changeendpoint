@@ -4,7 +4,10 @@
 //! (`ReqwestTransport::send(&self, req) -> Pin<Box<dyn Future>>`), so hooking
 //! `send` and the boxed `SendFuture`'s `poll` sees each request and response.
 
-use std::collections::HashMap;
+use std::collections::{
+   HashMap,
+   HashSet,
+};
 
 use phoenix_hook::{
    arm64::{
@@ -36,6 +39,7 @@ use crate::{
       op,
    },
    locate::{
+      ARG,
       arg_offset,
       copies,
       regs_of,
@@ -61,20 +65,75 @@ pub const STREAMED_RESULT_SIZE: usize = 0x1C8;
 /// Where a streamed result keeps its body's kind, then the boxed
 /// `dyn Stream`.
 pub const STREAMED_BODY: usize = 0x178;
+/// Where a streamed result keeps the response's `http::HeaderMap`.
+pub const STREAMED_HEADERS: usize = STREAMED_BODY - HEADER_MAP_SIZE;
 
 /// Where `send`'s request keeps the fields the runtime reads, after the
 /// `http::HeaderMap` it starts with. Builds move them as fields are added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestLayout {
    /// The body enum's tag, followed by its `Bytes`.
-   pub body:   usize,
+   pub body:      usize,
+   /// The tag of an empty body, with a `Bytes` body's one past it. 0 until
+   /// 2.0.100825, whose body keeps a variant's own field in the tag's place
+   /// and numbers the others from 2.
+   pub empty_tag: u64,
    /// The URL `String`.
-   pub url:    usize,
+   pub url:       usize,
    /// The `http::Method`.
-   pub method: usize,
+   pub method:    usize,
    /// The request's size: the end of the furthest field `send` reads,
    /// rounded up to its 8-byte alignment.
-   pub size:   usize,
+   pub size:      usize,
+}
+
+impl RequestLayout {
+   /// The tag of a body holding `Bytes`.
+   #[must_use]
+   pub const fn bytes_tag(self) -> u64 {
+      self.empty_tag + 1
+   }
+}
+
+/// What Discord's API client sets on a request between the fields [`RequestLayout`] locates, as
+/// 2.0.100825 lays it out, so a request built from scratch copies them from one of Discord's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RequestExtras {
+   /// `Option` of the redirect policy, 24 bytes: a `u32` tag (`u32::MAX` none, 2 an
+   /// `Arc<dyn Fn>` at +8 with its vtable at +16).
+   pub redirect: usize,
+   /// Three `Option<Duration>`s, 16 bytes each.
+   pub timeouts: usize,
+   /// The client's number, the request's sequence number and a count, 24 bytes.
+   pub ids:      usize,
+   /// `Option<Arc<str>>`: the route template, like `/channels/:id/messages`.
+   pub route:    usize,
+   /// `Option<Arc<str>>`: a traffic label Discord leaves off API requests.
+   pub label:    usize,
+   /// Flag bytes up to the request's end, after 24 bytes Discord leaves zero.
+   pub flags:    usize,
+}
+
+impl RequestExtras {
+   /// The extras around `layout`'s fields, when its gaps have 2.0.100825's sizes.
+   pub fn of(layout: RequestLayout) -> Found<Self> {
+      let ids = layout.method + STRING_SIZE;
+      let extras = Self {
+         redirect: HEADER_MAP_SIZE,
+         timeouts: layout.url + STRING_SIZE,
+         ids,
+         route: ids + 0x18,
+         label: ids + 0x28,
+         flags: ids + 0x50,
+      };
+      let fits = layout.body == extras.redirect + 0x18
+         && layout.url == layout.body + BODY_SIZE
+         && layout.method == extras.timeouts + 0x30
+         && layout.size == extras.flags + 8;
+      fits
+         .then_some(extras)
+         .ok_or_else(|| format!("request {layout:x?} is not laid out as 2.0.100825's"))
+   }
 }
 
 /// How `poll` hands back a response.
@@ -240,6 +299,9 @@ enum Held {
    Field(usize),
    /// The value of the request field at this offset.
    Value(usize),
+   /// The value of the request field at this offset, less this: a niche
+   /// enum's tag turned into its variant's index.
+   Less(usize, u64),
    /// The stack pointer at entry plus this.
    Frame(isize),
    Imm(u64),
@@ -248,6 +310,10 @@ enum Held {
 impl Held {
    /// Larger displacements are globals or stack slots, not request fields.
    const FIELD_LIMIT: isize = 0x1000;
+   /// The frame `sp` stands for once it moves by an amount the walk can't
+   /// see, like Win64's `sub rsp, rax` after `__chkstk`. No slot relative to
+   /// the entry's `sp` reaches it, and slots past it stay apart.
+   const MOVED_FRAME: Self = Self::Frame(isize::MIN / 2);
 
    fn offset(self, by: isize) -> Option<Self> {
       match self {
@@ -255,6 +321,11 @@ impl Held {
             Some(Self::Field(at + by.cast_unsigned()))
          },
          Self::Frame(at) => Some(Self::Frame(at + by)),
+         Self::Value(at) if (-Self::FIELD_LIMIT..0).contains(&by) => {
+            u64::try_from(by.unsigned_abs())
+               .ok()
+               .map(|by| Self::Less(at, by))
+         },
          _ => None,
       }
    }
@@ -333,6 +404,7 @@ impl RequestWalk {
 
    fn step(&mut self, isa: Isa, step: &Step) {
       let before = self.regs;
+      let sp = isa.sp();
       for (at, held) in self.regs.iter_mut().enumerate() {
          if step.writes & 1 << at != 0 {
             *held = None;
@@ -417,10 +489,76 @@ impl RequestWalk {
       } else if let Some((reg, by)) = step.writeback {
          self.set(reg, at(reg, by));
       }
+      if before[usize::from(sp)].is_some() && self.reg(sp).is_none() {
+         self.set(sp, Some(Held::MOVED_FRAME));
+      }
    }
 
    fn set(&mut self, reg: Reg, held: Option<Held>) {
       self.regs[usize::from(reg)] = held;
+   }
+
+   /// What a niche enum's tag turns into on its way to a jump table, which
+   /// the plain steps leave unknown: x86 `sub r, imm` of a loaded tag, and a
+   /// conditional move or `csel` picking between the result and the dataful
+   /// variant's constant index.
+   fn niche(&self, image: &Image<'_>, step: &Step) -> Option<(Reg, Held)> {
+      let picks = |dst: Reg, first: Reg, second: Reg| {
+         match (self.reg(first)?, self.reg(second)?) {
+            (less @ Held::Less(..), Held::Imm(_)) | (Held::Imm(_), less @ Held::Less(..)) => {
+               Some((dst, less))
+            },
+            _ => None,
+         }
+      };
+      match step.native {
+         Native::X86(mnemonic) => {
+            use iced_x86::{
+               Mnemonic,
+               OpKind,
+            };
+            let select = matches!(
+               mnemonic,
+               Mnemonic::Cmova
+                  | Mnemonic::Cmovae
+                  | Mnemonic::Cmovb
+                  | Mnemonic::Cmovbe
+                  | Mnemonic::Cmove
+                  | Mnemonic::Cmovne
+                  | Mnemonic::Cmovg
+                  | Mnemonic::Cmovge
+                  | Mnemonic::Cmovl
+                  | Mnemonic::Cmovle
+            );
+            if mnemonic != Mnemonic::Sub && !select {
+               return None;
+            }
+            let insn = x86_insn(image, step)?;
+            if insn.op0_kind() != OpKind::Register || !insn.op0_register().is_gpr64() {
+               return None;
+            }
+            let dst = Reg::try_from(insn.op0_register().number()).ok()?;
+            match insn.op1_kind() {
+               OpKind::Register if select => {
+                  let src = Reg::try_from(insn.op1_register().full_register().number()).ok()?;
+                  picks(dst, dst, src)
+               },
+               OpKind::Immediate8to64 | OpKind::Immediate32to64 if !select => {
+                  let Some(Held::Value(at)) = self.reg(dst) else {
+                     return None;
+                  };
+                  let by = u64::try_from(insn.immediate(1).cast_signed()).ok()?;
+                  Some((dst, Held::Less(at, by)))
+               },
+               _ => None,
+            }
+         },
+         Native::Arm64(Insn::Other(word)) if word & 0x7FE0_0C00 == 0x1A80_0000 => {
+            let reg = |at: u32| Reg::try_from((word >> at) & 31).ok();
+            picks(reg(0)?, reg(5)?, reg(16)?)
+         },
+         _ => None,
+      }
    }
 }
 
@@ -551,7 +689,8 @@ fn table_index(image: &Image<'_>, step: &Step) -> Option<[Reg; 2]> {
 
 /// Where `send` keeps its request's fields. It moves the headers out whole
 /// right after the call that starts the `reqwest` request from the method and
-/// URL, and dispatches on the body's tag through a jump table.
+/// URL, and dispatches on the body's tag through a jump table, indexed by the
+/// tag itself or, on 2.0.100825, by the tag less the empty body's.
 fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    const RCX: Reg = 1;
    const RSI: Reg = 6;
@@ -572,7 +711,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    let mut last_call = None;
    let mut method_url = None;
    let mut dispatches = Vec::new();
-   for step in steps {
+   for (at, step) in steps.iter().enumerate() {
       let copies_headers = |from: Reg, bytes: Reg| {
          walk.reg(from) == Some(Held::Field(0))
             && walk.reg(bytes) == Some(Held::Imm(HEADER_MAP_SIZE as u64))
@@ -586,13 +725,16 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       }
       if flow::calls(step) {
          last_call = Some((walk.stands_for(method_arg), walk.stands_for(url_arg)));
-         walk.call(isa);
+         if !flow::probes_stack(isa, steps, at) {
+            walk.call(isa);
+         }
          continue;
       }
       if let Some(index) = table_index(ix.image, step) {
          dispatches.extend(index.into_iter().find_map(|reg| {
             match walk.reg(reg)? {
-               Held::Value(at) => Some(at),
+               Held::Value(at) => Some((at, 0)),
+               Held::Less(at, by) => Some((at, by)),
                _ => None,
             }
          }));
@@ -600,7 +742,11 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
       if let Some(moved) = vector_move(ix.image, step) {
          walk.vector(moved);
       }
+      let niche = walk.niche(ix.image, step);
       walk.step(isa, step);
+      if let Some((reg, held)) = niche {
+         walk.set(reg, Some(held));
+      }
    }
 
    let Some(Some((Some(method), Some(url)))) = method_url else {
@@ -610,7 +756,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    };
    dispatches.sort_unstable();
    dispatches.dedup();
-   let [body] = dispatches[..] else {
+   let [(body, empty_tag)] = dispatches[..] else {
       return Err(format!("{dispatches:#x?} could each be the body's tag"));
    };
    // The runtime takes a reference to each field, so they must not overlap.
@@ -638,6 +784,7 @@ fn request_layout(ix: &Index<'_>, steps: &[Step]) -> Found<RequestLayout> {
    }
    Ok(RequestLayout {
       body,
+      empty_tag,
       url,
       method,
       size,
@@ -651,7 +798,7 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
    let Some(slot) = ix.isa.slot() else {
       return Err("no result slot register".to_owned());
    };
-   let steps = seeded_steps(ix, steps, &[(slot, 0)]);
+   let steps = parked_slots(ix, seeded_steps(ix, steps, &[(slot, 0)]));
    let regs = regs_of(ix, &steps);
    let spills = result_spills(ix, &steps, &regs);
    let result_offset = |value: Val| {
@@ -702,6 +849,84 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
          ))
       },
    }
+}
+
+/// `steps` with each reload of a frame slot that a straight run above it
+/// stored the result slot into turned into the result slot itself. x86
+/// macOS's `poll` on 2.0.101321 parks it there across a call while it
+/// borrows its register, and stores other values in that slot elsewhere.
+fn parked_slots(ix: &Index<'_>, mut steps: Vec<Step>) -> Vec<Step> {
+   let sp = ix.isa.sp();
+   let targets = steps
+      .iter()
+      .filter_map(|step| {
+         match step.op {
+            Op::Branch(target) | Op::Jump(target) => Some(target),
+            _ => None,
+         }
+      })
+      .collect::<HashSet<_>>();
+   let regs = regs_of(ix, &steps);
+   let frame = |at: usize, base: Reg, offset: isize| {
+      match regs[at][usize::from(base)] {
+         value @ Val::Stack(slot) if arg_offset(value).is_none() => Some(slot + offset),
+         _ => None,
+      }
+   };
+   let mut reloads = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Store {
+         value: Value::Reg(value),
+         base,
+         offset,
+         size: 8,
+      } = step.op
+      else {
+         continue;
+      };
+      let (Some(slot), Some(parked)) = (
+         frame(at, base, offset),
+         arg_offset(regs[at][usize::from(value)]),
+      ) else {
+         continue;
+      };
+      for (next, step) in steps.iter().enumerate().skip(at + 1) {
+         if targets.contains(&step.at)
+            || matches!(step.op, Op::Jump(_) | Op::Ret)
+            || flow::jumps_away(step)
+         {
+            break;
+         }
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if frame(next, base, offset) == Some(slot) => {
+               if let Val::Stack(top) = regs[next][usize::from(sp)] {
+                  reloads.push((next, reg, ARG + parked - top));
+               }
+            },
+            Op::Store {
+               base, offset, size, ..
+            } if frame(next, base, offset)
+               .is_some_and(|to| to < slot + 8 && slot < to + isize::from(size)) =>
+            {
+               break;
+            },
+            _ => {},
+         }
+      }
+   }
+   for (at, reg, offset) in reloads {
+      steps[at].op = Op::Offset {
+         reg,
+         base: sp,
+         offset,
+      };
+   }
+   steps
 }
 
 /// Every store, vector store and constant-length copy whose base `to`
@@ -832,18 +1057,7 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
       })
    };
    let alloc = first_call(&ix.func(alloc_or_oom)?).ok_or("alloc_or_oom calls no allocator")?;
-   // `neg x, size` before an add, or on Windows `sub x, x, size` inside the
-   // exclusive loop.
-   let frees = |start: usize, end: usize| {
-      let negates = op::decode(image, ix.isa, start, end).iter().any(|step| {
-         let Native::Arm64(Insn::Other(word)) = step.native else {
-            return false;
-         };
-         let in_place = word & 0xFFE0_FC00 == 0xCB00_0000 && word & 0x1F == (word >> 5) & 0x1F;
-         word & 0xFFE0_FFE0 == 0xCB00_03E0 || image.format == Format::Pe && in_place
-      });
-      negates && counts_down(ix, start, end)
-   };
+   let frees = |start: usize, end: usize| frees(ix, start, end);
    let (_, end) = image
       .function_bounds(alloc)
       .ok_or("__rust_alloc has no bounds")?;
@@ -899,6 +1113,21 @@ pub fn host_allocator(ix: &Index<'_>, alloc_or_oom: usize) -> Found<(usize, usiz
          ))
       },
    }
+}
+
+/// Whether the arm64 `[start, end)` frees as the host's `__rust_dealloc` does,
+/// negating the size (`neg x, size` before an add, or on Windows `sub x, x,
+/// size` inside the exclusive loop) for its live-bytes counter.
+pub(crate) fn frees(ix: &Index<'_>, start: usize, end: usize) -> bool {
+   let image = ix.image;
+   let negates = op::decode(image, ix.isa, start, end).iter().any(|step| {
+      let Native::Arm64(Insn::Other(word)) = step.native else {
+         return false;
+      };
+      let in_place = word & 0xFFE0_FC00 == 0xCB00_0000 && word & 0x1F == (word >> 5) & 0x1F;
+      word & 0xFFE0_FFE0 == 0xCB00_03E0 || image.format == Format::Pe && in_place
+   });
+   negates && counts_down(ix, start, end)
 }
 
 /// Whether `[start, end)` counts freed bytes down with an atomic: an x86
@@ -1137,4 +1366,317 @@ fn allocator_static(ix: &Index<'_>, shim: usize) -> Option<usize> {
             _ => None,
          }
       })
+}
+
+/// What plugin requests sent through Discord's transport need beside the transport itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PluginRequests {
+   pub extras:           RequestExtras,
+   pub context:          crate::locate::tokio::TokioContext,
+   /// `drop_in_place` of a streamed response.
+   pub response_drop:    usize,
+   /// The `dyn Transport` vtable of the API transport, which lives in an `Arc`.
+   pub transport_vtable: usize,
+   /// The body stream's `poll_next`, seen building an error at [`ERROR_AT`] as known.
+   pub error_built_in:   usize,
+}
+
+/// [`PluginRequests`] for `http`'s transport, whose responses must be streamed: only those have
+/// their drop glue located.
+pub fn plugin_requests(ix: &Index<'_>, http: &HttpTransport) -> Found<PluginRequests> {
+   match &http.response {
+      Ok(ResponseLayout::Streamed { .. }) => {},
+      Ok(ResponseLayout::Buffered) => {
+         return Err("buffered responses have no located drop glue".to_owned());
+      },
+      Err(why) => return Err(format!("responses are not understood: {why}")),
+   }
+   Ok(PluginRequests {
+      extras:           RequestExtras::of(http.request)?,
+      context:          crate::locate::tokio::tokio_context(ix)?,
+      response_drop:    response_drop(ix)?,
+      transport_vtable: transport_arc(ix, http)?,
+      error_built_in:   transport_error(ix)?,
+   })
+}
+
+/// Where `poll`'s result keeps the transport's error after a `u64` tag of 2 (a body stream's item
+/// after a tag of 1): a `String` message, then a kind byte at [`ERROR_KIND`].
+pub const ERROR_AT: usize = 8;
+pub const ERROR_KIND: usize = 24;
+
+/// The message a body stream builds its error from once the response stalls.
+const STALLED: &[u8] = b"the response stalled past its idle timeout";
+
+/// The body stream's `poll_next`, seen building its stall error at [`ERROR_AT`].
+///
+/// It calls a builder with the message, its length and the error's place, then a kind byte is
+/// stored past the message, there or in the builder.
+pub fn transport_error(ix: &Index<'_>) -> Found<usize> {
+   let sret = ix.isa.sret();
+   let len = STALLED.len() as u64;
+   let at = ERROR_AT.cast_signed();
+   let kind = at + ERROR_KIND.cast_signed();
+   let stores_kind = |steps: &[Step], regs: &[Regs], from: usize| {
+      steps.iter().zip(regs).skip(from).any(|(step, regs)| {
+         matches!(step.op, Op::Store { base, offset, size: 1, .. }
+            if arg_offset(regs[usize::from(base)]).is_some_and(|into| into + offset == kind))
+      })
+   };
+   let mut found = Vec::new();
+   for poll_next in ix.literal(STALLED).iter() {
+      let steps = seeded_steps(ix, poll_next.flat_steps(), &[(sret, 0)]);
+      let regs = regs_of(ix, &steps);
+      let built = steps.iter().zip(&regs).enumerate().any(|(index, (step, held))| {
+         let Op::Call(builder) = step.op else {
+            return false;
+         };
+         let mut into = None;
+         let mut message = false;
+         let mut length = false;
+         for (reg, value) in held.iter().enumerate().take(16) {
+            match *value {
+               Val::Imm(imm) if imm == len => length = true,
+               Val::Addr(_) => message = true,
+               value if arg_offset(value) == Some(at) => into = Reg::try_from(reg).ok(),
+               _ => {},
+            }
+         }
+         let Some(into) = into.filter(|_| message && length) else {
+            return false;
+         };
+         stores_kind(&steps, &regs, index + 1)
+            || small(ix, builder, 0x100).is_some_and(|builder| {
+               let steps = seeded_steps(ix, builder.flat_steps(), &[(into, at)]);
+               let regs = regs_of(ix, &steps);
+               stores_kind(&steps, &regs, 0)
+            })
+      });
+      if built {
+         found.push(poll_next.start);
+      }
+   }
+   crate::only(found, "body streams building their stall error as known")
+}
+
+/// The `dyn Transport` vtable whose transport is built in an `Arc`, so a reference taken through
+/// its strong count keeps it alive after Discord swaps in a fresh connection pool.
+///
+/// The function loading the vtable, or a small callee, allocates the `ArcInner` (two counts, then
+/// the transport at its alignment), where a `Box` would allocate the transport's size alone.
+pub fn transport_arc(ix: &Index<'_>, http: &HttpTransport) -> Found<usize> {
+   let args = [ix.isa.arg(0), ix.isa.arg(1)];
+   let allocates = |func: &Func<'_>, bytes: u64| {
+      let steps = func.flat_steps();
+      let regs = regs_of(ix, &steps);
+      steps.iter().zip(&regs).any(|(step, regs)| {
+         flow::calls(step)
+            && args
+               .iter()
+               .flatten()
+               .any(|&reg| regs[usize::from(reg)] == Val::Imm(bytes))
+      })
+   };
+   let mut found = Vec::new();
+   for &slot in &http.send_slots {
+      let vtable = slot - 24;
+      let inner = ix
+         .image
+         .read_usize(vtable + 8)
+         .zip(ix.image.read_usize(vtable + 16))
+         .and_then(|(size, align)| arc_inner_size(size, align));
+      let Some(inner) = inner.map(|inner| inner as u64) else {
+         continue;
+      };
+      // Builders are a move and an allocation.
+      let built = ix.loaders(vtable..vtable + 1).iter().any(|loader| {
+         allocates(loader, inner)
+            || callees(ix, loader).into_iter().any(|callee| {
+               small(ix, callee, 0x200).is_some_and(|callee| allocates(&callee, inner))
+            })
+      });
+      if built {
+         found.push(vtable);
+      }
+   }
+   // Codegen units that each built the transport keep their own copy of its vtable, holding
+   // the same `send`, size and alignment, so any copy describes the `Arc` alike.
+   let layout = |vtable: usize| {
+      (
+         ix.image.read_usize(vtable + 8),
+         ix.image.read_usize(vtable + 16),
+      )
+   };
+   found.sort_unstable();
+   if found.iter().all(|&vtable| layout(vtable) == layout(found[0])) {
+      found.truncate(1);
+   }
+   crate::only(found, "transport vtables built in an Arc")
+}
+
+/// The size of an `ArcInner` holding `size` bytes aligned to `align`: two counts, then the value
+/// at its alignment, padded.
+#[must_use]
+pub fn arc_inner_size(size: usize, align: usize) -> Option<usize> {
+   if !align.is_power_of_two() {
+      return None;
+   }
+   16usize
+      .next_multiple_of(align)
+      .checked_add(size)?
+      .checked_next_multiple_of(align.max(8))
+}
+
+/// A source file only the crate handing responses to Discord's API client panics from, whose
+/// functions take a response's body and drop it.
+const RESPONSE_SOURCE: &str = "net-seam/src/response.rs";
+
+/// `drop_in_place` of the streamed response `poll` hands back.
+///
+/// The glue hands only fields of its argument to calls, each to a drop of its own: the headers at
+/// [`STREAMED_HEADERS`] first (the timings and status before them need none) and the body at
+/// [`STREAMED_BODY`] to a body drop `net-seam`'s response module calls. Every codegen unit has its
+/// own copy, so every match must drop the same fields.
+pub fn response_drop(ix: &Index<'_>) -> Found<usize> {
+   let arg = ix.isa.arg(0).ok_or("no argument register")?;
+   // Windows leaves leaf drops out of `.pdata`, so callees aren't checked as function starts.
+   let mut bodies = ix
+      .source(RESPONSE_SOURCE)
+      .iter()
+      .flat_map(Func::calls)
+      .collect::<Vec<_>>();
+   bodies.sort_unstable();
+   bodies.dedup();
+   if bodies.is_empty() {
+      return Err(format!("nothing panics in {RESPONSE_SOURCE}"));
+   }
+   let mut found = Vec::<(usize, Vec<usize>)>::new();
+   for body in bodies {
+      for glue in ix.funcs(ix.call_sites(body)).iter() {
+         // Drop glue is a few field drops.
+         if glue.size() > 0x100 || found.iter().any(|(start, _)| *start == glue.start) {
+            continue;
+         }
+         let Some(mut calls) = drops_response(ix, glue, arg) else {
+            continue;
+         };
+         calls.sort_unstable();
+         let mut targets = calls.iter().map(|&(_, target)| target).collect::<Vec<_>>();
+         targets.sort_unstable();
+         targets.dedup();
+         // Each owning field is of its own type.
+         if calls.first().map(|&(offset, _)| offset) == Some(STREAMED_HEADERS)
+            && calls.contains(&(STREAMED_BODY, body))
+            && targets.len() == calls.len()
+         {
+            found.push((glue.start, calls.iter().map(|&(offset, _)| offset).collect()));
+         }
+      }
+   }
+   found.sort_unstable();
+   let Some((first, fields)) = found.first() else {
+      return Err("no function drops a response's headers and body".to_owned());
+   };
+   if let Some((other, theirs)) = found.iter().find(|(_, theirs)| theirs != fields) {
+      return Err(format!(
+         "response drops {first:#x} and {other:#x} drop fields {fields:x?} and {theirs:x?}"
+      ));
+   }
+   Ok(*first)
+}
+
+/// `steps` with each reload of a frame slot holding the argument, or a field's address in it,
+/// turned into that address, which [`regs_of`] then follows.
+fn reload_spills(ix: &Index<'_>, mut steps: Vec<Step>, regs: &[Regs]) -> Vec<Step> {
+   let spills = result_spills(ix, &steps, regs);
+   if spills.is_empty() {
+      return steps;
+   }
+   let sp = ix.isa.sp();
+   for (step, regs) in steps.iter_mut().zip(regs) {
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && let Val::Stack(slot) = regs[usize::from(base)]
+         && arg_offset(Val::Stack(slot)).is_none()
+         && let Some(&into) = spills.get(&(slot + offset))
+         && let Val::Stack(now) = regs[usize::from(sp)]
+      {
+         step.op = Op::Offset {
+            reg,
+            base: sp,
+            offset: crate::locate::ARG + into - now,
+         };
+      }
+   }
+   steps
+}
+
+/// Each field `glue` hands to a call and the callee, when every one lies inside a streamed
+/// response, at least three of them, among them its headers and body. Calls handed anything else
+/// are unwinding pads resuming the panic.
+fn drops_response(ix: &Index<'_>, glue: &Func<'_>, arg: Reg) -> Option<Vec<(usize, usize)>> {
+   let steps = seeded_steps(ix, glue.flat_steps(), &[(arg, 0)]);
+   let regs = regs_of(ix, &steps);
+   // Unoptimized Windows glue keeps its argument in its frame across calls.
+   let steps = reload_spills(ix, steps, &regs);
+   let regs = regs_of(ix, &steps);
+   let mut offsets = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let (Op::Call(target) | Op::Jump(target)) = step.op else {
+         continue;
+      };
+      if (glue.start..glue.end).contains(&target) {
+         continue;
+      }
+      let Some(offset) = arg_offset(regs[at][usize::from(arg)]) else {
+         continue;
+      };
+      match usize::try_from(offset) {
+         Ok(offset) if offset < STREAMED_RESULT_SIZE => {
+            if !offsets.iter().any(|(at, _)| *at == offset) {
+               offsets.push((offset, target));
+            }
+         },
+         _ => return None,
+      }
+   }
+   let has = |field: usize| offsets.iter().any(|(at, _)| *at == field);
+   (offsets.len() >= 3 && has(STREAMED_HEADERS) && has(STREAMED_BODY)).then_some(offsets)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn arc_inners_hold_counts_then_the_value() {
+      assert_eq!(arc_inner_size(192, 8), Some(208));
+      assert_eq!(arc_inner_size(20, 4), Some(40));
+      assert_eq!(arc_inner_size(40, 32), Some(96));
+      assert_eq!(arc_inner_size(8, 3), None);
+   }
+
+   #[test]
+   fn extras_follow_the_located_fields() {
+      let layout = RequestLayout {
+         body:      0x78,
+         empty_tag: 2,
+         url:       0xB0,
+         method:    0xF8,
+         size:      0x168,
+      };
+      assert_eq!(RequestExtras::of(layout), Ok(RequestExtras {
+         redirect: 0x60,
+         timeouts: 0xC8,
+         ids:      0x110,
+         route:    0x128,
+         label:    0x138,
+         flags:    0x160,
+      }));
+      assert!(RequestExtras::of(RequestLayout { size: 0x170, ..layout }).is_err());
+   }
 }

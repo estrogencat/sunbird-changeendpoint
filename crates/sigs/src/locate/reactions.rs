@@ -1,5 +1,8 @@
 //! The message hover bar's quick reactions, which the `quick-reactions-<n>`
-//! tweak raises past Phoenix's three.
+//! tweak raises past Phoenix's three, and the reaction futures the
+//! `super-reactions` tweak sends as super reactions.
+
+use std::collections::HashMap;
 
 use crate::{
    Found,
@@ -8,8 +11,17 @@ use crate::{
       Index,
       Isa,
       Op,
+      Reg,
       Step,
       Value,
+      flow::{
+         self,
+         Val,
+      },
+   },
+   locate::{
+      arg_offset,
+      seeded_steps,
    },
 };
 
@@ -229,4 +241,320 @@ fn take_store(isa: Isa, steps: &[Step], at: usize) -> Option<usize> {
       laid_out |= offset == start;
    }
    laid_out.then_some(code)
+}
+
+/// The error a reaction future returns for a super reaction without Nitro.
+const NEEDS_NITRO: &[u8] = b"super reactions need Nitro";
+/// Steps a poll takes to read its state.
+const STATE_REACH: usize = 32;
+
+/// A poll of libdiscord's reaction future, which applies a reaction locally,
+/// queues it, and sends it.
+///
+/// Its upvars hold the burst flag with the add flag right after, which every
+/// step reads, so setting the burst flag while the future has not started
+/// makes the whole future treat the reaction as a super reaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReactionPoll {
+   pub poll:  usize,
+   /// The future's state byte, 0 before its first poll.
+   pub state: isize,
+   /// The upvar burst flag, with the add flag at the next byte.
+   pub burst: isize,
+}
+
+/// Every reaction future poll whose upvars [`ReactionPoll`] reads.
+///
+/// They are the functions loading [`NEEDS_NITRO`] that read the two bytes
+/// right after their state byte and never write them, where rustc lays out
+/// the flag upvars (builds 2498 to 101209 on every platform). Copies inlined
+/// into larger futures keep the flags elsewhere or write them, so they do not
+/// qualify.
+pub fn reaction_polls(ix: &Index<'_>) -> Found<Vec<ReactionPoll>> {
+   let mut polls = ix
+      .literal(NEEDS_NITRO)
+      .iter()
+      .filter_map(|func| reaction_poll(ix, func))
+      .collect::<Vec<_>>();
+   polls.sort_unstable_by_key(|poll| poll.poll);
+   polls.dedup();
+   if polls.is_empty() {
+      return Err("no reaction future reads its burst flag".into());
+   }
+   Ok(polls)
+}
+
+fn reaction_poll(ix: &Index<'_>, func: &Func<'_>) -> Option<ReactionPoll> {
+   let ops = through_future(ix, func.flat_steps(), ix.isa.slot_arg(0)?);
+   let state = state_byte(&ops)?;
+   let burst = state + 1;
+   let reads = |at: isize| {
+      ops.iter().any(|op| {
+         match *op {
+            Op::Load {
+               base: FUTURE,
+               offset,
+               size: size @ (1 | 2),
+               ..
+            } => (offset..offset + isize::from(size)).contains(&at),
+            Op::CmpMem {
+               base: FUTURE,
+               offset,
+               size: 1,
+               ..
+            }
+            | Op::TestMem {
+               base: FUTURE,
+               offset,
+               size: 1,
+               ..
+            } => offset == at,
+            _ => false,
+         }
+      })
+   };
+   (reads(burst) && reads(burst + 1) && !writes(&ops, burst..burst + 2)).then_some(
+      ReactionPoll {
+         poll: func.start,
+         state,
+         burst,
+      },
+   )
+}
+
+/// The offset of the state byte a poll reads through its future before any
+/// call or branch.
+fn state_byte(ops: &[Op]) -> Option<isize> {
+   for op in ops.iter().take(STATE_REACH) {
+      match *op {
+         Op::Load {
+            base: FUTURE,
+            offset,
+            size: 1,
+            ..
+         } => return Some(offset),
+         Op::Call(_) | Op::Jump(_) | Op::Branch(_) | Op::Ret => return None,
+         _ => {},
+      }
+   }
+   None
+}
+
+/// A base no register has, standing for the future a poll takes.
+const FUTURE: Reg = 0xFF;
+
+/// The ops of `steps` seeded with the future arriving in `entry`, each
+/// access through a register holding the future made through [`FUTURE`] at the
+/// future's offset. Windows spills the future and reloads it into another
+/// register before the flags' reads.
+fn through_future(ix: &Index<'_>, steps: Vec<Step>, entry: Reg) -> Vec<Op> {
+   let steps = seeded_steps(ix, steps, &[(entry, 0)]);
+   let mut spills = HashMap::<isize, isize>::new();
+   let mut ops = Vec::with_capacity(steps.len());
+   flow::walk(ix.isa, &steps, |_, step, regs| {
+      let future = |reg: Reg| {
+         match regs.get(usize::from(reg)).copied()? {
+            Val::Spilled { slot, bias } => spills.get(&slot).map(|by| by + bias),
+            value => arg_offset(value),
+         }
+      };
+      let frame = |base: Reg, offset: isize| {
+         match regs.get(usize::from(base)).copied()? {
+            value @ Val::Stack(at) if arg_offset(value).is_none() => Some(at + offset),
+            _ => None,
+         }
+      };
+      let base = match step.op {
+         Op::Offset { base, .. }
+         | Op::Load { base, .. }
+         | Op::LoadIndexed { base, .. }
+         | Op::Store { base, .. }
+         | Op::LoadPair { base, .. }
+         | Op::StorePair { base, .. }
+         | Op::CmpMem { base, .. }
+         | Op::TestMem { base, .. }
+         | Op::Atomic { base, .. } => Some(base),
+         _ => None,
+      };
+      let spilled = match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size,
+         } => {
+            let held = match value {
+               Value::Reg(value) if size == 8 => future(value),
+               _ => None,
+            };
+            frame(base, offset).map(|slot| vec![(slot, held)])
+         },
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size,
+         } => {
+            frame(base, offset).map(|slot| {
+               let width = isize::from(size);
+               let held = |value| if size == 8 { future(value) } else { None };
+               vec![(slot, held(values[0])), (slot + width, held(values[1]))]
+            })
+         },
+         _ => None,
+      };
+      ops.push(match base.and_then(|base| Some((base, future(base)?))) {
+         Some((base, by)) => step.op.rebased(base, FUTURE, by),
+         None => step.op,
+      });
+      for (slot, held) in spilled.into_iter().flatten() {
+         match held {
+            Some(by) => spills.insert(slot, by),
+            None => spills.remove(&slot),
+         };
+      }
+   });
+   ops
+}
+
+/// Whether any op stores into `bytes` of the future.
+fn writes(ops: &[Op], bytes: std::ops::Range<isize>) -> bool {
+   ops.iter().any(|op| {
+      let (offset, size) = match *op {
+         Op::Store {
+            base: FUTURE,
+            offset,
+            size,
+            ..
+         } => (offset, isize::from(size)),
+         Op::StorePair {
+            base: FUTURE,
+            offset,
+            size,
+            ..
+         } => (offset, 2 * isize::from(size)),
+         _ => return false,
+      };
+      offset < bytes.end && bytes.start < offset + size
+   })
+}
+
+/// The chat pane's source, whose reaction entry starts Discord's own super
+/// reaction path.
+const PANE_REACTIONS: &str = "chat/pane_reactions.rs";
+/// The source of the burst color fetch a super reaction awaits.
+const BURST_COLORS: &str = "burst_colors.rs";
+/// The entry's arguments: the pane, channel, message, emoji, burst flag,
+/// location, add-only flag and window context.
+const ENTRY_ARGS: usize = 8;
+/// The has-reacted check is a lock and one store query.
+const CHECK_MOST: usize = 0x100;
+
+/// Where the chat pane turns a reaction click into Discord's own super
+/// reaction path, and how a toggle there asks whether it removes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BurstEntry {
+   /// `fn(pane, channel, message, &emoji, burst, location, add_only, cx)`.
+   /// With `burst` set it fetches the emoji's burst colors before reacting,
+   /// so the local reaction draws with them. With `add_only` clear the pane
+   /// task toggles: it removes when [`Self::has_reacted`] says so.
+   pub entry:       usize,
+   /// `fn(client, &(&channel, &message, &emoji, &burst), caller) -> bool`, whether
+   /// the user has the reaction of that kind. The pane task asks it right
+   /// before it polls the reaction future once, on the same thread.
+   pub has_reacted: usize,
+}
+
+/// The [`BurstEntry`] of the chat pane whose reaction futures are `polls`.
+///
+/// The entry is the pane reactions function calling the burst color fetch
+/// and taking [`ENTRY_ARGS`]. The check is the only small callee of a pane
+/// task polling a reaction future that reads its burst flag through the
+/// fourth pointer of its second argument and calls what a callee of the
+/// reaction future calls, the store query its already-reacted check shares.
+pub fn burst_entry(ix: &Index<'_>, polls: &[ReactionPoll]) -> Found<BurstEntry> {
+   let colors = ix.source(BURST_COLORS);
+   let pane = ix.source(PANE_REACTIONS);
+   let mut entries = pane
+      .iter()
+      .filter(|func| {
+         func
+            .calls()
+            .iter()
+            .any(|&callee| colors.iter().any(|fetch| fetch.start == callee))
+      })
+      .filter(|func| {
+         crate::locate::stack_arity(ix, func).map_or_else(
+            || ix.isa.arg(ENTRY_ARGS - 1).is_some(),
+            |args| args == ENTRY_ARGS,
+         )
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   entries.sort_unstable();
+   entries.dedup();
+   let entry = crate::one("pane reaction entry", &entries)?;
+
+   let mut queries = Vec::new();
+   let mut checks = Vec::new();
+   for poll in polls {
+      let poll = ix.func(poll.poll)?;
+      for check in poll.calls() {
+         if let Ok(func) = ix.func(check) {
+            queries.extend(func.calls());
+         }
+      }
+      let tasks = poll
+         .callers()
+         .filter(|task| pane.iter().any(|func| func.start == task.start));
+      for task in tasks.iter() {
+         checks.extend(task.calls().into_iter().filter(|&callee| {
+            callee != poll.start
+               && ix.func(callee).is_ok_and(|func| {
+                  func.end - func.start <= CHECK_MOST
+                     && reads_burst_arg(ix, &func.steps())
+                     && func.calls().iter().any(|query| queries.contains(query))
+               })
+         }));
+      }
+   }
+   checks.sort_unstable();
+   checks.dedup();
+   let has_reacted = crate::one("has-reacted check", &checks)?;
+   Ok(BurstEntry { entry, has_reacted })
+}
+
+/// Whether `steps` load the channel and message pointers from the first two
+/// words of their second argument and the burst byte through its fourth.
+fn reads_burst_arg(ix: &Index<'_>, steps: &[Step]) -> bool {
+   let Some(args) = ix.isa.arg(1) else {
+      return false;
+   };
+   let word_at = |at: isize| {
+      steps.iter().find_map(|step| {
+         match step.op {
+            Op::Load {
+               reg,
+               base,
+               offset,
+               size: 8,
+            } if base == args && offset == at => Some(reg),
+            Op::LoadPair {
+               regs,
+               base,
+               offset,
+               size: 8,
+            } if base == args && (offset == at || offset + 8 == at) => {
+               Some(regs[usize::from(offset != at)])
+            },
+            _ => None,
+         }
+      })
+   };
+   let (Some(_), Some(_), Some(burst)) = (word_at(0), word_at(8), word_at(0x18)) else {
+      return false;
+   };
+   steps
+      .iter()
+      .any(|step| matches!(step.op, Op::Load { base, offset: 0, size: 1, .. } if base == burst))
 }

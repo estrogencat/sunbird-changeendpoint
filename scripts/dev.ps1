@@ -18,7 +18,7 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 .\scripts\dev.ps1 -Desktop -Events MESSAGE  # Gateway events, Discord's API requests and native hook hits on desktop
 .\scripts\dev.ps1 -Desktop -Eval "phoenix.native.strings('MESSAGE_CREATE')"
 .\scripts\dev.ps1 -Sigscan strings "some text"   # Offline Discord.exe lookups: check, strings, refs, dis
-.\scripts\dev.ps1 -Pr 470             # Run a PR's CI-built Windows loader in Desktop Phoenix (no local build)
+.\scripts\dev.ps1 -Change 1569        # Run a Gerrit change's circus-built Windows loader in Desktop Phoenix (no local build)
 #>
 [CmdletBinding()]
 param(
@@ -39,7 +39,7 @@ param(
    [switch]$Tree,
    [switch]$Clear,
    [switch]$Sigscan,
-   [int]$Pr,
+   [int]$Change,
    [Parameter(Position = 0)]
    [string]$Arg,
    [Parameter(Position = 1, ValueFromRemainingArguments = $true)]
@@ -78,8 +78,19 @@ function Forward-DebugShell {
 # beside its plugins.
 function Get-DebugHeaders {
    if (-not $Desktop) { return @{} }
-   $tokenFile = Join-Path $env:LOCALAPPDATA "DiscordPhoenix\sunbird\debug-shell-token"
-   if (-not (Test-Path $tokenFile)) { return @{} }
+   # The loader writes the token under the running install's data folder:
+   # DiscordPhoenix for the official install, <channel>\phoenix for a Discord
+   # channel install. Take the most recently written, which is the live one.
+   $roots = @("DiscordPhoenix\sunbird")
+   foreach ($ch in 'Discord', 'DiscordCanary', 'DiscordPTB', 'DiscordDevelopment') {
+      $roots += "$ch\phoenix\sunbird"
+   }
+   $tokenFile = $roots |
+      ForEach-Object { Join-Path $env:LOCALAPPDATA "$_\debug-shell-token" } |
+      Where-Object { Test-Path $_ } |
+      Sort-Object { (Get-Item $_).LastWriteTime } -Descending |
+      Select-Object -First 1
+   if (-not $tokenFile) { return @{} }
    @{ "X-Sunbird-Token" = (Get-Content $tokenFile -Raw).Trim() }
 }
 
@@ -130,10 +141,11 @@ if ($Sigscan) {
    $env:CARGO_TARGET_DIR = $TargetDir
    & cargo +stable-x86_64-pc-windows-gnu build -q --release -p sigscan
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-   # Package 2.0.2 renamed the executable; the newer one wins when both are there.
+   # Package 2.0.2 renamed the executable and Canary packages name it DiscordCanary;
+   # the newest one wins when several are there.
    # FileVersionRaw has 16-bit parts (2.0.100825 reads 2.0.35289.0), so the
    # FileVersion string decides when it parses.
-   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe |
+   $exe = Get-Item (Join-Path $env:LOCALAPPDATA "DiscordPhoenix\app\*") -Include Discord.exe, DiscordDevelopment.exe, DiscordCanary.exe |
       Sort-Object {
          $parsed = $null
          $text = "$($_.VersionInfo.FileVersion)".Trim() -split '\s+' | Select-Object -First 1
@@ -187,24 +199,31 @@ if ($HotReload) {
    exit 0
 }
 
-# A PR's loader and injector from the Windows CI job, run with the installed
-# plugins. Only the run for the PR's current head counts, so a push after review
-# can't swap in a binary nobody read.
-if ($Pr) {
-   $repo = "sunbird-tools/sunbird"
-   $head = gh pr view $Pr --repo $repo --json headRefOid -q .headRefOid
-   if (-not $head) { throw "PR $Pr not found" }
-   $run = gh run list --repo $repo --workflow ci.yml --commit $head --limit 1 --json databaseId -q ".[0].databaseId"
-   if (-not $run) { throw "no CI run for $head yet (a fork's first run may need approval)" }
-   # One folder per run: a run's artifact never changes, and the running
+# A change's loader and injector from circus's windows-build check, run with
+# the installed plugins. Only the current patch set counts, so an upload after
+# review can't swap in a binary nobody read.
+if ($Change) {
+   $review = "https://review.sunbird.tools/changes/sunbird-tools%2Fsunbird~$Change"
+   # Gerrit prefixes its JSON with )]}' against script inclusion.
+   $info = (Invoke-WebRequest "$review`?o=CURRENT_REVISION" -UseBasicParsing).Content.Substring(4) | ConvertFrom-Json
+   $sha = $info.current_revision
+   # One folder per patch set: its output never changes, and the running
    # Discord may hold an earlier download's DLL open.
-   $outDir = Join-Path $TargetDir "pr\$run"
+   $outDir = Join-Path $TargetDir "change\$sha"
    if (-not (Test-Path (Join-Path $outDir "phoenix.dll"))) {
-      gh run download $run --repo $repo -n windows-x86_64-ci -D $outDir
-      if ($LASTEXITCODE -ne 0) { throw "no windows-x86_64-ci artifact in run $run (still building?)" }
+      New-Item -ItemType Directory -Force $outDir | Out-Null
+      foreach ($file in "lib/phoenix.dll", "bin/phoenix-inject.exe") {
+         $url = "$review/revisions/$sha/circus-checks~ci-artifact?check=windows-build&path=$file"
+         try {
+            Invoke-WebRequest $url -OutFile (Join-Path $outDir (Split-Path $file -Leaf)) -UseBasicParsing
+         } catch {
+            Remove-Item $outDir -Recurse -Force
+            throw "no $file from windows-build on change $Change (has it passed?): $($_.Exception.Message)"
+         }
+      }
    }
-   Write-Host "PR $Pr at $($head.Substring(0, 8)), CI run $run"
-   Get-Process Discord -ErrorAction SilentlyContinue |
+   Write-Host "Change $Change at $($sha.Substring(0, 8))"
+   Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
       Where-Object { $_.Path -like "*DiscordPhoenix*" } |
       Stop-Process -Force
    Start-Sleep -Milliseconds 500
@@ -266,7 +285,7 @@ if ($Desktop) {
          ForEach-Object { Copy-Item (Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' }) $pluginDir -Force }
 
       if (-not $NoLaunch) {
-         Get-Process Discord, DiscordDevelopment -ErrorAction SilentlyContinue |
+         Get-Process Discord, DiscordDevelopment, DiscordCanary -ErrorAction SilentlyContinue |
             Where-Object { $_.Path -like "*DiscordPhoenix*" } |
             Stop-Process -Force
          Start-Sleep -Milliseconds 500
@@ -309,8 +328,9 @@ try {
          "Process"
       )
       $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'mingw' }) -join ';'
-      if (Test-Path "E:\phoenix-build\bin") {
-         $env:PATH = "E:\phoenix-build\bin;$cleanPath"
+      $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
+      if (Test-Path $buildBin) {
+         $env:PATH = "$buildBin;$cleanPath"
       } else {
          $env:PATH = $cleanPath
       }

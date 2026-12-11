@@ -1,4 +1,4 @@
-//! The software video decoders Linux playback allows under its hardware ones.
+//! Linux video playback's decoder allowlist and HTTP source check.
 
 use iced_x86::Mnemonic;
 use phoenix_hook::{
@@ -26,6 +26,41 @@ use crate::{
    },
    one,
 };
+
+/// `mov edi, 1`, the URI type Discord passes to `gst_uri_protocol_is_supported`
+/// before it falls back to downloading.
+const URI_SINK: [u8; 5] = [0xbf, 1, 0, 0, 0];
+
+/// The URI type the HTTP fallback asks `GStreamer` about, as a patch to 2.
+/// Discord passes 1, `GST_URI_SINK`, so no HTTP source ever matches and every
+/// video downloads whole before it plays. 2 is `GST_URI_SRC`.
+pub fn http_source_check(ix: &Index<'_>) -> Found<CodePatch> {
+   let arg0 = ix.isa.arg(0).ok_or("no first argument register")?;
+   let fallback = ix.literal(
+      b"video: GStreamer has no http(s) source plugin (souphttpsrc); fetching through the app's HTTP client",
+   );
+   let sites = fallback
+      .iter()
+      .flat_map(|func| {
+         func
+            .steps()
+            .windows(4)
+            .filter_map(|window| {
+               let [kind, rest @ ..] = window else {
+                  return None;
+               };
+               let call = rest.iter().position(flow::calls)?;
+               (kind.op == (Op::Imm { reg: arg0, value: 1 })
+                  && rest[call].op == Op::Other
+                  && rest[..call].iter().all(|step| step.writes & 1 << arg0 == 0)
+                  && ix.image.read(kind.at, URI_SINK.len()) == Some(&URI_SINK[..]))
+               .then_some(kind.at + 1)
+            })
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   CodePatch::at(ix, one("HTTP video source check", &sites)?, &[2])
+}
 
 /// The allowed `(plugin, element)` fallbacks, in Discord's order. Newer
 /// builds dropped `vp9dec`.
@@ -57,8 +92,8 @@ pub struct VideoFallbacks {
 ///
 /// Every check of the table loads it into the second argument with its length
 /// in the third, then calls `contains`. Every caller of `contains` passes that
-/// length or the allowlist's 22, so the hook lands on the playback allowlist's
-/// check alone.
+/// length, the allowlist's 22, or a slice it read from memory, so the hook
+/// lands on `(&str, &str)` checks alone.
 pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
    let (table, len) = fallback_table(ix.image)?;
    let len = Val::Imm(len as u64);
@@ -115,9 +150,14 @@ pub fn video_fallbacks(ix: &Index<'_>) -> Found<VideoFallbacks> {
          flat.len()
       ));
    }
-   if let Some(other) = calls.iter().find(|call| {
-      call.len != len && call.len != Val::Imm(ALLOWLIST_LEN)
-   }) {
+   // 2.0.100825 also checks a slice read from memory, whose length is only
+   // known at run time. The detour tells the tables apart by address.
+   let runtime_slice =
+      |call: &Check| !matches!(call.table, Val::Addr(_)) && !matches!(call.len, Val::Imm(_));
+   if let Some(other) = calls
+      .iter()
+      .find(|call| call.len != len && call.len != Val::Imm(ALLOWLIST_LEN) && !runtime_slice(call))
+   {
       return Err(format!(
          "{:#x} calls {contains:#x} with length {:?}, not an allowlist check",
          other.site, other.len
@@ -169,10 +209,12 @@ fn fallback_table(image: &Image<'_>) -> Found<(usize, usize)> {
    one("video fallback table", &tables)
 }
 
-/// A direct call and what its third argument, the length, holds.
+/// A direct call and what its second and third arguments, the table and its
+/// length, hold.
 struct Check {
    site:   usize,
    callee: usize,
+   table:  Val,
    len:    Val,
 }
 
@@ -190,10 +232,12 @@ fn calls_passing<'ix>(
          let Op::Call(callee) = step.op else {
             return;
          };
-         if keep(regs[usize::from(table_arg)]) {
+         let table = regs[usize::from(table_arg)];
+         if keep(table) {
             checks.push(Check {
                site: step.at,
                callee,
+               table,
                len: regs[usize::from(len_arg)],
             });
          }

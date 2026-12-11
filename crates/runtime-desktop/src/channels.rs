@@ -28,6 +28,7 @@ use phoenix_sigs::locate::channel;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 use crate::redraw::{self, Target};
 use crate::{
+   accessories::Side,
    gpui,
    members::{
       CHANNELS,
@@ -39,8 +40,26 @@ use crate::{
 type LabelFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void;
 
 static ORIG_LABEL: OnceLock<LabelFn> = OnceLock::new();
+/// The start slot setter, which takes the label setter's arguments.
+static ORIG_START: OnceLock<LabelFn> = OnceLock::new();
 static CHANNEL_SLOT: AtomicUsize = AtomicUsize::new(0);
 static LABEL_SLOT: AtomicUsize = AtomicUsize::new(0);
+static START_SLOT: AtomicUsize = AtomicUsize::new(0);
+
+/// Pieces for the start slot, with the window and app of the render, handed
+/// from a row's label call to its start slot call after it on the UI thread,
+/// keyed by the item the label setter returned. The row moves the item on
+/// before the start slot call, which returns it into that same place.
+struct Leading {
+   item:   *mut c_void,
+   pieces: Vec<gpui::Piece>,
+   window: *mut c_void,
+   app:    *mut c_void,
+}
+
+thread_local! {
+   static LEADING: std::cell::Cell<Option<Leading>> = const { std::cell::Cell::new(None) };
+}
 /// The row's frame slots for targeted redraw and animated typing dots.
 static ARGS: OnceLock<channel::RenderArgs> = OnceLock::new();
 
@@ -138,6 +157,33 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       Ok(_) => log::info!("desktop channels: hooked the channel name @ {:#x}", row.site),
       Err(err) => log::warn!("desktop channels: channel name hook failed: {err}"),
    }
+   match row.start {
+      Some(start) => hook_start(image, start),
+      // The start slot locator reads only Win64 setters.
+      None if matches!(phoenix_hook::x86::Abi::of(image), phoenix_hook::x86::Abi::SysV) => {
+         log::info!("desktop channels: leading decorations draw before the name on System V");
+      },
+      None => {
+         log::warn!("desktop channels: no start slot, leading decorations draw before the name");
+      },
+   }
+}
+
+/// Hooks the row's start slot call, after the label's, where leading
+/// decorations wrap the channel's type icon.
+fn hook_start(image: &Image<'static>, start: channel::StartSlot) {
+   START_SLOT.store(start.slot, Ordering::Release);
+   // SAFETY: runs from `prepare` before Discord's threads; the setter takes
+   // the label setter's arguments and the island adds nothing.
+   match unsafe { image.hook_call(start.site, &[], start_detour as *const () as usize) } {
+      Ok(orig) => {
+         // SAFETY: `orig` is the call's own setter, stored before the call
+         // can reach the detour.
+         let _ = ORIG_START.set(unsafe { std::mem::transmute::<usize, LabelFn>(orig) });
+         log::info!("desktop channels: hooked the start slot @ {:#x}", start.site);
+      },
+      Err(err) => log::warn!("desktop channels: start slot hook failed: {err}"),
+   }
 }
 
 unsafe extern "C" fn label_detour(
@@ -173,6 +219,8 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
       redraw::observe_app(app);
       redraw::capture(Target::Channels, window);
    }
+   // A row whose start slot call didn't run leaves nothing for the next.
+   LEADING.set(None);
    if !CHANNELS.active() || item.is_null() || frame.is_null() {
       return;
    }
@@ -187,22 +235,87 @@ unsafe fn decorate(item: *mut c_void, frame: *const u8) {
    if channel_id < MIN_SNOWFLAKE {
       return;
    }
-   if let Some((start, end)) = pieces_for(channel_id) {
+   let Some(mut pieces) = pieces_for(channel_id) else {
+      return;
+   };
+   if ORIG_START.get().is_some() {
+      LEADING.set(Some(Leading {
+         item,
+         pieces: std::mem::take(&mut pieces.leading),
+         window,
+         app,
+      }));
+   } else {
+      pieces.start.splice(0..0, pieces.leading.drain(..));
+   }
+   if !pieces.start.is_empty() || !pieces.end.is_empty() {
       // SAFETY: the setter just stored the label's `AnyElement` at the
-      // decoded slot of the item it returned.
-      #[expect(clippy::cast_ptr_alignment, reason = "the label is a word-aligned field of the item")]
-      let slot = unsafe {
-         item
-            .cast::<u8>()
-            .add(LABEL_SLOT.load(Ordering::Relaxed))
-            .cast::<gpui::RawAnyElement>()
-      };
-      let _ = std::panic::catch_unwind(|| gpui::decorate_label(slot, &start, &end, GAP));
-      if gpui::take_animation_drawn() {
-         // SAFETY: window and app belong to this render, or are null.
-         unsafe { crate::modal::request_animation_frame(window, app) };
+      // decoded slot of the item it returned; window and app belong to this
+      // render.
+      unsafe {
+         wrap(item, &LABEL_SLOT, &pieces.start, &pieces.end, window, app);
       }
    }
+}
+
+/// Wraps the element at `slot` in `item` with `start` and `end` pieces and
+/// asks for the next frame when an animated icon drew.
+///
+/// # Safety
+///
+/// `item` holds an `AnyElement` at `slot`; `window` and `app` belong to the
+/// current render, or are null.
+unsafe fn wrap(
+   item: *mut c_void,
+   slot: &AtomicUsize,
+   start: &[gpui::Piece],
+   end: &[gpui::Piece],
+   window: *mut c_void,
+   app: *mut c_void,
+) {
+   // SAFETY: the caller hands an item holding an element at `slot`.
+   #[expect(clippy::cast_ptr_alignment, reason = "the slot is a word-aligned field of the item")]
+   let slot = unsafe {
+      item
+         .cast::<u8>()
+         .add(slot.load(Ordering::Relaxed))
+         .cast::<gpui::RawAnyElement>()
+   };
+   // The row's `App` lets builds whose `img` takes one draw icon images.
+   let _ = std::panic::catch_unwind(|| {
+      gpui::with_app(app, || gpui::decorate_label(slot, start, end, GAP))
+   });
+   if gpui::take_animation_drawn() {
+      // SAFETY: window and app belong to this render, or are null.
+      unsafe { crate::modal::request_animation_frame(window, app) };
+   }
+}
+
+unsafe extern "C" fn start_detour(
+   out: *mut c_void,
+   item: *mut c_void,
+   element: *mut c_void,
+) -> *mut c_void {
+   let Some(orig) = ORIG_START.get().copied() else {
+      return out;
+   };
+   // Only a call returning into the place this row's label call returned
+   // into takes its pieces, so a start slot call without a label call before
+   // it draws nothing.
+   let leading = LEADING.take().filter(|leading| leading.item == out);
+   // SAFETY: forwards the setter's own arguments.
+   let item = unsafe { orig(out, item, element) };
+   if let Some(leading) = leading
+      && !leading.pieces.is_empty()
+      && !item.is_null()
+   {
+      // SAFETY: the setter just stored the start slot's `AnyElement` in the
+      // item it returned, in the render the label call of this row saw.
+      unsafe {
+         wrap(item, &START_SLOT, &leading.pieces, &[], leading.window, leading.app);
+      }
+   }
+   item
 }
 
 unsafe fn render_args(frame: *const u8) -> (*mut c_void, *mut c_void) {
@@ -221,18 +334,32 @@ unsafe fn render_args(frame: *const u8) -> (*mut c_void, *mut c_void) {
    }
 }
 
-/// What the channel decorations drew for `channel_id`, before the name and at
-/// the row's end, queueing them when unknown.
-fn pieces_for(channel_id: u64) -> Option<(Vec<gpui::Piece>, Vec<gpui::Piece>)> {
+/// What the channel decorations drew for a channel, by where in its row.
+#[derive(Default)]
+struct Pieces {
+   leading: Vec<gpui::Piece>,
+   start:   Vec<gpui::Piece>,
+   end:     Vec<gpui::Piece>,
+}
+
+/// What the channel decorations drew for `channel_id`, queueing them when
+/// unknown.
+fn pieces_for(channel_id: u64) -> Option<Pieces> {
    let items = CHANNELS.lookup(channel_id)?;
-   let (mut start, mut end) = (Vec::new(), Vec::new());
+   let mut pieces = Pieces::default();
    for item in items
       .iter()
       .filter(|item| !item.text.is_empty() || !item.icons.is_empty())
    {
-      if item.end { &mut end } else { &mut start }.push(item.piece());
+      match item.side {
+         Side::Leading => &mut pieces.leading,
+         Side::Start => &mut pieces.start,
+         Side::End => &mut pieces.end,
+      }
+      .push(item.piece());
    }
-   (!start.is_empty() || !end.is_empty()).then_some((start, end))
+   let drawn = !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
+   drawn.then_some(pieces)
 }
 
 #[cfg(arm64_desktop)]

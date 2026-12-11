@@ -13,6 +13,10 @@ use phoenix_ui_mobile::{
 use phoenix_wire::Value;
 
 use crate::{
+   host::{
+      self,
+      Method,
+   },
    js::page::page_closed,
    patches::{
       ACTIVE,
@@ -585,8 +589,27 @@ pub fn open(id: u32, title: &str, root: Draft) -> Vec<Op> {
    let ops = patches().open_tree(id, title, root);
    if ops.is_empty() {
       tree::closed(id);
+   } else {
+      hide_keyboard();
    }
    ops
+}
+
+/// Pushes plugin full-screen page `id`.
+pub fn open_sections(id: u32, title: &str, sections: Vec<PageSection>) -> Vec<Op> {
+   let ops = patches().open_page(id, title, sections);
+   if !ops.is_empty() {
+      hide_keyboard();
+   }
+   ops
+}
+
+/// Hides the keyboard, which stays up over a page pushed while the message box
+/// has focus.
+fn hide_keyboard() {
+   if let Err(err) = host::send(Method::KeyboardDismiss, &[], Vec::new()) {
+      log::warn!("open_page: the keyboard stays up: {err}");
+   }
 }
 
 pub fn close(id: u32) -> Vec<Op> {

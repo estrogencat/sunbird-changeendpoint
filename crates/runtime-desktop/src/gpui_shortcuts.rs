@@ -2,7 +2,14 @@
 
 use std::{
    ffi::c_void,
-   sync::OnceLock,
+   ptr,
+   sync::{
+      OnceLock,
+      atomic::{
+         AtomicPtr,
+         Ordering,
+      },
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -16,6 +23,7 @@ type DropEvent = unsafe fn(*mut u8);
 static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
 static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
 static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
+static AFTER: AtomicPtr<[u8; 1]> = AtomicPtr::new(ptr::null_mut());
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = match phoenix_sigs::locate::gpui::keystroke_dispatch(ix) {
@@ -91,9 +99,17 @@ fn alt_gr() -> bool {
    false
 }
 
+/// Presses `key` as [`press`] does once the input GPUI is dispatching now
+/// returns. A key-down inside a mouse listener redraws a dirty window while
+/// GPUI holds that frame's mouse listeners, and the redraw panics.
+pub fn press_after_input(key: &'static [u8; 1]) {
+   AFTER.store(ptr::from_ref(key).cast_mut(), Ordering::Relaxed);
+}
+
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
+   let mut copy = false;
    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
@@ -118,12 +134,35 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       };
       let bare = !ctrl && alt == 0 && shift == 0 && !extra_modifier;
       // SAFETY: the key string owns len live bytes until the event is dropped.
-      if bare && len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter"
-         && crate::modal::submit_on_enter(app)
-      {
+      let enter =
+         len == 5 && !ptr.is_null() && unsafe { std::slice::from_raw_parts(ptr, len) } == b"enter";
+      // SAFETY: as above.
+      copy = ctrl
+         && alt == 0
+         && shift == 0
+         && !extra_modifier
+         && len == 1
+         && !ptr.is_null()
+         && unsafe { ptr.read() } == b'c';
+      if bare && enter && crate::modal::submit_on_enter(app) {
          // SAFETY: this call takes ownership of the same input the original would drop.
          unsafe { (DROP_EVENT.wait())(event) };
          return (false, true);
+      }
+      // SAFETY: the dispatcher's live window.
+      if enter
+         && (bare || (ctrl && alt == 0 && shift == 0 && !extra_modifier))
+         && unsafe { crate::ctrl_enter::swaps(window) }
+      {
+         let (at, value) = match (bare, cfg!(target_os = "macos")) {
+            (true, _) => (layout.shift, 1),
+            (false, true) => (layout.platform, 0),
+            (false, false) => (layout.control, 0),
+         };
+         // SAFETY: a modifier byte of the key-down this call owns.
+         unsafe { event.add(at).write(value) };
+         // SAFETY: forwards the host's live window, owned event, and app.
+         return unsafe { original(window, event, app) };
       }
       if (ctrl || alt == 1) && !extra_modifier && !alt_gr()
          && (1..=32).contains(&len) && !ptr.is_null()
@@ -144,5 +183,18 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
       }
    }
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
-   unsafe { original(window, event, app) }
+   let mut result = unsafe { original(window, event, app) };
+   // SAFETY: this dispatcher's app stays live until it returns.
+   if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
+      result.1 = true;
+   }
+   let after = AFTER.swap(ptr::null_mut(), Ordering::Relaxed);
+   // SAFETY: `after` came from a `&'static` key, and this dispatcher's
+   // window and app stay live until it returns.
+   unsafe {
+      if let Some(key) = after.as_ref() {
+         press(window, app, key);
+      }
+   }
+   result
 }

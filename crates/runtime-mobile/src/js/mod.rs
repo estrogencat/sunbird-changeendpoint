@@ -36,9 +36,9 @@ use crate::{
 pub struct Registered<'js> {
    pub plugin:     String,
    pub execute:    Function<'js>,
-   /// The declared `options`, or `None` for a command taking the text after
-   /// its name.
-   pub parameters: Option<Vec<phoenix_runtime::arguments::Parameter>>,
+   /// The declared `options` or `subcommands`. Mobile lists no suggestions,
+   /// so their `autocomplete` functions go unused.
+   pub declared: phoenix_runtime::js::commands::Declared<'js>,
 }
 
 /// What plugins registered with the mobile UI, kept in the runtime's userdata

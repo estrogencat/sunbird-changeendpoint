@@ -3,7 +3,7 @@
 //! draw asks for another frame, and runs a pump thread to restart stalled
 //! frames.
 
-#[cfg(x86_desktop)]
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub use imp::{
    available,
    install,
@@ -11,23 +11,23 @@ pub use imp::{
    set_animating,
 };
 
-#[cfg(not(x86_desktop))]
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn install(_ix: &crate::located::LazyIndex<'_>) {}
 
-#[cfg(not(x86_desktop))]
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn available() -> bool {
    false
 }
 
-#[cfg(not(x86_desktop))]
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn set_animating(_on: bool) -> bool {
    false
 }
 
-#[cfg(not(x86_desktop))]
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
 pub const fn present_again(_pace_with_display: bool) {}
 
-#[cfg(x86_desktop)]
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 mod imp {
    use std::{
       cell::Cell,

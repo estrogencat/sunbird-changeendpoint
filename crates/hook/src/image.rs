@@ -463,6 +463,38 @@ impl Image<'static> {
    }
 }
 
+#[cfg(target_vendor = "apple")]
+/// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
+/// values the slots held. Read-only pages are made writable for the write and
+/// get their protection back afterwards.
+///
+/// # Safety
+///
+/// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
+/// either value.
+pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+   // SAFETY: sysconf has no preconditions.
+   let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(16384);
+   let mut pages = writes.iter().map(|&(slot, _)| slot & !(page_size - 1)).collect::<Vec<usize>>();
+   pages.sort_unstable();
+   pages.dedup();
+   let restore = pages
+      .iter()
+      .map(|&page| {
+         region_protection(page)
+            .map(|prot| (page, prot))
+            .ok_or(crate::Error::Unmapped { addr: page })
+      })
+      .collect::<Result<Vec<_>, _>>()?;
+   if restore.iter().any(|&(_, prot)| prot & libc::PROT_EXEC != 0) {
+      // SAFETY: forwarded from the caller, and `restore` holds each slot's
+      // page.
+      return unsafe { swap_code(writes, page_size, &restore) };
+   }
+   // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+   unsafe { swap_protected(writes, page_size, &restore) }
+}
+
 /// [`swap_protected`] for code pages. A signed image's `__TEXT` never takes
 /// `PROT_WRITE`, its maximum protection is `r-x`, so each page is copied
 /// writable with `VM_PROT_COPY`, which drops its execute bit until it is
@@ -1347,6 +1379,36 @@ impl Image<'static> {
       detour: usize,
       return_arg: Option<u32>,
    ) -> Result<usize, crate::Error> {
+      // SAFETY: forwarded from the caller.
+      unsafe { self.hook_through(addr, &crate::arm64::sret_callee(detour, return_arg)) }
+   }
+
+   /// [`Self::hook_sret_entry`] for a function that takes all eight argument
+   /// registers, which reach `detour` after the slot with `x7` on the stack,
+   /// as [`crate::arm64::sret_callee_full`] passes them.
+   ///
+   /// # Safety
+   ///
+   /// As for [`Self::hook_sret_entry`].
+   #[cfg(arm64_desktop)]
+   pub unsafe fn hook_sret_entry_full(
+      &self,
+      addr: usize,
+      detour: usize,
+   ) -> Result<usize, crate::Error> {
+      // SAFETY: forwarded from the caller.
+      unsafe { self.hook_through(addr, &crate::arm64::sret_callee_full(detour)) }
+   }
+
+   /// Hooks `addr` with the sret callee thunk `entry` and returns its
+   /// original behind an sret caller thunk.
+   ///
+   /// # Safety
+   ///
+   /// `entry` hands `addr`'s calls to a detour with its ABI, slot first, and
+   /// `addr` starts a function.
+   #[cfg(arm64_desktop)]
+   unsafe fn hook_through(&self, addr: usize, entry: &[u8]) -> Result<usize, crate::Error> {
       use crate::Hook as _;
 
       let no_memory = || {
@@ -1356,8 +1418,7 @@ impl Image<'static> {
             message: "no memory for the sret thunks".to_owned(),
          }
       };
-      let entry =
-         jit_copy(&crate::arm64::sret_callee(detour, return_arg)).ok_or_else(no_memory)?;
+      let entry = jit_copy(entry).ok_or_else(no_memory)?;
       let (target, entry) = self.hook_targets(addr, entry)?;
       // SAFETY: forwarded from the caller, `entry` moves `x8` first.
       let hook = unsafe { crate::Inline::attach(target, entry) }?;
@@ -1846,13 +1907,24 @@ impl Image<'_> {
 
    /// Whether an unwind table starts a function at `addr`. Linkers often put
    /// `.rodata` in the executable segment, so [`Image::is_code`] alone accepts
-   /// pointers to strings. Images without a search table fall back to it.
+   /// pointers to strings. Images without a search table fall back to it, and
+   /// so does code inside an `.eh_frame_hdr` table's span that no FDE covers:
+   /// Android builds since 359206 keep FDEs only for the C++ that unwinds.
    #[must_use]
    pub fn is_function(&self, addr: usize) -> bool {
       if self.function_starts.is_some() {
          return self.function_containing(addr) == Some(addr);
       }
       if self.arm_exidx.is_none() && self.eh_frame_hdr.is_none() && self.pdata.is_none() {
+         return self.is_code(addr);
+      }
+      if self.arm_exidx.is_none()
+         && self.pdata.is_none()
+         && self.function_bounds(addr).is_none()
+         && self
+            .eh_frame_span()
+            .is_some_and(|span| span.contains(&addr))
+      {
          return self.is_code(addr);
       }
       // Thumb code pointers carry bit 0, and `.ARM.exidx` holds the even start.
@@ -1923,6 +1995,14 @@ impl Image<'_> {
       let (start, fde) = self.eh_frame_entry(addr)?;
       let end = start.checked_add(self.fde_range(fde, start)?)?;
       (addr < end).then_some((start, end))
+   }
+
+   /// From the first function `.eh_frame_hdr` lists to the end of the last.
+   fn eh_frame_span(&self) -> Option<std::ops::Range<usize>> {
+      let hdr = self.eh_frame_hdr?;
+      let (start, fde) = self.eh_frame_entry(usize::MAX)?;
+      let first = i32::from_ne_bytes(self.read(hdr + 12, 4)?.try_into().ok()?);
+      Some(hdr.checked_add_signed(first as isize)?..start.checked_add(self.fde_range(fde, start)?)?)
    }
 
    /// `(start, fde)` of the last `.eh_frame_hdr` search table entry at or below
@@ -2383,6 +2463,60 @@ mod sret_thunk_tests {
       // SAFETY: the thunk takes `Native`'s shape and hands it to `x86_style`.
       let entered = unsafe { std::mem::transmute::<usize, Native>(entry) };
       assert_eq!(entered(1, 2, 3, 4, 5), Big([5, 4, 3, 2, 1, 7]));
+   }
+
+   type X86Full =
+      unsafe extern "C" fn(*mut Big, u64, u64, u64, u64, u64, u64, u64, u64) -> *mut Big;
+   type NativeFull = extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> Big;
+
+   const extern "C" fn native_full(
+      one: u64,
+      two: u64,
+      three: u64,
+      four: u64,
+      five: u64,
+      six: u64,
+      seven: u64,
+      eight: u64,
+   ) -> Big {
+      Big([one, two, three, four, five + six + seven, eight])
+   }
+
+   const unsafe extern "C" fn x86_full(
+      out: *mut Big,
+      one: u64,
+      two: u64,
+      three: u64,
+      four: u64,
+      five: u64,
+      six: u64,
+      seven: u64,
+      eight: u64,
+   ) -> *mut Big {
+      // SAFETY: the callee thunk passes the caller's return slot.
+      unsafe { out.write(Big([eight, seven, six, five, four + three + two, one])) };
+      out
+   }
+
+   #[test]
+   fn full_thunks_carry_the_eighth_argument() {
+      let caller = super::sret_caller(native_full as *const () as usize).expect("jit");
+      // SAFETY: the thunk has `X86Full`'s shape and calls `native_full`.
+      let call = unsafe { std::mem::transmute::<usize, X86Full>(caller) };
+      let mut out = Big([0; 6]);
+      // SAFETY: `out` is a valid return slot.
+      let back = unsafe { call(&raw mut out, 1, 2, 3, 4, 5, 6, 7, 8) };
+      assert_eq!(back, &raw mut out);
+      assert_eq!(out, Big([1, 2, 3, 4, 18, 8]));
+
+      let entry = super::jit_copy(&crate::arm64::sret_callee_full(
+         x86_full as *const () as usize,
+      ))
+      .expect("jit");
+      // SAFETY: the thunk takes `NativeFull`'s shape and hands it to
+      // `x86_full`.
+      let entered = unsafe { std::mem::transmute::<usize, NativeFull>(entry) };
+      assert_eq!(entered(1, 2, 3, 4, 5, 6, 7, 8), Big([8, 7, 6, 5, 9, 1]));
    }
 
    #[test]

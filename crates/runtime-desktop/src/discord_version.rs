@@ -3,13 +3,19 @@
 //! those builds. Where Sunbird can download the pinned build, the offer to
 //! (`discord_prompt`) takes the warning's place.
 
-use std::cmp::Ordering;
+use std::{
+   cmp::Ordering,
+   time::Duration,
+};
+
+use phoenix_runtime::update::Channel;
 
 use crate::{
    discord_pins,
    notices::{
       self,
       Notice,
+      NoticeAction,
    },
 };
 
@@ -48,48 +54,148 @@ pub fn check() {
    let Some(supported) = pins.tested().first().map(|&version| version.to_owned()) else {
       return;
    };
-   let (title, advice) = match compare(&installed, &supported) {
+   // Sunbird can put the tested build in place of this one, older or newer.
+   #[cfg(any(windows, target_os = "linux"))]
+   let installable = pins.pin.filter(|_| crate::discord_update::can_download());
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let installable: Option<discord_pins::Pin> = None;
+   let order = compare(&installed, &supported);
+   // A build stable isn't tested with yet may be prerelease's.
+   let prerelease = order == Some(Ordering::Greater)
+      && discord_pins::fetch_for(Channel::Prerelease).is_ok_and(|pins| pins.is_tested(&installed));
+   let (title, advice) = wording(order, prerelease, installable.is_some(), &supported);
+   log::warn!("discord version: running {installed}, supported {supported}");
+   if dismissed(&supported) {
+      return;
+   }
+   let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
+   let actions = actions(prerelease, installable.as_ref(), supported);
+   // Stays until closed, and comes back each start until it is dismissed.
+   let notice = Notice {
+      source: "Sunbird".to_owned(),
+      title: title.to_owned(),
+      body: Some(body.clone()),
+      accent: Some(WARNING),
+      duration: None,
+      pressable: false,
+      picture: None,
+      actions,
+   };
+   // This runs at startup, which can beat the banner hook.
+   if notices::show_when_ready(notice, Duration::from_secs(60)).is_none() {
+      phoenix_ui_desktop::notify(title, Some(&body));
+   }
+}
+
+/// The banner's title and advice for a Discord `order` against the tested
+/// build `supported`.
+fn wording(
+   order: Option<Ordering>,
+   prerelease: bool,
+   installable: bool,
+   supported: &str,
+) -> (&'static str, String) {
+   match order {
+      Some(Ordering::Greater) if prerelease => {
+         (
+            "Discord is newer than Sunbird Stable supports",
+            if installable {
+               format!(
+                  "Sunbird Prerelease is tested with this build. Switch to it, or install \
+                   Discord {supported} to stay on Stable."
+               )
+            } else {
+               "Sunbird Prerelease is tested with this build. Switch to it to keep every \
+                feature on."
+                  .to_owned()
+            },
+         )
+      },
       Some(Ordering::Less) => {
          (
             "Discord is older than Sunbird supports",
-            if cfg!(any(windows, target_os = "linux")) {
-               "Update it from Sunbird's Updater tab in User Settings."
+            if installable {
+               format!("Install Discord {supported} to update it.")
             } else {
-               "Update Discord."
+               "Update Discord.".to_owned()
             },
          )
       },
       Some(Ordering::Greater) => {
          (
             "Discord is newer than Sunbird supports",
-            "Some features may not work until Sunbird updates.",
+            if installable {
+               format!(
+                  "Some features may not work on this build. Install Discord {supported} to go \
+                   back to the tested one."
+               )
+            } else {
+               "Some features may not work on this build.".to_owned()
+            },
          )
       },
       Some(Ordering::Equal) | None => {
          (
             "Discord is not a build Sunbird supports",
-            "Some features may not work.",
+            "Some features may not work.".to_owned(),
          )
       },
-   };
-   log::warn!("discord version: running {installed}, supported {supported}");
-   if !phoenix_runtime::first_time("discord-build-notice", &supported) {
-      return;
    }
-   let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
-   // Stays until closed: a five second banner at startup goes unread.
-   let notice = Notice {
-      source:    "Sunbird".to_owned(),
-      title:     title.to_owned(),
-      body:      Some(body.clone()),
-      accent:    Some(WARNING),
-      duration:  None,
-      pressable: false,
-      picture:   None,
-      actions:   Vec::new(),
-   };
-   if notices::show(notice).is_none() {
-      phoenix_ui_desktop::notify(title, Some(&body));
+}
+
+/// Switch to Prerelease when it is tested with this build, Install where
+/// Sunbird can put the tested build in place, and Don't show again.
+fn actions(
+   prerelease: bool,
+   installable: Option<&discord_pins::Pin>,
+   supported: String,
+) -> Vec<NoticeAction> {
+   let mut actions = Vec::new();
+   if prerelease {
+      actions.push(NoticeAction::new(
+         "Switch to Prerelease",
+         true,
+         crate::channel_gate::switch_to_prerelease,
+      ));
+   }
+   #[cfg(any(windows, target_os = "linux"))]
+   if let Some(pin) = installable.cloned() {
+      let label = format!("Install {}", pin.version);
+      actions.push(NoticeAction::new(&label, !prerelease, move || install(pin.clone())));
+   }
+   #[cfg(not(any(windows, target_os = "linux")))]
+   let _ = installable;
+   actions.push(NoticeAction::new("Don't show again", false, move || {
+      dismiss(&supported);
+   }));
+   actions
+}
+
+/// In Sunbird's home, the tested build whose banner was dismissed for good.
+const DISMISSED: &str = "discord-build-notice.dismissed";
+
+fn dismissed(supported: &str) -> bool {
+   phoenix_runtime::state().is_some_and(|state| {
+      std::fs::read_to_string(state.home.join(DISMISSED)).is_ok_and(|text| text.trim() == supported)
+   })
+}
+
+fn dismiss(supported: &str) {
+   if let Some(state) = phoenix_runtime::state()
+      && let Err(err) = std::fs::write(state.home.join(DISMISSED), supported)
+   {
+      log::info!("discord version: {DISMISSED}: {err}");
+   }
+}
+
+/// Stages `pin` in the launcher's `manual` slot, which installs it on the
+/// next restart even over a newer Discord.
+#[cfg(any(windows, target_os = "linux"))]
+fn install(pin: discord_pins::Pin) {
+   use crate::discord_update;
+   crate::discord_prompt::follow();
+   if !discord_update::download_distro(discord_update::Distro::replacing(pin)) {
+      phoenix_ui_desktop::toast("A Discord download is already running.");
    }
 }
 
@@ -133,10 +239,17 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 }
 
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
-/// `APPDIR`, or the version `scripts/install-discord.sh` recorded.
+/// `APPDIR`, the version `scripts/install-discord.sh` recorded, or the one a
+/// distribution's package sets in `SUNBIRD_DISCORD_VERSION`.
 #[cfg(target_os = "linux")]
 pub fn installed() -> Option<String> {
-   appimage_version().or_else(crate::discord_update::managed_version)
+   appimage_version()
+      .or_else(crate::discord_update::managed_version)
+      .or_else(|| {
+         std::env::var("SUNBIRD_DISCORD_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty())
+      })
 }
 
 #[cfg(target_os = "linux")]

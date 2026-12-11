@@ -318,6 +318,12 @@ impl Patches {
             let event = toggle.map_or(PageEvent::Pressed(key), |on| PageEvent::Toggled(key, on));
             queue(Job::TreeEvent { page, event });
          },
+         Handler::TreePick { page, key, value } => {
+            queue(Job::TreeEvent {
+               page,
+               event: PageEvent::Typed(key, value),
+            });
+         },
          Handler::BannerPress(id) => queue(Job::BannerPressed(id)),
          Handler::BannerDismiss(id) => queue(Job::DismissBanner(id)),
          Handler::Mounted {

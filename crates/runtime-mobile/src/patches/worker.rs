@@ -300,7 +300,7 @@ pub fn run(job: Job) -> Vec<Op> {
          id,
          title,
          sections,
-      } => patches().open_page(id, &title, sections),
+      } => pages::open_sections(id, &title, sections),
       Job::OpenTree { id, title, root } => pages::open(id, &title, root),
       Job::ReplaceTree { id, root } => patches().replace_tree(id, root),
       Job::TreeEvent { page, event } => {

@@ -43,9 +43,10 @@ use serde_json::{
 };
 
 const FILE: &str = "locators.json";
-/// The startup locators (emoji and staff) that free the shared index once both
-/// have run. The viewer star is located later, on demand.
-const STARTUP: usize = 2;
+/// The startup locators that free the shared index once they have run: emoji
+/// and staff on Android, emoji only on iOS, which does not hook staff. The
+/// viewer star is located later, on demand.
+const STARTUP: usize = if cfg!(target_os = "ios") { 1 } else { 2 };
 
 /// The saved results, as `locators.json` holds them.
 #[derive(Serialize, Deserialize)]

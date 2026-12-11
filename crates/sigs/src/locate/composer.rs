@@ -5,7 +5,9 @@ use crate::{
    index::{
       Index,
       Isa,
+      LITERAL_REACH,
       Op,
+      Step,
       Value,
       flow::{
          Regs,
@@ -29,6 +31,28 @@ pub fn composer_buttons(ix: &Index<'_>) -> Found<usize> {
    ix.literal(b"gift-button.wrap")
       .one("composer buttons")
       .map(|func| func.start)
+}
+
+/// The emoji button's render when it is its own component, as from build
+/// 101321, with the bar's signature. `None` while `bar` names the emoji
+/// button's wrapper itself.
+pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
+   let wrappers = ix.literal(b"emoji-tooltip");
+   if wrappers.iter().any(|func| func.start == bar) {
+      return Ok(None);
+   }
+   // Its tooltip key is pooled behind other text on macOS, so any load
+   // reaching the key counts, not only the closest literal start.
+   let labels = ix.funcs(
+      ix.text(b"CHAT_INPUT_BUTTON_INSERT_EMOJI")
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit.saturating_sub(LITERAL_REACH)..hit + 1))
+         .map(|(site, _)| site),
+   );
+   wrappers
+      .and(&labels)
+      .one("composer emoji button")
+      .map(|func| Some(func.start))
 }
 
 /// The branch that leaves the composer's Nitro gift button out, and the
@@ -92,27 +116,7 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
          }
       })
       .ok_or("gift button stores no Some")?;
-   let none = steps
-      .iter()
-      .position(|step| step.at + usize::from(step.len) == after)
-      .filter(|&index| {
-         let (base, size) = match steps[index].op {
-            Op::Store {
-               value, base, size, ..
-            } if value == Value::Imm(0) || Some(value) == ix.isa.zero().map(Value::Reg) => {
-               (base, size)
-            },
-            _ => {
-               let Some((base, _, size)) = clears(ix, &steps[index]) else {
-                  return false;
-               };
-               (base, size)
-            },
-         };
-         size == 8 && matches!(regs[index][usize::from(base)], Val::Stack(_))
-      })
-      .map(|index| steps[index].at)
-      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))?;
+   let none = none_store(ix, &steps, &regs, after)?;
    let (site, target) = steps
       .iter()
       .take_while(|step| step.at < none)
@@ -144,4 +148,43 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    )]
    let jump = 0x1400_0000 | (((delta >> 2) as u32) & 0x03FF_FFFF);
    CodePatch::at(ix, site, &jump.to_le_bytes())
+}
+
+/// The `None` store, a zero stored to the stack, that ends just before the
+/// `Some` branch's jump target `after`.
+fn none_store(ix: &Index<'_>, steps: &[Step], regs: &[Regs], after: usize) -> Found<usize> {
+   /// How many register loads may sit between the store and the jump's
+   /// target, where Windows 2.0.100825 reloads a register and 2.0.101321
+   /// zeroes one.
+   const RELOADS: usize = 2;
+   let end = steps
+      .iter()
+      .position(|step| step.at + usize::from(step.len) == after)
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, between steps"))?;
+   (end.saturating_sub(RELOADS)..=end)
+      .rev()
+      .take_while(|&index| {
+         index == end
+            || steps[index + 1..=end]
+               .iter()
+               .all(|step| matches!(step.op, Op::Load { .. } | Op::Imm { .. }))
+      })
+      .find(|&index| {
+         let (base, size) = match steps[index].op {
+            Op::Store {
+               value, base, size, ..
+            } if value == Value::Imm(0) || Some(value) == ix.isa.zero().map(Value::Reg) => {
+               (base, size)
+            },
+            _ => {
+               let Some((base, _, size)) = clears(ix, &steps[index]) else {
+                  return false;
+               };
+               (base, size)
+            },
+         };
+         size == 8 && matches!(regs[index][usize::from(base)], Val::Stack(_))
+      })
+      .map(|index| steps[index].at)
+      .ok_or_else(|| format!("gift button jumps to {after:#x}, after no None store"))
 }

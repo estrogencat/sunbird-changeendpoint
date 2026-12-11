@@ -351,36 +351,10 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
    let Some(first) = ix.isa.arg(0) else {
       return false;
    };
-   steps.windows(4).any(|arm| {
-      let (
-         Op::Load {
-            reg,
-            offset: 0,
-            size: 8,
-            ..
-         },
-         Op::Cmp { reg: cmp, value: 1 },
-         Op::Branch(target),
-      ) = (arm[0].op, arm[1].op, arm[3].op)
-      else {
+   (0..steps.len()).any(|je| {
+      let Some(target) = tag_arm(ix, steps, je) else {
          return false;
       };
-      if reg != cmp
-         || !matches!(arm[3].native, Native::X86(Mnemonic::Je))
-         || !matches!(arm[2].native, Native::X86(Mnemonic::Adc))
-      {
-         return false;
-      }
-      let Some(bytes) = ix.image.read(arm[2].at, usize::from(arm[2].len)) else {
-         return false;
-      };
-      let adc = Decoder::new(64, bytes, DecoderOptions::NONE).decode();
-      if adc.op0_register().number() != usize::from(reg)
-         || adc.op1_kind() != OpKind::Immediate8to64
-         || adc.immediate(1) != u64::MAX
-      {
-         return false;
-      }
       let Ok(start) = steps.binary_search_by_key(&target, |step| step.at) else {
          return false;
       };
@@ -400,6 +374,64 @@ fn rewrites_mention(ix: &Index<'_>, steps: &[crate::index::Step], insert: usize)
          false
       })
    })
+}
+
+/// Where the `je` at `steps[je]` goes when the tag loaded just before it is 0
+/// or 1. Build 2498 folds the tags with `cmp tag, 1; adc tag, -1`; build
+/// 100825 with `sub tag, 1` and a `cmov` of zero on borrow, then `test`.
+fn tag_arm(ix: &Index<'_>, steps: &[crate::index::Step], je: usize) -> Option<usize> {
+   let Op::Branch(target) = steps[je].op else {
+      return None;
+   };
+   if !matches!(steps[je].native, Native::X86(Mnemonic::Je)) {
+      return None;
+   }
+   let decode = |step: &crate::index::Step| {
+      let code = ix.image.read(step.at, usize::from(step.len))?;
+      Some(Decoder::new(64, code, DecoderOptions::NONE).decode())
+   };
+   let loads = |at: usize, tag: Reg| matches!(steps[at].op, Op::Load { reg, offset: 0, size: 8, .. } if reg == tag);
+   let reg = |r: Register| Reg::try_from(r.number()).ok();
+   let prev = je.checked_sub(1)?;
+   let last = decode(&steps[prev])?;
+   if last.mnemonic() == Mnemonic::Adc {
+      let tag = reg(last.op0_register())?;
+      let cmp = prev.checked_sub(1)?;
+      let load = cmp.checked_sub(1)?;
+      return (last.op1_kind() == OpKind::Immediate8to64
+         && last.immediate(1) == u64::MAX
+         && matches!(steps[cmp].op, Op::Cmp { reg, value: 1 } if reg == tag)
+         && loads(load, tag))
+      .then_some(target);
+   }
+   if last.mnemonic() != Mnemonic::Test
+      || last.op0_kind() != OpKind::Register
+      || last.op0_register() != last.op1_register()
+   {
+      return None;
+   }
+   let folded = reg(last.op0_register())?;
+   let window = prev.saturating_sub(4)..prev;
+   let cmov = window.clone().rev().find(|&at| {
+      decode(&steps[at]).is_some_and(|ins| {
+         matches!(ins.mnemonic(), Mnemonic::Cmovae | Mnemonic::Cmovb)
+            && reg(ins.op0_register()) == Some(folded)
+      })
+   })?;
+   (window.start..cmov)
+      .any(|at| {
+         decode(&steps[at]).is_some_and(|ins| {
+            let Some(tag) = reg(ins.op0_register()) else {
+               return false;
+            };
+            ins.mnemonic() == Mnemonic::Sub
+               && ins.op1_kind() == OpKind::Immediate8to64
+               && ins.immediate(1) == 1
+               && at > 0
+               && loads(at - 1, tag)
+         })
+      })
+      .then_some(target)
 }
 
 /// The register `step` points at an item's insert String: `add reg, insert`

@@ -1,31 +1,20 @@
-//! Offers the pinned Discord build (`discord_update`) in an OS notification,
-//! once per pinned build: Later leaves it to the Updater tab's row, and only
-//! a newer pin asks again. A download started there shows its progress in a
-//! notification and asks for a restart once it is ready, where the OS
-//! notifications have buttons and a bar (`phoenix_ui_desktop::notify_caps`).
-//! Where they don't, a banner points at the Updater tab, whose row offers the
-//! same build with its own bar. A press runs the same steps as that row's
-//! buttons.
+//! Brings the pinned Discord build (`discord_update`) in. With updates on it
+//! downloads by itself, since the launcher keeps the loader it has until that
+//! build is staged, and the restart installs both. With updates off a Discord
+//! dialog offers it once per pinned build: Later leaves it to the Updater
+//! tab's row, and only a newer pin asks again. Either download shows its bar
+//! in that row, and a dialog asks for the restart once the build is ready.
 
 use std::{
-   sync::{
-      Mutex,
-      PoisonError,
-      atomic::{
-         AtomicBool,
-         Ordering,
-      },
+   sync::atomic::{
+      AtomicBool,
+      Ordering,
    },
    thread,
    time::{
       Duration,
       Instant,
    },
-};
-
-use phoenix_ui_desktop::{
-   Ask,
-   Progress,
 };
 
 use crate::{
@@ -39,177 +28,167 @@ use crate::{
       State,
       mb,
    },
+   modal::{
+      self,
+      ChoiceOption,
+      ModalSection,
+   },
    notices::{
       self,
       Notice,
    },
 };
 
-const TAG: &str = "discord-update";
-/// In Sunbird's home, the last pinned build the user was offered.
-const PROMPTED: &str = "discord-update.prompted";
-const DOWNLOAD: &str = "download";
-const LATER: &str = "later";
-const CANCEL: &str = "cancel";
-const RESTART: &str = "restart";
+/// In Sunbird's home, the last pinned build the user was offered. The OS
+/// notification that asked before kept `discord-update.prompted`, and could
+/// go unseen, so the dialog keeps its own record.
+const PROMPTED: &str = "discord-update.asked";
 const WHERE: &str = "User Settings -> Sunbird -> Updater";
-/// How often the progress notification updates.
-const STEP: Duration = Duration::from_secs(1);
+/// How long a start's dialog waits for Discord's window to draw.
+const WINDOW_WAIT: Duration = Duration::from_secs(60);
+/// How long a dialog stays open unanswered before it counts as closed.
+const ANSWER_WAIT: Duration = Duration::from_hours(24);
 
-/// Set while a download a notification started runs, so its progress and
-/// outcome show there too.
+/// Set while a download a dialog started runs, so its outcome shows in a
+/// dialog too.
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
-static LAST_STEP: Mutex<Option<Instant>> = Mutex::new(None);
-/// Whether the OS had no bar for this download, and the banner said so.
-static POINTED: AtomicBool = AtomicBool::new(false);
 
-/// Routes notification presses here. Runs once at startup.
-pub fn install() {
-   phoenix_ui_desktop::set_notification_handler(pressed);
+/// What became of a dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+   /// The button at this index was pressed.
+   Pressed(usize),
+   /// It was closed without a press.
+   Closed,
+   /// Discord drew no dialog in time.
+   NotShown,
 }
 
-fn pressed(tag: &str, button: &str) {
-   match tag {
-      TAG => {},
-      crate::channel_gate::TAG => return crate::channel_gate::pressed(button),
-      _ => return,
+/// Waits up to [`WINDOW_WAIT`] for Discord's window to draw dialogs.
+fn window_ready() -> bool {
+   let until = Instant::now() + WINDOW_WAIT;
+   while !(modal::hooked() && modal::window_seen()) {
+      if Instant::now() >= until {
+         return false;
+      }
+      thread::sleep(Duration::from_millis(250));
    }
-   match button {
-      DOWNLOAD => {
-         follow();
-         discord_update::download();
-      },
-      CANCEL => discord_update::cancel(),
-      RESTART => discord_update::restart(),
-      _ => {},
-   }
+   true
 }
 
-/// Shows the progress and outcome of the download about to start in
-/// notifications, for one started from a notification.
+/// Asks in a Discord dialog once Discord's window draws. Blocks, so it runs
+/// off Discord's threads.
+pub fn ask(title: &str, body: &str, buttons: &[&str]) -> Answer {
+   if !window_ready() {
+      return Answer::NotShown;
+   }
+   let choice = modal::open_choice(
+      title.to_owned(),
+      Some(ModalSection::Text {
+         title: None,
+         text:  body.to_owned(),
+      }),
+      buttons
+         .iter()
+         .map(|label| {
+            ChoiceOption {
+               label:  (*label).to_owned(),
+               danger: false,
+            }
+         })
+         .collect(),
+   );
+   let Some(index) = choice.wait(ANSWER_WAIT) else {
+      modal::dismiss_choice(&choice);
+      return Answer::Closed;
+   };
+   usize::try_from(index).map_or(Answer::Closed, Answer::Pressed)
+}
+
+/// Shows the outcome of the download about to start in dialogs, for one
+/// started from a dialog or a banner.
 pub fn follow() {
    FOLLOWING.store(true, Ordering::Relaxed);
-   POINTED.store(false, Ordering::Relaxed);
-   *LAST_STEP.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Offers `distro` unless it or a newer build was offered before.
-pub fn offer(distro: &Distro) {
-   if !once_per_pin(PROMPTED, &distro.version) {
-      return;
+/// Downloads `distro` for the Sunbird update waiting on it, and asks for the
+/// restart once it is ready. A start that finds it still missing downloads it
+/// again.
+pub fn fetch(distro: Distro) {
+   log::info!(
+      "discord update: downloading Discord {} for Sunbird",
+      distro.version
+   );
+   follow();
+   if !discord_update::download_distro(distro) {
+      FOLLOWING.store(false, Ordering::Relaxed);
    }
+}
+
+/// Offers `distro` unless it or a newer build was offered before. Blocks
+/// until it is answered.
+pub fn offer(distro: &Distro) {
    let title = format!("Discord update for Sunbird {SUNBIRD}");
    let body = format!(
-      "Discord {}: {:.0} MB. Sunbird is tested with this build.",
+      "Discord {} is ready to download ({:.0} MB). Sunbird is tested with this build, and the \
+       next restart installs it.",
       distro.version,
       mb(distro.size)
    );
-   let asked = phoenix_ui_desktop::ask(&Ask {
-      tag:     TAG,
-      title:   &title,
-      body:    &body,
-      buttons: &[(DOWNLOAD, "Download"), (LATER, "Later")],
-   });
-   if !asked {
-      banner(&title, &format!("{body} Download it from {WHERE}."));
+   // Recorded only once a dialog can draw, so a start that shows none asks
+   // again next time.
+   if !window_ready() || !once_per_pin(PROMPTED, &distro.version) {
+      return;
+   }
+   match ask(&title, &body, &["Download", "Later"]) {
+      Answer::Pressed(0) => {
+         follow();
+         discord_update::download();
+         banner(
+            &format!("Downloading Discord {}", distro.version),
+            &format!("Its progress shows in {WHERE}."),
+         );
+      },
+      Answer::NotShown => banner(&title, &format!("{body} Download it from {WHERE}.")),
+      Answer::Pressed(_) | Answer::Closed => {},
    }
 }
 
-/// Follows a download a notification started, as `discord_update` moves it
-/// along. Updates go out on threads of their own, since showing one can
-/// wait on the OS and the download must not.
+/// Follows a download a dialog started, as `discord_update` moves it along.
 pub fn changed(state: &State) {
    if !FOLLOWING.load(Ordering::Relaxed) {
       return;
    }
    match state {
-      State::Downloading { distro, done, .. } => {
-         {
-            let mut last = LAST_STEP.lock().unwrap_or_else(PoisonError::into_inner);
-            if last.is_some_and(|at| at.elapsed() < STEP) {
-               return;
-            }
-            *last = Some(Instant::now());
-         }
-         #[expect(clippy::cast_possible_truncation, reason = "a fraction in 0..=1")]
-         let fraction = (mb(*done) / mb(distro.size).max(f64::EPSILON)) as f32;
-         let status = format!("{:.0} of {:.0} MB", mb(*done), mb(distro.size));
-         show_progress(
-            format!("Downloading Discord {}", distro.version),
-            status,
-            fraction,
-         );
-      },
-      State::Unpacking(distro) => {
-         show_progress(
-            format!("Downloading Discord {}", distro.version),
-            "Checking and unpacking".to_owned(),
-            1.0,
-         );
-      },
       State::Ready(label) => {
          FOLLOWING.store(false, Ordering::Relaxed);
          let title = format!("{label} is ready");
+         // Asking blocks, and this runs on the download's thread.
          thread::spawn(move || {
-            let asked = phoenix_ui_desktop::ask(&Ask {
-               tag:     TAG,
-               title:   &title,
-               body:    "Restart to apply.",
-               buttons: &[(RESTART, "Restart")],
-            });
-            if !asked {
-               banner(
-                  &title,
-                  &format!("Restart Discord from {WHERE} to apply it."),
-               );
+            let body =
+               if phoenix_runtime::update::found().is_some_and(|found| found.loader.is_some()) {
+                  "Restart Discord to install it with the Sunbird update. Later installs both the \
+                   next time Discord starts."
+               } else {
+                  "Restart Discord to install it. Later installs it the next time Discord starts."
+               };
+            match ask(&title, body, &["Restart", "Later"]) {
+               Answer::Pressed(0) => discord_update::restart(),
+               Answer::NotShown => {
+                  banner(&title, &format!("Restart Discord from {WHERE} to install it."));
+               },
+               Answer::Pressed(_) | Answer::Closed => {},
             }
          });
       },
       State::Failed(err) => {
          FOLLOWING.store(false, Ordering::Relaxed);
-         replace_progress("Discord update failed".to_owned(), err.clone(), &[]);
+         banner("Discord update failed", err);
       },
-      State::Available(distro) => {
-         // Canceled, which the row offers again, and so does this.
-         FOLLOWING.store(false, Ordering::Relaxed);
-         replace_progress(
-            "Discord download canceled".to_owned(),
-            format!("Discord {}: {:.0} MB.", distro.version, mb(distro.size)),
-            &[(DOWNLOAD, "Download")],
-         );
-      },
+      // Canceled from the Updater row, which offers it again.
+      State::Available(_) => FOLLOWING.store(false, Ordering::Relaxed),
       _ => {},
    }
-}
-
-/// Puts `title` in place of the progress notification, or shows it plainly.
-fn replace_progress(title: String, body: String, buttons: &'static [(&'static str, &'static str)]) {
-   thread::spawn(move || {
-      let asked = phoenix_ui_desktop::ask(&Ask {
-         tag: TAG,
-         title: &title,
-         body: &body,
-         buttons,
-      });
-      if !asked {
-         phoenix_ui_desktop::notify(&title, Some(&body));
-      }
-   });
-}
-
-fn show_progress(title: String, status: String, fraction: f32) {
-   thread::spawn(move || {
-      let shown = phoenix_ui_desktop::progress(&Progress {
-         tag: TAG,
-         title: &title,
-         status: &status,
-         fraction,
-         button: Some((CANCEL, "Cancel")),
-      });
-      if !shown && !POINTED.swap(true, Ordering::Relaxed) {
-         phoenix_ui_desktop::notify(&title, Some(&format!("Its progress shows in {WHERE}.")));
-      }
-   });
 }
 
 /// A banner inside Discord that stays until closed, or the OS's plain

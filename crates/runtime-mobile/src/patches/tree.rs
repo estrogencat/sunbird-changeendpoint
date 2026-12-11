@@ -23,6 +23,7 @@ use phoenix_runtime::{
    PageKind,
    PageNode,
    PageSpec,
+   SelectEntry,
    TextStyle,
 };
 use phoenix_ui_mobile::{
@@ -33,16 +34,23 @@ use phoenix_ui_mobile::{
 };
 use phoenix_wire::Value;
 
-use crate::patches::{
-   ContributionId,
-   Draft,
-   Handler,
-   Outcome,
-   Place,
-   wasm::uri,
-   worker::{
-      Job,
-      queue,
+use crate::{
+   patches::{
+      ContributionId,
+      Draft,
+      Handler,
+      Outcome,
+      Place,
+      wasm::uri,
+      worker::{
+         Job,
+         queue,
+      },
+   },
+   settings::{
+      ICON_CHECK,
+      is_radius,
+      theme::template_props,
    },
 };
 
@@ -88,7 +96,7 @@ pub fn open(id: u64, page: &PageSpec) {
    queue(Job::OpenTree {
       id:    phone,
       title: page.title.clone(),
-      root:  draft(phone, &page.root),
+      root:  body(phone, page),
    });
 }
 
@@ -117,7 +125,7 @@ pub fn update(id: u64, page: &PageSpec) {
       Some((phone, None)) => {
          queue(Job::ReplaceTree {
             id:   phone,
-            root: draft(phone, &page.root),
+            root: body(phone, page),
          });
       },
       None => {},
@@ -212,6 +220,66 @@ fn pressable(mut draft: Draft, label: &str, press: Handler) -> Draft {
    draft
 }
 
+/// Room under a dialog's footer for the system navigation bar, which the page
+/// scrolls under.
+const UNDER_FOOTER: f32 = 48.0;
+
+/// A control: picks as settings rows with a check on the pick, and a
+/// checkbox as one row checked while it is. Phoenix has no settings row like
+/// the others, so the runtime refuses them on phones before a page can hold
+/// one.
+fn control(page: u32, node: &PageNode) -> Draft {
+   match &node.kind {
+      PageKind::Select { entries, selected } | PageKind::Radio { entries, selected } => {
+         select(page, node.key, entries, selected.as_deref())
+      },
+      PageKind::Checkbox { label, checked } => {
+         group(std::iter::once(check_row(label, *checked, Handler::Tree {
+            page,
+            key: node.key,
+            toggle: Some(!checked),
+         })))
+      },
+      _ => view(ViewKind::View, Vec::new(), Vec::new()),
+   }
+}
+
+/// What phone page `phone` shows: the page's tree, under a dialog's subtitle
+/// and over its footer.
+fn body(phone: u32, page: &PageSpec) -> Draft {
+   let root = draft(phone, &page.root);
+   let Some(dialog) = &page.dialog else {
+      return root;
+   };
+   let mut kids = Vec::with_capacity(3);
+   if let Some(subtitle) = &dialog.subtitle {
+      kids.push(styled(subtitle, TextStyle::Muted, None));
+   }
+   kids.push(root);
+   if let Some(footer) = &dialog.footer {
+      kids.push(view(
+         ViewKind::View,
+         vec![
+            (prop!("direction"), str("row")),
+            (prop!("width"), str("fill")),
+            (prop!("justify"), str("end")),
+            (prop!("gap"), Value::F64(8.0)),
+         ],
+         vec![draft(phone, footer)],
+      ));
+   }
+   view(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), str("column")),
+         (prop!("width"), str("fill")),
+         (prop!("gap"), Value::F64(16.0)),
+         (Prop::PADDING, Value::Rect([0.0, 0.0, 0.0, UNDER_FOOTER])),
+      ],
+      kids,
+   )
+}
+
 /// `node` as views on phone page `page`.
 pub fn draft(page: u32, node: &PageNode) -> Draft {
    let kids = || node.children.iter().map(|child| draft(page, child)).collect();
@@ -303,7 +371,64 @@ pub fn draft(page: u32, node: &PageNode) -> Draft {
             Vec::new(),
          )
       },
+      // Picks, checkboxes and the controls only desktop draws.
+      _ => control(page, node),
    }
+}
+
+/// A captured layout of Phoenix's settings in the theme's colors.
+fn template(node: &phoenix_ui_mobile::Node) -> Draft {
+   let mut draft = Draft::from_node(node);
+   template_props(&mut draft.props);
+   draft.kids = node.kids.iter().map(template).collect();
+   draft
+}
+
+/// The entries as rows of Phoenix's settings with a check on the pick, the
+/// way plugin select settings draw a select.
+fn select(page: u32, key: u32, entries: &[SelectEntry], selected: Option<&str>) -> Draft {
+   group(entries.iter().map(|entry| {
+      let on = selected == Some(entry.value.as_str());
+      check_row(&entry.label, on, Handler::TreePick {
+         page,
+         key,
+         value: entry.value.clone(),
+      })
+   }))
+}
+
+/// `rows` in one of Phoenix's settings groups, a divider between each two.
+fn group(rows: impl Iterator<Item = Draft>) -> Draft {
+   let layouts = templates();
+   let mut group = template(&layouts.group);
+   for (at, row) in rows.enumerate() {
+      if at > 0 {
+         group.kids.push(template(&layouts.divider));
+      }
+      group.kids.push(row);
+   }
+   group
+}
+
+/// A row of Phoenix's settings showing `label`, with a check when `on`, as
+/// its selects and multi-selects draw an option.
+fn check_row(label: &str, on: bool, press: Handler) -> Draft {
+   // `root > row > [icon, label, chevron wrap > chevron]`
+   let mut row = template(&templates().button_row);
+   row.props.retain(|(prop, _)| !is_radius(*prop));
+   if let Some(inner) = row.kids.first_mut()
+      && inner.kids.len() == 3
+   {
+      inner.kids.remove(0);
+      inner.kids[0].set(Prop::TEXT, Some(str(label)));
+      match inner.kids[1].kids.first_mut() {
+         Some(check) if on => check.set(Prop::URI, Some(str(ICON_CHECK))),
+         _ => inner.kids.truncate(1),
+      }
+   }
+   row.set(Prop::ACCESSIBILITY_ID, None);
+   row.set(Prop::ACCESSIBILITY_CHECKED, Some(Value::Bool(on)));
+   pressable(row, label, press)
 }
 
 fn styled(text: &str, style: TextStyle, color: Option<u32>) -> Draft {

@@ -31,7 +31,7 @@ use super::{
    register_action,
 };
 
-pub(super) const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
+pub(super) const SERVER_INVITE: &str = "https://discord.gg/HuJbSbZctZ";
 
 pub(super) fn render_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = heading(b, root, "Developer");
@@ -204,7 +204,10 @@ pub(super) fn updater_card(b: &Builder) -> RawDiv {
    card = b.push_div(b.push_div(card, b.divider()), channel_row(b));
    #[cfg(any(windows, target_os = "linux"))]
    {
-      card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
+      // A switch to prerelease shows its download under the switch.
+      if !matches!(crate::channel_gate::gate(), crate::channel_gate::Gate::Staging(_)) {
+         card = b.push_div(b.push_div(card, b.divider()), discord_row(b));
+      }
       if crate::config::load().developer_mode {
          card = b.push_div(b.push_div(card, b.divider()), discord_manifest_row(b));
       }
@@ -593,6 +596,8 @@ fn discord_row(b: &Builder) -> RawDiv {
       State::Current => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       #[cfg(target_os = "linux")]
       State::Unmanaged => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
+      #[cfg(windows)]
+      State::ChannelInstall => ("Check Again", BtnVariant::Secondary, DiscordStep::Check),
       State::Available(_) => ("Download", BtnVariant::Primary, DiscordStep::Download),
       State::Downloading { .. } => ("Cancel", BtnVariant::Secondary, DiscordStep::Cancel),
       State::Unpacking(_) => ("Working...", BtnVariant::Secondary, DiscordStep::Check),

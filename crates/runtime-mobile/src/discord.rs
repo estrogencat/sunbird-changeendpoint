@@ -37,6 +37,7 @@ use phoenix_runtime::{
    console::url_encoded,
    discord::{
       AUTHORIZE_TIMEOUT,
+      Account,
       Authorization,
       DiscordError,
       InFlight,
@@ -203,6 +204,10 @@ pub fn intercept_call(frame: &[u8]) -> Action {
    match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
       RequestAction::Pass => Action::Pass,
       RequestAction::Drop => Action::Drop,
+      RequestAction::Respond { .. } => {
+         log::warn!("discord onRequest: mobile can't answer a request, dropping it");
+         Action::Drop
+      },
       RequestAction::Replace(body) => {
          call.body = body;
          // Drop any stale content-length header so `OkHttp` uses the new body
@@ -353,7 +358,7 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, merged) = session_request(path, headers)?;
+   let (url, merged) = session_request(Account::Latest, path, headers)?;
    let keys = Numbers::get().ok_or(DiscordError::NoHostNames)?;
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let pairs = merged

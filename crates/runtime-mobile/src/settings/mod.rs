@@ -68,6 +68,8 @@ use crate::{
    },
 };
 
+pub use rows::is_radius;
+
 const FIRST_ID: i32 = 0x5000_0000;
 /// The host drops motion slots at or above 65536, and Rust counts its own up
 /// from 0, so phoenix takes them downward from the top.
@@ -75,7 +77,7 @@ const SLOT_END: i32 = 1 << 16;
 /// The Settings row and the page it opens.
 const TITLE: &str = "Sunbird";
 const ICON_PLUGIN: &str = "res://ic_mana_puzzle_piece_plus";
-const ICON_CHECK: &str = "res://ic_mana_checkmark_large";
+pub const ICON_CHECK: &str = "res://ic_mana_checkmark_large";
 const ICON_RELOAD: &str = "res://ic_mana_puzzle_piece_retry";
 const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
 const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
@@ -231,6 +233,8 @@ struct Settings {
    force_seq:      i64,
    /// What the last install did, shown on the install page.
    install_status: Option<(String, i64)>,
+   /// Site plugins downloading now, whose rows offer no button meanwhile.
+   installing:     Vec<String>,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -250,6 +254,7 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       log_rows:       HashMap::new(),
       force_seq:      1 << 40,
       install_status: None,
+      installing:     Vec::new(),
    })
 });
 

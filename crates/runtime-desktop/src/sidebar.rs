@@ -176,8 +176,9 @@ pub fn collapse(hold: bool) -> bool {
    let collapsed = *holders > 0;
    let changed = COLLAPSED.swap(collapsed, Ordering::AcqRel) != collapsed;
    if changed && let (Some(patch), Some(state)) = (FLAG.get(), phoenix_runtime::state()) {
-      // SAFETY: the patch is one aligned arm64 instruction, so a thread at the
-      // load runs the old or the new one whole, and both leave a bool.
+      // SAFETY: the patch is one aligned arm64 load or one x86 immediate
+      // byte, so a thread there runs the old or the new one whole, and both
+      // keep the render's own paths.
       let written = unsafe { apply_all(&state.image, std::slice::from_ref(patch), collapsed) };
       if let Err(err) = written {
          log::error!("channel sidebar: handle flag: {err}");

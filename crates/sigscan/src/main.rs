@@ -59,8 +59,9 @@ use phoenix_sigs::{
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | strings <text> | refs <addr> [end] | dis <addr> \
-                     [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
+                     main.jsbundle> [check | events | commands | strings <text> | refs <addr> \
+                     [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | source \
+                     <path suffix>]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -91,6 +92,8 @@ fn main() -> misstep::Result<()> {
    };
    match args.get(1).map(String::as_str) {
       None => dump(image, isa_of(image, parsed.machine())),
+      Some("events") => events(image),
+      Some("commands") => commands(&Index::new(image, isa_of(image, parsed.machine()))),
       Some("check") => {
          let macho = matches!(parsed, BinaryFile::MachO(_));
          let family = if parsed.machine() == Machine::X86_64
@@ -110,13 +113,7 @@ fn main() -> misstep::Result<()> {
             .get(3)
             .map_or(Ok(24), |count| count.parse::<usize>())
             .context(USAGE)?;
-         let end = ix.function(at).map_or(at + count * 4, |func| func.end);
-         for step in phoenix_sigs::index::op::decode(image, ix.isa, at, end)
-            .iter()
-            .take(count)
-         {
-            println!("{:#x}  {:?}", step.at, step.op);
-         }
+         ops(image, &ix, at, count);
          Ok(())
       },
       Some("source") => {
@@ -233,9 +230,23 @@ fn explain(ix: &Index<'_>, addr: usize, base: usize) {
    }
 }
 
-/// A string only the desktop clients carry, which tells arm64 Desktop Phoenix
-/// on macOS and Linux from the arm64 mobile clients.
-const DESKTOP_GATE: &[u8] = b"DESKTOP_ACCESS_GATE_TITLE";
+/// A crate path only the desktop clients carry, which tells arm64 Desktop
+/// Phoenix from the arm64 mobile clients. Windows arm64 2.0.100901 dropped the
+/// access gate's title, which this test read before.
+const DESKTOP_GATE: &[u8] = b"discord_desktop_chat::";
+
+/// The high-pass table, in the media core beside the executable once Discord
+/// moved audio processing there (2.0.100825).
+fn high_pass(image: &Image<'_>) -> Found<String> {
+   if let Ok(table) = sunbird::high_pass_coefficients(image) {
+      return Ok(format!("{table:#x}"));
+   }
+   let core = std::path::Path::new(&image.path).with_file_name("discord_media_core.dll");
+   let data = fs::read(&core).map_err(|err| format!("no table, and {}: {err}", core.display()))?;
+   let parsed = BinaryFile::parse(&core.to_string_lossy(), &data).map_err(|err| err.to_string())?;
+   sunbird::high_pass_coefficients(parsed.image())
+      .map(|table| format!("{table:#x} in discord_media_core.dll"))
+}
 
 /// Runs every locator for `machine` and prints what each found.
 #[expect(clippy::too_many_lines, reason = "one report per locator")]
@@ -289,6 +300,12 @@ fn check(
                locate::windows_restart_script(image).map(at),
             );
          }
+         if macho {
+            report(
+               "relaunch",
+               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
+            );
+         }
          let http = locate::http::http_transport(ix);
          report(
             "http transport",
@@ -308,6 +325,14 @@ fn check(
             }),
          );
          report(
+            "plugin requests",
+            http
+               .as_ref()
+               .map_err(Clone::clone)
+               .and_then(|http| locate::http::plugin_requests(ix, http))
+               .map(|found| format!("{found:x?}")),
+         );
+         report(
             "gateway send",
             locate::gateway::send(ix).map(|gw| {
                format!(
@@ -316,17 +341,6 @@ fn check(
                   gw.start_send_slots.len(),
                   gw.ok_tag
                )
-            }),
-         );
-         report(
-            "gateway receive",
-            locate::gateway::recv(ix).map(|recv| {
-               recv
-                  .streams
-                  .iter()
-                  .map(|stream| format!("{} ({} slots)", at(stream.poll_next), stream.slots.len()))
-                  .collect::<Vec<_>>()
-                  .join(", ")
             }),
          );
          report(
@@ -384,7 +398,7 @@ fn check(
                sunbird::account_switch(image)
                   .map(|func| format!("{} ({} args)", at(func), args(func))),
             );
-            report("high-pass coefficients", sunbird::high_pass_coefficients(image).map(at));
+            report("high-pass coefficients", high_pass(image));
          }
          report("access enforced", locate::access_enforced(ix).map(|func| at(func.start)));
          if abi == x86::Abi::SysV && !macho {
@@ -495,21 +509,6 @@ fn check(
          );
          let header = locate::header::message_header(ix);
          report(
-            "header text",
-            header
-               .as_ref()
-               .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| locate::header::node_text(ix, header))
-               .map(|text| {
-                  format!(
-                     "node_new {}, text_color {}, push_text {}",
-                     at(text.new),
-                     at(text.color),
-                     at(text.push)
-                  )
-               }),
-         );
-         report(
             "header name style",
             header
                .as_ref()
@@ -573,6 +572,14 @@ fn check(
             }),
          );
          report(
+            "plugin requests",
+            http
+               .as_ref()
+               .map_err(Clone::clone)
+               .and_then(|http| locate::http::plugin_requests(ix, http))
+               .map(|found| format!("{found:x?}")),
+         );
+         report(
             "gateway send",
             locate::gateway::send(ix).map(|gw| {
                format!(
@@ -581,17 +588,6 @@ fn check(
                   gw.start_send_slots.len(),
                   gw.ok_tag
                )
-            }),
-         );
-         report(
-            "gateway receive",
-            locate::gateway::recv(ix).map(|recv| {
-               recv
-                  .streams
-                  .iter()
-                  .map(|stream| format!("{} ({} slots)", at(stream.poll_next), stream.slots.len()))
-                  .collect::<Vec<_>>()
-                  .join(", ")
             }),
          );
          report(
@@ -673,8 +669,8 @@ fn check(
                locate::macos::pages_under_frame(ix).map(at),
             );
             report(
-               "relaunch script",
-               locate::macos::relaunch_script(ix).map(at),
+               "relaunch",
+               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
             );
          } else if image.format != Format::Pe {
             report(
@@ -734,6 +730,33 @@ fn check(
       return Err(misstep::Report::msg(format!(
          "{missed} locators missed this build"
       )));
+   }
+   Ok(())
+}
+
+/// Prints the first `count` decoded steps of the function at `at`.
+fn ops(image: &Image<'_>, ix: &Index<'_>, at: usize, count: usize) {
+   let end = ix.function(at).map_or(at + count * 4, |func| func.end);
+   for step in phoenix_sigs::index::op::decode(image, ix.isa, at, end)
+      .iter()
+      .take(count)
+   {
+      println!("{:#x}  {:?}", step.at, step.op);
+   }
+}
+
+/// Prints the gateway registry's event names, one per line, for
+/// `plugin-harness`.
+fn events(image: &Image<'_>) -> misstep::Result<()> {
+   for (_, entry) in GatewayRegistry::locate(image)?.iter() {
+      println!("{}", entry.name);
+   }
+   Ok(())
+}
+
+fn commands(ix: &Index<'_>) -> misstep::Result<()> {
+   for name in locate::commands::names(ix).map_err(misstep::Report::msg)? {
+      println!("{name}");
    }
    Ok(())
 }
@@ -1001,10 +1024,11 @@ impl Tools<'_> {
 
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
-      "overlay {:#x} ({} args), push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, footer {:#x}, \
-       div_id {:#x}, {:x?}, {:x?}",
+      "overlay {:#x} ({} args, scope {:x?}), push {:#x}, new {:#x}, into_any {:#x}, child {:#x}, \
+       footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
       found.overlay_render,
       found.overlay_args,
+      found.overlay_scope,
       found.vec_push_any,
       found.modal_new,
       found.modal_into_any,

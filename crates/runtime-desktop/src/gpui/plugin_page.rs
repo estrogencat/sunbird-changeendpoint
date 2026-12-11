@@ -166,7 +166,10 @@ fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
       DesktopCompat::Full => {},
       DesktopCompat::Partial => about.push("Partial desktop support".to_owned()),
       DesktopCompat::Unsupported => about.push("Unsupported on this platform".to_owned()),
-      DesktopCompat::Unverified => about.push("Unverified on desktop".to_owned()),
+   }
+   let broken = crate::holds::missing(&plugin.name);
+   if plugin.state.is_on() && !broken.is_empty() {
+      about.push(format!("Not working on this Discord build: {}", broken.join(", ")));
    }
    if let Some(err) = plugin.state.error() {
       about.push(format!("Error: {err}"));

@@ -346,9 +346,13 @@ impl DesktopHost for Host {
       .unwrap_or(false)
    }
 
+   /// `SUNBIRD` names a launcher a distribution package installed.
    fn launcher() -> Option<PathBuf> {
-      let launcher = data_home()?.join("sunbird/sunbird");
-      launcher.is_file().then_some(launcher)
+      env::var_os("SUNBIRD")
+         .map(PathBuf::from)
+         .into_iter()
+         .chain(data_home().map(|home| home.join("sunbird/sunbird")))
+         .find(|launcher| launcher.is_file())
    }
 
    fn set_autostart(mode: Autostart) -> Result<(), Error> {
@@ -406,9 +410,11 @@ impl DesktopHost for Host {
       zenity.args([
          "--file-selection".to_owned(),
          format!("--title={}", pick.title),
-         format!("--file-filter={} | {patterns}", pick.label),
-         "--file-filter=All Files | *".to_owned(),
       ]);
+      if !pick.extensions.is_empty() {
+         zenity.arg(format!("--file-filter={} | {patterns}", pick.label));
+      }
+      zenity.arg("--file-filter=All Files | *");
       let mut kdialog = Command::new("kdialog");
       kdialog.args([
          "--title",

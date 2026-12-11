@@ -1,19 +1,27 @@
 //! `phoenix.commands` on desktop: the commands [`crate::commands`] lists in
 //! Discord's `/` list, and running them when picked or typed out.
 
+use std::sync::mpsc;
+
 use phoenix_runtime::{
    CommandOutcome,
    arguments::{
+      self,
       Input,
-      Parameter,
    },
    js::{
       commands::{
+         Declared,
          arguments_of,
-         options_object,
-         parameters,
+         declared,
+         fill_context,
       },
       restart_budget,
+   },
+   wasm::commands::{
+      MAX_SUGGESTIONS,
+      SUGGEST_TIMEOUT,
+      Suggestion,
    },
 };
 use rquickjs::{
@@ -58,7 +66,7 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
          let description = options
             .get::<_, Option<String>>("description")?
             .unwrap_or_default();
-         let parameters = parameters(&ctx, &options)?;
+         let declared = declared(&ctx, &options)?;
          let registry = ctx
             .userdata::<Desktop<'js>>()
             .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?;
@@ -68,7 +76,7 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
             .insert(name.clone(), Registered {
                plugin: owner.clone(),
                description,
-               parameters,
+               declared,
                execute: execute.clone(),
             });
          sync(&registry);
@@ -110,9 +118,8 @@ pub fn object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object<'js>
 pub struct Registered<'js> {
    pub plugin:      String,
    pub description: String,
-   /// The declared `options`, or `None` for a command taking the text after
-   /// its name.
-   pub parameters:  Option<Vec<Parameter>>,
+   /// The declared `options` or `subcommands`.
+   pub declared:    Declared<'js>,
    pub execute:     Function<'js>,
 }
 
@@ -126,7 +133,8 @@ fn sync(registry: &Desktop<'_>) {
             name:        name.clone(),
             description: registered.description.clone(),
             plugin:      registered.plugin.clone(),
-            parameters:  registered.parameters.clone().unwrap_or_default(),
+            parameters:  registered.declared.parameters.clone().unwrap_or_default(),
+            subcommands: registered.declared.subcommands.clone(),
          }
       })
       .collect::<Vec<_>>();
@@ -160,23 +168,25 @@ pub fn typed(text: &str) -> Option<(&str, &str)> {
    Some((name, args.trim()))
 }
 
-/// Runs the command `name` with `input` for a message to `channel`.
+/// Runs the command `name`, which may carry a subcommand's path, with `input`
+/// for a message to `channel`.
 pub fn run(ctx: &Ctx<'_>, name: &str, input: Input<'_>, channel: &str) -> Outcome {
    let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
       return Outcome::Unknown;
    };
-   let Some((plugin, execute, parameters)) = registry
-      .commands
-      .borrow()
-      .get(&name.to_lowercase())
-      .map(|command| {
-         (
-            command.plugin.clone(),
-            command.execute.clone(),
-            command.parameters.clone(),
-         )
-      })
-   else {
+   let (command, path) = arguments::split_name(name);
+   let Some((plugin, execute, parsed)) = registry.commands.borrow().get(&command).map(|command| {
+      (
+         command.plugin.clone(),
+         command.execute.clone(),
+         arguments_of(
+            command.declared.parameters.as_deref(),
+            &command.declared.subcommands,
+            &path,
+            input,
+         ),
+      )
+   }) else {
       if name.eq_ignore_ascii_case(phoenix_runtime::debug::COMMAND) {
          let channel = channel.to_owned();
          std::thread::spawn(move || phoenix_runtime::debug::send(&channel));
@@ -185,7 +195,7 @@ pub fn run(ctx: &Ctx<'_>, name: &str, input: Input<'_>, channel: &str) -> Outcom
       return Outcome::Unknown;
    };
    drop(registry);
-   let (args, arguments) = match arguments_of(parameters.as_deref(), input) {
+   let parsed = match parsed {
       Ok(parsed) => parsed,
       Err(why) => {
          phoenix_runtime::toast(&format!("/{name}: {why}"));
@@ -195,21 +205,19 @@ pub fn run(ctx: &Ctx<'_>, name: &str, input: Input<'_>, channel: &str) -> Outcom
    let Ok(context) = ui::send_context(ctx, channel) else {
       return Outcome::Nothing;
    };
-   if let Some(arguments) = arguments {
-      let options = options_object(ctx, &arguments);
-      if let Err(err) = options.and_then(|options| context.set("options", options)) {
-         log::error!("[{plugin}] /{name}: {err}");
-         return Outcome::Nothing;
-      }
+   if let Err(err) = fill_context(ctx, &context, &parsed) {
+      log::error!("[{plugin}] /{name}: {err}");
+      return Outcome::Nothing;
    }
    restart_budget(ctx);
    let result = match execute
-      .call::<_, Value<'_>>((args.as_str(), context))
+      .call::<_, Value<'_>>((parsed.args.as_str(), context))
       .catch(ctx)
    {
       Ok(result) => result,
       Err(err) => {
          log::error!("[{plugin}] /{name}: {err}");
+         phoenix_runtime::toast(&format!("/{name} failed, see the console"));
          return Outcome::Nothing;
       },
    };
@@ -242,16 +250,60 @@ pub fn run_any(ctx: Option<&Ctx<'_>>, name: &str, input: Input<'_>, channel: &st
    }
 }
 
-/// Runs a command picked from Discord's list, then sends what it returns
-/// through the `onSend` hooks as the user's message.
-pub fn run_and_send(name: &str, input: Input<'_>, channel: &str) {
-   let outcome = match phoenix_runtime::engine() {
+/// Runs the JS or else the wasm command `name` with `input`, on the JS engine
+/// when there is one.
+pub fn run_now(name: &str, input: Input<'_>, channel: &str) -> Outcome {
+   match phoenix_runtime::engine() {
       Some(engine) => engine.with(|ctx| run_any(Some(&ctx), name, input, channel)),
       None => run_any(None, name, input, channel),
-   };
-   let Outcome::Send(text) = outcome else {
-      return;
-   };
+   }
+}
+
+/// Values for `parameter` of the JS or else the wasm command `name` while
+/// `typed` is in it; `None` when none suggests for it or it took too long.
+/// Waits on a promise, so call it off Discord's threads and the JS engine.
+pub fn suggest(
+   name: &str,
+   parameter: &str,
+   typed: String,
+   channel: Option<u64>,
+) -> Option<Vec<Suggestion>> {
+   let (command, path) = arguments::split_name(name);
+   let (tx, rx) = mpsc::sync_channel(1);
+   let asked = phoenix_runtime::engine().and_then(|engine| {
+      engine.with(|ctx| {
+         let registry = ctx.userdata::<Desktop<'_>>()?;
+         let commands = registry.commands.borrow();
+         let registered = commands.get(&command)?;
+         let function = registered
+            .declared
+            .autocomplete_of(&path, parameter)?
+            .clone();
+         let plugin = registered.plugin.clone();
+         drop(commands);
+         drop(registry);
+         let channel = channel.map_or_else(String::new, |channel| channel.to_string());
+         let asked = ui::send_context(&ctx, &channel).and_then(|context| {
+            context.set("subcommand", path.clone())?;
+            phoenix_runtime::js::commands::autocomplete(&ctx, &function, &typed, context, tx)
+         });
+         if let Err(err) = asked {
+            log::error!("[{plugin}] /{name} {parameter}: {err}");
+         }
+         Some(())
+      })
+   });
+   if asked.is_none() {
+      return phoenix_runtime::wasm::commands::suggest(name, parameter, typed, Vec::new(), channel);
+   }
+   let mut suggestions = rx.recv_timeout(SUGGEST_TIMEOUT).ok()?;
+   suggestions.truncate(MAX_SUGGESTIONS);
+   Some(suggestions)
+}
+
+/// Sends `text` a command returned too late for Discord to send it, through
+/// the `onSend` hooks as the user's message.
+pub fn send_late(name: &str, text: String, channel: &str) {
    let text = match phoenix_runtime::engine() {
       Some(engine) => engine.with(|ctx| ui::intercept_text(&ctx, channel, text)),
       None => Some(text),

@@ -1,14 +1,11 @@
 //! `libdiscord_gateway`'s `SocketSink`, whose `start_send` takes every frame
-//! the gateway sends, and the `WsMessage` streams split from the same socket.
-
-use phoenix_hook::arm64::Insn;
+//! the gateway sends.
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
-      Native,
       Op,
       Step,
       Value,
@@ -28,7 +25,6 @@ const ADOPT_ANCHOR: &[u8] = b"gateway connect adopted the early socket";
 const START_SEND_PANIC: &[u8] = b"assertion failed: this.state.is_none()";
 const DISPATCH_OBSERVER_PANIC: &[u8] = b"dispatch observer panicked";
 const START_SEND_SLOT: usize = 32;
-const POLL_NEXT_SLOT: usize = 24;
 /// `RwLock<Vec<_>>` puts the `Vec`'s capacity, pointer and length after its
 /// lock word.
 const OBSERVERS_PTR: isize = 0x10;
@@ -49,20 +45,6 @@ pub struct GatewaySend {
    pub start_send_slots: Vec<usize>,
    pub start_send_fn:    usize,
    pub ok_tag:           u64,
-}
-
-/// A `dyn Stream` of `WsMessage`s the gateway reads, with every vtable slot
-/// holding its `poll_next`.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct GatewayStream {
-   pub poll_next: usize,
-   pub slots:     Vec<usize>,
-}
-
-/// The read halves Discord splits from a gateway socket, one per connect path.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct GatewayRecv {
-   pub streams: Vec<GatewayStream>,
 }
 
 /// `libdiscord`'s `RwLock<Vec<Arc<dyn DispatchObserver>>>` registration,
@@ -98,11 +80,27 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
       .flat_map(|func| list_locks(&func.steps()))
       .collect::<Vec<isize>>();
    if locks.is_empty() {
-      locks = fan_outs
+      // 101321 macOS x64's callers read other lists too, so a caller that calls the fan-out
+      // gives only the locks it reads before that call.
+      let starts = fan_outs.iter().map(|func| func.start).collect::<Vec<usize>>();
+      let callers = fan_outs
          .iter()
          .flat_map(|func| func.callers().into_iter().collect::<Vec<_>>())
-         .flat_map(|caller| list_locks(&caller.steps()))
+         .map(|caller| caller.steps())
+         .collect::<Vec<_>>();
+      locks = callers
+         .iter()
+         .filter_map(|steps| {
+            let call = steps
+               .iter()
+               .rposition(|step| matches!(step.op, Op::Call(to) if starts.contains(&to)))?;
+            Some(list_locks(&steps[..call]))
+         })
+         .flatten()
          .collect();
+      if locks.is_empty() {
+         locks = callers.iter().flat_map(|steps| list_locks(steps)).collect();
+      }
    }
    locks.sort_unstable();
    locks.dedup();
@@ -235,52 +233,6 @@ pub fn send(ix: &Index<'_>) -> Found<GatewaySend> {
    })
 }
 
-/// Each function boxing the `SocketSink` loads its stream's vtable next,
-/// after the sink's own (an arm64 `adrp` loads only a page).
-pub fn recv(ix: &Index<'_>) -> Found<GatewayRecv> {
-   let (sink, ..) = sink(ix)?;
-   let mut polls = ix
-      .loads_of(sink..sink + 1)
-      .into_iter()
-      .filter_map(|(site, _)| {
-         let next = ix.function(site)?.steps().into_iter().find_map(|step| {
-            match (step.op, step.native) {
-               (_, Native::Arm64(Insn::Adrp { .. })) => None,
-               (Op::Addr { target, .. }, _) if step.at > site && target != sink => Some(target),
-               _ => None,
-            }
-         })?;
-         poll_next(ix, next)
-      })
-      .collect::<Vec<_>>();
-   polls.sort_unstable();
-   polls.dedup();
-   if polls.is_empty() {
-      return Err("no gateway stream vtable follows the SocketSink".to_owned());
-   }
-   let streams = polls
-      .into_iter()
-      .map(|poll| {
-         let slots = ix
-            .image
-            .pointers_to(poll)
-            .into_iter()
-            .filter(|&slot| {
-               slot
-                  .checked_sub(POLL_NEXT_SLOT)
-                  .and_then(|table| poll_next(ix, table))
-                  == Some(poll)
-            })
-            .collect();
-         GatewayStream {
-            poll_next: poll,
-            slots,
-         }
-      })
-      .collect();
-   Ok(GatewayRecv { streams })
-}
-
 /// `(vtable, start_send, ok_tag)` of the `SocketSink` the gateway connect
 /// boxes. Linux arm64 loads the anchor twice (the connect and its error path),
 /// so every loading function is read and only one vtable may match.
@@ -381,12 +333,4 @@ fn start_send(ix: &Index<'_>, vtable: usize) -> Option<usize> {
       .into_iter()
       .all(|func| ix.image.is_function(func))
       .then_some(start_send)
-}
-
-/// `poll_next` of a `dyn Stream` vtable: `poll_next`, `size_hint`. Windows'
-/// default `size_hint` is a leaf with no `.pdata` entry.
-fn poll_next(ix: &Index<'_>, vtable: usize) -> Option<usize> {
-   let [drop_fn, _, _, poll, size_hint] = vtable_words::<5>(ix, vtable)?;
-   (ix.image.is_function(drop_fn) && ix.image.is_function(poll) && ix.image.is_code(size_hint))
-      .then_some(poll)
 }

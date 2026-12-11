@@ -26,6 +26,7 @@ use crate::{
    },
    layout,
    locate::{
+      ARG,
       arg_offset,
       clears,
       copies,
@@ -50,6 +51,16 @@ pub struct StyleOffsets {
    pub font_weight:     Option<usize>,
    pub text_color:      usize,
    pub white_space:     usize,
+   /// `Option<FontStyle>`, one byte (`Italic` is 1). Builds from before it
+   /// may not print it.
+   #[serde(default)]
+   pub font_style:      Option<usize>,
+   /// `Option<UnderlineStyle>`, where it and its fields sit.
+   #[serde(default)]
+   pub underline:       Option<TextLine>,
+   /// `Option<StrikethroughStyle>`, where it and its fields sit.
+   #[serde(default)]
+   pub strikethrough:   Option<TextLine>,
    pub flex_shrink:     usize,
    pub opacity:         usize,
    pub background:      usize,
@@ -74,6 +85,33 @@ pub struct StyleOffsets {
    pub size:            [usize; 2],
    pub min_size:        [usize; 2],
    pub max_size:        [usize; 2],
+}
+
+/// An underline or strikethrough in a `TextStyleRefinement`.
+///
+/// The field, and inside it the `thickness: Pixels`, the `color: Option<Hsla>`
+/// and, for an underline, the `wavy: bool`. Writing all of them makes the
+/// `Option` a `Some`, wherever its niche sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TextLine {
+   pub at:        usize,
+   pub thickness: usize,
+   pub color:     usize,
+   pub wavy:      Option<usize>,
+}
+
+impl TextLine {
+   /// The byte past the last field written.
+   const fn end(&self) -> usize {
+      let thickness = self.thickness + 4;
+      let color = self.color + 20;
+      let wide = if thickness > color { thickness } else { color };
+      let end = match self.wavy {
+         Some(wavy) if wavy + 1 > wide => wavy + 1,
+         _ => wide,
+      };
+      self.at + end
+   }
 }
 
 /// `gpui::Div`: its size, `SmallVec<[AnyElement; 2]>` children, and boxed
@@ -186,6 +224,22 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
    const COPY: usize = 12;
    let steps = ix.func(setter).ok()?.flat_steps();
    let regs = regs_of(ix, &steps);
+   // arm64 stores both words at once, `stp xData, xVtable, [self, #field]`.
+   let pair = || {
+      steps.iter().enumerate().find_map(|(at, step)| {
+         let Op::StorePair {
+            values: [_, vtable],
+            base,
+            offset: field,
+            size: 8,
+         } = step.op
+         else {
+            return None;
+         };
+         (off_stack(ix, &regs[at], base) && matches!(regs[at][usize::from(vtable)], Val::Addr(_)))
+            .then_some((field, at))
+      })
+   };
    let (field, vtable) = steps.iter().enumerate().find_map(|(at, step)| {
       let Op::Store {
          value: Value::Reg(_),
@@ -210,7 +264,8 @@ pub(crate) fn handler_store(ix: &Index<'_>, setter: usize) -> Option<(usize, usi
             && matches!(regs[next][usize::from(value)], Val::Addr(_)))
       })?;
       Some((field, vtable))
-   })?;
+   })
+   .or_else(pair)?;
    let copy = copies(ix, &steps, &regs)
       .into_iter()
       .find(|copy| (vtable + 1..vtable + COPY).contains(&copy.step))?;
@@ -570,7 +625,94 @@ fn style_offsets(ix: &Index<'_>, bytes: usize) -> Found<StyleOffsets> {
          found.len()
       ));
    }
-   style_from_fields(&found.remove(0), bytes)
+   let fields = found.remove(0);
+   let mut style = style_from_fields(&fields, bytes)?;
+   style.underline = text_line(ix, &fields, "underline", "UnderlineStyle", true);
+   style.strikethrough = text_line(ix, &fields, "strikethrough", "StrikethroughStyle", false);
+   if let Some(end) = [style.underline, style.strikethrough]
+      .into_iter()
+      .flatten()
+      .map(|line| line.end())
+      .max()
+      && end > bytes
+   {
+      return Err(format!(
+         "StyleRefinement is {bytes:#x} bytes, its text lines reach {end:#x}"
+      ));
+   }
+   Ok(style)
+}
+
+/// Where `text.<field>` sits and, from `<&name as Debug>::fmt` (the one
+/// loader of the bare type name), where its fields sit in it.
+///
+/// That `fmt` hands the formatter `&self.field` for each field, through a
+/// calling convention of the compiler's own, so the fields are told apart by
+/// layout instead of by name: rustc puts the `bool` after the 4-aligned
+/// fields, and the 20-byte `Option<Hsla>` is the field with that much room
+/// before the next. `None` when anything is missing or doubtful.
+fn text_line(
+   ix: &Index<'_>,
+   fields: &HashMap<String, usize>,
+   field: &str,
+   name: &str,
+   wavy: bool,
+) -> Option<TextLine> {
+   const COLOR: usize = 20;
+   let at = *fields.get(&format!("text.{field}"))?;
+   let funcs = ix
+      .text(name.as_bytes())
+      .into_iter()
+      .flat_map(|hit| ix.loaders(hit..hit + 1))
+      .map(|func| func.start)
+      .collect::<HashSet<_>>();
+   let [func] = funcs.into_iter().collect::<Vec<_>>()[..] else {
+      return None;
+   };
+   let mut offsets = pointee_offsets(ix, func)?;
+   offsets.sort_unstable();
+   let wavy = if wavy { Some(offsets.pop()?) } else { None };
+   let [first, second] = offsets[..] else {
+      return None;
+   };
+   let (color, thickness) = if second - first >= COLOR {
+      (first, second)
+   } else if wavy.is_none_or(|wavy| wavy - second >= COLOR) {
+      (second, first)
+   } else {
+      return None;
+   };
+   let aligned = color % 4 == 0 && thickness % 4 == 0;
+   let apart = thickness + 4 <= color || color + COLOR <= thickness;
+   (aligned && apart).then_some(TextLine {
+      at,
+      thickness,
+      color,
+      wavy,
+   })
+}
+
+/// The distinct offsets into `**arg0` that `func` forms, for a `fmt` taking
+/// `&&T`, or `None` for fewer than two or more than three.
+fn pointee_offsets(ix: &Index<'_>, func: usize) -> Option<Vec<usize>> {
+   let this = ix.isa.arg(0)?;
+   let steps = seeded_steps(ix, ix.func(func).ok()?.steps(), &[(this, 0)]);
+   let offsets = regs_of(ix, &steps)
+      .iter()
+      .flatten()
+      .filter_map(|value| {
+         match *value {
+            Val::Spilled {
+               slot: ARG,
+               bias,
+            } => usize::try_from(bias).ok(),
+            _ => None,
+         }
+      })
+      .collect::<HashSet<_>>();
+   (2..=3)
+      .contains(&offsets.len())
+      .then(|| offsets.into_iter().collect())
 }
 
 /// [`StyleOffsets`] from `StyleRefinement`'s fields by name, checked against
@@ -605,6 +747,9 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       font_weight: fields.get("text.font_weight").copied(),
       text_color: get("text.color")?,
       white_space: get("text.white_space")?,
+      font_style: fields.get("text.font_style").copied(),
+      underline: None,
+      strikethrough: None,
       flex_shrink: get("flex_shrink")?,
       opacity: get("opacity")?,
       background: get("background")?,
@@ -641,6 +786,7 @@ fn style_from_fields(fields: &HashMap<String, usize>, bytes: usize) -> Found<Sty
       (style.font_weight.unwrap_or_default(), 8),
       (style.text_color, 20),
       (style.white_space, 1),
+      (style.font_style.unwrap_or_default(), 1),
       (style.flex_shrink, 8),
       (style.opacity, 8),
       (style.background, 0x48),

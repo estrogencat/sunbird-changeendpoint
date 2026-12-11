@@ -5,6 +5,7 @@ members  = [
   "crates/loader",
   "crates/patcher",
   "crates/patcher-web",
+  "crates/plugin-harness",
   "crates/plugin-pack",
   "crates/runtime",
   "crates/runtime-desktop",
@@ -25,7 +26,7 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.7.2"
+version = "0.8.1"
 
 [workspace.dependencies]
 aes-gcm                 = { features = [ "getrandom" ], version = "0.10" }
@@ -62,7 +63,9 @@ regress                 = "0.12"
 rquickjs                = { features = [ "parallel" ], version = "0.14" }
 rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.43" }
 serde                   = { features = [ "derive" ], version = "1" }
+serde_ignored           = "0.1"
 serde_json              = { features = [ "raw_value" ], version = "1" }
+sha1_smol               = "1"
 str0m                   = { default-features = false, version = "0.26" }
 str0m-rust-crypto       = "0.7"
 syn                     = { default-features = false, features = [ "derive", "parsing", "printing", "proc-macro" ], version = "3" }
@@ -93,7 +96,7 @@ missing_panics_doc = "allow"
 
 [profile.release]
 codegen-units = 1
-lto           = "fat"
+lto           = "thin"
 panic         = "unwind"
 strip         = true
 

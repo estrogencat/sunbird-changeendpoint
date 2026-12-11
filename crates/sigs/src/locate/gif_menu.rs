@@ -195,17 +195,12 @@ pub fn gif_menu(ix: &Index<'_>) -> Found<GifMenu> {
       .ok_or("GIF picker menu: no item named Copy Link's id")?;
    let (new_at, item_new) = calls[named];
    let item = slot(val(&regs[new_at], out)).ok_or("GIF picker menu: the item is not a local")?;
-   let rest = &calls[named + 1..];
-   let pushed = rest
-      .iter()
-      .position(|&(at, _)| arg_offset(val(&regs[at], out)) == Some(0))
-      .ok_or("GIF picker menu: no push into the return slot")?;
-   let &[(icon_at, with_icon), (click_at, wrapper)] = &rest[..pushed] else {
-      return Err(format!(
-         "GIF picker menu: {pushed} calls between the item and the push"
-      ));
+   // 2.0.101321 pushes into a local menu and extends it into the return slot
+   // after.
+   let &[(icon_at, with_icon), (click_at, wrapper), (push_at, push), ..] = &calls[named + 1..]
+   else {
+      return Err("GIF picker menu: fewer than 3 calls after the item".to_owned());
    };
-   let (push_at, push) = rest[pushed];
    if slot(val(&regs[icon_at], first)) != Some(item)
       || val(&regs[click_at], first) != val(&regs[icon_at], out)
       || val(&regs[push_at], second) != val(&regs[click_at], out)
@@ -343,8 +338,11 @@ fn push_sizes(ix: &Index<'_>, push: usize) -> Found<(usize, usize)> {
 /// lea rdi, [url]; lea rsi, [gif + url]; call String::clone
 /// lea rax, ["gif-result-menu"]
 /// ```
+///
+/// From build 100825 the render borrows the GIF as its fourth argument, and
+/// each caller clones it into a local and moves that into the slot it passes.
 pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
-   let [out, first, ..] = args(ix)?;
+   let [out, first, _, fourth] = args(ix)?;
    let names: [&[u8]; 6] = [b"url", b"src", b"gif_src", b"width", b"height", b"video"];
    let fields = serde_layout::serializer(ix, b"GifItem", &names)?.steps();
    let field = |name: &[u8]| serde_layout::offset(ix, &fields, name);
@@ -364,7 +362,7 @@ pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
    }
 
    let (menu_name, render) = loaded_once(ix, RESULT_MENU, "GIF tile render")?;
-   let steps = ix.func(render)?.flat_steps();
+   let steps = seeded_steps(ix, ix.func(render)?.flat_steps(), &[(fourth, 0)]);
    let regs = regs_of(ix, &steps);
    let lea = steps
       .iter()
@@ -374,15 +372,119 @@ pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
       .iter()
       .rposition(flow::calls)
       .ok_or("GIF tile render: no url clone before the menu")?;
-   let url_at =
-      slot(val(&regs[url_clone], first)).ok_or("GIF tile render: the url is not a local")?;
-   let gif = url_at - isize::try_from(url).map_err(|err| err.to_string())?;
-   let clone = calls(&steps[..url_clone])
-      .into_iter()
-      .find(|&(at, _)| slot(val(&regs[at], out)) == Some(gif))
-      .map(|(_, callee)| callee)
-      .ok_or("GIF tile render: no GifItem clone")?;
+   let url_val = unspilled(&steps, &regs, url_clone, val(&regs[url_clone], first));
+   let url_offset = isize::try_from(url).map_err(|err| err.to_string())?;
+   let clone = if arg_offset(url_val) == Some(url_offset) {
+      borrowed_clone(ix, render, |clone| copies_size(ix, clone, width, height))?
+   } else {
+      let url_at = slot(url_val)
+         .filter(|&at| arg_offset(Val::Stack(at)).is_none())
+         .ok_or("GIF tile render: the url is not a local")?;
+      let gif = url_at - url_offset;
+      calls(&steps[..url_clone])
+         .into_iter()
+         .find(|&(at, _)| slot(val(&regs[at], out)) == Some(gif))
+         .map(|(_, callee)| callee)
+         .ok_or("GIF tile render: no GifItem clone")?
+   };
 
+   if !copies_size(ix, clone, width, height)? {
+      return Err(format!(
+         "GifItem clone {clone:#x} does not copy width and height"
+      ));
+   }
+   Ok(GifItem {
+      clone,
+      url,
+      src,
+      gif_src,
+      width,
+      height,
+   })
+}
+
+/// `value` at `steps[at]`, following each reload of a spilled word back to
+/// the last store into its slot before it.
+fn unspilled(steps: &[Step], regs: &[Regs], mut at: usize, mut value: Val) -> Val {
+   for _ in 0..4 {
+      let Val::Spilled { slot: spill, bias } = value else {
+         return value;
+      };
+      let Some((store, held)) = steps[..at].iter().enumerate().rev().find_map(|(j, step)| {
+         let Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } = step.op
+         else {
+            return None;
+         };
+         (slot(val(&regs[j], base)).map(|b| b + offset) == Some(spill))
+            .then(|| (j, val(&regs[j], reg)))
+      }) else {
+         return Val::Unknown;
+      };
+      value = match held {
+         Val::Stack(held) => Val::Stack(held + bias),
+         Val::Spilled { slot, bias: inner } => {
+            Val::Spilled {
+               slot,
+               bias: inner + bias,
+            }
+         },
+         _ => return Val::Unknown,
+      };
+      at = store;
+   }
+   Val::Unknown
+}
+
+/// The clone each caller of the tile render makes of the GIF it lends it:
+/// `clone(local)`, then that local, or a copy of it, passed as the render's
+/// fourth argument.
+fn borrowed_clone(
+   ix: &Index<'_>,
+   render: usize,
+   is_clone: impl Fn(usize) -> Found<bool>,
+) -> Found<usize> {
+   let [out, _, _, fourth] = args(ix)?;
+   let mut found = Vec::new();
+   for site in ix.call_sites(render) {
+      let Some(caller) = ix.function(site) else {
+         continue;
+      };
+      let steps = caller.flat_steps();
+      let regs = regs_of(ix, &steps);
+      let Some(call) = steps.iter().position(|step| step.at == site) else {
+         continue;
+      };
+      let Some(lent) = slot(unspilled(&steps, &regs, call, val(&regs[call], fourth))) else {
+         continue;
+      };
+      // The local the GIF was cloned into: the lent slot, or the source of a
+      // copy into it.
+      let mut cloned = vec![lent];
+      for copy in copies(ix, &steps[..call], &regs[..call]) {
+         if slot(copy.dest) == Some(lent) {
+            cloned.extend(slot(copy.src));
+         }
+      }
+      for (at, callee) in calls(&steps[..call]).into_iter().rev() {
+         if slot(val(&regs[at], out)).is_some_and(|at| cloned.contains(&at)) && is_clone(callee)? {
+            found.push(callee);
+            break;
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   only(found, "GIF tile render callers' GifItem clone")
+}
+
+/// Whether `clone(out, item)` stores the `u32` width and height into `out`.
+fn copies_size(ix: &Index<'_>, clone: usize, width: usize, height: usize) -> Found<bool> {
+   let [out, ..] = args(ix)?;
    let steps = seeded_steps(ix, ix.func(clone)?.flat_steps(), &[(out, 0)]);
    let regs = regs_of(ix, &steps);
    let stored = steps
@@ -400,17 +502,5 @@ pub fn gif_item(ix: &Index<'_>) -> Found<GifItem> {
       .collect::<Vec<_>>();
    let copies_u32 =
       |field: usize| isize::try_from(field).is_ok_and(|field| stored.contains(&(field, 4)));
-   if !copies_u32(width) || !copies_u32(height) {
-      return Err(format!(
-         "GifItem clone {clone:#x} does not copy width and height"
-      ));
-   }
-   Ok(GifItem {
-      clone,
-      url,
-      src,
-      gif_src,
-      width,
-      height,
-   })
+   Ok(copies_u32(width) && copies_u32(height))
 }

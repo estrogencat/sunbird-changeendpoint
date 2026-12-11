@@ -46,6 +46,9 @@ const REGION_NAME: &[u8] = b"scope";
 /// Constructors and `into_any_element` thunks run this short.
 const SHORT: usize = 0x100;
 
+/// An `on_action` listener: a `TypeId` check and one call.
+const LISTENER: usize = 0x80;
+
 /// `SelectableText`, a `RenderOnce` moved into its `into_any_element`.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TextLayout {
@@ -63,15 +66,42 @@ pub struct TextLayout {
 }
 
 /// The selection scope: an `AnyElement` child, the handle and the key, with
-/// any other bytes zeroed.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+/// any other bytes zeroed but [`Self::tag`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScopeLayout {
    pub size:   usize,
    pub child:  usize,
-   /// Both `Rc`s of the handle, each holding a strong count of its own.
+   /// Every `Rc` of the handle, each holding a strong count of its own.
    pub handle: usize,
    /// A `u64` naming the scope among its siblings, like a message id.
    pub key:    usize,
+   /// A word the constructor sets ahead of the handle, which 101321 makes 1.
+   pub tag:    Option<Tag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Tag {
+   pub at:    usize,
+   pub value: u64,
+}
+
+/// How the handle's constructor hands back its `Rc`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Handle {
+   /// `fn() -> (Rc<_>, Rc<_>)`, in the first two return registers.
+   Pair,
+   /// `fn(out: *mut [Rc<_>; 3]) -> *mut [Rc<_>; 3]`, from build 101321.
+   Triple,
+}
+
+impl Handle {
+   #[must_use]
+   pub const fn words(self) -> usize {
+      match self {
+         Self::Pair => 2,
+         Self::Triple => 3,
+      }
+   }
 }
 
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
@@ -79,12 +109,12 @@ pub struct Selectable {
    /// `fn(out: *mut AnyElement, text: *mut SelectableText, caller: &Location)`.
    pub text_into_any:   usize,
    pub text:            TextLayout,
-   /// `fn() -> (Rc<_>, Rc<_>)`, returned in the first two return registers.
    pub handle_new:      usize,
+   pub handle:          Handle,
    pub scope:           ScopeLayout,
    /// `fn(out: *mut AnyElement, scope: *mut Scope)`.
    pub scope_into_any:  usize,
-   /// `fn(out: *mut Region, handle: &(Rc<_>, Rc<_>), scope: *mut Scope)`.
+   /// `fn(out: *mut Region, handle: &[Rc<_>; N], scope: *mut Scope)`.
    pub region_new:      usize,
    pub region_size:     usize,
    /// `fn(out: *mut AnyElement, region: *mut Region)`.
@@ -107,12 +137,28 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
       ));
    }
    let handle_new = handle_new(ix)?;
-   let scope_new = ix
+   let handle = if write_extent(ix, &handle_new, arg(ix, 0)?) == 24 {
+      Handle::Triple
+   } else {
+      Handle::Pair
+   };
+   // 101321 builds one constructor per child type, all filling one layout.
+   let scope_news = ix
       .source(SOURCE)
       .filter(|func| clones_pair(ix, func) && calls_with_location(ix, func))
-      .one("selection scope constructor")?;
-   let scope = scope_layout(ix, &scope_new)?;
-   let region_new = region_new(ix, &scope_new)?;
+      .into_iter()
+      .collect::<Vec<Func<'_>>>();
+   let layouts = scope_news
+      .iter()
+      .map(|scope_new| scope_layout(ix, scope_new, handle))
+      .collect::<Found<Vec<ScopeLayout>>>()?;
+   let Some((&scope, rest)) = layouts.split_first() else {
+      return Err("selection scope constructor matched 0 times".to_owned());
+   };
+   if rest.iter().any(|layout| *layout != scope) {
+      return Err(format!("selection scope layouts: {layouts:x?}"));
+   }
+   let region_new = region_new(ix, &scope_news)?;
    let scope_into_any = *region_new
       .calls()
       .first()
@@ -136,6 +182,7 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
       text_into_any: into_any.start,
       text,
       handle_new: handle_new.start,
+      handle,
       scope,
       scope_into_any,
       region_new: region_new.start,
@@ -143,6 +190,31 @@ pub fn selectable(ix: &Index<'_>) -> Found<Selectable> {
       region_into_any,
       location,
    })
+}
+
+/// `fn(selection: &Rc<_>, cx: &mut App) -> bool`, which writes what the
+/// selection holds to the clipboard and says whether it held anything. The
+/// handle's first `Rc` is the selection.
+///
+/// Discord binds Ctrl+C to it only in its message views' key context, through
+/// `on_action` listeners small enough to tell apart from the one other
+/// function here that ends `cmp _, -1; setne`.
+pub fn copy_selection(ix: &Index<'_>) -> Found<usize> {
+   if !matches!(ix.isa, Isa::X86_64 { .. }) {
+      return Err("selection copy reads x86-64 code only".to_owned());
+   }
+   ix.source(SOURCE)
+      .filter(|func| {
+         func.steps().windows(2).any(|pair| {
+            matches!(pair[0].op, Op::Cmp { value: u64::MAX, .. })
+               && matches!(pair[1].native, Native::X86(Mnemonic::Setne))
+         }) && func
+            .callers()
+            .iter()
+            .any(|listener| listener.end - listener.start < LISTENER)
+      })
+      .one("selection copy")
+      .map(|copy| copy.start)
 }
 
 fn arg(ix: &Index<'_>, index: usize) -> Found<Reg> {
@@ -429,7 +501,9 @@ fn zeroes(ix: &Index<'_>, step: &Step) -> impl Iterator<Item = (Reg, isize)> {
 /// The handle's constructor: three allocations of alignment 8 from one
 /// allocator, two `Rc`s and a box, in or calling into
 /// `components/selectable.rs`. Linux builds move its borrow check, the only
-/// panic, into a function of its own.
+/// panic, into a function of its own, and 100825 builds the first `Rc` in a
+/// helper taking no arguments. Helpers count only when no function makes all
+/// three itself, since on Windows 2498 twelve reach three through one.
 fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const ALLOCATIONS: usize = 3;
    const LONGEST: usize = 0x400;
@@ -438,18 +512,48 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    near.extend(source);
    near.sort_unstable_by_key(|func| func.start);
    near.dedup_by_key(|func| func.start);
-   let found = near
+   near.retain(|func| func.size() <= LONGEST);
+   let with_helpers = |func: &Func<'_>| {
+      let mut targets = allocation_targets(ix, func);
+      let mut helpers = func.calls();
+      helpers.sort_unstable();
+      helpers.dedup();
+      for start in helpers {
+         if let Some(helper) = ix
+            .function(start)
+            .filter(|helper| helper.start == start && helper.size() <= LONGEST)
+            && super::header::takes_nothing(ix, start)
+         {
+            targets.extend(allocation_targets(ix, &helper));
+         }
+      }
+      most_often(targets)
+   };
+   let (own, rest): (Vec<Func<'ix>>, Vec<Func<'ix>>) = near
       .into_iter()
-      .filter(|func| func.size() <= LONGEST && allocations(ix, func) == ALLOCATIONS)
-      .collect::<Vec<Func<'ix>>>();
+      .partition(|func| allocations(ix, func) == ALLOCATIONS);
+   let found = if own.is_empty() {
+      rest
+         .into_iter()
+         .filter(|func| with_helpers(func) == ALLOCATIONS)
+         .collect::<Vec<Func<'ix>>>()
+   } else {
+      own
+   };
    crate::one("selection handle constructor", &found)
 }
 
 /// How many times `func` calls one allocator with an immediate size and
 /// alignment 8: the handle allocates its two `Rc`s and a box.
 pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
+   most_often(allocation_targets(ix, func))
+}
+
+/// The allocator each of `func`'s allocations with an immediate size and
+/// alignment 8 calls.
+fn allocation_targets(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
    let (Some(size), Some(align)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
-      return 0;
+      return Vec::new();
    };
    let mut targets = Vec::new();
    flow::walk(ix.isa, &func.steps(), |_, step, regs| {
@@ -460,6 +564,11 @@ pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
          targets.push(target);
       }
    });
+   targets
+}
+
+/// How many times the most frequent of `targets` appears.
+fn most_often(mut targets: Vec<usize>) -> usize {
    targets.sort_unstable();
    targets
       .chunk_by(|a, b| a == b)
@@ -468,8 +577,8 @@ pub(super) fn allocations(ix: &Index<'_>, func: &Func<'_>) -> usize {
       .unwrap_or(0)
 }
 
-/// Whether `func` clones the pair of `Rc`s its second argument points at,
-/// itself or through a call taking the pair first.
+/// Whether `func` clones the `Rc`s its second argument points at, itself or
+/// through a call taking them first or, from 101321, second.
 fn clones_pair(ix: &Index<'_>, func: &Func<'_>) -> bool {
    let (Some(pair), Some(first)) = (ix.isa.arg(1), ix.isa.arg(0)) else {
       return false;
@@ -481,11 +590,13 @@ fn clones_pair(ix: &Index<'_>, func: &Func<'_>) -> bool {
          let Op::Call(target) = step.op else {
             return false;
          };
-         mask & 1 << first != 0
-            && ix.func(target).is_ok_and(|callee| {
-               let steps = callee.steps();
-               clones_from(ix, &steps, &holders(ix.isa, &steps, first))
-            })
+         [first, pair].into_iter().any(|reg| {
+            mask & 1 << reg != 0
+               && ix.func(target).is_ok_and(|callee| {
+                  let steps = callee.steps();
+                  clones_from(ix, &steps, &holders(ix.isa, &steps, reg))
+               })
+         })
       })
 }
 
@@ -561,6 +672,9 @@ fn calls_with_location(ix: &Index<'_>, func: &Func<'_>) -> bool {
 enum Field {
    Key,
    Zero,
+   /// A word of the handle, cloned into the frame by a call.
+   Handle,
+   Imm(u64),
    /// Part of a value a call wrote into the frame, like the converted child.
    Called,
    Other,
@@ -597,6 +711,65 @@ struct ScopeStore {
    source: Source,
 }
 
+/// The handle's words a call clones into the frame, as 101321 does through
+/// `fn(out, &handle)`.
+fn cloned_handle(ix: &Index<'_>, step: &Step, out: Val) -> Vec<FrameStore> {
+   let (Op::Call(target), Val::Stack(at), Some(dest)) = (step.op, out, ix.isa.arg(0)) else {
+      return Vec::new();
+   };
+   let Ok(clone) = ix.func(target) else {
+      return Vec::new();
+   };
+   (0..write_extent(ix, &clone, dest) / 8)
+      .map(|word| {
+         FrameStore {
+            at:    at + (8 * word).cast_signed(),
+            size:  8,
+            field: Field::Handle,
+         }
+      })
+      .collect()
+}
+
+/// What `insn` stores: the key when a register among `keys` holds it.
+fn stored(insn: &iced_x86::Instruction, keys: u32) -> Field {
+   match insn.op1_kind() {
+      OpKind::Register => {
+         let reg = insn.op1_register().full_register();
+         if reg.is_gpr64() && keys & 1 << reg.number() != 0 {
+            Field::Key
+         } else {
+            Field::Other
+         }
+      },
+      _ if insn.immediate(1) == 0 && matches!(insn.mnemonic(), Mnemonic::Mov | Mnemonic::And) => {
+         Field::Zero
+      },
+      OpKind::Immediate8to64 | OpKind::Immediate32to64 if insn.mnemonic() == Mnemonic::Mov => {
+         Field::Imm(insn.immediate(1))
+      },
+      _ => Field::Other,
+   }
+}
+
+/// The scope's head as macOS copies it out of the frame, with a `rep movsb`
+/// into the scope.
+fn copied_head(insn: &iced_x86::Instruction, regs: &[Val]) -> Option<ScopeStore> {
+   const RCX: usize = 1;
+   const RSI: usize = 6;
+   if insn.mnemonic() != Mnemonic::Movsb || !insn.has_rep_prefix() {
+      return None;
+   }
+   let (Val::Stack(from), Val::Imm(size)) = (regs[RSI], regs[RCX]) else {
+      return None;
+   };
+   Some(ScopeStore {
+      at:     0,
+      size:   usize::try_from(size).ok()?,
+      source: Source::Frame(from),
+   })
+}
+
 /// What the scope constructor stores in its frame and into the scope.
 #[expect(
    clippy::cast_possible_truncation,
@@ -607,9 +780,14 @@ fn scope_stores(
    ix: &Index<'_>,
    scope_new: &Func<'_>,
 ) -> Found<(Vec<FrameStore>, Vec<ScopeStore>)> {
-   let (out, key) = (arg(ix, 0)?, arg(ix, 2)?);
+   const RDI: Reg = 7;
+   let (out, handle, key) = (arg(ix, 0)?, arg(ix, 1)?, arg(ix, 2)?);
    let steps = scope_new.steps();
-   let (outs, keys) = (holders(ix.isa, &steps, out), holders(ix.isa, &steps, key));
+   let (outs, handles, keys) = (
+      holders(ix.isa, &steps, out),
+      holders(ix.isa, &steps, handle),
+      holders(ix.isa, &steps, key),
+   );
    let (mut frame, mut stores) = (Vec::new(), Vec::new());
    // The frame slot each register last loaded.
    let mut loaded = Vec::<(Register, isize)>::new();
@@ -642,6 +820,9 @@ fn scope_stores(
       let written = (writes && insn.op0_kind() == OpKind::Register)
          .then(|| insn.op0_register().full_register());
       let calls = matches!(step.op, Op::Call(_));
+      if handles[index] & 1 << handle != 0 {
+         frame.extend(cloned_handle(ix, step, regs[usize::from(out)]));
+      }
       loaded.retain(|&(reg, _)| {
          if reg.is_gpr64() {
             step.writes & 1 << reg.number() == 0
@@ -649,6 +830,12 @@ fn scope_stores(
             !calls && written != Some(reg)
          }
       });
+      if outs[index] & 1 << RDI != 0
+         && let Some(head) = copied_head(&insn, regs)
+      {
+         stores.push(head);
+         return;
+      }
       if insn.op_count() != 2 || insn.op0_kind() != OpKind::Memory || !writes {
          if moves
             && insn.op1_kind() == OpKind::Memory
@@ -659,22 +846,7 @@ fn scope_stores(
          return;
       }
       let size = insn.memory_size().size();
-      let field = match insn.op1_kind() {
-         OpKind::Register => {
-            let reg = insn.op1_register().full_register();
-            if reg.is_gpr64() && keys[index] & 1 << reg.number() != 0 {
-               Field::Key
-            } else {
-               Field::Other
-            }
-         },
-         _ if insn.immediate(1) == 0
-            && matches!(insn.mnemonic(), Mnemonic::Mov | Mnemonic::And) =>
-         {
-            Field::Zero
-         },
-         _ => Field::Other,
-      };
+      let field = stored(&insn, keys[index]);
       if into_scope && let Ok(at) = usize::try_from(insn.memory_displacement64() as i64) {
          let copied = (moves && insn.op1_kind() == OpKind::Register)
             .then(|| {
@@ -697,9 +869,9 @@ fn scope_stores(
 }
 
 /// The fields the scope constructor writes, read through the frame copy it
-/// builds the scope in: the child it converts, the key, the handle's two
-/// words, and any tag it zeroes.
-fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
+/// builds the scope in: the child it converts, the key, the handle's words,
+/// and the tag it zeroes or, from 101321, sets.
+fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>, shape: Handle) -> Found<ScopeLayout> {
    let (frame, stores) = scope_stores(ix, scope_new)?;
    let mut end = 0;
    let mut fields = Vec::<ScopeField>::new();
@@ -757,9 +929,8 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
    let [key] = of(Field::Key, 0)[..] else {
       return Err(fail());
    };
-   let [handle, second] = of(Field::Other, 8)[..] else {
-      return Err(fail());
-   };
+   let (words, tag) = handle_fields(&fields, shape).ok_or_else(fail)?;
+   let handle = *words.first().ok_or_else(fail)?;
    let child = *of(Field::Called, 0).first().ok_or_else(fail)?;
    let called = fields.iter().filter(|field| field.kind == Field::Called);
    let joined = called
@@ -768,11 +939,15 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
       .all(|(field, next)| field.at + field.size == next.at);
    // `region` writes a whole `AnyElement` at `child`.
    let span = called.map(|field| field.size).sum::<usize>();
+   let contiguous = words
+      .iter()
+      .enumerate()
+      .all(|(word, &at)| at == handle + 8 * word);
    if !joined
       || span != layout::ANY_ELEMENT
       || of(Field::Key, 8) != [key]
-      || second != handle + 8
-      || of(Field::Other, 0).len() != 2
+      || words.len() != shape.words()
+      || !contiguous
    {
       return Err(fail());
    }
@@ -781,15 +956,54 @@ fn scope_layout(ix: &Index<'_>, scope_new: &Func<'_>) -> Found<ScopeLayout> {
       child,
       handle,
       key,
+      tag,
    })
 }
 
-/// The call each caller of the scope constructor makes next with the scope
-/// it built as third argument, and which names itself `"scope"`.
-fn region_new<'ix>(ix: &'ix Index<'ix>, scope_new: &Func<'ix>) -> Found<Func<'ix>> {
+/// The handle's words in the scope, and the tag 101321 sets ahead of them.
+/// Up to 100825 the constructor clones the pair itself, so its words are the
+/// only other stores.
+fn handle_fields(fields: &[ScopeField], shape: Handle) -> Option<(Vec<usize>, Option<Tag>)> {
+   let of = |kind: Field| {
+      fields
+         .iter()
+         .filter(|field| field.kind == kind && field.size == 8)
+         .map(|field| field.at)
+         .collect::<Vec<_>>()
+   };
+   let others = fields
+      .iter()
+      .filter(|field| field.kind == Field::Other)
+      .count();
+   match shape {
+      Handle::Pair => (others == 2).then(|| (of(Field::Other), None)),
+      Handle::Triple => {
+         let set = fields
+            .iter()
+            .filter_map(|field| {
+               match field.kind {
+                  Field::Imm(value) if field.size == 8 => Some(Tag { at: field.at, value }),
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>();
+         let [tag] = set[..] else {
+            return None;
+         };
+         (others == 0).then(|| (of(Field::Handle), Some(tag)))
+      },
+   }
+}
+
+/// The call each caller of a scope constructor makes next with the scope it
+/// built as third argument, and which names itself `"scope"`.
+fn region_new<'ix>(ix: &'ix Index<'ix>, scope_news: &[Func<'ix>]) -> Found<Func<'ix>> {
    let (out, scope) = (arg(ix, 0)?, arg(ix, 2)?);
    let mut found = Vec::new();
-   for parent in scope_new.callers().iter() {
+   for (scope_new, parent) in scope_news
+      .iter()
+      .flat_map(|scope_new| scope_new.callers().into_iter().map(move |parent| (scope_new, parent)))
+   {
       let mut built = Vec::new();
       flow::walk(ix.isa, &parent.steps(), |_, step, regs| {
          let Op::Call(target) = step.op else {

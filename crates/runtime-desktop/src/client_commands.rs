@@ -21,6 +21,10 @@ use std::{
       Context,
       Waker,
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -80,6 +84,8 @@ static ON_SCREEN: AtomicUsize = AtomicUsize::new(0);
 static KEPT: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Desktop's main account and its client, matched by asking each.
 static MAIN: Mutex<Option<(String, usize)>> = Mutex::new(None);
+/// Each client's user, which never changes: a client is one account's login.
+static USERS: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 
 #[derive(Debug)]
 pub enum Error {
@@ -178,6 +184,112 @@ fn client() -> Option<usize> {
       .or_else(|| kept.last().copied())
 }
 
+/// Whose session a plugin's Discord request goes out with.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Front {
+   /// The user id of the account in front.
+   User(String),
+   /// No client has come up yet, so no account is in front.
+   NotReady,
+   /// The accounts can't be told apart, for this reason.
+   Unknown(&'static str),
+}
+
+/// The account in front, the one [`run`] runs commands as.
+pub fn front() -> Front {
+   if RUNNER.get().is_none() {
+      return Front::Unknown("the command runner is not located");
+   }
+   if ORIG_CLIENT_POLL.get().is_none() && ORIG_GET.get().is_none() {
+      return Front::Unknown("neither Client::new nor the chat bar's client is hooked");
+   }
+   let Some(arc) = client() else {
+      return Front::NotReady;
+   };
+   user_of(arc).map_or(
+      Front::Unknown("the client's get_state names no user"),
+      Front::User,
+   )
+}
+
+/// Whether Discord's clients are kept as they come up, so their own memory
+/// can say which credential each account signs in with.
+pub fn clients_kept() -> bool {
+   ORIG_CLIENT_POLL.get().is_some() || ORIG_GET.get().is_some()
+}
+
+/// How far into a client's `ArcInner` its session is looked for. 2.0.100825
+/// keeps it at 0x338 on Linux.
+const SESSION_SPAN: usize = 0x800;
+/// A longer string is no credential, which keeps a stray match from reading
+/// far.
+const MAX_CREDENTIAL: usize = 0x400;
+
+/// The credentials Discord's clients signed in as `user` hold right now, read
+/// from each client's own memory to be compared and dropped, never logged or
+/// kept.
+///
+/// A client keeps its credential as an `Arc<String>` directly followed by the
+/// user id it signs in as, so a slot counts only when that user id sits right
+/// after it. Nothing assumes where the pair sits, and a build that splits it
+/// pairs no credential, so plugin requests get no session rather than another
+/// account's.
+pub fn credentials_of(user: &str) -> Vec<Vec<u8>> {
+   let Ok(user) = user.parse::<u64>() else {
+      return Vec::new();
+   };
+   let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner).clone();
+   kept
+      .into_iter()
+      .flat_map(|arc| credentials_in(arc, user))
+      .collect()
+}
+
+/// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds
+/// alive. Reads go through `read_memory`, so a field Discord swaps meanwhile
+/// fails the comparison instead of faulting.
+fn credentials_in(arc: usize, user: u64) -> Vec<Vec<u8>> {
+   let Some(client) = phoenix_hook::x86::read_memory(arc, SESSION_SPAN) else {
+      return Vec::new();
+   };
+   let words = client
+      .as_chunks::<8>()
+      .0
+      .iter()
+      .map(|word| u64::from_le_bytes(*word))
+      .collect::<Vec<_>>();
+   words
+      .windows(2)
+      .filter(|pair| pair[1] == user)
+      .filter_map(|pair| usize::try_from(pair[0]).ok())
+      .filter_map(shared_string)
+      .collect()
+}
+
+/// The bytes of the `String` in the `ArcInner` at `inner`: the strong and
+/// weak counts, then `cap`, `ptr` and `len`.
+fn shared_string(inner: usize) -> Option<Vec<u8>> {
+   if inner == 0 || !inner.is_multiple_of(8) {
+      return None;
+   }
+   let header = phoenix_hook::x86::read_memory(inner, 0x28).filter(|bytes| bytes.len() == 0x28)?;
+   let word = |at: usize| {
+      header[at..at + 8]
+         .try_into()
+         .map_or(0, usize::from_le_bytes)
+   };
+   let (strong, weak, cap, ptr, len) = (word(0), word(8), word(0x10), word(0x18), word(0x20));
+   let shaped = (1..=u32::MAX as usize).contains(&strong)
+      && (1..=u32::MAX as usize).contains(&weak)
+      && ptr != 0
+      && (1..=MAX_CREDENTIAL).contains(&len)
+      && len <= cap;
+   if !shaped {
+      return None;
+   }
+   phoenix_hook::x86::read_memory(ptr, len).filter(|bytes| bytes.len() == len)
+}
+
 /// The client in `kept` signed in as Desktop's main account, cached until the
 /// main account changes.
 fn main_client(kept: &[usize]) -> Option<usize> {
@@ -199,8 +311,27 @@ fn main_client(kept: &[usize]) -> Option<usize> {
    Some(arc)
 }
 
-/// The user `arc` is signed in as, from its own `get_state`.
+/// The user `arc` is signed in as, asked once per client.
 fn user_of(arc: usize) -> Option<String> {
+   let cached = USERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .find(|(client, _)| *client == arc)
+      .map(|(_, user)| user.clone());
+   if cached.is_some() {
+      return cached;
+   }
+   let user = ask_user(arc)?;
+   USERS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push((arc, user.clone()));
+   Some(user)
+}
+
+/// The user `arc` is signed in as, from its own `get_state`.
+fn ask_user(arc: usize) -> Option<String> {
    #[derive(serde::Deserialize)]
    struct Reply {
       ok: State,
@@ -225,7 +356,10 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
          if arc != ON_SCREEN.load(Ordering::Relaxed) {
             keep(arc);
             ON_SCREEN.store(arc, Ordering::Release);
-            log::info!("commands: the account on screen's client took over");
+            log::debug!("commands: the account on screen's client took over");
+            // An account switch redraws the chat bar with the new account's
+            // client, before that account sends anything.
+            phoenix_runtime::account::nudge_now();
          }
          #[cfg(any(x86_desktop, target_os = "macos"))]
          if let Some(entity) = crate::composer::active_view() {
@@ -245,14 +379,32 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
 
 /// Runs `request` (`{"type": name, ...args}`) as the account in front and
 /// returns the reply JSON. Keep the client through invalidation because a
-/// command can switch the active account.
+/// command can switch the active account. Before sign-in it blocks until a
+/// client shows up, for up to [`CLIENT_WAIT`].
 pub fn run(request: &str) -> Result<String, Error> {
-   let arc = client().ok_or(Error::Unavailable)?;
+   let arc = wait_for_client().ok_or(Error::Unavailable)?;
    let reply = run_on(arc, request)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
       invalidate_reply(arc, channel);
    }
    Ok(reply)
+}
+
+/// Plugins start before Discord has a client for the signed-in account.
+const CLIENT_WAIT: Duration = Duration::from_secs(30);
+
+fn wait_for_client() -> Option<usize> {
+   RUNNER.get()?;
+   let deadline = Instant::now() + CLIENT_WAIT;
+   loop {
+      if let Some(arc) = client() {
+         return Some(arc);
+      }
+      if Instant::now() >= deadline {
+         return None;
+      }
+      std::thread::sleep(Duration::from_millis(250));
+   }
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -382,6 +534,20 @@ mod tests {
 
    const REQUEST: &str =
       r#"{"type":"set_pending_reply","channel_id":"9007199254740993","reply":null}"#;
+
+   #[test]
+   fn a_credential_counts_only_beside_its_user_id() {
+      let credential = std::sync::Arc::new("a-1".to_owned());
+      let inner = std::sync::Arc::as_ptr(&credential) as usize - 0x10;
+      // A client's words: something else, the credential, then its user id.
+      let mut client = vec![0; SESSION_SPAN / 8];
+      client[..5].copy_from_slice(&[7, inner, 42, inner, 43]);
+      let arc = client.as_ptr() as usize;
+      assert_eq!(credentials_in(arc, 42), vec![b"a-1".to_vec()]);
+      assert_eq!(credentials_in(arc, 43), vec![b"a-1".to_vec()]);
+      assert_eq!(credentials_in(arc, 7), Vec::<Vec<u8>>::new());
+      assert_eq!(credentials_in(arc, 1), Vec::<Vec<u8>>::new());
+   }
 
    #[test]
    fn reply_invalidation_accepts_success_with_string_or_number_snowflake() {

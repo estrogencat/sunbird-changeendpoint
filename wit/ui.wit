@@ -67,6 +67,65 @@ interface ui {
       divider,
    }
 
+   /// One entry of a `select`.
+   record select-entry {
+      /// What `input` reports when the user picks it.
+      value: string,
+      label: string,
+   }
+
+   /// Discord's dropdown, made with `node.create-select`. Picking an entry sends `input` with its
+   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. Phones
+   /// list the entries as rows with a check on the pick.
+   record select {
+      entries: list<select-entry>,
+      selected: option<string>,
+   }
+
+   /// Discord's progress bar, filled `value` of the way from 0 to 1. Screen readers read `label`.
+   record progress {
+      value: f32,
+      label: string,
+   }
+
+   /// A tick under a `slider`, at `value`, with `label` under it.
+   record slider-mark {
+      value: f32,
+      label: option<string>,
+   }
+
+   /// Discord's slider from `min` to `max`, moving `step` at a time, at `value`. Dragging it sends
+   /// `input` with the new value as a decimal, and the drag shows until the plugin sets `value`
+   /// again. `marks` are ticks under the track, like Discord's text size slider.
+   record slider {
+      min: f32,
+      max: f32,
+      step: f32,
+      value: f32,
+      marks: list<slider-mark>,
+   }
+
+   /// Discord's checkbox with `label` beside it. A click sends `toggled`.
+   record checkbox {
+      label: string,
+      checked: bool,
+   }
+
+   /// Discord's text badge, like a "New" tag. `color` fills it, else the theme's color does.
+   record badge {
+      text: string,
+      color: option<rgb>,
+   }
+
+   enum dialog-size { small, medium, large }
+
+   record dialog {
+      title: string,
+      /// Under the title, muted.
+      subtitle: option<string>,
+      size: dialog-size,
+   }
+
    enum ui-error {
       not-on-this-platform,
       not-found-in-this-build,
@@ -104,6 +163,39 @@ interface ui {
       set-input: func(text: string);
       /// Toggle syntax highlighting on a code text node. Plain code still supports selection.
       set-code-highlight: func(enabled: bool) -> result<_, ui-error>;
+      create-select: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-select`.
+      update-select: func(select: select) -> result<_, ui-error>;
+      /// Discord's segmented control over `select`'s entries, as wide as they are. A pick sends
+      /// `input` with its value. Desktop builds without Discord's control refuse it with
+      /// `not-found-in-this-build`, and phones with `not-on-this-platform`.
+      create-segmented: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-segmented`.
+      update-segmented: func(select: select) -> result<_, ui-error>;
+      /// Discord's progress bar. Refused like `create-segmented` where there is none.
+      create-progress: static func(tag: u32, progress: progress) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-progress`.
+      update-progress: func(progress: progress) -> result<_, ui-error>;
+      /// Discord's slider. `invalid` unless `min` is below `max` and `step` above 0, and refused
+      /// like `create-segmented` where there is none.
+      create-slider: static func(tag: u32, slider: slider) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-slider`.
+      update-slider: func(slider: slider) -> result<_, ui-error>;
+      /// Discord's radio group, one row per entry. A pick sends `input` with its value. Phones draw
+      /// the entries as settings rows with a check on the pick. Refused like `create-segmented`
+      /// on desktop builds without it.
+      create-radio: static func(tag: u32, select: select) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-radio`.
+      update-radio: func(select: select) -> result<_, ui-error>;
+      /// Discord's checkbox. Phones draw a settings row with a check while it is checked. Refused
+      /// like `create-segmented` on desktop builds without it.
+      create-checkbox: static func(tag: u32, checkbox: checkbox) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-checkbox`.
+      update-checkbox: func(checkbox: checkbox) -> result<_, ui-error>;
+      /// Discord's text badge. Refused like `create-segmented` where there is none.
+      create-badge: static func(tag: u32, badge: badge) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-badge`.
+      update-badge: func(badge: badge) -> result<_, ui-error>;
    }
 
    /// 0xAARRGGBB.
@@ -141,7 +233,8 @@ interface ui {
    /// other places join them into one run.
    record rendered {
       pieces: list<piece>,
-      /// Under a message's content, also the color of its author and text.
+      /// Under a message's content, also the color of its author and text. At `message-text`,
+      /// mixed into the body text's own color with its alpha as the share.
       tint: option<argb>,
    }
 
@@ -268,7 +361,15 @@ interface ui {
    /// `root` and everything under it as a page of its own, redrawn as nodes change. The root's
    /// tag gets `dismissed` when the user closes it.
    open-page: func(title: string, root: borrow<node>) -> result<mounted, ui-error>;
+   /// `root` as a Discord dialog, with the buttons in `footer` in its footer in place of Close.
+   /// Footer buttons send `press` to their tags and Enter presses the primary one. The root's tag
+   /// gets `dismissed` when the user closes the dialog. Phones show it as a page with the footer
+   /// under `root`.
+   open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
+   /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
+   /// and markdown) drawn like a message in the message's server and channel, and phones show it
+   /// as plain text.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
    /// A row in the context menu on a person, a channel or a server. Desktop only.
@@ -302,6 +403,9 @@ interface ui {
    enum tap-modifier { ctrl, shift }
    /// Requires this key on desktop (Ctrl means Command on macOS). Touch gestures ignore it.
    add-double-tap-with-modifier: func(tag: u32, modifier: option<tap-modifier>) -> result<mounted, ui-error>;
+   /// Asks `voice-join-handler.on-voice-join-request` each time the user picks a voice channel
+   /// to join on desktop, before Discord connects. Desktop only.
+   hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
@@ -374,4 +478,19 @@ interface menu-handler {
    /// A press on a menu row added with `add-menu-action`, on the thing the menu is on. `child` is
    /// the index of the submenu row pressed, if one was.
    on-menu-action: async func(tag: u32, child: option<u32>, target: menu-target, id: snowflake);
+}
+
+/// Apart from `ui-handler` so plugins built before it still load.
+interface voice-join-handler {
+   use types.{snowflake};
+
+   enum verdict {
+      keep,
+      /// Cancels the join, and Discord stays where it was.
+      drop,
+   }
+
+   /// The user picked voice channel `channel` to join, and Discord has not connected yet. Runs on
+   /// Discord's UI thread, so it answers without waiting on anything.
+   on-voice-join-request: func(tag: u32, channel: snowflake) -> verdict;
 }

@@ -19,7 +19,7 @@ mod host;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
-#[cfg(target_os = "android")] mod located;
+#[cfg(any(target_os = "android", target_os = "ios"))] mod located;
 mod patches;
 mod picker;
 mod settings;
@@ -52,6 +52,7 @@ use phoenix_runtime::{
    Holding,
    MountSlot,
    Notice,
+   PageControl,
    PageSpec,
    Platform,
    Plugin,
@@ -255,6 +256,20 @@ impl Platform for Mobile {
       patches::here()
    }
 
+   /// Phoenix's settings rows stand in for a radio group and a checkbox, and
+   /// it has nothing like the others.
+   fn page_control(&self, control: PageControl) -> Result<(), UiRefusal> {
+      match control {
+         PageControl::Radio | PageControl::Checkbox => Ok(()),
+         PageControl::Segmented
+         | PageControl::Progress
+         | PageControl::Slider
+         | PageControl::Badge => {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
+      }
+   }
+
    fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
       patches::commands::queue_insert_composer(text)
    }
@@ -287,13 +302,17 @@ impl Platform for Mobile {
          | Tweak::ExpandProfileRoles
          | Tweak::StayAfterForward
          | Tweak::NoF1
+         | Tweak::SuperReactions
+         | Tweak::NativeTitlebar
          | Tweak::QuickReactions(_)
          | Tweak::SoundVolume(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
          | Tweak::UnlockStreamQuality
          | Tweak::WheelLineHeight
-         | Tweak::NoAnimationMessageFade => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::NoAnimationMessageFade
+         | Tweak::CtrlEnterSend
+         | Tweak::GifPaste => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 

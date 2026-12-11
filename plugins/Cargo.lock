@@ -16,6 +16,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "always-super"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "anonymise-file-names"
 version = "1.2.0"
 dependencies = [
@@ -33,6 +40,13 @@ name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
+name = "bigger-stream-preview"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
 
 [[package]]
 name = "bitflags"
@@ -62,6 +76,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "canary"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "clear-urls"
 version = "0.4.0"
 dependencies = [
@@ -71,6 +92,13 @@ dependencies = [
 [[package]]
 name = "collapse-channels"
 version = "0.2.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "ctrl-enter-send"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -92,6 +120,20 @@ dependencies = [
 [[package]]
 name = "disable-call-idle"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "double-click-voice-channel"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "emoji-spam"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -146,6 +188,20 @@ dependencies = [
 [[package]]
 name = "gif-names"
 version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "gif-paste"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "gif-shuffle"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -250,13 +306,20 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "message-latency"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sunbird-sdk",
 ]
 
 [[package]]
 name = "more-quick-reactions"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "native-titlebar"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
@@ -271,6 +334,13 @@ dependencies = [
 
 [[package]]
 name = "no-accidental-calls"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "no-ads"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
@@ -359,6 +429,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "questify"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "quick-delete"
 version = "1.0.0"
 dependencies = [
@@ -376,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "read-all"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -410,6 +487,13 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 [[package]]
 name = "send-and-forget"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "send-timestamps"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -472,6 +556,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "show-me-your-name"
+version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "show-timeout-duration"
 version = "0.2.0"
 dependencies = [
@@ -508,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.7.2"
+version = "0.8.1"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -517,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.7.2"
+version = "0.8.1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -590,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "valid-user"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "sunbird-sdk",
 ]

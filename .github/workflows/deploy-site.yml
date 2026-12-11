@@ -4,13 +4,14 @@ name: deploy-site
 # release's under /prerelease/ (scripts/assemble-site.sh), so any run
 # publishes the current state of both channels.
 #
-# release.yml and prerelease.yml call it once their archive is attached. A
-# `release: published` trigger would not work: rust-release's prepare stage
-# creates the release already published with GITHUB_TOKEN, whose events start
-# no workflows, and it does so before the build attaches the archive.
+# Circus's release and prerelease effects (nix/publish.nu) start it once their
+# archive is attached, since a release is published before its archive is. They
+# send a repository dispatch, because their token can write contents and not
+# actions.
 on:
-  workflow_call:
   workflow_dispatch:
+  repository_dispatch:
+    types: [deploy-site]
 permissions:
   contents: read
 jobs:

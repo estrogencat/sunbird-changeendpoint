@@ -319,6 +319,13 @@ enum Handler {
    },
    /// A text box on a wasm plugin's page.
    TreeInput { page: u32, key: u32 },
+   /// An entry of a radio list, a select or a segmented control on a wasm
+   /// plugin's page, picked by a press.
+   TreePick {
+      page:  u32,
+      key:   u32,
+      value: String,
+   },
    /// Tap on an in-app notification banner card.
    BannerPress(u32),
    /// Tap on an in-app notification banner's dismiss button.

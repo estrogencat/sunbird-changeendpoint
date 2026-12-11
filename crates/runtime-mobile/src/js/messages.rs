@@ -77,7 +77,9 @@ pub fn submit(engine: &Engine, text: &str, context: &UiContext) -> Sent {
          Some((
             name.to_owned(),
             phoenix_runtime::js::commands::arguments_of(
-               command.parameters.as_deref(),
+               command.declared.parameters.as_deref(),
+               &command.declared.subcommands,
+               &[],
                phoenix_runtime::arguments::Input::Typed(args),
             ),
             command.plugin.clone(),
@@ -139,19 +141,18 @@ fn run_command<'js>(
    ctx: &Ctx<'js>,
    argument: &Object<'js>,
    name: &str,
-   parsed: Result<(String, Option<Vec<phoenix_runtime::arguments::Argument>>), String>,
+   parsed: Result<phoenix_runtime::js::commands::Parsed, String>,
    plugin: &str,
    execute: &Function<'js>,
 ) -> Option<String> {
    let args = match parsed {
-      Ok((args, None)) => args,
-      Ok((args, Some(arguments))) => {
-         let options = phoenix_runtime::js::commands::options_object(ctx, &arguments);
-         if let Err(err) = options.and_then(|options| argument.set("options", options)) {
+      Ok(parsed) => {
+         let filled = phoenix_runtime::js::commands::fill_context(ctx, argument, &parsed);
+         if let Err(err) = filled {
             log::error!("[{plugin}] /{name}: {err}");
             return None;
          }
-         args
+         parsed.args
       },
       Err(why) => {
          phoenix_runtime::toast(&format!("/{name}: {why}"));
@@ -294,7 +295,7 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
                "commands.register({name, execute}) expected, with a name without spaces",
             ));
          };
-         let parameters = phoenix_runtime::js::commands::parameters(&ctx, &options)?;
+         let declared = phoenix_runtime::js::commands::declared(&ctx, &options)?;
          ctx.userdata::<Mobile<'js>>()
             .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
             .commands
@@ -302,7 +303,7 @@ fn commands_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Object
             .insert(name.clone(), Registered {
                plugin: owner.clone(),
                execute: execute.clone(),
-               parameters,
+               declared,
             });
          patches::commands::add_command(Command {
             name:        name.clone(),

@@ -41,6 +41,8 @@ const MAX_SHOWN: usize = 3;
 /// Banners kept, shown or waiting: past it the oldest go.
 const MAX_KEPT: usize = 50;
 const WIDTH: f32 = 400.0;
+/// While a banner has three buttons, which don't fit in [`WIDTH`].
+const WIDE: f32 = 460.0;
 const MARGIN: f32 = 16.0;
 /// Whole-window redraws are expensive on builds without GPUI frame scheduling.
 const FALLBACK_TICK: Duration = Duration::from_millis(250);
@@ -540,12 +542,17 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if up.is_empty() {
       return None;
    }
+   let width = if up.iter().any(|(_, notice, _)| notice.actions.len() > 2) {
+      WIDE
+   } else {
+      WIDTH
+   };
    let mut stack = gpui::v_stack(8.0)?;
    gpui::style_div(&mut stack, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[1], gpui_px(MARGIN));
       s.length(s.at.inset[2], gpui_px(MARGIN));
-      s.length(s.at.size[0], gpui_px(WIDTH));
+      s.length(s.at.size[0], gpui_px(width));
    });
    // A press on a banner stays on it: under Settings lies its backdrop, which
    // would close Settings, and elsewhere the chat.

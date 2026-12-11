@@ -13,6 +13,10 @@ use crate::{
       Reg,
       Step,
       Value,
+      flow::{
+         Regs,
+         Val,
+      },
    },
    locate,
 };
@@ -65,6 +69,35 @@ pub fn serializers<'a>(ix: &'a Index<'a>, name: &[u8], fields: &[&[u8]]) -> Foun
    funcs.sort_unstable_by_key(|f| f.start);
    funcs.dedup_by_key(|f| f.start);
    Ok(funcs)
+}
+
+/// The one function that loads type `name` and serializes each of `fields`.
+///
+/// It reads through arm64's outlined stubs. Where serde's struct serializer
+/// is inlined (macOS), the name does not go where [`serializer`] looks for
+/// it, after the return slot.
+pub fn struct_serializer<'a>(ix: &'a Index<'a>, name: &[u8], fields: &[&[u8]]) -> Found<Func<'a>> {
+   let mut funcs = ix
+      .text(name)
+      .into_iter()
+      .flat_map(|hit| ix.flat_loaders(hit..hit + 1))
+      .filter(|func| {
+         let steps = func.flat_steps();
+         fields.iter().all(|field| offset(ix, &steps, field).is_ok())
+      })
+      .collect::<Vec<_>>();
+   funcs.sort_unstable_by_key(|f| f.start);
+   funcs.dedup_by_key(|f| f.start);
+   match funcs[..] {
+      [one] => Ok(one),
+      ref many => {
+         Err(format!(
+            "{} {} serializers",
+            many.len(),
+            String::from_utf8_lossy(name)
+         ))
+      },
+   }
 }
 
 /// The one function that serializes type `name` with each of `fields`.
@@ -285,7 +318,54 @@ fn offset_in(
    let (_, before) = keyed_calls(steps, abi, is_name).next()?;
    let seeded = locate::seeded_steps(ix, steps[..=before.len()].to_vec(), &[(abi.root, 0)]);
    let regs = locate::regs_of(ix, &seeded);
-   usize::try_from(locate::arg_offset(regs.last()?[usize::from(abi.value)])?).ok()
+   let value = match regs.last()?[usize::from(abi.value)] {
+      Val::Spilled { slot, bias } => {
+         match spilled(&seeded, &regs, slot)? {
+            Val::Stack(at) => Val::Stack(at + bias),
+            _ => return None,
+         }
+      },
+      value => value,
+   };
+   usize::try_from(locate::arg_offset(value)?).ok()
+}
+
+/// What the last store into the frame slot `slot` (entry `sp` plus it) put
+/// there, for a field address the serializer spilled and reloaded (macOS
+/// keeps a few of `CommandOption`'s across its calls).
+fn spilled(steps: &[Step], regs: &[Regs], slot: isize) -> Option<Val> {
+   let mut found = None;
+   for (step, before) in steps.iter().zip(regs) {
+      let stored = |base: Reg, offset: isize, values: &[Reg]| {
+         let Val::Stack(at) = before[usize::from(base)] else {
+            return None;
+         };
+         values
+            .iter()
+            .zip((0..).map(|word: isize| at + offset + word * 8))
+            .find(|&(_, to)| to == slot)
+            .map(|(&reg, _)| before[usize::from(reg)])
+      };
+      let value = match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } => stored(base, offset, &[reg]),
+         Op::StorePair {
+            values,
+            base,
+            offset,
+            size: 8,
+         } => stored(base, offset, &values),
+         _ => None,
+      };
+      if value.is_some() {
+         found = value;
+      }
+   }
+   found
 }
 
 /// A unit-variant serializer passes the type name as the key, the variant's

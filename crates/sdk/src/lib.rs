@@ -5,7 +5,7 @@
 //! The interface passes gateway events, tweaks, API endpoints, mount slots and
 //! decoration places by name, so a new one never changes it and plugins built
 //! before it keep loading. [`Event`], [`Tweak`], [`Api`], [`Slot`] and
-//! [`Decoration`] type the names this SDK knows.
+//! [`Decoration`] type the names this SDK knows, and [`SendOp`] the opcodes.
 
 pub use sunbird_sdk_macros::{
    Choice,
@@ -66,6 +66,7 @@ names! {
       MessageDeleteBulk = "MESSAGE_DELETE_BULK",
       GuildCreate = "GUILD_CREATE",
       GuildDelete = "GUILD_DELETE",
+      GuildMemberUpdate = "GUILD_MEMBER_UPDATE",
       GuildEmojisUpdate = "GUILD_EMOJIS_UPDATE",
       GuildStickersUpdate = "GUILD_STICKERS_UPDATE",
       ChannelCreate = "CHANNEL_CREATE",
@@ -80,6 +81,45 @@ names! {
       PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
       CallCreate = "CALL_CREATE",
       CallDelete = "CALL_DELETE",
+   }
+}
+
+/// Opcodes of frames the client sends, for `gateway_send::intercept`. Any other
+/// opcode works too, except Identify (2) and Resume (6), which carry the
+/// session's credentials.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendOp {
+   Heartbeat,
+   PresenceUpdate,
+   VoiceStateUpdate,
+   RequestGuildMembers,
+}
+
+impl SendOp {
+   /// The opcode the host takes.
+   #[must_use]
+   pub const fn op(self) -> u32 {
+      match self {
+         Self::Heartbeat => 1,
+         Self::PresenceUpdate => 3,
+         Self::VoiceStateUpdate => 4,
+         Self::RequestGuildMembers => 8,
+      }
+   }
+}
+
+impl TryFrom<u32> for SendOp {
+   type Error = u32;
+
+   fn try_from(op: u32) -> Result<Self, u32> {
+      match op {
+         1 => Ok(Self::Heartbeat),
+         3 => Ok(Self::PresenceUpdate),
+         4 => Ok(Self::VoiceStateUpdate),
+         8 => Ok(Self::RequestGuildMembers),
+         other => Err(other),
+      }
    }
 }
 
@@ -111,6 +151,8 @@ names! {
       /// opens the profile popout, which fetches it. Mobile fetches it and
       /// hands it to response hooks, so the mention can redraw.
       OpenUnloadedUsers = "open-unloaded-users",
+      /// Every reaction you add is a super reaction. Desktop only.
+      SuperReactions = "super-reactions",
       NoHaptics = "no-haptics",
       SpotifyKeepPlayingInVoice = "spotify-keep-playing-in-voice",
       SpotifyKeepActivityWhenIdle = "spotify-keep-activity-when-idle",
@@ -119,9 +161,18 @@ names! {
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
+      /// The compositor draws the window's titlebar and frame, and Discord drops its own window
+      /// buttons. Applies to windows opened after it is taken, so from the next start. Linux only.
+      NativeTitlebar = "native-titlebar",
       /// New and deleted messages appear and disappear without fading.
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
+      /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
+      /// sends. x86-64 and macOS.
+      CtrlEnterSend = "ctrl-enter-send",
+      /// A GIF chosen in the picker goes into the message box as its link instead of being
+      /// sent. Desktop.
+      GifPaste = "gif-paste",
    }
 }
 
@@ -162,6 +213,8 @@ names! {
       Badges = "badges",
       /// `/users/@me/relationships`
       Relationships = "relationships",
+      /// `/channels/{channel}/messages/{message}/reactions/{emoji}/@me`
+      Reaction = "reaction",
    }
 }
 
@@ -183,8 +236,17 @@ names! {
    Decoration {
       /// A line under a message's content. The id is the message's.
       MessageContent = "message-content",
+      /// A line under a message's content, its text taken as Discord markup (mentions,
+      /// emojis, timestamps and markdown) in the message's server and channel. Desktop draws it
+      /// like a message, and phones as plain text with names. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      MessageContentMarkup = "message-content-markup",
       /// After a message's timestamp, on phones. Desktop draws it under the content.
       MessageHeader = "message-header",
+      /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
+      /// tint mixes into the text's own color with its alpha as the share, and the author's name
+      /// keeps its color.
+      MessageText = "message-text",
       /// After a name in the member and DM lists. The id is the user's.
       MemberName = "member-name",
       /// After the author's name in message headers. The id is the user's.

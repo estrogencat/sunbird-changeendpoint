@@ -10,9 +10,11 @@ use exports::sunbird::plugin::{
 };
 use sunbird::plugin::{
    commands::{
+      Argument,
       Command,
       Parameter,
       ParameterKind,
+      Suggestion,
       declare,
    },
    entities::Message,
@@ -822,6 +824,14 @@ impl Plugin for GifNames {
             required:    true,
          }],
       );
+      if let Some(gif) = &gif
+         && let Err(err) = gif.suggest("name")
+      {
+         sunbird::plugin::log::write(
+            sunbird::plugin::log::Level::Warn,
+            &format!("/namedgif suggests no names ({err})"),
+         );
+      }
       let gifs = command(Hook::LibraryCommand, "gifs", "Opens your named GIFs", &[]);
       HELD.with_borrow_mut(|held| {
          held._name = name;
@@ -916,12 +926,41 @@ impl Plugin for GifNames {
       }
       let name = args.trim().trim_matches(':');
       if name.is_empty() {
-         return Outcome::Reply("Name a GIF, like /gif jolly. /gifs lists them".to_owned());
+         return Outcome::Reply("Name a GIF, like /namedgif jolly. /gifs lists them".to_owned());
       }
       match find(name) {
          Some(gif) => Outcome::Send(gif.url),
          None => Outcome::Reply(format!("No GIF named :{name}:. /gifs lists yours")),
       }
+   }
+
+   /// Saved names for `/namedgif`, those starting with what was typed first.
+   async fn suggestions(
+      _tag: u32,
+      _parameter: String,
+      typed: String,
+      _arguments: Vec<Argument>,
+      _place: Place,
+   ) -> Vec<Suggestion> {
+      let typed = typed.trim().trim_matches(':').to_lowercase();
+      SAVED.with_borrow(|saved| {
+         let (starting, containing) = saved
+            .gifs
+            .iter()
+            .filter(|gif| gif.name.contains(&typed))
+            .partition::<Vec<_>, _>(|gif| gif.name.starts_with(&typed));
+         starting
+            .into_iter()
+            .chain(containing)
+            .take(25)
+            .map(|gif| {
+               Suggestion {
+                  label: format!(":{}:", gif.name),
+                  value: gif.name.clone(),
+               }
+            })
+            .collect()
+      })
    }
 
    fn send(_tag: u32, text: String, _place: Place) -> Verdict {

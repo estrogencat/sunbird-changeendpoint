@@ -278,7 +278,10 @@ fn at_offset(value: i64) -> Found<usize> {
 /// The source `String` and the `f32` width, height and radius one of the
 /// render's calls takes: the String's pointer and length as consecutive
 /// integer arguments, the floats as consecutive float arguments. The media
-/// id travels next to a pointer the same way, so no String holds it.
+/// id travels next to a pointer the same way, so no String holds it. Only the
+/// calls taking the size are searched for the String, since the stack
+/// arguments read past a call's own can hold stale field copies (Linux
+/// 2.0.100825).
 fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
    let field = |v: Option<Val>| {
       match v {
@@ -286,9 +289,20 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
          _ => None,
       }
    };
+   let sized = |c: &flow::Call| {
+      c.floats()
+         .windows(3)
+         .filter_map(|w| {
+            let width = field(w[0])?;
+            (field(w[1]) == Some(width + 4) && field(w[2]) == Some(width + 8)).then_some(width)
+         })
+         .collect::<Vec<_>>()
+   };
+   let size = only(flow.calls.iter().flat_map(sized).collect(), "video sizes")?;
    let src = flow
       .calls
       .iter()
+      .filter(|c| sized(c).contains(&size))
       .flat_map(|c| c.ints().windows(2))
       .filter_map(|w| {
          let (ptr, len) = (field(w[0])?, field(w[1])?);
@@ -297,19 +311,7 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
             .flatten()
       })
       .collect();
-   let size = flow
-      .calls
-      .iter()
-      .flat_map(|c| c.floats().windows(3))
-      .filter_map(|w| {
-         let width = field(w[0])?;
-         (field(w[1]) == Some(width + 4) && field(w[2]) == Some(width + 8)).then_some(width)
-      })
-      .collect();
-   Ok((
-      at_offset(only(src, "video sources")?)?,
-      at_offset(only(size, "video sizes")?)?,
-   ))
+   Ok((at_offset(only(src, "video sources")?)?, at_offset(size)?))
 }
 
 /// The render's `into_any(out, root)` calls on its return slot each follow
@@ -736,7 +738,7 @@ fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Fo
       .and_then(|f| f.calls().first().copied())
       .ok_or("keyed component constructor makes no calls")?;
    Ok(PosterStar {
-      cover: cover(&body, &flow, cover_id(ix, abi, &flow, shared)?)?,
+      cover: play_cover(ix, abi, &body, &flow, shared)?,
       node_new: node_new(ix, render)?,
       component: node_component(ix, abi, keyed)?,
       push,
@@ -795,13 +797,50 @@ fn video_builder_call(ix: &Index<'_>, body: &Body, flow: &Flow) -> Found<usize> 
    only(found, "video builder calls")
 }
 
+/// Where the renderer's cover gets its last child, see [`cover`]. 2.0.100825
+/// builds the cover in a helper the renderer calls, which loads the id.
+fn play_cover(ix: &Index<'_>, abi: Abi, body: &Body, flow: &Flow, shared: usize) -> Found<usize> {
+   let inline = cover_id(ix, abi, flow, shared).and_then(|id| cover(body, flow, id));
+   if inline.is_ok() {
+      return inline;
+   }
+   let called = flow
+      .calls
+      .iter()
+      .filter_map(|c| c.target)
+      .collect::<Vec<_>>();
+   let mut helpers = ix
+      .text(PLAY_COVER)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .filter_map(|(site, _)| ix.function(site).map(|func| func.start))
+      .filter(|start| called.contains(start))
+      .collect::<Vec<_>>();
+   helpers.sort_unstable();
+   helpers.dedup();
+   let sites = helpers
+      .into_iter()
+      .filter_map(|helper| {
+         let body = Body::at(ix, abi, helper)?;
+         let flow = body.flow(ix);
+         cover(&body, &flow, cover_id(ix, abi, &flow, shared).ok()?).ok()
+      })
+      .collect::<Vec<_>>();
+   if sites.is_empty() {
+      return inline;
+   }
+   only(sites, "play cover helpers")
+}
+
+const PLAY_COVER: &[u8] = b"attachment-play-cover";
+
 /// The renderer's call naming its cover: `(node, "attachment-play-cover",
 /// len)`, through a helper that first makes the id a `SharedString` with
 /// `shared`. The cover's children name it too, as the group whose hover they
 /// follow, through helpers that take more arguments. Returns the call's index
 /// in `flow.calls`.
 fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize> {
-   const ID: &[u8] = b"attachment-play-cover";
+   const ID: &[u8] = PLAY_COVER;
    let more = abi.reg(3);
    let sites = flow
       .calls
@@ -821,15 +860,29 @@ fn cover_id(ix: &Index<'_>, abi: Abi, flow: &Flow, shared: usize) -> Found<usize
                i.op_kind(n) == OpKind::Register && i.op_register(n).full_register() == more
             })
          });
-         (three && callee.calls().first() == Some(&shared)).then_some(at)
+         let makes_id = callee.calls().iter().position(|&call| call == shared);
+         three.then_some((at, makes_id?))
       })
+      .collect::<Vec<_>>();
+   // 2.0.100825 looks the node up before making the id, where the group's
+   // helpers make it first.
+   let first = sites
+      .iter()
+      .filter(|&&(_, made)| made == 0)
+      .map(|&(at, _)| at)
       .collect();
-   only(sites, "play cover ids")
+   let second = sites
+      .iter()
+      .filter(|&&(_, made)| made == 1)
+      .map(|&(at, _)| at)
+      .collect();
+   only(first, "play cover ids").or_else(|err| only(second, "play cover ids").map_err(|_| err))
 }
 
 /// The cover's last `child(cover, node)`: of the calls on the cover's handle
 /// after its id that take another node, those to the callee made more than
-/// once, the image's and the overlay's. Without such calls, the id's.
+/// once, the image's and the overlay's, else the last of them. Without such
+/// calls, the id's.
 fn cover(body: &Body, flow: &Flow, id: usize) -> Found<usize> {
    let Some(cover @ Val::Ret(_)) = flow.calls[id].int(0) else {
       return Err("play cover is not a node handle".to_owned());
@@ -846,10 +899,13 @@ fn cover(body: &Body, flow: &Flow, id: usize) -> Found<usize> {
       .filter(|calls| calls.len() >= 2)
       .map(|calls| calls[0])
       .collect::<Vec<_>>();
-   let child = match repeated[..] {
-      [] => return at_usize(body.code[flow.calls[id].index].ip()),
-      [child] => child,
-      _ => return Err(format!("{} play cover child adders", repeated.len())),
+   let child = match (&repeated[..], &adds[..]) {
+      ([], []) => return at_usize(body.code[flow.calls[id].index].ip()),
+      // 2.0.100825 adds the image from its source through another call, and
+      // only the overlay as a node.
+      ([], [.., last]) => return at_usize(body.code[last.index].ip()),
+      (&[child], _) => child,
+      (..) => return Err(format!("{} play cover child adders", repeated.len())),
    };
    let last = adds
       .iter()

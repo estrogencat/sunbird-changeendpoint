@@ -32,7 +32,7 @@ def matching [filter?: string] {
 def stop-phoenix [] {
    # Regular Discord is also Discord.exe, so only kill the one under DiscordPhoenix.
    ps -l
-   | where name in [Discord.exe DiscordDevelopment.exe] and ($it.command | str contains DiscordPhoenix)
+   | where name in [Discord.exe DiscordDevelopment.exe DiscordCanary.exe] and ($it.command | str contains DiscordPhoenix)
    | each {|p| kill -f $p.pid }
    | ignore
    sleep 500ms

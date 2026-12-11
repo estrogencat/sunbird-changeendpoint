@@ -147,6 +147,8 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   #[serde(default)]
+   restart:     bool,
 }
 
 impl Manifest {
@@ -157,7 +159,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 22] = [
+const GRANTED: [(&str, Option<Permission>); 23] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -178,6 +180,7 @@ const GRANTED: [(&str, Option<Permission>); 22] = [
    ("http", Some(Permission::Http)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
+   ("gateway-send", Some(Permission::GatewaySend)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -190,7 +193,8 @@ pub struct Guest {
    table:    ResourceTable,
    /// What each held switch holds, by setting key.
    holds:    BTreeMap<String, imports::Held>,
-   gif_handler: bool,
+   gif_handler:   bool,
+   voice_handler: bool,
    blocking: bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -228,7 +232,13 @@ pub struct Exports {
    messages:      Option<handlers::messages_handler::Guest>,
    commands:      Option<handlers::commands_handler::Guest>,
    arguments:     Option<handlers::arguments_handler::Guest>,
+   suggestions:   Option<handlers::suggestions_handler::Guest>,
+   invocations:   Option<handlers::invocations_handler::Guest>,
+   option_hints:  Option<handlers::option_suggestions_handler::Guest>,
    gif:           Option<handlers::gif_handler::Guest>,
+   voice:         Option<handlers::voice_join_handler::Guest>,
+   account:       Option<handlers::account_handler::Guest>,
+   gateway_send:  Option<handlers::gateway_send_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -259,7 +269,13 @@ impl Exports {
          messages:      optional!(messages_handler),
          commands:      optional!(commands_handler),
          arguments:     optional!(arguments_handler),
+         suggestions:   optional!(suggestions_handler),
+         invocations:   optional!(invocations_handler),
+         option_hints:  optional!(option_suggestions_handler),
          gif:           optional!(gif_handler),
+         voice:         optional!(voice_join_handler),
+         account:       optional!(account_handler),
+         gateway_send:  optional!(gateway_send_handler),
       })
    }
 }
@@ -660,6 +676,7 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         restart:     manifest.restart,
       };
       let token = token();
       let plugin = Arc::new(Plugin {
@@ -704,7 +721,8 @@ impl Host {
          session:  Arc::downgrade(&session),
          table:    ResourceTable::new(),
          holds:    BTreeMap::new(),
-         gif_handler: false,
+         gif_handler:   false,
+         voice_handler: false,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
@@ -733,6 +751,7 @@ impl Host {
             return;
          }
          store.data_mut().gif_handler = instance.gif.is_some();
+         store.data_mut().voice_handler = instance.voice.is_some();
          session.start(Live { store, instance });
          *state = Lifecycle::Running {
             session: Arc::clone(&session),
@@ -914,6 +933,9 @@ impl Host {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      // The new session loads its native libraries again, whose `init` runs
+      // on the same image and expects the old hooks gone.
+      crate::native::unload(name);
       self.restart(&plugin, token);
    }
 
@@ -978,6 +1000,22 @@ impl Host {
             }
          })
       }));
+   }
+
+   /// Tells every running plugin that exports `account-handler` that `user`
+   /// came to the front.
+   pub fn account_switched(&self, user: u64) {
+      let plugins = lock(&self.plugins).values().cloned().collect::<Vec<_>>();
+      for session in plugins.iter().filter_map(|plugin| plugin.session()) {
+         session.run(Box::new(move |accessor, instance| {
+            Box::pin(async move {
+               match instance.account.as_ref() {
+                  Some(handler) => handler.call_switched(accessor, user).await,
+                  None => Ok(()),
+               }
+            })
+         }));
+      }
    }
 
    /// Each running plugin's settings choices, for `plugins.json`.
@@ -1062,6 +1100,7 @@ impl Plugin {
          if let Lifecycle::Running { session, .. } = old {
             session.close();
          }
+         crate::native::unload(name);
          return;
       };
       log::error!("[{name}] trapped, restarting in {wait:?}: {err:#}");
@@ -1071,6 +1110,7 @@ impl Plugin {
       if let Lifecycle::Running { session, .. } = old {
          session.close();
       }
+      crate::native::unload(name);
       let (Some(exec), Some(host)) = (session::exec(), host()) else {
          return;
       };

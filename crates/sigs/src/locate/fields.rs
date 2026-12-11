@@ -50,6 +50,7 @@ pub struct TextFields {
    pub weak_drop:           usize,
    pub text_get:            usize,
    pub set_value:           usize,
+   pub set_value_arg:       ValueArg,
    pub update_entity_dyn:   usize,
    pub arc_drop_slow:       usize,
    pub text_input_new:      usize,
@@ -57,6 +58,18 @@ pub struct TextFields {
    pub text_area_new:       usize,
    pub text_area_into_any:  usize,
    pub layout:              FieldLayout,
+}
+
+/// How `FieldState::set_value` takes the `&String` it sets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum ValueArg {
+   /// `(field, value: &String, window, cx)`.
+   Borrowed,
+   /// `(field, value: &String, cx)`: 101056 dropped the window.
+   Windowless,
+   /// `(field, data, len, window, cx)`: Windows arm64 2498 passes the
+   /// string's data and length in place of the reference.
+   Promoted,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -127,6 +140,13 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
    let (app_entities, entity_map_get) =
       entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
+   let set_value_arg = value_arg(ix, &ix.func(set_value.func)?).ok_or_else(|| {
+      format!(
+         "FieldState::set_value {:#x} takes none of (field, &String, window, cx), (field, \
+          &String, cx) and (field, data, len, window, cx)",
+         set_value.func
+      )
+   })?;
 
    let (text_input_into_any, text_input_size) = into_any(ix, "text_input::TextInput")?;
    let (text_area_into_any, text_area_size) = into_any(ix, "text_area::TextArea")?;
@@ -183,6 +203,7 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
       weak_drop: single.weak_drop,
       text_get,
       set_value: set_value.func,
+      set_value_arg,
       update_entity_dyn: set_value.update_entity_dyn,
       arc_drop_slow: set_value.arc_drop_slow,
       text_input_new,
@@ -431,7 +452,7 @@ fn cx_new(ix: &Index<'_>, ctor: usize, inner: usize, name: &str) -> Found<CxNew>
 /// Whether `steps`, or the small function their first call reaches (Linux
 /// arm64), add one to a counter at `[app + 0x100..]`: x86's `inc qword ptr`,
 /// or a load, add and store back.
-fn bumps(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
+pub(crate) fn bumps(ix: &Index<'_>, steps: &[Step], app: Reg) -> bool {
    const COUNTER: isize = 0x100;
    let increments = |steps: &[Step]| {
       steps.iter().enumerate().any(|(at, step)| {
@@ -504,14 +525,8 @@ fn weak_offset(ix: &Index<'_>, entity_downgrade: usize) -> Option<usize> {
          .take(CHECK)
          .take_while(|next| next.writes & 1 << reg == 0)
          .any(|next| {
-            match (next.op, next.native) {
-               (Op::Cmp { reg: tested, value }, _) => tested == reg && value == u64::MAX,
-               // `cmn x, #1`, which has no `Op` of its own.
-               (_, Native::Arm64(Insn::Other(word))) => {
-                  word & 0xFFFF_FC1F == 0xB100_041F && (word >> 5) & 31 == u32::from(reg)
-               },
-               _ => false,
-            }
+            // arm64 tests with `cmn x, #1`, a compare with `u64::MAX` too.
+            matches!(next.op, Op::Cmp { reg: tested, value } if tested == reg && value == u64::MAX)
          });
       let weak = usize::try_from(offset).ok()?;
       (base == entity && checked && weak + 8 <= layout::ENTITY).then_some(weak)
@@ -677,10 +692,113 @@ fn pick_set_value(
    Ok(first)
 }
 
+/// How `set_value` takes its value, as the runtime calls it, from how it
+/// reads it before its first call, and the app it reads through the `Context`
+/// its last argument points to, which a callee-saved register keeps across
+/// that call.
+///
+/// [`ValueArg::Borrowed`] reads the data and length 8 and 16 bytes into its
+/// second argument. [`ValueArg::Promoted`] hands its second and third
+/// arguments, the data and length, straight to its first call.
+fn value_arg(ix: &Index<'_>, func: &Func<'_>) -> Option<ValueArg> {
+   /// The reads come within the opening instructions.
+   const HEAD: usize = 32;
+   let steps = func.flat_steps();
+   let steps = &steps[..steps.len().min(HEAD)];
+   let holds = |set: u32, reg: Reg| set & 1 << reg != 0;
+   let app_read = |cx: u32, step: &Step| {
+      let Op::Load {
+         base,
+         offset: 0,
+         size: 8,
+         ..
+      } = step.op
+      else {
+         return false;
+      };
+      holds(cx, base)
+   };
+
+   // The value and `cx`.
+   let reads_string = |cx: Reg| {
+      let (mut data, mut len, mut app) = (false, false, false);
+      track_args(ix, steps, [ix.isa.arg(1)?, cx], |step, [values, contexts]| {
+         match step.op {
+            Op::Load {
+               base,
+               offset,
+               size: 8,
+               ..
+            } if holds(values, base) => {
+               data |= offset == 8;
+               len |= offset == 16;
+            },
+            Op::LoadPair {
+               base,
+               offset: 8,
+               size: 8,
+               ..
+            } if holds(values, base) => (data, len) = (true, true),
+            _ => {},
+         }
+         app |= app_read(contexts, step);
+      });
+      Some(data && len && app)
+   };
+   if reads_string(ix.isa.arg(3)?)? {
+      return Some(ValueArg::Borrowed);
+   }
+   if reads_string(ix.isa.arg(2)?)? {
+      return Some(ValueArg::Windowless);
+   }
+
+   // The data, the length and `cx`.
+   let promoted = [ix.isa.arg(1)?, ix.isa.arg(2)?, ix.isa.arg(4)?];
+   let (first, second) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let (mut called, mut passed, mut app) = (false, false, false);
+   track_args(ix, steps, promoted, |step, [data, len, contexts]| {
+      if matches!(step.op, Op::Call(_)) && !called {
+         called = true;
+         passed = holds(data, first) && holds(len, second);
+      }
+      app |= app_read(contexts, step);
+   });
+   (passed && app).then_some(ValueArg::Promoted)
+}
+
+/// Runs `visit` on each of `steps` with, for each of `args`, the registers
+/// still holding its value at entry: moves copy it, and writes and calls
+/// clobber it.
+fn track_args<const N: usize>(
+   ix: &Index<'_>,
+   steps: &[Step],
+   args: [Reg; N],
+   mut visit: impl FnMut(&Step, [u32; N]),
+) {
+   let mut held = args.map(|reg| 1u32 << reg);
+   for step in steps {
+      visit(step, held);
+      let mut clobbered = step.writes;
+      if matches!(step.op, Op::Call(_)) {
+         clobbered |= ix.isa.caller_saved();
+      }
+      for set in &mut held {
+         let moved = match step.op {
+            Op::Move { dst, src } if *set & 1 << src != 0 => Some(dst),
+            _ => None,
+         };
+         *set &= !clobbered;
+         if let Some(dst) = moved {
+            *set |= 1 << dst;
+         }
+      }
+   }
+}
+
 /// `<T as IntoElement>::into_any_element`, the one small loader of the name
 /// `T` that copies `T` once (its size in the third argument right before a
 /// `memcpy` call, through the GOT on Linux), and that size.
-fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
+pub(crate) fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
    let len = ix.isa.arg(2).ok_or("no third argument register")?;
    let found = super::hosted_type(ix, hosted)
       .into_iter()
@@ -696,7 +814,8 @@ fn into_any(ix: &Index<'_>, hosted: &str) -> Found<(usize, usize)> {
                   return None;
                };
                let size = usize::try_from(value).ok()?;
-               let copies = steps[at + 1..].iter().take(2).any(calls);
+               // arm64 2.0.101321 sets up two more registers before the copy.
+               let copies = steps[at + 1..].iter().take(3).any(calls);
                (reg == len && copies && (0x40..0x2000).contains(&size)).then_some(size)
             })
             .collect::<Vec<_>>();

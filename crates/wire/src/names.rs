@@ -14,10 +14,11 @@ pub enum Method {
    MediaPickerRelease,
    TimingSet,
    AppStateSetTheme,
+   KeyboardDismiss,
 }
 
 impl Method {
-   pub const ALL: [Self; 9] = [
+   pub const ALL: [Self; 10] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -27,6 +28,7 @@ impl Method {
       Self::MediaPickerRelease,
       Self::TimingSet,
       Self::AppStateSetTheme,
+      Self::KeyboardDismiss,
    ];
 
    #[must_use]
@@ -41,6 +43,7 @@ impl Method {
          Self::MediaPickerRelease => "MediaPicker.release",
          Self::TimingSet => "Timing.set",
          Self::AppStateSetTheme => "AppState.setTheme",
+         Self::KeyboardDismiss => "Keyboard.dismiss",
       }
    }
 

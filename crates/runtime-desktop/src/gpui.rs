@@ -44,6 +44,7 @@ use phoenix_sigs::{
       gpui_layout::{
          GpuiLayout,
          StyleOffsets,
+         TextLine,
       },
       select,
       svg::{
@@ -56,6 +57,8 @@ use phoenix_sigs::{
 mod catalog;
 mod chrome;
 mod general;
+pub mod hosted;
+mod markup;
 mod page;
 mod plugin_page;
 mod plugins;
@@ -175,6 +178,8 @@ impl<const N: usize> Scratch<N> {
 
 pub type RawDiv = Scratch<{ layout::DIV_CAP }>;
 type RawSwitch = Scratch<{ layout::SCRATCH_CAP }>;
+/// A GPUI `ElementId`, 0x28 bytes, padded to [`Scratch`]'s alignment.
+pub type ElementIdBuf = Scratch<0x30>;
 pub type RawButton = Scratch<{ layout::SCRATCH_CAP }>;
 
 #[repr(C, align(8))]
@@ -277,6 +282,12 @@ pub fn gpui_rems(rems: f32) -> u64 {
    (u64::from(rems.to_bits()) << 32) | 1
 }
 
+/// `px` at Discord's 100% zoom, where a rem is 16px, as rems that follow the
+/// zoom like Discord's own message text.
+pub fn zoomed(px: f32) -> u64 {
+   gpui_rems(px / 16.0)
+}
+
 /// Encodes `Some(Length::Definite(DefiniteLength::Fraction(f)))`, a share of
 /// the parent like [`W_FULL`].
 pub fn fraction(f: f32) -> u64 {
@@ -285,6 +296,8 @@ pub fn fraction(f: f32) -> u64 {
 
 /// `CursorStyle::PointingHand`.
 const CURSOR_POINTING_HAND: u8 = 5;
+/// `Position::Absolute`.
+const POSITION_ABSOLUTE: u8 = 1;
 
 /// A press on a plain element made clickable by [`Builder::clickable`]. It is
 /// zero-sized, so the action's id plus one rides in its data pointer, which
@@ -543,6 +556,8 @@ enum Action {
    ImportThemeFile,
    ImportThemeUrl,
    DeleteTheme(String),
+   /// Opens a theme's `@param` settings.
+   ThemeSettings(String),
    OpenThemesFolder,
    OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
@@ -780,6 +795,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ImportThemeFile => themes::import_file(),
          Action::ImportThemeUrl => themes::import_url(),
          Action::DeleteTheme(file) => themes::delete(file),
+         Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {
@@ -1032,6 +1048,16 @@ impl Style {
       }
    }
 
+   /// `Some(UnderlineStyle)` or `Some(StrikethroughStyle)`, `thickness` pixels
+   /// thick in the text's own color.
+   pub fn text_line(&self, line: TextLine, thickness: f32) {
+      self.put(line.at + line.color, [0u32; 5]);
+      self.put(line.at + line.thickness, thickness);
+      if let Some(wavy) = line.wavy {
+         self.put(line.at + wavy, 0u8);
+      }
+   }
+
    pub fn shared_string(&self, field: usize, value: SharedString) {
       self.put(field, value);
    }
@@ -1055,6 +1081,9 @@ impl Style {
 struct Builder {
    sym:   &'static GpuiSymbols,
    theme: chrome::Theme,
+   /// Encodes text and icon sizes given in px: [`gpui_px`], or [`zoomed`]
+   /// under messages.
+   size:  fn(f32) -> u64,
 }
 
 impl Builder {
@@ -1062,6 +1091,15 @@ impl Builder {
       Self {
          sym,
          theme: chrome::Theme::live(),
+         size: gpui_px,
+      }
+   }
+
+   /// `self` with its text and icon sizes following Discord's zoom.
+   fn zoomed(self) -> Self {
+      Self {
+         size: zoomed,
+         ..self
       }
    }
 
@@ -1091,11 +1129,15 @@ impl Builder {
    }
 
    fn h_row(&self, gap_px: f32, space_between: bool) -> RawDiv {
+      self.h_row_gap(gpui_px(gap_px), space_between)
+   }
+
+   fn h_row_gap(&self, gap: u64, space_between: bool) -> RawDiv {
       const ALIGN_CENTER: u8 = 4;
       const JUSTIFY_SPACE_BETWEEN: u8 = 6;
       let mut d = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut d, |s| {
-         s.lengths(&s.at.gap, gpui_px(gap_px));
+         s.lengths(&s.at.gap, gap);
          s.set(s.at.align_items, ALIGN_CENTER);
          if space_between {
             s.set(s.at.justify_content, JUSTIFY_SPACE_BETWEEN);
@@ -1416,11 +1458,30 @@ impl Builder {
       font_px: f32,
       weight: Option<f32>,
    ) -> Option<RawDiv> {
+      self.text_line_sized(
+         text,
+         color_hsla,
+         (self.size)(font_px),
+         (self.size)(font_px + 4.0),
+         weight,
+      )
+   }
+
+   /// [`Self::text_line_weighted`] taking encoded [`gpui_px`] or [`gpui_rems`]
+   /// lengths for `font_size` and `line_height`.
+   fn text_line_sized(
+      &self,
+      text: &str,
+      color_hsla: [f32; 4],
+      font_size: u64,
+      line_height: u64,
+      weight: Option<f32>,
+   ) -> Option<RawDiv> {
       let str_into_any = self.sym.str_into_any?;
       let mut line_div = self.raw_div();
       self.style_div(&mut line_div, |s| {
-         s.length(s.at.font_size, gpui_px(font_px));
-         s.length(s.at.line_height, gpui_px(font_px + 4.0));
+         s.length(s.at.font_size, font_size);
+         s.length(s.at.line_height, line_height);
          s.hsla(s.at.text_color, color_hsla);
          if let (Some(field), Some(weight)) = (s.at.font_weight, weight) {
             // `Some(FontWeight(weight))`, laid out as `Some(f32)`.
@@ -1835,11 +1896,20 @@ pub fn supports_accessories() -> bool {
       .is_some_and(|s| s.div_push_any.is_some() && s.str_into_any.is_some())
 }
 
+/// One accessory line under a message: plain `text`, or its `markup`.
+pub struct Line {
+   pub text:   String,
+   pub color:  Option<u32>,
+   pub markup: Option<Arc<crate::markup::Prepared>>,
+}
+
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
 /// accessory lines underneath and an optional tinted left accent bar.
 pub fn wrap_with_accessories(
    sret: *mut RawAnyElement,
-   lines: &[(String, Option<u32>)],
+   header: &[Piece],
+   message: u64,
+   lines: &[Line],
    tint: Option<u32>,
 ) -> bool {
    let muted = crate::mana_theme::color_to_hsla(
@@ -1853,7 +1923,7 @@ pub fn wrap_with_accessories(
    if sym.div_push_any.is_none() || sym.str_into_any.is_none() {
       return false;
    }
-   let b = Builder::new(sym);
+   let b = Builder::new(sym).zoomed();
 
    // SAFETY: takes ownership of the original rendered `AnyElement` out of
    // `sret`; we write the replacement `AnyElement` back into `sret` before
@@ -1866,8 +1936,6 @@ pub fn wrap_with_accessories(
       // The text color is inherited by child text runs.
       b.style_div(&mut outer, |s| {
          s.hsla(s.at.text_color, hsla);
-         s.length(s.at.border_widths[3], gpui_px(3.0));
-         s.hsla(s.at.border_color, hsla);
          // A faint wash of the tint behind the whole row.
          let [h, sat, l, _] = hsla;
          s.solid_background([h, sat, l, 0.12]);
@@ -1879,16 +1947,30 @@ pub fn wrap_with_accessories(
       return false;
    }
 
-   if !lines.is_empty() {
+   if !header.is_empty() || !lines.is_empty() {
       let mut acc_box = b.v_stack(2.0);
-      // Indent accessories under the message text column.
+      // Indent accessories under the message text column, which starts
+      // 4.5rem into the row: 72px at 100% zoom and 79px at 110%, as Discord's
+      // zoom sets the rem size.
       b.style_div(&mut acc_box, |s| {
          let [_, right, bottom, left] = s.at.padding;
-         s.length(right, gpui_px(16.0));
-         s.length(bottom, gpui_px(4.0));
-         s.length(left, gpui_px(72.0));
+         s.length(right, gpui_rems(1.0));
+         s.length(bottom, gpui_rems(0.25));
+         s.length(left, gpui_rems(4.5));
       });
-      for (text, color) in lines {
+      if !header.is_empty() {
+         acc_box = b.push_div(acc_box, inline_row(&b, header, 12.0));
+      }
+      for Line {
+         text,
+         color,
+         markup,
+      } in lines
+      {
+         if let Some(markup) = markup {
+            acc_box = b.push_div(acc_box, markup::draw(&b, markup, message, *color));
+            continue;
+         }
          let hsla = color.map_or(muted, argb_to_hsla);
          for subline in text.lines() {
             if subline.is_empty() {
@@ -1900,6 +1982,19 @@ pub fn wrap_with_accessories(
          }
       }
       outer = b.push_div(outer, acc_box);
+   }
+
+   if let Some(argb) = tint {
+      // A left border would push the row's content 3px right of untinted
+      // rows, so the accent bar floats over the row's edge instead.
+      let mut bar = b.raw_div();
+      b.style_div(&mut bar, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&[s.at.inset[0], s.at.inset[2], s.at.inset[3]], gpui_px(0.0));
+         s.length(s.at.size[0], gpui_px(3.0));
+         s.solid_background(argb_to_hsla(argb));
+      });
+      outer = b.push_div(outer, bar);
    }
 
    b.write_any(outer, sret);
@@ -1979,6 +2074,12 @@ pub struct Icon {
    pub frames:   Arc<[&'static str]>,
    pub frame_ms: u32,
    pub color:    Option<u32>,
+   /// An image the plugin may load, drawn as it is in place of the frames
+   /// where [`inline_row`] can draw images.
+   pub uri:      Option<Arc<str>>,
+   /// The image's corner radius in pixels, at most half its size, which
+   /// draws it round.
+   pub radius:   u8,
 }
 
 impl Icon {
@@ -2290,6 +2391,11 @@ pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
 /// `radius`, as an `AnyElement`. A source that parses as a URL is fetched by
 /// GPUI's HTTP client, anything else is read through Discord's asset loader.
 pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<RawAnyElement> {
+   image_sized(source, gpui_px(width), gpui_px(height), gpui_px(radius))
+}
+
+/// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
+fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -2321,9 +2427,9 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
          ptr: style,
          at:  &sym.layout.style,
       };
-      s.length(s.at.size[0], gpui_px(width));
-      s.length(s.at.size[1], gpui_px(height));
-      s.lengths(&s.at.corner_radii, gpui_px(radius));
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
+      s.lengths(&s.at.corner_radii, radius);
       s.float(s.at.flex_shrink, 0.0);
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
@@ -2382,34 +2488,60 @@ fn svg_icon(
 }
 
 /// `pieces` side by side in a row: each piece's icons when it has any and
-/// they can be drawn, else its text.
+/// they can be drawn, else its text. An icon's image is drawn in place of its
+/// SVG where the render's `App` is known ([`with_app`]) or not needed.
 fn inline_row(b: &Builder, pieces: &[Piece], font_px: f32) -> RawDiv {
    inline_row_weighted(b, pieces, font_px, None)
 }
 
-/// [`inline_row`] with its text at `weight`.
+/// The text size of pieces after a member's or DM recipient's name, in px at
+/// 100% zoom.
+pub const NAME_PIECE_PX: f32 = 13.0;
+
+/// The box an icon gets in a row of `font_px` text, in px at 100% zoom.
+pub const fn icon_px(font_px: f32) -> f32 {
+   font_px + 3.0
+}
+
+/// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
+/// gaps follow Discord's zoom.
 fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
-   let mut row = b.h_row(4.0, false);
+   let size = icon_px(font_px);
+   let icon_size = zoomed(size);
+   let mut row = b.h_row_gap(zoomed(4.0), false);
    for piece in pieces {
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
       if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
-         let mut icons = b.h_row(2.0, false);
+         let mut icons = b.h_row_gap(zoomed(2.0), false);
          for icon in &piece.icons {
-            if icon.frames.len() > 1 {
-               DREW_ANIMATED.set(true);
-            }
-            let mut icon = svg_icon(
-               b,
-               svg,
-               icon.path(),
-               gpui_px(font_px + 3.0),
-               icon.color.map_or(hsla, argb_to_hsla),
-            );
-            b.push_any(&mut icons, &mut icon);
+            let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
+            let image = icon
+               .uri
+               .as_deref()
+               .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
+            let mut element = image.unwrap_or_else(|| {
+               if icon.frames.len() > 1 {
+                  DREW_ANIMATED.set(true);
+               }
+               svg_icon(
+                  b,
+                  svg,
+                  icon.path(),
+                  icon_size,
+                  icon.color.map_or(hsla, argb_to_hsla),
+               )
+            });
+            b.push_any(&mut icons, &mut element);
          }
          row = b.push_div(row, icons);
       } else if !piece.text.is_empty()
-         && let Some(line) = b.text_line_weighted(&piece.text, hsla, font_px, weight)
+         && let Some(line) = b.text_line_sized(
+            &piece.text,
+            hsla,
+            zoomed(font_px),
+            zoomed(font_px + 4.0),
+            weight,
+         )
       {
          row = b.push_div(row, line);
       }
@@ -2436,8 +2568,8 @@ pub fn take_animation_drawn() -> bool {
 }
 
 /// Adds `pieces` as one more child of a `Div` Discord built by value, like the
-/// member name's row right after the name, `lead` pixels after the child
-/// before them.
+/// member name's row right after the name, `lead` pixels (at 100% zoom) after
+/// the child before them.
 pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
    let Some(sym) = SYMBOLS.get() else {
       return false;
@@ -2449,9 +2581,9 @@ pub fn append_pieces(div: *mut c_void, pieces: &[Piece], lead: f32) -> bool {
       return false;
    }
    let b = Builder::new(sym);
-   let mut row = inline_row(&b, pieces, 13.0);
+   let mut row = inline_row(&b, pieces, NAME_PIECE_PX);
    if lead > 0.0 {
-      b.style_div(&mut row, |s| s.length(s.at.padding[3], gpui_px(lead)));
+      b.style_div(&mut row, |s| s.length(s.at.padding[3], zoomed(lead)));
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    b.write_any(row, any.as_mut_ptr());
@@ -2514,7 +2646,8 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
       return false;
    }
    let b = Builder::new(sym);
-   let mut row = b.h_row(gap, false);
+   let gap = zoomed(gap);
+   let mut row = b.h_row_gap(gap, false);
    if !start.is_empty() {
       row = b.push_div(row, inline_row(&b, start, 13.0));
    }
@@ -2537,7 +2670,7 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
       });
       let mut tail = inline_row(&b, end, 13.0);
       b.style_div(&mut tail, |s| s.float(s.at.flex_shrink, 0.0));
-      let mut spread = b.h_row(gap, true);
+      let mut spread = b.h_row_gap(gap, true);
       b.style_div(&mut spread, |s| s.length(s.at.size[0], W_FULL));
       spread = b.push_div(spread, row);
       row = b.push_div(spread, tail);
@@ -2550,31 +2683,6 @@ pub fn decorate_label(slot: *mut RawAnyElement, start: &[Piece], end: &[Piece], 
 // Sunbird Categorized Native GPUI Settings Page
 // ---------------------------------------------------------------------------
 
-const DESKTOP_FULL: &[&str] = &[
-   "silent-typing",
-   "message-latency",
-   "message-logger",
-   "no-profile-themes",
-   "no-reply-mention",
-   "spoiler-mode",
-   "text-replace",
-   "view-raw",
-   "global-badges",
-   "dearrow",
-   "translate",
-   "clear-urls",
-   "fix-embeds",
-   "platform-indicators",
-   "disable-call-idle",
-   "font-changer",
-   "collapse-channels",
-   "desktop-themes",
-   "fakenitro",
-   "member-count",
-   "read-all",
-   "view-icons",
-];
-
 const DESKTOP_PARTIAL: &[&str] = &["hide-composer-buttons", "reviewdb"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2582,20 +2690,18 @@ enum DesktopCompat {
    Full,
    Partial,
    Unsupported,
-   Unverified,
 }
 
 impl DesktopCompat {
    fn of(name: &str, platform: &phoenix_runtime::PluginPlatform) -> Self {
       if !platform.supported() {
          Self::Unsupported
-      } else if !matches!(platform, phoenix_runtime::PluginPlatform::All) || DESKTOP_FULL.contains(&name)
+      } else if matches!(platform, phoenix_runtime::PluginPlatform::All)
+         && DESKTOP_PARTIAL.contains(&name)
       {
-         Self::Full
-      } else if DESKTOP_PARTIAL.contains(&name) {
          Self::Partial
       } else {
-         Self::Unverified
+         Self::Full
       }
    }
 
@@ -2604,7 +2710,6 @@ impl DesktopCompat {
          Self::Full => None,
          Self::Partial => Some("Partial Desktop"),
          Self::Unsupported => Some("Unsupported"),
-         Self::Unverified => Some("Unverified"),
       }
    }
 
@@ -2616,8 +2721,6 @@ impl DesktopCompat {
          Self::Partial => Some(([0.10, 0.85, 0.52, 0.14], [0.11, 0.92, 0.72, 1.0])),
          // Soft violet/purple — distinct from neutral buttons and red Remove
          Self::Unsupported => Some(([0.76, 0.72, 0.62, 0.18], [0.76, 0.86, 0.82, 1.0])),
-         // Soft sky blue
-         Self::Unverified => Some(([0.58, 0.78, 0.60, 0.14], [0.58, 0.88, 0.80, 1.0])),
       }
    }
 }
@@ -2673,7 +2776,7 @@ impl CatalogGroup {
          None => "Show All",
          Some(Self::Desktop) => "Desktop Ready",
          Some(Self::Partial) => "Partial Desktop Support",
-         Some(Self::Other) => "Unsupported & Unverified",
+         Some(Self::Other) => "Unsupported",
       }
    }
 
@@ -2681,7 +2784,7 @@ impl CatalogGroup {
       match DesktopCompat::of(&item.name, &item.platform) {
          DesktopCompat::Full => Self::Desktop,
          DesktopCompat::Partial => Self::Partial,
-         DesktopCompat::Unsupported | DesktopCompat::Unverified => Self::Other,
+         DesktopCompat::Unsupported => Self::Other,
       }
    }
 }

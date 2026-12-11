@@ -1,17 +1,9 @@
 name: check
-# Runs every locator the runtime uses (`sigscan check`) against current Discord
-# builds, so an update that breaks one shows up here before users hit it.
-# Android builds are the tracker's latest alpha, the channel Phoenix ships on.
-# Desktop builds are the two web/discord.json pins for each platform, the pin
-# and its `previous`, which are what a release is tested with: their packages
-# come from Discord's updater by the pinned URL and SHA-256, cached by SHA-256
-# (scripts/check-discord.sh). Gerrit patchsets arrive as review/** pushes.
+# Runs every locator the runtime uses (`sigscan check`) against the tracker's
+# latest Android alpha each day, the channel Phoenix ships on, so a new build
+# that breaks one shows up here before users hit it. Patch sets check the
+# pinned builds in circus (the flake's locators-* checks).
 on:
-  push:
-    branches: ['review/**']
-    paths: ['crates/hook/**', 'crates/sigs/**', 'crates/sigscan/**', 'crates/loader/**', 'crates/runtime-desktop/**', 'web/discord.json', 'scripts/check-discord.sh', 'Cargo.*', 'flake.*', '.github/workflows/check.yml']
-  pull_request:
-    paths: ['crates/hook/**', 'crates/sigs/**', 'crates/sigscan/**', 'crates/loader/**', 'crates/runtime-desktop/**', 'web/discord.json', 'scripts/check-discord.sh', 'Cargo.*', 'flake.*', '.github/workflows/check.yml']
   schedule:
     - cron: '17 6 * * *'
   workflow_dispatch:
@@ -19,7 +11,7 @@ permissions:
   contents: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  cancel-in-progress: false
 env:
   TRACKER: https://tracker.vendetta.rocks/tracker
 jobs:
@@ -51,54 +43,3 @@ jobs:
             check "$alpha $abi" "$abi.so"
           done
           exit $missed
-  desktop:
-    name: desktop (${{ matrix.platform }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: [windows-x86_64, windows-aarch64, linux-x86_64, linux-aarch64, macos-aarch64, macos-x86_64]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - id: pins
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          jq -r --arg p "$PLATFORM" '.distros[$p] // {} | "pin=\(.sha256 // "")", "previous=\(.previous.sha256 // "")"' web/discord.json >> "$GITHUB_OUTPUT"
-      # Each package is 200 to 350 MB, and a SHA-256 names one build for good.
-      - if: steps.pins.outputs.pin != ''
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: distro/${{ steps.pins.outputs.pin }}.distro
-          key: discord-distro-${{ steps.pins.outputs.pin }}
-      - if: steps.pins.outputs.previous != ''
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: distro/${{ steps.pins.outputs.previous }}.distro
-          key: discord-distro-${{ steps.pins.outputs.previous }}
-      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: sigscan
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: nix develop --command cargo build --profile dev-fast -p sigscan
-      - name: sigscan check
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: nix shell nixpkgs#brotli --command sh scripts/check-discord.sh "$PLATFORM" target/dev-fast/sigscan distro
-  # The macOS loader opens Desktop Phoenix's access gate by rewriting signed
-  # code, which only a Mac can build and test.
-  macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked --no-deps -p phoenix-hook -p phoenix-sigs -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader -p sigscan -- -D warnings
-      - run: cargo test --locked --profile dev-fast -p phoenix-hook -p phoenix-sigs -p phoenix-runtime -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader
-      - run: cargo build --locked --profile dev-fast -p phoenix-loader

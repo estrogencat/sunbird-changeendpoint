@@ -8,7 +8,8 @@
 //! A library exports `sunbird_native_init(*const Api) -> i32` (0 on success),
 //! optionally `sunbird_native_unload()`, and the functions `call` names as
 //! [`Call`]. Libraries stay mapped once loaded (a thread may still run their
-//! code), so a reload calls `init` again on the same image.
+//! code), so a reload calls `init` again on the same image, after
+//! `sunbird_native_unload` ran and every hook came off.
 //!
 //! A library that also exports `sunbird_native_early(*const Api) -> i32` gets
 //! it from the loader's constructor on later starts, before Discord's own code
@@ -68,11 +69,11 @@ pub const ABI_VERSION: u32 = 1;
 /// `unhook`, so Sunbird knows which plugin's library hooked what.
 #[repr(C)]
 pub struct Api {
-   pub version:      u32,
-   pub context:      usize,
+   pub version:       u32,
+   pub context:       usize,
    /// Logs `text` (UTF-8, `len` bytes) as the plugin: 0 error, 1 warn, 2 info,
    /// 3 debug.
-   pub log:          unsafe extern "C" fn(context: usize, level: u32, text: *const u8, len: usize),
+   pub log:           unsafe extern "C" fn(context: usize, level: u32, text: *const u8, len: usize),
    /// Hooks `target` with Sunbird's own `ShadowHook`, which refuses a second
    /// hook on one function. The original's entry lands in `original` before
    /// the jump is written, so `original` stays valid while hooked. Returns 0
@@ -84,7 +85,7 @@ pub struct Api {
       original: *mut *mut c_void,
    ) -> i32,
    /// Removes the hook on `target`. Returns 0 on success.
-   pub unhook:       unsafe extern "C" fn(context: usize, target: *mut c_void) -> i32,
+   pub unhook:        unsafe extern "C" fn(context: usize, target: *mut c_void) -> i32,
    /// Answers `what` (UTF-8, `len` bytes) through `reply`, as [`Call`] does.
    /// Returns 0 when it knows `what`. `home` is Sunbird's home folder, and on
    /// Desktop `draw-hooked` is `true` once [`Api::observe_draw`] callbacks
@@ -100,17 +101,17 @@ pub struct Api {
    /// 1 before it draws, then with 0 after. A draw can nest inside another,
    /// into a texture the outer draw shows. `None` stops it. Returns 0 on
    /// success.
-   pub observe_draw: unsafe extern "C" fn(context: usize, callback: Option<DrawCallback>) -> i32,
+   pub observe_draw:  unsafe extern "C" fn(context: usize, callback: Option<DrawCallback>) -> i32,
    /// Asks every visible window for a frame, which presents its last scene
    /// again when it is set to.
-   pub redraw:       unsafe extern "C" fn(context: usize),
+   pub redraw:        unsafe extern "C" fn(context: usize),
    /// The index of the host app's code as `phoenix_sigs::index::Parts`, for
    /// `Index::from_parts` in the library's own copy of `phoenix-sigs`, so a
    /// library locates what it patches without indexing Discord again. Built
    /// the first time any library asks, which takes seconds on Desktop, so ask
    /// from a thread of your own and keep what you locate. Null when the code
    /// can't be indexed here. Valid for the life of the process.
-   pub index:        unsafe extern "C" fn(context: usize) -> *const c_void,
+   pub index:         unsafe extern "C" fn(context: usize) -> *const c_void,
    /// Replies, as [`Call`] does, the JSON this library saved under `name`
    /// (UTF-8, `len` bytes) with [`Api::cache`], while the host binary and
    /// this library are the ones it was saved with. Addresses inside the host
@@ -146,6 +147,15 @@ pub struct Api {
    /// its UI. When `pace_with_display != 0`, Wayland chains the next frame on
    /// the compositor's frame callback.
    pub present_again: unsafe extern "C" fn(context: usize, pace_with_display: i32),
+   /// Says whether this library draws behind Discord's window
+   /// (`drawing != 0`), or why it stopped (`reason`, UTF-8, `len` bytes, may
+   /// be null). While no library draws there, a theme with a background
+   /// shader shows its surfaces opaque, so Discord never turns see-through.
+   /// Sunbird forgets it on unload. Builds without it answer nothing to
+   /// `query("backdrop")`, so ask that before reading this field. Returns 0
+   /// on success.
+   pub backdrop:
+      unsafe extern "C" fn(context: usize, drawing: i32, reason: *const u8, len: usize) -> i32,
 }
 
 /// How a library answers: `reply(slot, bytes, len)` copies the bytes.
@@ -169,6 +179,31 @@ struct Library {
    /// Started by [`load_early`] and not loaded by its plugin since.
    awaiting: bool,
    hooks:    Vec<Hooked>,
+   behind:   Behind,
+}
+
+/// What a library said about drawing behind Discord's window.
+#[derive(Clone, PartialEq, Eq)]
+enum Behind {
+   /// Nothing: it never asked whether it can say so.
+   Unsaid,
+   /// It asked, and hasn't drawn yet.
+   Waiting,
+   Drawing,
+   Stopped(Option<String>),
+}
+
+/// Whether a native library draws behind Discord's window, which a theme with
+/// a background shader needs so its translucent surfaces have something
+/// opaque under them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Backdrop {
+   /// A live library draws there.
+   Drawn,
+   /// No live library draws there yet.
+   Waiting,
+   /// The library drawing there stopped, for this reason.
+   Stopped(String),
 }
 
 #[cfg(inline_hooks)]
@@ -184,6 +219,9 @@ static GENERATIONS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 /// Plugins and `<plugin>/<hash>` libraries asked this run, so a reload or a
 /// "Not now" doesn't ask again.
 static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// Plugins whose native code the user didn't allow when asked this run, or
+/// that couldn't be asked.
+static DECLINED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Plugins the user accepted this run, whose libraries are accepted as they
 /// load until the plugin updates.
 static PINNING: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
@@ -208,9 +246,35 @@ static ANIMATING: Mutex<BTreeSet<usize>> = Mutex::new(BTreeSet::new());
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Accepted {
    /// Hashes of the libraries it may load.
+   #[serde(default)]
    libraries: BTreeSet<String>,
    /// Hashes of the libraries it loaded while on, which [`load_early`] starts.
+   #[serde(default)]
    running:   BTreeSet<String>,
+}
+
+/// One plugin's entry in `native.json`, as this build writes it or as builds
+/// before per-library consent did: the hashes of the libraries it loaded
+/// while on, accepted with the plugin.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Stored {
+   PerPlugin(BTreeSet<String>),
+   PerLibrary(Accepted),
+}
+
+impl From<Stored> for Accepted {
+   fn from(stored: Stored) -> Self {
+      match stored {
+         Stored::PerPlugin(running) => {
+            Self {
+               libraries: running.clone(),
+               running,
+            }
+         },
+         Stored::PerLibrary(accepted) => accepted,
+      }
+   }
 }
 
 /// Each plugin whose native code the user accepted.
@@ -239,8 +303,24 @@ fn consent_path() -> Option<PathBuf> {
 fn accepted() -> Consent {
    consent_path()
       .and_then(|path| std::fs::read(path).ok())
-      .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-      .unwrap_or_default()
+      .map_or_else(Consent::default, |bytes| read_consent(&bytes))
+}
+
+/// `native.json`'s consent, in either format, so an older file still counts
+/// what the user accepted and isn't asked about again on every start.
+fn read_consent(bytes: &[u8]) -> Consent {
+   match serde_json::from_slice::<BTreeMap<String, Stored>>(bytes) {
+      Ok(stored) => {
+         stored
+            .into_iter()
+            .map(|(plugin, stored)| (plugin, stored.into()))
+            .collect()
+      },
+      Err(err) => {
+         log::error!("native.json: {err}");
+         Consent::default()
+      },
+   }
 }
 
 fn store(consent: &Consent) {
@@ -290,6 +370,27 @@ pub fn grant(plugin: &str, permissions: Permissions) -> Permissions {
       ask(plugin, None);
    }
    Permissions::Declared(declared)
+}
+
+/// Whether the user turned down `plugin`'s native code this run, or wasn't
+/// shown the question, and hasn't accepted it since.
+#[must_use]
+pub fn declined(plugin: &str) -> bool {
+   DECLINED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .contains(plugin)
+      && !accepted().contains_key(plugin)
+}
+
+/// Asks again whether `plugin` may run native code, after a "Not Now" this
+/// run.
+pub fn ask_again(plugin: &str) {
+   ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .remove(plugin);
+   ask(plugin, None);
 }
 
 /// Whether the user accepted `plugin`'s native code. Wasm plugins import the
@@ -366,8 +467,19 @@ fn ask(plugin: &str, library: Option<&str>) {
       ]);
       log::info!("{plugin} asks to run native code {library:?}: {picked:?}");
       if !matches!(picked, Ok(Some(0))) {
+         if library.is_none() {
+            DECLINED
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .insert(plugin.clone());
+            platform.backdrop_changed();
+         }
          return;
       }
+      DECLINED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .remove(&plugin);
       let mut consent = accepted();
       let accepted = consent.entry(plugin.clone()).or_default();
       match library {
@@ -509,6 +621,7 @@ fn register(owner: &str, sha256: &str, handle: usize, awaiting: bool) -> usize {
       live: true,
       awaiting,
       hooks: Vec::new(),
+      behind: Behind::Unsaid,
    });
    libraries.len() - 1
 }
@@ -520,6 +633,7 @@ fn retire(id: usize, unload: bool) {
       let mut libraries = LIBRARIES.lock().unwrap_or_else(PoisonError::into_inner);
       libraries.get_mut(id).map_or((None, Vec::new()), |library| {
          let live = std::mem::replace(&mut library.live, false);
+         library.behind = Behind::Unsaid;
          (
             (live && unload).then_some(library.handle),
             std::mem::take(&mut library.hooks),
@@ -539,6 +653,7 @@ fn retire(id: usize, unload: bool) {
    for (target, hook) in hooks {
       detach(target, hook);
    }
+   backdrop_changed();
 }
 
 const fn api(id: usize) -> Api {
@@ -556,6 +671,86 @@ const fn api(id: usize) -> Api {
       cache:         cache_from,
       keep_frames:   keep_frames_from,
       present_again: present_again_from,
+      backdrop:      backdrop_from,
+   }
+}
+
+/// Whether a live library draws behind Discord's window. A library that
+/// never said, from before [`Api::backdrop`], counts as drawing while it has
+/// a draw callback, as Sunbird trusted it before.
+#[must_use]
+pub fn backdrop() -> Backdrop {
+   let drawn = DRAWS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .map(|&(id, _)| id)
+      .collect::<BTreeSet<_>>();
+   let libraries = LIBRARIES.lock().unwrap_or_else(PoisonError::into_inner);
+   let live = || {
+      libraries
+         .iter()
+         .enumerate()
+         .filter(|(_, library)| library.live)
+   };
+   if live().any(|(id, library)| {
+      library.behind == Behind::Drawing || (library.behind == Behind::Unsaid && drawn.contains(&id))
+   }) {
+      return Backdrop::Drawn;
+   }
+   live()
+      .find_map(|(_, library)| {
+         match &library.behind {
+            Behind::Stopped(Some(reason)) => Some(Backdrop::Stopped(reason.clone())),
+            _ => None,
+         }
+      })
+      .unwrap_or(Backdrop::Waiting)
+}
+
+/// Tells the platform that what [`backdrop`] or consent answers may have
+/// changed. Off the caller's thread, which can be inside a window's draw.
+fn backdrop_changed() {
+   let spawned = std::thread::Builder::new()
+      .name("sunbird-backdrop".to_owned())
+      .spawn(|| {
+         if let Some(platform) = crate::platform() {
+            platform.backdrop_changed();
+         }
+      });
+   if let Err(err) = spawned {
+      log::warn!("native: telling the platform about the backdrop: {err}");
+   }
+}
+
+unsafe extern "C" fn backdrop_from(
+   context: usize,
+   drawing: i32,
+   reason: *const u8,
+   len: usize,
+) -> i32 {
+   let reason = (!reason.is_null()).then(|| {
+      // SAFETY: the library passes `len` readable bytes.
+      String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(reason, len) }).into_owned()
+   });
+   let behind = if drawing != 0 {
+      Behind::Drawing
+   } else {
+      Behind::Stopped(reason)
+   };
+   let changed = LIBRARIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get_mut(context)
+      .filter(|library| library.live)
+      .map(|library| std::mem::replace(&mut library.behind, behind.clone()) != behind);
+   match changed {
+      Some(true) => {
+         backdrop_changed();
+         0
+      },
+      Some(false) => 0,
+      None => -1,
    }
 }
 
@@ -638,6 +833,7 @@ unsafe extern "C" fn observe_draw_from(context: usize, callback: Option<DrawCall
          .unwrap_or_else(PoisonError::into_inner)
          .push((context, callback));
    }
+   backdrop_changed();
    0
 }
 
@@ -836,7 +1032,7 @@ unsafe extern "C" fn redraw_from(_context: usize) {
 }
 
 unsafe extern "C" fn query_from(
-   _context: usize,
+   context: usize,
    what: *const u8,
    len: usize,
    reply: Reply,
@@ -849,6 +1045,27 @@ unsafe extern "C" fn query_from(
    let what = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(what, len) });
    let answer = match what.as_ref() {
       "home" => home().map(|home| home.to_string_lossy().into_owned()),
+      // Reads as a promise to call `backdrop`, so this library stops
+      // counting as drawing just for having a draw callback.
+      "backdrop" => {
+         let said = {
+            let mut libraries = LIBRARIES.lock().unwrap_or_else(PoisonError::into_inner);
+            libraries
+               .get_mut(context)
+               .filter(|library| library.live)
+               .map(|library| {
+                  let unsaid = library.behind == Behind::Unsaid;
+                  if unsaid {
+                     library.behind = Behind::Waiting;
+                  }
+                  unsaid
+               })
+         };
+         if said == Some(true) {
+            backdrop_changed();
+         }
+         said.map(|_| "1".to_owned())
+      },
       what => crate::platform().and_then(|platform| platform.native_query(what)),
    };
    let Some(answer) = answer else {
@@ -1041,13 +1258,32 @@ pub(crate) fn load(owner: &str, url: &str, sha256: &str) -> Result<usize, String
    // SAFETY: `handle` is live, and the export has the documented signature.
    let init = unsafe { symbol::<Init>(handle, "sunbird_native_init") }
       .ok_or("the library exports no sunbird_native_init")?;
+   // `init` runs again on the same image, which forgets what an earlier
+   // `init` hooked, so an earlier load still live (a reload that skipped
+   // `unload`) comes off first, or its hooks would refuse the new ones.
+   let earlier = LIBRARIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .enumerate()
+      .filter(|(_, library)| {
+         library.owner == owner && library.sha256 == sha256 && library.live && !library.awaiting
+      })
+      .map(|(id, _)| id)
+      .collect::<Vec<_>>();
+   for id in earlier {
+      log::warn!("[{owner}] native library loaded again while live, unloading it first");
+      retire(id, true);
+   }
    // The entry `load_early` made keeps the hooks its early setup added.
    let early = LIBRARIES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .iter_mut()
       .enumerate()
-      .find(|(_, library)| library.owner == owner && library.sha256 == sha256 && library.live)
+      .find(|(_, library)| {
+         library.owner == owner && library.sha256 == sha256 && library.live && library.awaiting
+      })
       .map(|(id, library)| {
          library.awaiting = false;
          id
@@ -1275,4 +1511,29 @@ pub fn add_api<'js>(ctx: &Ctx<'js>, plugin: &str, native: &Object<'js>) -> rquic
       )?,
    )?;
    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::read_consent;
+
+   #[test]
+   fn reads_consent_from_before_per_library_consent() {
+      let hash = "a".repeat(64);
+      let consent = read_consent(format!(r#"{{"shader-background": ["{hash}"]}}"#).as_bytes());
+      let plugin = &consent["shader-background"];
+      assert!(plugin.libraries.contains(&hash));
+      assert!(plugin.running.contains(&hash));
+   }
+
+   #[test]
+   fn reads_consent_per_library() {
+      let hash = "b".repeat(64);
+      let consent = read_consent(
+         format!(r#"{{"p": {{"libraries": ["{hash}"], "running": []}}, "q": {{}}}}"#).as_bytes(),
+      );
+      assert!(consent["p"].libraries.contains(&hash));
+      assert!(consent["p"].running.is_empty());
+      assert!(consent["q"].libraries.is_empty());
+   }
 }

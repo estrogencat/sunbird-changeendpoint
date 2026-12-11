@@ -80,6 +80,21 @@ type GridFn<const N: usize> = unsafe extern "C" fn(
    usize,
    *mut c_void,
 ) -> Mask<N>;
+/// [`GridFn`] where the grid takes the badge's element id as a `&str` before
+/// `cx`.
+type NamedGridFn<const N: usize> = unsafe extern "C" fn(
+   *const u8,
+   *const u8,
+   *const usize,
+   usize,
+   *const u8,
+   f32,
+   usize,
+   usize,
+   *const u8,
+   usize,
+   *mut c_void,
+) -> Mask<N>;
 type LayerFn<const N: usize> = unsafe extern "C" fn(*mut Mask<N>, *mut Layer) -> Mask<N>;
 type SourceFn = unsafe extern "C" fn(*const u8, usize) -> Source;
 type FolderIdFn = unsafe extern "C" fn(*const u8, usize, u64) -> Id;
@@ -91,8 +106,8 @@ static ICONS: RwLock<Vec<(u64, u64, Arc<str>)>> = RwLock::new(Vec::new());
 static ANY: AtomicBool = AtomicBool::new(false);
 static HOOKED: OnceLock<Hooked> = OnceLock::new();
 
-/// `original` and `layer` are a [`GridFn`] and a [`LayerFn`] for the mask
-/// size whose [`grid`] is hooked.
+/// `original` and `layer` are a [`GridFn`] (or [`NamedGridFn`] for
+/// [`grid_named`]) and a [`LayerFn`] for the mask size whose detour is hooked.
 struct Hooked {
    original:  usize,
    layer:     usize,
@@ -100,6 +115,8 @@ struct Hooked {
    folder_id: FolderIdFn,
    id:        IdLayout,
    image:     u16,
+   /// Where the layer's fields start past its source.
+   gap:       usize,
 }
 
 /// Runs before `server_list` hooks the entry the locator reads.
@@ -115,9 +132,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          return;
       },
    };
-   let detour = match MASK_SIZES.iter().position(|&size| size == found.mask_size) {
-      Some(0) => grid::<{ MASK_SIZES[0] }> as *const () as usize,
-      Some(1) => grid::<{ MASK_SIZES[1] }> as *const () as usize,
+   let size = MASK_SIZES.iter().position(|&size| size == found.mask_size);
+   let detour = match (size, found.takes_name) {
+      (Some(0), false) => grid::<{ MASK_SIZES[0] }> as *const () as usize,
+      (Some(1), false) => grid::<{ MASK_SIZES[1] }> as *const () as usize,
+      (Some(0), true) => grid_named::<{ MASK_SIZES[0] }> as *const () as usize,
+      (Some(1), true) => grid_named::<{ MASK_SIZES[1] }> as *const () as usize,
       _ => {
          log::warn!(
             "folder icons: no buffer for a {:#x} byte mask",
@@ -148,6 +168,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       folder_id,
       id,
       image: found.layout.image,
+      gap: found.layout.fields - SOURCE_BYTES,
    });
    log::info!("folder icons: hooked the folder grid @ {:#x}", found.grid);
 }
@@ -207,11 +228,12 @@ impl Hooked {
          .rev()
          .find(|&&(_, held, _)| held == key)
          .map(|(.., url)| Arc::clone(url))?;
-      Some((url, layer(self.image, slide)))
+      Some((url, layer(self.image, self.gap, slide)))
    }
 }
 
-fn layer(image: u16, slide: f32) -> Layer {
+/// Discord leaves the `gap` bytes before the fields zero.
+fn layer(image: u16, gap: usize, slide: f32) -> Layer {
    #[expect(
       clippy::cast_possible_truncation,
       clippy::cast_sign_loss,
@@ -224,7 +246,8 @@ fn layer(image: u16, slide: f32) -> Layer {
    };
    // Kind, four corner radii, x and y, width and height.
    let fields: [u16; FIELDS] = [image, 0, 0, 0, 0, 0, slide, TILE, TILE];
-   for (into, field) in layer.fields.as_chunks_mut().0.iter_mut().zip(fields) {
+   let after = layer.fields.get_mut(gap..).unwrap_or_default();
+   for (into, field) in after.as_chunks_mut().0.iter_mut().zip(fields) {
       *into = field.to_ne_bytes();
    }
    layer
@@ -246,13 +269,53 @@ unsafe extern "C" fn grid<const N: usize>(
    // The jump is written just before `HOOKED` is set, all before Discord
    // runs.
    let hooked = HOOKED.wait();
+   // SAFETY: `install` hooked this detour for a grid without the name.
+   let original = unsafe { std::mem::transmute::<usize, GridFn<N>>(hooked.original) };
+   draw(hooked, id, slide, count, |count| {
+      // SAFETY: the trampoline runs the grid with Discord's own arguments,
+      // the server count aside.
+      unsafe { original(id, color, guilds, count, badge, slide, a5, a6, cx) }
+   })
+}
+
+/// [`grid`] for grids taking the badge's element id.
+unsafe extern "C" fn grid_named<const N: usize>(
+   id: *const u8,
+   color: *const u8,
+   guilds: *const usize,
+   count: usize,
+   badge: *const u8,
+   slide: f32,
+   a5: usize,
+   a6: usize,
+   name: *const u8,
+   name_len: usize,
+   cx: *mut c_void,
+) -> Mask<N> {
+   let hooked = HOOKED.wait();
+   // SAFETY: `install` hooked this detour for a grid taking the name.
+   let original = unsafe { std::mem::transmute::<usize, NamedGridFn<N>>(hooked.original) };
+   draw(hooked, id, slide, count, |count| {
+      // SAFETY: as in `grid`.
+      unsafe {
+         original(
+            id, color, guilds, count, badge, slide, a5, a6, name, name_len, cx,
+         )
+      }
+   })
+}
+
+/// Draws the folder through `original` with its servers, or with none and
+/// the picked image pushed on top.
+fn draw<const N: usize>(
+   hooked: &Hooked,
+   id: *const u8,
+   slide: f32,
+   count: usize,
+   original: impl Fn(usize) -> Mask<N>,
+) -> Mask<N> {
    // SAFETY: `install` hooked the instantiation for the located mask size.
-   let (original, push) = unsafe {
-      (
-         std::mem::transmute::<usize, GridFn<N>>(hooked.original),
-         std::mem::transmute::<usize, LayerFn<N>>(hooked.layer),
-      )
-   };
+   let push = unsafe { std::mem::transmute::<usize, LayerFn<N>>(hooked.layer) };
    let picked = if ANY.load(Ordering::Acquire) && !id.is_null() {
       panic::catch_unwind(AssertUnwindSafe(|| hooked.picked(id, slide)))
          .ok()
@@ -261,11 +324,9 @@ unsafe extern "C" fn grid<const N: usize>(
       None
    };
    let Some((url, mut layer)) = picked else {
-      // SAFETY: the trampoline runs the grid with Discord's own arguments.
-      return unsafe { original(id, color, guilds, count, badge, slide, a5, a6, cx) };
+      return original(count);
    };
-   // SAFETY: as above, with no servers to draw.
-   let mut mask = unsafe { original(id, color, guilds, 0, badge, slide, a5, a6, cx) };
+   let mut mask = original(0);
    // SAFETY: `url` is live UTF-8 for the call, and the source copies it.
    layer.source = unsafe { (hooked.source)(url.as_ptr(), url.len()) };
    // SAFETY: `mask` is the grid's own, `layer` holds a source and the fields

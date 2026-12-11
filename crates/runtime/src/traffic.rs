@@ -48,6 +48,9 @@ struct Exchange {
    response:         Option<Answer>,
    /// `None` where the platform does not read them, as for streamed bodies.
    response_headers: Option<Vec<Header>>,
+   /// Sent for a plugin rather than by Discord.
+   #[serde(skip_serializing_if = "std::ops::Not::not")]
+   plugin:           bool,
 }
 
 /// Headers whose values are credentials, matched without case.
@@ -125,6 +128,8 @@ struct Summary<'a> {
    status: Option<i32>,
    ms:     Option<u64>,
    size:   Option<usize>,
+   #[serde(skip_serializing_if = "std::ops::Not::not")]
+   plugin: bool,
 }
 
 fn log() -> MutexGuard<'static, VecDeque<Exchange>> {
@@ -152,6 +157,7 @@ pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -
       request_headers: headers(sent),
       response: None,
       response_headers: None,
+      plugin: false,
    };
    let mut log = log();
    if log.len() == MAX_ENTRIES {
@@ -160,6 +166,14 @@ pub fn start(method: &str, path: &str, sent: &[(String, String)], body: &[u8]) -
    log.push_back(entry);
    drop(log);
    Some(id)
+}
+
+/// Marks request `id` as one a plugin sent, unless it left the log.
+pub fn sent_for_plugin(id: u64) {
+   let mut log = log();
+   if let Some(entry) = log.iter_mut().rev().find(|entry| entry.id == id) {
+      entry.plugin = true;
+   }
 }
 
 /// Adds the response to request `id`, unless it left the log.
@@ -203,6 +217,7 @@ pub fn list() -> Reply {
                status: entry.response.as_ref().map(|answer| answer.status),
                ms:     entry.response.as_ref().map(|answer| answer.ms),
                size:   entry.response.as_ref().map(|answer| answer.body.size),
+               plugin: entry.plugin,
             }
          })
          .collect::<Vec<_>>(),

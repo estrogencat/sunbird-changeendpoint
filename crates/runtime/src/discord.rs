@@ -48,7 +48,7 @@ pub const AUTHORIZE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, flub::Error)]
 pub enum DiscordError {
-   #[error("Phoenix has not made an API request yet, so there is no session")]
+   #[error("Phoenix has not made an API request as this account yet, so there is no session")]
    NoSession,
    #[error("{path}: not a path under the API base")]
    Path { path: String },
@@ -170,6 +170,8 @@ pub enum RequestAction {
    Pass,
    Drop,
    Replace(Vec<u8>),
+   /// Answer the request with this status and body instead of sending it.
+   Respond { status: u16, body: Vec<u8> },
 }
 
 /// How long a request waits for `onRequest` promises before it is dropped.
@@ -376,31 +378,96 @@ struct Session {
    headers: Vec<(String, String)>,
 }
 
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+impl Session {
+   fn authorization(&self) -> Option<&str> {
+      authorization(&self.headers)
+   }
+}
+
+fn authorization(headers: &[(String, String)]) -> Option<&str> {
+   headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .map(|(_, value)| value.as_str())
+}
+
+/// Sessions kept, the least recently used dropped first. A credential only
+/// changes on sign-in, so this is many sign-ins per launch.
+const MAX_SESSIONS: usize = 16;
+
+/// Whose session a plugin's request goes out with.
+#[derive(Clone, Copy)]
+pub enum Account<'a> {
+   /// The one Discord's latest request carried, on a platform that signs one
+   /// account in at a time or can't tell which is in front.
+   Latest,
+   /// The one whose credential this says its account's client holds, and
+   /// never another account's. Desktop signs several accounts in at once, and
+   /// every client's requests pass the same transport, so a request carries
+   /// nothing but its credential to say which account sent it. The platform
+   /// compares it with the one the account's own client holds in memory,
+   /// never reading into either.
+   Holding(&'a dyn Fn(&str) -> bool),
+}
+
+/// Discord's sessions by credential, most recently used last.
+#[derive(Default)]
+struct Sessions {
+   list: Vec<Session>,
+}
+
+impl Sessions {
+   /// Keeps `base` and `headers` as the session of their credential, or
+   /// returns false for a request that carries none.
+   fn record(&mut self, base: &str, headers: Vec<(String, String)>) -> bool {
+      let Some(credential) = authorization(&headers) else {
+         return false;
+      };
+      if let Some(at) = self
+         .list
+         .iter()
+         .position(|session| session.authorization() == Some(credential))
+      {
+         self.list.remove(at);
+      } else if self.list.len() >= MAX_SESSIONS {
+         self.list.remove(0);
+      }
+      self.list.push(Session {
+         base: base.to_owned(),
+         headers,
+      });
+      true
+   }
+
+   fn latest(&self) -> Option<&Session> {
+      self.list.last()
+   }
+
+   /// The session `account` sends with.
+   fn of(&self, account: Account<'_>) -> Option<&Session> {
+      match account {
+         Account::Latest => self.latest(),
+         Account::Holding(holds) => {
+            self
+               .list
+               .iter()
+               .rev()
+               .find(|session| session.authorization().is_some_and(holds))
+         },
+      }
+   }
+}
+
+static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Mutex::default);
 
 /// A request whose response `onResponse` hooks wait for.
 pub struct InFlight {
-   method:  String,
-   path:    String,
-   hooks:   Vec<u64>,
-   /// The platform's own change to the body, made before the hooks run.
-   rewrite: Option<fn(Vec<u8>) -> Vec<u8>>,
-   /// The status delivered in place of the one that arrived, for a request
-   /// the platform answers itself.
-   status:  Option<u16>,
-   /// Runs once the hooks are done with that answer.
-   after:   Option<Box<dyn FnOnce() + Send>>,
-   at:      Instant,
+   method: String,
+   path:   String,
+   hooks:  Vec<u64>,
+   at:     Instant,
    /// Its id in the debug shell's network log.
-   logged:  Option<u64>,
-}
-
-impl InFlight {
-   /// The status the platform delivers in place of the one that arrived.
-   #[must_use]
-   pub const fn status(&self) -> Option<u16> {
-      self.status
-   }
+   logged: Option<u64>,
 }
 
 /// By the platform's id for the request.
@@ -418,28 +485,20 @@ fn record_session(url: &str, headers: &[(String, String)]) {
       .filter(|(name, _)| !PER_REQUEST.contains(&name.to_ascii_lowercase().as_str()))
       .cloned()
       .collect::<Vec<_>>();
-   if !headers
-      .iter()
-      .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-   {
-      return;
-   }
-   let mut session = SESSION.lock().unwrap_or_else(PoisonError::into_inner);
-   if session.is_none() {
+   let mut sessions = SESSIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let first = sessions.latest().is_none();
+   if sessions.record(base, headers) && first {
       log::info!("discord: API session found at {base}");
    }
-   *session = Some(Session {
-      base: base.to_owned(),
-      headers,
-   });
 }
 
 /// Whether one of Discord's own API requests has carried a session yet.
 #[must_use]
 pub fn signed_in() -> bool {
-   SESSION
+   SESSIONS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
+      .latest()
       .is_some()
 }
 
@@ -503,50 +562,10 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          method: method.to_owned(),
          path: path.to_owned(),
          hooks,
-         rewrite: None,
-         status: None,
-         after: None,
          at: Instant::now(),
          logged: None,
       }
    })
-}
-
-/// Like [`watch_response`], with `rewrite` changing the body before any hook
-/// sees it.
-#[must_use]
-pub fn watch_rewritten(
-   method: &str,
-   url: &str,
-   rewrite: fn(Vec<u8>) -> Vec<u8>,
-) -> Option<InFlight> {
-   let path = api_path(url)?;
-   Some(InFlight {
-      method:  method.to_owned(),
-      path:    path.to_owned(),
-      hooks:   matching_response_hooks(method, path),
-      rewrite: Some(rewrite),
-      status:  None,
-      after:   None,
-      at:      Instant::now(),
-      logged:  None,
-   })
-}
-
-/// The response to `method url` once the platform answers it itself with
-/// `status` and no body, which the hooks see in place of what arrived.
-/// `delivered` runs once they are done with it.
-#[must_use]
-pub fn watch_answered(
-   method: &str,
-   url: &str,
-   status: u16,
-   delivered: Box<dyn FnOnce() + Send>,
-) -> Option<InFlight> {
-   let mut in_flight = watch_rewritten(method, url, |_| Vec::new())?;
-   in_flight.status = Some(status);
-   in_flight.after = Some(delivered);
-   Some(in_flight)
 }
 
 /// Logs one of Discord's own requests in the debug shell's network log.
@@ -570,14 +589,11 @@ pub fn watch_logged(
    };
    let mut in_flight = watched.unwrap_or_else(|| {
       InFlight {
-         method:  method.to_owned(),
-         path:    path.to_owned(),
-         hooks:   Vec::new(),
-         rewrite: None,
-         status:  None,
-         after:   None,
-         at:      Instant::now(),
-         logged:  None,
+         method: method.to_owned(),
+         path:   path.to_owned(),
+         hooks:  Vec::new(),
+         at:     Instant::now(),
+         logged: None,
       }
    });
    in_flight.logged = Some(id);
@@ -620,24 +636,10 @@ pub fn take_response(id: u64) -> Option<InFlight> {
 /// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
-pub fn run_response_hooks(mut in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   let after = in_flight.after.take();
-   let answer = hooked_response(in_flight, status, body);
-   if let Some(after) = after {
-      after();
-   }
-   answer
-}
-
-fn hooked_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   let status = in_flight.status.map_or(status, i32::from);
+pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
    if let Some(id) = in_flight.logged {
       crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
    }
-   let body = match in_flight.rewrite {
-      Some(rewrite) => rewrite(body),
-      None => body,
-   };
    if in_flight.hooks.is_empty() {
       return (status, body);
    }
@@ -663,9 +665,13 @@ fn hooked_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec
       })
 }
 
-/// The URL and headers of a plugin's request to `path`: Discord's session
-/// headers, any of them replaced by `headers`.
+/// The URL and headers of a plugin's request to `path` as `account`.
+///
+/// They are its session headers, any of them replaced by `headers`. An
+/// account none of Discord's requests has signed in as yet has no session,
+/// and never borrows another account's.
 pub fn session_request(
+   account: Account<'_>,
    path: &str,
    headers: Vec<(String, String)>,
 ) -> Result<(String, Vec<(String, String)>), DiscordError> {
@@ -677,10 +683,11 @@ pub fn session_request(
    let Session {
       base,
       headers: mut merged,
-   } = SESSION
+   } = SESSIONS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .clone()
+      .of(account)
+      .cloned()
       .ok_or(DiscordError::NoSession)?;
    merged.retain(|(name, _)| {
       !headers
@@ -853,6 +860,93 @@ mod tests {
          later.poll(Waker::noop()),
          Some(RequestAction::Drop)
       ));
+   }
+
+   const BASE: &str = "https://discord.com/api/v9";
+
+   fn headers(credential: &str) -> Vec<(String, String)> {
+      vec![
+         ("Authorization".to_owned(), credential.to_owned()),
+         ("x-super-properties".to_owned(), "props".to_owned()),
+      ]
+   }
+
+   fn sessions(credentials: &[&str]) -> Mutex<Sessions> {
+      let mut sessions = Sessions::default();
+      for credential in credentials {
+         assert!(sessions.record(BASE, headers(credential)));
+      }
+      Mutex::new(sessions)
+   }
+
+   fn credential(session: Option<&Session>) -> Option<&str> {
+      session.and_then(Session::authorization)
+   }
+
+   #[test]
+   fn each_account_gets_its_own_session_whoever_spoke_last() {
+      let sessions = sessions(&["a-1", "b-1"]);
+      let sessions = sessions.lock().unwrap();
+      let first = |credential: &str| credential == "a-1";
+      let second = |credential: &str| credential == "b-1";
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&first))),
+         Some("a-1")
+      );
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&second))),
+         Some("b-1")
+      );
+      assert_eq!(credential(sessions.of(Account::Latest)), Some("b-1"));
+   }
+
+   #[test]
+   fn an_account_without_a_session_never_borrows_another() {
+      let sessions = sessions(&["b-1"]);
+      let first = |credential: &str| credential == "a-1";
+      assert!(
+         sessions
+            .lock()
+            .unwrap()
+            .of(Account::Holding(&first))
+            .is_none()
+      );
+      assert!(Sessions::default().latest().is_none());
+      // Once it signs in, its own requests give it one.
+      sessions.lock().unwrap().record(BASE, headers("a-1"));
+      let sessions = sessions.lock().unwrap();
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&first))),
+         Some("a-1")
+      );
+   }
+
+   #[test]
+   fn a_new_credential_for_the_same_account_takes_over() {
+      let sessions = sessions(&["a-1"]);
+      sessions.lock().unwrap().record(BASE, headers("a-2"));
+      let sessions = sessions.lock().unwrap();
+      // The client holds its newest credential once it has replaced one.
+      let first = |credential: &str| credential == "a-2";
+      assert_eq!(
+         credential(sessions.of(Account::Holding(&first))),
+         Some("a-2")
+      );
+   }
+
+   #[test]
+   fn requests_without_a_credential_keep_no_session() {
+      let mut sessions = Sessions::default();
+      assert!(!sessions.record(BASE, vec![(
+         "x-super-properties".to_owned(),
+         "p".to_owned()
+      )]));
+      assert!(sessions.latest().is_none());
+      for at in 0..=MAX_SESSIONS {
+         sessions.record(BASE, headers(&format!("a-{at}")));
+      }
+      assert_eq!(sessions.list.len(), MAX_SESSIONS);
+      assert_eq!(sessions.list[0].authorization(), Some("a-1"));
    }
 
    #[test]

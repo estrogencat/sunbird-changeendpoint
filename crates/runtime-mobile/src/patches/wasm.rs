@@ -2,7 +2,10 @@
 //! drawn where JS plugins' are. Their callbacks run in the wasm host.
 
 use std::{
-   collections::HashMap,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    sync::{
       LazyLock,
       Mutex,
@@ -85,6 +88,24 @@ fn submenus() -> MutexGuard<'static, HashMap<u64, Submenu>> {
    SUBMENUS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Decorators whose text is Discord markup, which phones show as plain text.
+static MARKUP: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+
+fn markup() -> MutexGuard<'static, HashSet<u64>> {
+   MARKUP.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `text` as plain text under message `id`, names and dates filled in.
+fn plain_markup(text: &str, id: u64) -> String {
+   use phoenix_runtime::markup;
+   let parsed = markup::parse(text);
+   let names = markup::names_for(&parsed, id, markup::Server::Unknown);
+   let now = std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map_or(0, |since| i64::try_from(since.as_secs()).unwrap_or(i64::MAX));
+   markup::plain(&parsed, &names, &markup::Clock::local(markup::hour12()), now)
+}
+
 fn owner(contribution: ContributionId) -> Option<Owned> {
    contributions()
       .iter()
@@ -125,12 +146,15 @@ fn take_down(owned: Owned) {
 /// Where phones draw `decoration`, if they do.
 const fn decorated(decoration: Decoration) -> Option<Target> {
    match decoration {
-      Decoration::MessageContent => Some(Target::Content),
+      Decoration::MessageContent | Decoration::MessageContentMarkup => Some(Target::Content),
       Decoration::MessageHeader => Some(Target::Timestamp),
       Decoration::MemberName => Some(Target::Member),
       Decoration::AuthorName => Some(Target::Author),
       Decoration::ProfileSection => Some(Target::Profile),
-      Decoration::ChannelStart | Decoration::ChannelEnd | Decoration::ServerTooltip => None,
+      Decoration::ChannelStart
+      | Decoration::ChannelEnd
+      | Decoration::ServerTooltip
+      | Decoration::MessageText => None,
    }
 }
 
@@ -138,6 +162,9 @@ pub fn decorator_added(decorator: &WasmDecorator) {
    let Some(target) = decorated(decorator.decoration) else {
       return;
    };
+   if decorator.decoration == Decoration::MessageContentMarkup {
+      markup().insert(decorator.id);
+   }
    stand_in(Owned::Decorator(decorator.id), Contribution {
       id: ContributionId::next(),
       plugin: decorator.plugin.clone(),
@@ -152,6 +179,7 @@ pub fn decorator_added(decorator: &WasmDecorator) {
 }
 
 pub fn decorator_removed(decorator: &WasmDecorator) {
+   markup().remove(&decorator.id);
    take_down(Owned::Decorator(decorator.id));
 }
 
@@ -250,7 +278,8 @@ pub fn mount_button(
    let target = match slot {
       MountSlot::ComposerActions => Target::Composer,
       MountSlot::HeaderActions => Target::Header,
-      MountSlot::ServerList | MountSlot::AccountActions | MountSlot::GifPicker => {
+      MountSlot::GifPicker => Target::GifPicker,
+      MountSlot::ServerList | MountSlot::AccountActions => {
          return Err(UiRefusal::NotOnThisPlatform);
       },
    };
@@ -324,13 +353,18 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
    let Some(Owned::Decorator(decorator)) = owner(contribution) else {
       return None;
    };
+   let is_markup = markup().contains(&decorator);
    let rendered = id
       .parse()
       .ok()
-      .and_then(|id| phoenix_runtime::wasm_decorate_with(decorator, id))
-      .map(|rendered| {
+      .and_then(|id| Some((id, phoenix_runtime::wasm_decorate_with(decorator, id)?)))
+      .map(|(id, rendered)| {
          Rendered {
-            text:  rendered.text(),
+            text:  if is_markup {
+               plain_markup(&rendered.text(), id)
+            } else {
+               rendered.text()
+            },
             color: rendered.color().map(i64::from),
             tint:  rendered.tint.map(i64::from),
             icons: rendered.icons().filter_map(|icon| icon.uri.clone()).collect(),

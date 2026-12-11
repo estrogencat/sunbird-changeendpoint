@@ -407,7 +407,10 @@ extern "C" fn render(
       // pointer, so 0 is no element.
       // SAFETY: the original filled what `out` points to.
       let drawn = unsafe { out.cast::<usize>().read_unaligned() } != 0;
-      gpui::wrap_with_rows(out, drawn, &rows, FONT_PX, Some(FONT_WEIGHT));
+      // `cx` is the render's `&mut App`, which `img` takes on newer builds.
+      gpui::with_app(cx, || {
+         gpui::wrap_with_rows(out, drawn, &rows, FONT_PX, Some(FONT_WEIGHT));
+      });
    }
    returned
 }

@@ -37,7 +37,7 @@ interface Packed {
 }
 
 // web/discord.json's `loaders`, a Discord build that this Sunbird no longer runs on mapped to the last release
-// that did, as version.json's `discord_loaders`: the build's release, that release's loader version, and the CRC-32
+// that did (and the sha256 of its site.tar.gz, for nix/release.nix to fetch), as version.json's `discord_loaders`: the build's release, that release's loader version, and the CRC-32
 // of each desktop loader in it by platform (`linux-x86_64`, `macos-arm64`, `windows-x86_64`). The loaders come from
 // the release's site.tar.gz, which scripts/old-loaders.sh unpacks into web/loaders/<release>/ for the site to serve
 // at loaders/<release>/<file>, and each must match the CRC-32 that release's own version.json listed.
@@ -51,14 +51,14 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
   const builds: {
     desktop?: Record<string, string>;
     distros?: Record<string, { version: string; previous?: { version: string } }>;
-    loaders?: Record<string, string>;
+    loaders?: Record<string, { release: string; sha256: string }>;
   } = JSON.parse(readFileSync(`${web}discord.json`, 'utf8'));
   const tested = new Set([
     ...Object.values(builds.desktop ?? {}),
     ...Object.values(builds.distros ?? {}).flatMap((pin) => [pin.version, pin.previous?.version ?? []].flat()),
   ]);
   const map: Record<string, DiscordLoader> = {};
-  for (const [build, release] of Object.entries(builds.loaders ?? {})) {
+  for (const [build, { release }] of Object.entries(builds.loaders ?? {})) {
     if (!/^\d+(\.\d+)+$/.test(build)) throw new Error(`discord.json loaders: ${build} is not a dotted build`);
     if (!/^v\d+\.\d+\.\d+$/.test(release)) throw new Error(`discord.json loaders: ${release} is not a release tag`);
     if (tested.has(build)) throw new Error(`discord.json loaders: ${build} is pinned, so this release runs on it`);
@@ -93,6 +93,7 @@ const banner = (manifest: Phoenix.Manifest): string => {
     manifest.warning && `// @warning ${manifest.warning}`,
     manifest.unlisted && '// @unlisted',
     manifest.minSunbird && `// @min-sunbird ${manifest.minSunbird}`,
+    manifest.restart && '// @restart',
     permissions.length > 0 && `// @permissions ${permissions.join(' ')}`,
   ].filter((line): line is string => typeof line === 'string').join('\n');
 };
@@ -170,6 +171,17 @@ interface ExternalPin {
   sha256: string;
 }
 const sha256Hex = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+// Nix builds have no network, so nix/release.nix fetches each file into DOWNLOADS/<host>/<path> first.
+const download = async (url: string, what: string): Promise<Buffer> => {
+  const mirror = process.env.DOWNLOADS;
+  if (mirror) {
+    const { host, pathname } = new URL(url);
+    return readFileSync(`${mirror}/${host}${decodeURIComponent(pathname)}`);
+  }
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${what}: ${url} answered ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+};
 const releases: { repo: string; tag: string; sha256: string }[] = JSON.parse(
   readFileSync(fileURLToPath(new URL('../external.json', import.meta.url)), 'utf8'),
 );
@@ -178,9 +190,7 @@ const externals: ExternalPin[] = [];
 for (const { repo, tag, sha256 } of needExternals ? releases : []) {
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !/^[\w.-]+$/.test(tag)) throw new Error(`invalid external release: ${repo} ${tag}`);
   const assets = `https://github.com/${repo}/releases/download/${tag}/`;
-  const response = await fetch(`${assets}external.json`);
-  if (!response.ok) throw new Error(`${repo}: ${assets}external.json answered ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = await download(`${assets}external.json`, repo);
   const hash = sha256Hex(bytes);
   if (hash !== sha256) throw new Error(`${repo}: ${assets}external.json has sha256 ${hash}, web/external.json pins ${sha256}`);
   const items: unknown = JSON.parse(bytes.toString('utf8'));
@@ -202,9 +212,7 @@ for (const { name, url, sha256 } of externals) {
   if (seenExternals.has(name)) throw new Error(`${name} appears more than once in web/external.json`);
   seenExternals.add(name);
   if (existsSync(`${root}plugins/${name}`)) throw new Error(`${name} is in both web/external.json and plugins/`);
-  const response = await fetch(url);
-  if (!response.ok) throw new Error(`${name}: ${url} answered ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = await download(url, name);
   const hash = sha256Hex(bytes);
   if (hash !== sha256.toLowerCase()) throw new Error(`${name}: ${url} has sha256 ${hash}, external.json lists ${sha256}`);
   const isWasm = bytes.subarray(0, 4).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d]));

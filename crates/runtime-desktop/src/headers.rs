@@ -27,6 +27,7 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::{
    Frame,
    header,
@@ -68,20 +69,27 @@ type LineHeightFn = unsafe extern "C" fn(*mut c_void, f32) -> *mut c_void;
 /// the feature off.
 const LEAF_WORDS: usize = 32;
 /// The box each header icon gets, in px. Plugins place the shape inside it
-/// with their SVG's viewBox.
+/// with their SVG's viewBox. Discord scales node SVG sizes by its zoom itself
+/// (the icon measured 1.5 times as large at 150%), so this stays in px where
+/// GPUI rows use rems.
 const ICON_SIZE: f32 = 24.0;
 /// One detour per header builder.
 const SITES: usize = header::MAX_HEADER_BUILDERS;
 
 pub struct Symbols {
+   nodes: Nodes,
+   /// `[frame+slot]` holds the message id at each site.
+   slots: Vec<usize>,
+}
+
+/// Discord's node builders that decorations are drawn with.
+struct Nodes {
    child_node: ChildNodeFn,
    svg_new:    SvgNewFn,
    push_svg:   PushSvgFn,
    svg_color:  usize,
    /// Absent where [`header::node_text`] missed, so only icons are drawn.
    text:       Option<TextFns>,
-   /// `[frame+slot]` holds the message id at each site.
-   slots:      Vec<usize>,
 }
 
 struct TextFns {
@@ -265,7 +273,7 @@ pub fn install(image: &Image<'static>, found: Result<Located, String>) {
       name_detour::<1> as *const () as usize,
       name_detour::<2> as *const () as usize,
    ];
-   let child_node = symbols.child_node as usize;
+   let child_node = symbols.nodes.child_node as usize;
    if SYMBOLS.set(symbols).is_err() {
       return;
    }
@@ -292,7 +300,7 @@ type Located = (Symbols, Vec<usize>, Frame, Vec<usize>);
 
 /// Finds [`Located`]. Runs before any hook goes in.
 pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<Located, String> {
-   let found = crate::located::get("header::message_header", || header::message_header(ix))?;
+   let found = crate::located::HEADER.get(ix)?;
    if found.sites.len() > SITES {
       return Err(format!("{} header name calls", found.sites.len()));
    }
@@ -300,41 +308,19 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
    if svg.size > LEAF_WORDS * 8 {
       return Err(format!("the node SVG leaf is {:#x} bytes", svg.size));
    }
-   let text = crate::located::get("header::node_text", || header::node_text(ix, &found))
-      .inspect_err(|err| log::warn!("desktop headers: {err}, drawing icons only"))
-      .ok();
-   let style = text.and_then(|_| {
-      crate::located::get("header::name_style", || header::name_style(ix, &found))
-         .inspect_err(|err| log::warn!("desktop headers: {err}, text keeps the default font"))
-         .ok()
-   });
    // SAFETY: decoded from Discord's own calls with these signatures: two
    // handles; `out`, path and the float size; the handle and the leaf's
-   // address; nothing; a handle and a packed color; a handle and the text's
-   // address; a handle and a style index; a float; a handle and a float.
+   // address.
    let symbols = unsafe {
       Symbols {
-         child_node: std::mem::transmute::<usize, ChildNodeFn>(found.child_node),
-         svg_new:    std::mem::transmute::<usize, SvgNewFn>(svg.new),
-         push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
-         svg_color:  svg.color,
-         text:       text.map(|text| {
-            TextFns {
-               new:   std::mem::transmute::<usize, NodeNewFn>(text.new),
-               color: std::mem::transmute::<usize, TextColorFn>(text.color),
-               push:  std::mem::transmute::<usize, PushTextFn>(text.push),
-               style: style.map(|style| {
-                  NameStyle {
-                     typography:  std::mem::transmute::<usize, TypographyFn>(style.typography),
-                     style:       style.style,
-                     scale:       std::mem::transmute::<usize, ScaleFn>(style.scale),
-                     line_height: std::mem::transmute::<usize, LineHeightFn>(style.line_height),
-                     height:      style.height,
-                  }
-               }),
-            }
-         }),
-         slots:      found.sites.iter().map(|site| site.slot).collect(),
+         nodes: Nodes {
+            child_node: std::mem::transmute::<usize, ChildNodeFn>(found.child_node),
+            svg_new:    std::mem::transmute::<usize, SvgNewFn>(svg.new),
+            push_svg:   std::mem::transmute::<usize, PushSvgFn>(svg.push),
+            svg_color:  svg.color,
+            text:       text_fns(ix),
+         },
+         slots: found.sites.iter().map(|site| site.slot).collect(),
       }
    };
    let sites = found.sites.iter().map(|site| site.site).collect();
@@ -347,6 +333,43 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
       Frame::of(phoenix_hook::x86::Abi::of(image)),
       tinted,
    ))
+}
+
+/// Discord's node text builders and the name's typography, as far as they
+/// are found.
+fn text_fns(ix: &crate::located::LazyIndex<'_>) -> Option<TextFns> {
+   let text = crate::located::HEADER_TEXT
+      .get(ix)
+      .inspect_err(|err| log::warn!("desktop headers: {err}, drawing icons only"))
+      .ok()?;
+   // macOS picks the name's style with a select `name_style` does not read,
+   // and member rows draw the text at their own size without it.
+   #[cfg(x86_desktop)]
+   let style = crate::located::NAME_STYLE
+      .get(ix)
+      .inspect_err(|err| log::warn!("desktop headers: {err}, text keeps the default font"))
+      .ok();
+   #[cfg(not(x86_desktop))]
+   let style = None::<header::NameStyle>;
+   // SAFETY: decoded from Discord's own calls with these signatures: nothing;
+   // a handle and a packed color; a handle and the text's address; a handle
+   // and a style index; a float; a handle and a float.
+   unsafe {
+      Some(TextFns {
+         new:   std::mem::transmute::<usize, NodeNewFn>(text.new),
+         color: std::mem::transmute::<usize, TextColorFn>(text.color),
+         push:  std::mem::transmute::<usize, PushTextFn>(text.push),
+         style: style.map(|style| {
+            NameStyle {
+               typography:  std::mem::transmute::<usize, TypographyFn>(style.typography),
+               style:       style.style,
+               scale:       std::mem::transmute::<usize, ScaleFn>(style.scale),
+               line_height: std::mem::transmute::<usize, LineHeightFn>(style.line_height),
+               height:      style.height,
+            }
+         }),
+      })
+   }
 }
 
 /// Message id to author id, `0` while the lookup is pending or found nothing.
@@ -436,15 +459,47 @@ fn resolver() -> &'static mpsc::Sender<u64> {
    })
 }
 
-/// What the header decorations drew for `message_id`'s author, queueing what
-/// is unknown.
+/// Messages whose header rendered while `message-header` decorators were on,
+/// so their decorations draw there and not under the content.
+static WITH_HEADER: LazyLock<RwLock<BoundedCache<()>>> =
+   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
+
+/// Whether anything draws in message headers.
+fn active() -> bool {
+   HEADERS.active() || phoenix_runtime::wasm_decorates(Decoration::MessageHeader)
+}
+
+/// Whether `message_id`'s header rendered, which takes its `message-header`
+/// decorations.
+pub fn has_header(message_id: u64) -> bool {
+   WITH_HEADER
+      .read()
+      .is_ok_and(|seen| seen.contains_key(message_id))
+}
+
+/// What the header decorations drew for `message_id`'s author, then what
+/// `message-header` decorators drew for the message itself, queueing what is
+/// unknown.
 fn drawn_for_message(message_id: u64) -> Vec<RenderedAccessory> {
    if message_id < MIN_SNOWFLAKE {
       return Vec::new();
    }
-   author_of(message_id)
-      .and_then(|author| HEADERS.lookup(author))
-      .unwrap_or_default()
+   let mut drawn = if HEADERS.active() {
+      author_of(message_id)
+         .and_then(|author| HEADERS.lookup(author))
+         .unwrap_or_default()
+   } else {
+      Vec::new()
+   };
+   if phoenix_runtime::wasm_decorates(Decoration::MessageHeader) {
+      if !has_header(message_id)
+         && let Ok(mut seen) = WITH_HEADER.write()
+      {
+         seen.insert(message_id, ());
+      }
+      drawn.extend(accessories::header_items(message_id));
+   }
+   drawn
 }
 
 /// The icons the header decorations drew for `message_id`'s author.
@@ -468,11 +523,13 @@ fn drawn(symbols: &Symbols, site: usize, frame: *const u8) -> Vec<RenderedAccess
    drawn_for_message(message_id)
 }
 
+/// Appends `icons` to `node`, each in a `size` px box.
 fn append_icons(
    mut node: *mut c_void,
    svg_new: SvgNewFn,
    push_svg: PushSvgFn,
    svg_color: usize,
+   size: f32,
    icons: Vec<(&'static str, Option<u32>)>,
 ) -> *mut c_void {
    for (path, color) in icons {
@@ -482,7 +539,7 @@ fn append_icons(
       // into its own string, and `push_svg` moves the leaf into the node and
       // returns the node's handle, which may be a fresh clone.
       unsafe {
-         svg_new(leaf, path.as_ptr(), path.len(), ICON_SIZE);
+         svg_new(leaf, path.as_ptr(), path.len(), size);
          if let Some(argb) = color {
             leaf.add(svg_color).cast::<u32>().write_unaligned(1);
             leaf
@@ -550,36 +607,54 @@ unsafe extern "C" fn name_detour<const SITE: usize>(
       return node;
    };
    // SAFETY: forwards `child_node`'s own arguments.
-   let node = unsafe { (symbols.child_node)(node, child) };
-   if !HEADERS.active() || node.is_null() || frame.is_null() {
+   let node = unsafe { (symbols.nodes.child_node)(node, child) };
+   if !active() || node.is_null() || frame.is_null() {
       return node;
    }
    let Ok(drawn) = std::panic::catch_unwind(|| drawn(symbols, SITE, frame)) else {
       return node;
    };
-   append_drawn(symbols, node, drawn)
+   append_drawn(&symbols.nodes, node, drawn, ICON_SIZE)
 }
 
-/// Appends `drawn` to `node` as the member list's name builder hook does, or
-/// leaves it as it is before the header hooks are in.
+/// Appends `drawn` to `node` as the member list's name builder hook does, its
+/// icons in `icon_size` px boxes, or leaves it as it is before the header
+/// hooks are in.
 #[cfg(x86_desktop)]
-pub fn append_to_node(node: *mut c_void, drawn: Vec<RenderedAccessory>) -> *mut c_void {
-   SYMBOLS
-      .get()
-      .map_or(node, |symbols| append_drawn(symbols, node, drawn))
+pub fn append_to_node(
+   node: *mut c_void,
+   drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
+) -> *mut c_void {
+   SYMBOLS.get().map_or(node, |symbols| {
+      append_drawn(&symbols.nodes, node, drawn, icon_size)
+   })
 }
 
-/// Appends the decorations' icons to `node`, or their text where they drew
-/// none, and returns the node's handle.
+/// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
+/// text where they drew none, and returns the node's handle.
 fn append_drawn(
-   symbols: &Symbols,
+   nodes: &Nodes,
    mut node: *mut c_void,
    drawn: Vec<RenderedAccessory>,
+   icon_size: f32,
 ) -> *mut c_void {
    // The name keeps its own gap, so only text right after other text needs one.
+   // SVG leaves keep none, so icons right after any text get a space first.
    let mut after_text = false;
+   let mut first = true;
    for item in drawn {
-      node = match &symbols.text {
+      if let Some(fns) = &nodes.text
+         && (first || after_text)
+         && (!item.icons.is_empty() || item.text.is_empty())
+      {
+         node = append_text(node, nodes.child_node, fns, " ", None);
+         if node.is_null() {
+            break;
+         }
+      }
+      first = false;
+      node = match &nodes.text {
          Some(fns) if item.icons.is_empty() && !item.text.is_empty() => {
             let text = if after_text {
                format!(" {}", item.text)
@@ -587,15 +662,16 @@ fn append_drawn(
                item.text
             };
             after_text = true;
-            append_text(node, symbols.child_node, fns, &text, item.color)
+            append_text(node, nodes.child_node, fns, &text, item.color)
          },
          _ => {
             after_text = false;
             append_icons(
                node,
-               symbols.svg_new,
-               symbols.push_svg,
-               symbols.svg_color,
+               nodes.svg_new,
+               nodes.push_svg,
+               nodes.svg_color,
+               icon_size,
                item
                   .icons
                   .into_iter()
@@ -628,15 +704,21 @@ pub mod arm64 {
 
    use super::{
       ChildNodeFn,
-      HEADERS,
+      ICON_SIZE,
       LEAF_WORDS,
+      Nodes,
       PushSvgFn,
+      RenderedAccessory,
       SvgNewFn,
       accessories,
+      active,
+      append_drawn,
       append_icons,
       icons_for_message,
       name_tint,
    };
+   #[cfg(target_os = "macos")]
+   use super::text_fns;
 
    type NameProducerFn = unsafe extern "C" fn(
       usize,
@@ -666,13 +748,11 @@ pub mod arm64 {
    ) -> *mut c_void;
 
    struct Symbols {
-      orig_name:  NameProducerFn,
-      orig_child: ChildNodeFn,
-      svg_new:    SvgNewFn,
-      push_svg:   PushSvgFn,
-      svg_color:  usize,
+      orig_name: NameProducerFn,
+      /// Builds on the original `child_node`, which is hooked.
+      nodes:     Nodes,
       /// Whether the producer's fourth argument is the name's color.
-      tints:      bool,
+      tints:     bool,
    }
 
    static SYMBOLS: OnceLock<Symbols> = OnceLock::new();
@@ -688,9 +768,7 @@ pub mod arm64 {
    }
 
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-      let header = match crate::located::get("header::message_header", || {
-         phoenix_sigs::locate::header::message_header(ix)
-      }) {
+      let header = match crate::located::HEADER.get(ix) {
          Ok(header) => header,
          Err(err) => {
             log::warn!("desktop headers: {err}, skipping");
@@ -739,14 +817,23 @@ pub mod arm64 {
       }) else {
          return;
       };
+      // `header::node_text` finds no `node_new` on Windows arm64, and circus
+      // checks it on macOS alone.
+      #[cfg(target_os = "macos")]
+      let text = text_fns(ix);
+      #[cfg(not(target_os = "macos"))]
+      let text = None;
       // SAFETY: `sret_caller` thunk and `push_svg` match Discord's signatures.
       let symbols = unsafe {
          Symbols {
             orig_name,
-            orig_child,
-            svg_new: std::mem::transmute::<usize, SvgNewFn>(svg_new_thunk),
-            push_svg: std::mem::transmute::<usize, PushSvgFn>(header.svg.push),
-            svg_color: header.svg.color,
+            nodes: Nodes {
+               child_node: orig_child,
+               svg_new: std::mem::transmute::<usize, SvgNewFn>(svg_new_thunk),
+               push_svg: std::mem::transmute::<usize, PushSvgFn>(header.svg.push),
+               svg_color: header.svg.color,
+               text,
+            },
             tints,
          }
       };
@@ -803,26 +890,22 @@ pub mod arm64 {
             s6, s7,
          )
       };
-      if HEADERS.active() && !ret.is_null() {
+      if active() && !ret.is_null() {
          LAST_NAME_NODE.set(ret as usize);
       }
       ret
    }
 
-   /// Appends `icons` to `node` as the member list's name add hook does, or
-   /// leaves it as it is before the header hooks are in.
-   pub fn append_icons_to(
+   /// Appends `drawn` to `node` as the member list's name add hook does, its
+   /// icons in `icon_size` px boxes, or leaves it as it is before the header
+   /// hooks are in.
+   pub fn append_to_node(
       node: *mut c_void,
-      icons: Vec<(&'static str, Option<u32>)>,
+      drawn: Vec<RenderedAccessory>,
+      icon_size: f32,
    ) -> *mut c_void {
       SYMBOLS.get().map_or(node, |symbols| {
-         append_icons(
-            node,
-            symbols.svg_new,
-            symbols.push_svg,
-            symbols.svg_color,
-            icons,
-         )
+         append_drawn(&symbols.nodes, node, drawn, icon_size)
       })
    }
 
@@ -831,13 +914,13 @@ pub mod arm64 {
          return node;
       };
       // SAFETY: forwards `child_node`'s own arguments.
-      let node = unsafe { (symbols.orig_child)(node, child) };
+      let node = unsafe { (symbols.nodes.child_node)(node, child) };
       let last = LAST_NAME_NODE.get();
       if last == 0 || child as usize != last {
          return node;
       }
       LAST_NAME_NODE.set(0);
-      if !HEADERS.active() || node.is_null() {
+      if !active() || node.is_null() {
          return node;
       }
       let message_id = accessories::current_rendering_message_id();
@@ -846,9 +929,10 @@ pub mod arm64 {
       };
       append_icons(
          node,
-         symbols.svg_new,
-         symbols.push_svg,
-         symbols.svg_color,
+         symbols.nodes.svg_new,
+         symbols.nodes.push_svg,
+         symbols.nodes.svg_color,
+         ICON_SIZE,
          icons,
       )
    }

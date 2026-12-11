@@ -931,16 +931,23 @@ pub struct NetworkWatch {
 /// `NotifyUnicastIpAddressChange` with one context, cancelling the first when
 /// the second fails.
 pub fn network_watch(image: &Image<'_>) -> Found<NetworkWatch> {
-   const REGISTER: Pattern = Pattern::new("48 8D 15 ?? ?? ?? ?? 31 C9 49 89 F8 45 31 C9 FF 15");
+   /// `lea rdx, [callback]; xor ecx, ecx; mov r8, context; xor r9d, r9d;
+   /// call [import]`. The context sits in rdi on 2498 and r15 on 100825.
+   const REGISTER: Pattern = Pattern::new("48 8D 15 ?? ?? ?? ?? 31 C9 ?? 89 ?? 45 31 C9 FF 15");
    const ADAPTERS: Pattern = Pattern::new("6A 2E 5B 4C 8B 3D");
    let sites = image.scan(REGISTER);
-   let [first, second] = sites[..] else {
+   let mut pairs = sites.iter().filter_map(|&site| {
+      let bounds = image.function_bounds(site)?;
+      let inside: Vec<usize> = sites
+         .iter()
+         .copied()
+         .filter(|&other| image.function_bounds(other) == Some(bounds))
+         .collect();
+      (inside.len() == 2 && inside[0] == site).then(|| (inside[0], inside[1], bounds))
+   });
+   let (Some((first, _, func)), None) = (pairs.next(), pairs.next()) else {
       return Err(format!("network watch registration matched {} times", sites.len()));
    };
-   let func = image
-      .function_bounds(first)
-      .filter(|bounds| image.function_bounds(second) == Some(*bounds))
-      .ok_or("network watch registrations are in different functions")?;
    let body = image.read(func.0, func.1 - func.0).ok_or("network watch is unmapped")?;
    let slots: Vec<usize> = body
       .windows(2)

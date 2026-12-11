@@ -4,9 +4,9 @@ use super::{
    Expr,
    Trace,
    current_view,
+   render_window,
    trace,
    unique,
-   verify_composer_args,
 };
 use crate::{
    Found,
@@ -16,6 +16,7 @@ use crate::{
       Isa,
       Native,
       Op,
+      Reg,
       Step,
       Value,
    },
@@ -64,11 +65,18 @@ pub struct ComposerInput {
    pub active: usize,
    /// `fn(&Entity<RichTextState>, &mut App, &String)`.
    pub insert: usize,
+   /// The render drawing the message box when the button row's render no
+   /// longer does (2.0.101321), taking the same pane, channel, Window and
+   /// Context.
+   pub field:  Option<usize>,
 }
 
 /// The caret observes both focus within the editor and window activation.
-/// Before logging the pair it reads the activation cell inline on Linux x64.
-/// Windows and arm64 go through the active-window test and its tracked getter.
+/// Before logging the pair it reads the activation cell inline or goes
+/// through the active-window test and its tracked getter. The observer gets
+/// the Window either through its boxed closure (Linux, and macOS from build
+/// 100825) or directly as its second argument, and the App either as its
+/// fourth argument or behind the Context in its third (Windows 100825).
 fn active_window(ix: &Index<'_>) -> Found<usize> {
    let log = b"caret focus state changed";
    let f = ix.literal(log).one("rich-text caret focus change")?;
@@ -80,7 +88,8 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
       if ix.image.read(target, log.len()) == Some(log))
       })
       .ok_or("caret focus log")?;
-   let window = parameter(ix, 0).field(0, 8).field(0, 8);
+   let windows = [parameter(ix, 0).field(0, 8).field(0, 8), parameter(ix, 1)];
+   let apps = [parameter(ix, 3), parameter(ix, 2).field(0, 8)];
    let mut offsets = Vec::new();
    let mut checks = Vec::new();
    let cell = |step: &crate::index::Step, regs: &Trace, window: &Expr| {
@@ -101,10 +110,12 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
          .flatten()
    };
    trace(ix, &steps[..before], |step, regs| {
-      offsets.extend(cell(step, regs, &window));
+      for window in &windows {
+         offsets.extend(cell(step, regs, window));
+      }
       if let Op::Call(target) = step.op
-         && argument(ix, regs, 0) == window
-         && argument(ix, regs, 1) == parameter(ix, 3)
+         && windows.contains(&argument(ix, regs, 0))
+         && apps.contains(&argument(ix, regs, 1))
       {
          checks.push(target);
       }
@@ -119,6 +130,162 @@ fn active_window(ix: &Index<'_>) -> Found<usize> {
       });
    }
    unique(offsets, "rich-text window activation cell")
+}
+
+/// Where Discord's rich-text editors keep their focus and entity, for telling
+/// a focused message box from other inputs while a key is dispatched.
+#[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize)]
+pub struct RichTextFocus {
+   /// The caret's focus observer, which runs on every focus change of its
+   /// editor.
+   pub observer: usize,
+   pub args:     ObserverArgs,
+   /// Where [`Self::args`] keep the editor's entity id: the offset of the
+   /// captures' `&WeakEntity<RichTextState>`, or of the Context's
+   /// `WeakEntity`, whose entity id opens it as it opens an `Entity`.
+   pub entity:   usize,
+   /// `RichTextState`'s `FocusHandle`, which opens with its 8-byte `FocusId`.
+   pub handle:   usize,
+   /// `Window`'s focused `FocusId`, which reads 0 while nothing has focus.
+   pub focused:  usize,
+}
+
+/// The observer's arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub enum ObserverArgs {
+   /// GPUI's update callback with the observer inlined, `fn(&Captures, &mut
+   /// RichTextState, _, &mut App)`, whose captures hold the window behind
+   /// their first word.
+   Captures,
+   /// The observer itself, `fn(&mut RichTextState, &mut Window, &mut
+   /// Context<RichTextState>)`, which Windows 100825 keeps out of two update
+   /// callbacks.
+   Context,
+}
+
+/// The caret observer clones its editor's `WeakEntity`, then tests
+/// `FocusHandle::is_focused(&state.handle, window)`, which compares the
+/// handle's id with the window's.
+pub fn focus(ix: &Index<'_>) -> Found<RichTextFocus> {
+   let observer = ix
+      .literal(b"caret focus state changed")
+      .one("rich-text caret focus change")?;
+   let forms = [
+      (
+         ObserverArgs::Captures,
+         parameter(ix, 1),
+         parameter(ix, 0).field(0, 8).field(0, 8),
+      ),
+      (ObserverArgs::Context, parameter(ix, 0), parameter(ix, 1)),
+   ];
+   let mut clones = Vec::new();
+   let mut tests = Vec::new();
+   trace(ix, &steps(ix, &observer), |step, regs| {
+      let Op::Call(target) = step.op else { return };
+      let test = forms.iter().find_map(|(args, state, window)| {
+         let Expr::Offset(base, handle) = argument(ix, regs, 0) else {
+            return None;
+         };
+         (argument(ix, regs, 1) == *window && *base == *state)
+            .then(|| Some((*args, usize::try_from(handle).ok()?, target)))
+            .flatten()
+      });
+      if let Some(test) = test {
+         tests.push(test);
+      } else {
+         clones.extend(captured_clone(ix, regs, target));
+      }
+   });
+   let (args, handle, test) = unique(tests, "rich-text focus test")?;
+   let (entity, clone, source) = match args {
+      ObserverArgs::Captures => clones.first().copied().ok_or("rich-text weak entity clone")?,
+      ObserverArgs::Context => context_entity(ix, &observer)?,
+   };
+   if !loads(ix, clone, source, 8) {
+      return Err("the weak entity's id no longer opens it".into());
+   }
+   // arm64 2.0.101321 adds 0x4000 to the Window first, past ldr's reach.
+   let window = parameter(ix, 1);
+   let mut focused = None;
+   trace(ix, &steps(ix, &ix.func(test)?), |step, regs| {
+      if focused.is_none()
+         && let Op::Load {
+            base,
+            offset,
+            size: 4,
+            ..
+         } = step.op
+      {
+         let bias = match regs.get(base) {
+            read if read == window => Some(0),
+            Expr::Offset(read, bias) if *read == window => Some(bias),
+            _ => None,
+         };
+         focused = bias.and_then(|bias| usize::try_from(bias.checked_add(offset)?).ok());
+      }
+   });
+   Ok(RichTextFocus {
+      observer: observer.start,
+      args,
+      entity,
+      handle,
+      focused: focused.ok_or("window focus read")?,
+   })
+}
+
+/// A call to `target` cloning the `&WeakEntity` the captures in the first
+/// parameter hold, as `(offset in the captures, target, the clone's source
+/// argument)`. arm64 returns the clone through x8, so its source comes first.
+fn captured_clone(ix: &Index<'_>, regs: &Trace, target: usize) -> Option<(usize, usize, usize)> {
+   [0, 1].into_iter().find_map(|source| {
+      let Expr::Field(captures, entity, 8) = argument(ix, regs, source) else {
+         return None;
+      };
+      (*captures == parameter(ix, 0) && entity > 0)
+         .then(|| Some((usize::try_from(entity).ok()?, target, usize::from(source))))
+         .flatten()
+   })
+}
+
+/// Where each update callback calling the observer `body` clones the
+/// captured `WeakEntity` into the Context it passes, as `(offset in the
+/// Context, clone, the clone's source argument)`.
+fn context_entity(ix: &Index<'_>, body: &Func<'_>) -> Found<(usize, usize, usize)> {
+   let mut found = Vec::new();
+   for callback in body.callers().iter() {
+      let mut clones = Vec::new();
+      trace(ix, &steps(ix, callback), |step, regs| {
+         let Op::Call(target) = step.op else { return };
+         if target != body.start {
+            if let Some((_, clone, source)) = captured_clone(ix, regs, target) {
+               clones.push((regs.get(ix.isa.sret()), clone, source));
+            }
+            return;
+         }
+         let Expr::Stack(cx) = argument(ix, regs, 2) else {
+            return;
+         };
+         found.extend(clones.iter().filter_map(|(into, clone, source)| {
+            let Expr::Stack(into) = *into else { return None };
+            Some((usize::try_from(into - cx).ok()?, *clone, *source))
+         }));
+      });
+   }
+   unique(found, "rich-text context entity")
+}
+
+/// Whether `func` reads the word at `offset` of its argument `source`, where
+/// a `WeakEntity` clone finds the `Weak` it counts.
+fn loads(ix: &Index<'_>, func: usize, source: usize, offset: isize) -> bool {
+   let Ok(func) = ix.func(func) else {
+      return false;
+   };
+   let mut found = false;
+   trace(ix, &steps(ix, &func), |step, regs| {
+      found |= matches!(step.op, Op::Load { base, offset: at, size: 8, .. }
+         if at == offset && regs.get(base) == parameter(ix, source));
+   });
+   found
 }
 
 fn parameter(ix: &Index<'_>, n: usize) -> Expr {
@@ -216,8 +383,8 @@ fn mention(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
 
 /// The editable branch clones the editor from the saved pane argument, then
 /// reads that clone as a `RichTextState` entity. The mode switch above it can
-/// be an indirect jump table. Linux x64 spills the saved pane to the stack in
-/// one switch arm and reloads it right before the editor's address.
+/// be an indirect jump table. x86 builds spill the saved pane to a frame slot
+/// past that switch and reload it just before taking the editor's address.
 fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
    let (Some(pane), Some(slot)) = (ix.isa.slot_arg(0), ix.isa.slot()) else {
       return false;
@@ -226,31 +393,39 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       return false;
    };
    let body = steps(ix, render);
-   let mut kept = Vec::new();
+   let mut saved = Vec::new();
+   let mut homes = Vec::new();
    trace(ix, &body[..body.len().min(95)], |step, regs| {
       if let Op::Move { dst, src } = step.op
          && regs.get(src) == Expr::Arg(pane)
          && ix.isa.caller_saved() & (1 << dst) == 0
       {
-         kept.push(dst);
+         saved.push(Expr::Arg(dst).offset(offset));
+         homes.push(dst);
       }
    });
-   let spills = body.iter().filter_map(|step| {
-      match step.op {
-         Op::Store {
-            value: Value::Reg(reg),
-            base,
-            offset: at,
-            size: 8,
-         } if base == ix.isa.sp() && kept.contains(&reg) => Some(Expr::Stack(at).field(0, 8)),
-         _ => None,
-      }
-   });
-   let saved = kept
+   let frame = |base: Reg| {
+      base == ix.isa.sp()
+         || match ix.isa {
+            Isa::Aarch64 => base == 29,
+            Isa::Thumb2 => false,
+            #[cfg(desktop_locators)]
+            Isa::X86_64 { .. } => base == 5,
+         }
+   };
+   let slots = body
       .iter()
-      .map(|&reg| Expr::Arg(reg))
-      .chain(spills)
-      .map(|base| base.offset(offset))
+      .filter_map(|step| {
+         match step.op {
+            Op::Store {
+               base,
+               offset,
+               size: 8,
+               value: Value::Reg(reg),
+            } if homes.contains(&reg) && frame(base) => Some((base, offset)),
+            _ => None,
+         }
+      })
       .collect::<Vec<_>>();
    body.iter().enumerate().any(|(at, step)| {
       if !matches!(step.op, Op::Offset { offset: n, .. } if n == offset)
@@ -258,16 +433,38 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
       {
          return false;
       }
+      let reloaded = match step.op {
+         Op::Offset { base: pane, .. } => {
+            body[at.saturating_sub(3)..at]
+               .iter()
+               .rev()
+               .find(|s| s.writes & (1 << pane) != 0)
+               .and_then(|s| {
+                  match s.op {
+                     Op::Load {
+                        reg,
+                        base,
+                        offset: slot,
+                        size: 8,
+                     } if reg == pane && slots.contains(&(base, slot)) => {
+                        Some(Expr::Arg(pane).offset(offset))
+                     },
+                     _ => None,
+                  }
+               })
+         },
+         _ => None,
+      };
       let mut clone = None;
       let mut read = None;
-      let window = &body[at.saturating_sub(1)..body.len().min(at + 20)];
-      trace(ix, window, |s, regs| {
+      trace(ix, &body[at..body.len().min(at + 20)], |s, regs| {
          if let Op::Call(target) = s.op {
             if let Some(out) = clone.take()
                && argument(ix, regs, 0) == out
             {
                read = Some(target);
-            } else if saved.contains(&regs.get(pane)) {
+            } else if saved.contains(&regs.get(pane)) || reloaded.as_ref() == Some(&regs.get(pane))
+            {
                clone = Some(regs.get(slot));
             }
          }
@@ -289,11 +486,18 @@ fn draws_editor(ix: &Index<'_>, render: &Func<'_>, editor: usize) -> bool {
 /// the callback reads exactly its pointer and length for the mention edit.
 pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
    let (editor, update_entity, insert_text) = mention(ix)?;
-   verify_composer_args(ix, current_view(ix)?)?;
-   let render = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
-   if !draws_editor(ix, &render, editor) {
-      return Err("composer does not draw the mention action's editor".to_owned());
-   }
+   let view = current_view(ix)?;
+   // The pane's channel comes after it only while the Window is the fourth.
+   let draws = |render: &Func<'_>| {
+      render_window(ix, render.start, view).is_ok_and(|slot| slot == 3)
+         && draws_editor(ix, render, editor)
+   };
+   let bar = ix.func(crate::locate::composer::composer_buttons(ix)?)?;
+   let field = if draws(&bar) {
+      None
+   } else {
+      Some(ix.literal(b"composer-field").filter(draws).one("message box render")?.start)
+   };
    let mut wrappers = Vec::new();
    for site in ix.func(update_entity)?.flat_call_sites() {
       let Some(f) = ix.function(site) else { continue };
@@ -341,5 +545,6 @@ pub fn locate(ix: &Index<'_>) -> Found<ComposerInput> {
       editor,
       active: active_window(ix)?,
       insert: unique(wrappers, "borrowed composer insert")?,
+      field,
    })
 }
