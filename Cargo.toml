@@ -21,7 +21,12 @@ members  = [
   "crates/ui-mobile",
   "crates/wire",
 ]
+exclude  = [ "vendor" ]
 resolver = "3"
+
+# medooze voice servers only offer RSA certificates, which upstream dimpl can't verify.
+[patch.crates-io]
+dimpl = { path = "vendor/dimpl" }
 
 [workspace.package]
 edition = "2024"

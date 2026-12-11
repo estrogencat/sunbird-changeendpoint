@@ -72,6 +72,18 @@ fn run() {
       );
       return;
    }
+   // a site update would swap this fork's loader for upstream's
+   if !crate::config::load().auto_update {
+      alert(
+         TITLE,
+         &format!(
+            "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nAutomatic \
+             updates are off, so Sunbird won't replace itself. Update Discord to the build this \
+             Sunbird supports, or start it in access-gate-only mode (--gate-only)."
+         ),
+      );
+      return;
+   }
    let asked = format!(
       "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
        updated before Sunbird did. Check for a Sunbird update and install it now?"

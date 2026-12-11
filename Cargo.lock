@@ -883,8 +883,6 @@ dependencies = [
 [[package]]
 name = "dimpl"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -905,6 +903,7 @@ dependencies = [
  "pkcs8",
  "rand 0.10.5",
  "rcgen",
+ "rsa",
  "sec1",
  "sha2 0.11.3",
  "signature",

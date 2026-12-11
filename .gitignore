@@ -52,6 +52,15 @@
 !crates/patcher/keys/phoenix.der
 !crates/patcher/keys/phoenix.pk8
 
+!vendor/
+!vendor/dimpl/
+!vendor/dimpl/Cargo.toml
+!vendor/dimpl/LICENSE-*.txt
+!vendor/dimpl/README.md
+!vendor/dimpl/src/
+!vendor/dimpl/src/**/
+!vendor/dimpl/src/**/*.rs
+
 !docs/
 !docs/phoenix-*.json
 !docs/phoenix-*.md
