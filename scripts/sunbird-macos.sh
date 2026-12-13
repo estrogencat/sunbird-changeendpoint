@@ -245,6 +245,7 @@ site=$(q "$site")
 discord=$(q "$discord")
 app=$(q "$app")
 copy="\$home/Sunbird.app"
+data=
 # Discord's own installer adds a phoenix-<version> folder for each build and
 # deletes old ones, so a saved build there gives way to the newest one.
 case \$discord in
@@ -256,6 +257,11 @@ case \$discord in
          [ -e "\$dir/\$rest" ] && printf '%s\\n' "\${dir##*/phoenix-}"
       done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
       [ -n "\$newest" ] && discord=\$builds/phoenix-\$newest/\$rest
+      # Phoenix keeps such an install's data in <root>/phoenix only while it
+      # runs from there, and the copy runs from Sunbird's home.
+      if [ -e "\$builds/installer.db" ] || [ -e "\$builds/install-state" ]; then
+         data=\$builds/phoenix
+      fi
       ;;
 esac
 # Package 2.0.2 renamed the executable to "Discord Development".
@@ -323,7 +329,7 @@ fail() {
 
 # Sunbird's settings write this into the runtime's home; a loader that is
 # already here is kept when they turn updates off. --update always checks.
-conf="\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}/sunbird/launcher.conf"
+conf="\${data:-\${LIBDISCORD_DATA_DIR:-\$HOME/Library/Application Support/libdiscord}}/sunbird/launcher.conf"
 # The update channel is launcher.conf's, or SUNBIRD_CHANNEL's (the installer's
 # --channel), which is saved there for Sunbird's settings and later starts. It
 # is unset after, so a restart follows a switch made in the settings since.
@@ -420,7 +426,7 @@ needs_rebuild() {
    [ "\$stamp" != "\$(cat "\$home/stamp" 2>/dev/null)" ] ||
       ! /usr/bin/codesign -dv "\$copy" 2>&1 | grep -q 'Signature=adhoc'
 }
-stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand"
+stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand data \$data"
 if needs_rebuild; then
    lock="\$home/rebuild.lock"
    locked=
@@ -459,7 +465,12 @@ if needs_rebuild; then
          { /usr/bin/plutil -extract LSEnvironment xml1 -o - "\$plist" >/dev/null 2>&1 ||
             /usr/bin/plutil -insert LSEnvironment -xml '<dict/>' "\$plist"; } &&
          /usr/bin/plutil -replace LSEnvironment.DYLD_INSERT_LIBRARIES -string "\$home/libphoenix.dylib" "\$plist" &&
-         /usr/bin/plutil -replace LSEnvironment.SUNBIRD -string $(q "$app") "\$plist" ||
+         /usr/bin/plutil -replace LSEnvironment.SUNBIRD -string $(q "$app") "\$plist" &&
+         if [ -n "\$data" ]; then
+            /usr/bin/plutil -replace LSEnvironment.LIBDISCORD_DATA_DIR -string "\$data" "\$plist"
+         else
+            /usr/bin/plutil -remove LSEnvironment.LIBDISCORD_DATA_DIR "\$plist" 2>/dev/null || :
+         fi ||
          { rm -rf "\$tmp"; fail "Couldn't configure Sunbird's Info.plist."; }
       if [ -f "\$home/Sunbird.icns" ]; then
          cp "\$home/Sunbird.icns" "\$new/Contents/Resources/Sunbird.icns"
