@@ -4,8 +4,8 @@
 //! Every list of accounts formats an account's `#discriminator` with one
 //! helper, and its calls are pointed at a detour that adds the account's
 //! mention count after it. The counts come from each account's own store, read
-//! the way Phoenix's `total_mentions` debug command reads it, through the
-//! account records the app keeps in a global.
+//! through the account records the app keeps in a global and added up by what
+//! the app badge counts with.
 
 use std::{
    ffi::c_void,
@@ -22,6 +22,7 @@ use std::{
    time::{
       Duration,
       Instant,
+      SystemTime,
    },
 };
 
@@ -51,8 +52,8 @@ use crate::gpui;
 type TagFn = unsafe extern "C" fn(*mut [usize; 3], *const u8, u8) -> *mut [usize; 3];
 type ReadFn = unsafe extern "C" fn(*mut Guard, *const u8, usize) -> *mut Guard;
 type ReleaseFn = unsafe extern "C" fn(*mut Guard);
-/// `u32 fn(&Store, except_tag, except_id)`.
-type MentionsFn = unsafe extern "C" fn(*const u8, usize, u64) -> u32;
+/// `u32 fn(&Store, now)`, with the time in unix milliseconds.
+type MentionsFn = unsafe extern "C" fn(*const u8, u64) -> u32;
 type GlobalFn = unsafe extern "C" fn(*const c_void) -> *const u8;
 
 /// Room for the store guard, which is four words.
@@ -313,17 +314,20 @@ unsafe fn count(found: &AccountPings, record: *const u8) -> Option<Counted> {
    if !live_arc(store) {
       return None;
    }
+   let now = SystemTime::now()
+      .duration_since(SystemTime::UNIX_EPOCH)
+      .ok()
+      .and_then(|now| u64::try_from(now.as_millis()).ok())?;
    let mut guard: Guard = [0; 8];
    // SAFETY: `read_store`, `release` and `mentions` have the ABIs decoded
-   // from the debug command, which hands them a pointer to a client like the
+   // from their other callers, which hand them a pointer to a client like the
    // record's and the store behind the guard.
    let mentions = unsafe {
       std::mem::transmute::<usize, ReadFn>(found.read_store)(&raw mut guard, client, found.location);
       let mentions = (guard[0] != 0).then(|| {
          std::mem::transmute::<usize, MentionsFn>(found.mentions)(
             std::ptr::with_exposed_provenance(guard[0] + STORE_HEADER),
-            0,
-            0,
+            now,
          )
       });
       std::mem::transmute::<usize, ReleaseFn>(found.release)(&raw mut guard);

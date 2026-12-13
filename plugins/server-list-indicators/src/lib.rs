@@ -2,15 +2,24 @@ use std::cell::RefCell;
 
 use exports::sunbird::plugin::ui_handler::Event;
 use sunbird::plugin::{
-   discord_write::command,
+   gateway::{
+      Filter,
+      Payload,
+      Subscription,
+      online_friends,
+      subscribe,
+   },
    host::{
       defer,
       sleep,
    },
-   json::Value,
    log::{
       Level,
       write,
+   },
+   stores::{
+      Cell,
+      sql,
    },
    types::Place,
    ui::{
@@ -22,7 +31,16 @@ use sunbird::plugin::{
       mount,
    },
 };
-use sunbird_sdk::Slot;
+use sunbird_sdk::{
+   Event as Gateway,
+   Slot,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
+enum Hook {
+   Button,
+   Presence,
+}
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
 enum Mode {
@@ -42,6 +60,7 @@ struct Options {
 
 thread_local! {
    static NODE: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
+   static HOOK: RefCell<Option<Subscription>> = const { RefCell::new(None) };
 }
 
 fn button(label: String) -> Component {
@@ -54,12 +73,21 @@ fn button(label: String) -> Component {
    })
 }
 
-async fn count(name: &str, args: &str) -> Option<usize> {
-   let raw = command(name.to_owned(), args.to_owned())
+const SERVERS: &str = "SELECT count(*) FROM guilds";
+
+async fn rows(query: &str) -> Option<Vec<Vec<Cell>>> {
+   sql(query.to_owned(), Vec::new())
       .await
       .inspect_err(|err| write(Level::Warn, &format!("server-list-indicators: {err}")))
-      .ok()?;
-   Some(Value::parse(&raw)?.items().len())
+      .ok()
+      .map(|rows| rows.rows)
+}
+
+async fn count_servers() -> Option<usize> {
+   match rows(SERVERS).await?.first()?.first()? {
+      Cell::Integer(count) => usize::try_from(*count).ok(),
+      _ => None,
+   }
 }
 
 async fn refresh() {
@@ -70,11 +98,12 @@ async fn refresh() {
    };
    let mut lines = Vec::new();
    if friends {
-      let online = count("list_relationships", r#"{"filter":"online"}"#).await;
-      lines.push(online.map_or_else(|| "? online".to_owned(), |n| format!("{n} online")));
+      lines.push(
+         online_friends().map_or_else(|| "? online".to_owned(), |n| format!("{n} online")),
+      );
    }
    if servers {
-      lines.push(match count("list_guilds", "{}").await {
+      lines.push(match count_servers().await {
          Some(1) => "1 server".to_owned(),
          Some(n) => format!("{n} servers"),
          None => "? servers".to_owned(),
@@ -93,15 +122,22 @@ struct ServerListIndicators;
 
 #[sunbird_sdk::plugin(
    platform: "desktop",
-   grants: [discord_write],
+   grants: [gateway],
    settings: Options,
    description: "Shows online friend and server counts under Home in the desktop server list",
-   version: "1.0.0",
+   version: "1.1.0",
    author: "hadros, port of Vencord's ServerListIndicators by Rini",
+   tags: Hook,
 )]
 impl Plugin for ServerListIndicators {
    async fn init() -> Result<(), String> {
-      let node = Node::create(0, &button("Counts".to_owned()))?;
+      let all = Filter {
+         channel: None,
+         guild:   None,
+         author:  None,
+      };
+      HOOK.set(subscribe(Hook::Presence.into(), Gateway::PresenceUpdate.name(), all).ok());
+      let node = Node::create(Hook::Button.into(), &button("Counts".to_owned()))?;
       match mount(Slot::ServerList.name(), &node) {
          Ok(mounted) => {
             NODE.set(Some((node, mounted)));
@@ -120,14 +156,21 @@ impl Plugin for ServerListIndicators {
       Ok(())
    }
 
-   async fn deferred(_tag: u32, _id: u64) {
+   async fn deferred(_tag: Hook, _id: u64) {
       loop {
          refresh().await;
          sleep(30_000).await;
       }
    }
 
-   async fn ui_event(_tag: u32, event: Event, _place: Place) {
+   async fn gateway_event(_tag: Hook, payload: &Payload) {
+      // A friend's presence comes without a server, a member's with one.
+      if payload.guild().is_none() {
+         refresh().await;
+      }
+   }
+
+   async fn ui_event(_tag: Hook, event: Event, _place: Place) {
       if matches!(event, Event::Press) {
          refresh().await;
       }

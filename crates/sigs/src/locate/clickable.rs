@@ -16,31 +16,42 @@ use crate::{
       Reg,
       Step,
       Value,
-      flow,
+      flow::{
+         self,
+         Val,
+      },
    },
    locate::{
+      abi::{
+         Abi,
+         Arg,
+      },
       channel,
       gpui,
       gpui_layout,
+      hosted::radio::IdLayout,
+      scale_fade,
    },
 };
 
-/// `(destination, length)` registers of a block copy: `rep movsb` on x86-64,
-/// `memcpy(x0, x1, x2)` on arm64.
-fn copy_regs(isa: Isa) -> Option<(Reg, Reg)> {
+/// `(destination, length)` register pairs of a block copy: `rep movsb` or,
+/// from 101557, `memcpy` on x86-64, `memcpy(x0, x1, x2)` on arm64.
+fn copy_regs(isa: Isa) -> Option<[(Reg, Reg); 2]> {
    const RDI: Reg = 7;
    const RCX: Reg = 1;
+   let memcpy = (isa.arg(0)?, isa.arg(2)?);
    match isa {
-      Isa::X86_64 { .. } => Some((RDI, RCX)),
-      _ => Some((isa.arg(0)?, isa.arg(2)?)),
+      Isa::X86_64 { .. } => Some([(RDI, RCX), memcpy]),
+      _ => Some([memcpy; 2]),
    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Clickable {
-   /// `new(out, id, id_len, label: &mut SharedString) -> out`, whose label
-   /// the tooltip shows.
+   /// `new(out, id.., label: &mut SharedString) -> out`, whose label the
+   /// tooltip shows, with the id as [`Clickable::id`] says.
    pub new:        usize,
+   pub id:         IdArg,
    /// `into_any(out: &mut AnyElement, clickable) -> out`.
    pub into_any:   usize,
    pub size:       usize,
@@ -52,7 +63,20 @@ pub struct Clickable {
    pub tooltip:    usize,
 }
 
+/// How `Clickable::new` takes its id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IdArg {
+   /// `new(out, id: *const u8, id_len, label)`, naming the id itself.
+   Str,
+   /// `new(out, id: &mut ElementId, label)`, moving in an id the caller built.
+   /// 101321 on arm64 takes it this way.
+   Element(IdLayout),
+}
+
 const TYPE_NAME: &[u8] = b"mana_gpui::components::clickable::Clickable";
+
+/// `into_any(out, clickable) -> out`.
+const INTO_ANY: Abi = Abi::sret(&[Arg::Ptr]);
 
 /// The channel toolbar's button builder makes a `Clickable` and sets its
 /// tooltip placement with struct update syntax right after:
@@ -80,16 +104,82 @@ pub fn clickable(ix: &Index<'_>) -> Found<Clickable> {
          })
          .map_err(|later| format!("{err}, and {later}"))
    })?;
-   let (inner, inner_size) = inner_block(ix, &ix.func(new)?)
+   let new_func = ix.func(new)?;
+   let (inner, inner_size) = inner_block(ix, &new_func)
       .ok_or_else(|| format!("Clickable::new {new:#x} copies no inner Div"))?;
+   let id = id_arg(ix, &new_func)?;
+   let args: &[Arg] = match id {
+      IdArg::Str => &[Arg::Ptr, Arg::Scalar, Arg::Ptr],
+      IdArg::Element(_) => &[Arg::Ptr, Arg::Ptr],
+   };
+   Abi::sret(args).check(ix, "Clickable::new", new)?;
+   INTO_ANY.check(ix, "Clickable::into_any", into_any)?;
    Ok(Clickable {
       new,
+      id,
       into_any,
       size,
       inner,
       inner_size,
       tooltip,
    })
+}
+
+/// Whether `new` still reads a label after an id's data and length, or reads
+/// its label right after an id it loads through, from what its opening does
+/// with each argument before writing it or calling out. The second takes the
+/// named `ElementId` `ScaleFade` decodes, a `u64` key beside its name.
+fn id_arg(ix: &Index<'_>, new: &Func<'_>) -> Found<IdArg> {
+   let first = usize::from(ix.isa.arg(0) == Some(ix.isa.sret()));
+   let steps = new.flat_steps();
+   let read = |index: usize| -> Option<bool> {
+      let arg = ix.isa.arg(index)?;
+      for step in &steps {
+         match step.op {
+            Op::Load { base, .. }
+            | Op::LoadPair { base, .. }
+            | Op::VecLoad { base, .. }
+            | Op::VecLoadPair { base, .. }
+               if base == arg =>
+            {
+               return Some(true);
+            },
+            Op::Move { src, .. } if src == arg => return Some(false),
+            Op::Offset { base, .. } if base == arg => return Some(false),
+            Op::Store { value, base, .. } if base == arg || value == Value::Reg(arg) => {
+               return Some(false);
+            },
+            Op::StorePair { values, base, .. } if base == arg || values.contains(&arg) => {
+               return Some(false);
+            },
+            Op::Call(_) => return None,
+            _ => {},
+         }
+         if step.writes & 1 << arg != 0 {
+            return None;
+         }
+      }
+      None
+   };
+   match (read(first), read(first + 1), read(first + 2)) {
+      (Some(false), Some(_), Some(_)) => Ok(IdArg::Str),
+      (Some(true), Some(_), None) => {
+         let fade = scale_fade::scale_fade(ix)?.layout;
+         Ok(IdArg::Element(IdLayout {
+            tag_at: fade.element_id_tag_off,
+            tag:    fade.element_id_tag,
+            key:    fade.element_id_key,
+            name:   fade.element_id_str,
+         }))
+      },
+      reads => {
+         Err(format!(
+            "Clickable::new {:#x} reads its arguments as {reads:?}, neither an id string nor an \
+             ElementId",
+            new.start
+         ))
+      },
+   }
 }
 
 /// `(new, size, tooltip)` from the channel toolbar's button builder.
@@ -105,7 +195,9 @@ fn toolbar_placement(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    );
    let found = works
       .iter()
-      .filter_map(|func| placement(ix.isa, func, false).map(|(new, field, _)| (new, field)))
+      .filter_map(|func| {
+         placement(ix.isa, func, false).and_then(|(calls, field, _)| Some((*calls.first()?, field)))
+      })
       .collect::<Vec<_>>();
    let (new, tooltip) = match found.as_slice() {
       [found] => *found,
@@ -140,8 +232,9 @@ fn element_placement(
       }
    }
    // A plain `Div` builder copies one too, but sets no byte past it. With
-   // `simd`, 101321's arm64 copies made with SIMD stores count too, and the
-   // busiest builder whose callers place the tooltip wins.
+   // `simd`, 101321's arm64 copies made with SIMD stores count too. The
+   // busiest builder whose callers place the tooltip and whose id decodes
+   // wins, since 101557 adds one taking an `ElementId` x86-64 cannot decode.
    let inner = |func: &Func<'_>| {
       if simd {
          inner_block(ix, func)
@@ -161,32 +254,23 @@ fn element_placement(
          })
       })
       .collect::<Vec<_>>();
-   let (new, tooltip) = if simd {
-      candidates.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-      let mut first = None;
-      let mut found = None;
-      for (new, _) in &candidates {
-         match tooltip_of(ix, new, true) {
-            Ok(tooltip) => {
-               found = Some((new.start, tooltip));
-               break;
-            },
-            Err(err) => {
-               first.get_or_insert(err);
-            },
-         }
+   candidates.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
+   let mut first = None;
+   let mut found = None;
+   for (new, _) in &candidates {
+      match tooltip_of(ix, new, simd).and_then(|tooltip| Ok((tooltip, id_arg(ix, new)?))) {
+         Ok((tooltip, _)) => {
+            found = Some((new.start, tooltip));
+            break;
+         },
+         Err(err) => {
+            first.get_or_insert(err);
+         },
       }
-      found.ok_or_else(|| {
-         first.unwrap_or_else(|| "no caller of Clickable::into_any builds one".to_owned())
-      })?
-   } else {
-      let new = candidates
-         .into_iter()
-         .max_by_key(|&(_, count)| count)
-         .map(|(func, _)| func)
-         .ok_or("no caller of Clickable::into_any builds one")?;
-      (new.start, tooltip_of(ix, &new, false)?)
-   };
+   }
+   let (new, tooltip) = found.ok_or_else(|| {
+      first.unwrap_or_else(|| "no caller of Clickable::into_any builds one".to_owned())
+   })?;
    let length = ix.isa.arg(2).ok_or("no third argument register")?;
    let copied = |steps: &[Step]| {
       steps.iter().enumerate().find_map(|(at, step)| {
@@ -232,12 +316,18 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
       .collect::<Vec<_>>();
    for caller in new.flat_callers().iter() {
       if let Some((_, tooltip, value)) =
-         placement(ix.isa, caller, simd).filter(|&(called, tooltip, _)| {
-            (called == new.start || stubs.contains(&called)) && unset.contains(&tooltip)
+         placement(ix.isa, caller, simd).filter(|(calls, tooltip, _)| {
+            calls
+               .iter()
+               .any(|called| *called == new.start || stubs.contains(called))
+               && unset.contains(tooltip)
          })
       {
          *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
       }
+   }
+   if placements.is_empty() {
+      placements = setter_placements(ix, new, &unset);
    }
    // arm64 callers also set the byte before the placement this way, from a
    // flag they computed. Only the placement is ever set to a constant side.
@@ -260,18 +350,63 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
    }
 }
 
-/// `(new, field, value)`: a copy as long as a byte field's offset, the field
-/// stored right after, and the call building the value before them.
-fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(usize, usize, Value)> {
-   let (destination, length) = copy_regs(isa)?;
+/// The placements `new`'s callers set through byte setters, which macOS x64
+/// calls from 101557 in place of storing the byte themselves:
+///
+/// ```text
+/// mov [rsi + field], dl; mov edx, size; call memcpy
+/// ```
+fn setter_placements(ix: &Index<'_>, new: &Func<'_>, unset: &[usize]) -> BTreeMap<usize, bool> {
+   const SETTER: usize = 0x40;
+   let (Some(this), Some(byte)) = (ix.isa.arg(1), ix.isa.arg(2)) else {
+      return BTreeMap::new();
+   };
+   let setter = |callee: usize| {
+      let func = ix.func(callee).ok().filter(|func| func.size() <= SETTER)?;
+      let steps = func.steps();
+      let field = steps.iter().find_map(|step| {
+         match step.op {
+            Op::Store {
+               value: Value::Reg(value),
+               base,
+               offset,
+               size: 1,
+            } if base == this && value == byte => usize::try_from(offset).ok(),
+            _ => None,
+         }
+      })?;
+      let copied = steps.iter().any(|step| {
+         matches!(step.op, Op::Imm { reg, value } if reg == byte
+            && usize::try_from(value).is_ok_and(|size| size > field))
+      });
+      (copied && field > 0x100 && unset.contains(&field)).then_some(field)
+   };
+   let mut placements = BTreeMap::<usize, bool>::new();
+   for caller in new.callers().iter() {
+      flow::walk(ix.isa, &caller.steps(), |_, step, regs| {
+         if let Op::Call(callee) = step.op
+            && let Some(field) = setter(callee)
+         {
+            *placements.entry(field).or_default() |=
+               matches!(regs[usize::from(byte)], Val::Imm(_));
+         }
+      });
+   }
+   placements
+}
+
+/// `(calls, field, value)`: a copy as long as a byte field's offset, the field
+/// stored right after, and the calls before them that built the value,
+/// nearest first. Windows arm64 2.0.101557 calls a builder method between
+/// `new` and the copy.
+fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(Vec<usize>, usize, Value)> {
+   let pairs = copy_regs(isa)?;
    let steps = func.steps();
    steps.iter().enumerate().find_map(|(at, step)| {
       let Op::Imm { reg, value } = step.op else {
          return None;
       };
-      if reg != length {
-         return None;
-      }
+      let &(destination, _) = pairs.iter().find(|&&(_, length)| length == reg)?;
       let field = isize::try_from(value).ok().filter(|&field| field > 0x100)?;
       // arm64 copies to a value in the frame (`add x0, sp, #n`), so the byte
       // goes to `sp + n + field`.
@@ -345,13 +480,25 @@ fn placement(isa: Isa, func: &Func<'_>, simd: bool) -> Option<(usize, usize, Val
          },
          Value::Imm(_) => stored,
       };
-      let new = steps[..at].iter().rev().take(12).find_map(|step| {
+      // A `memcpy` copy is itself a call, which never builds the value.
+      let copy = steps[at + 1..].iter().take(3).find_map(|step| {
          match step.op {
             Op::Call(callee) => Some(callee),
             _ => None,
          }
-      })?;
-      Some((new, usize::try_from(field).ok()?, stored))
+      });
+      let calls = steps[..at]
+         .iter()
+         .rev()
+         .take(12)
+         .filter_map(|step| {
+            match step.op {
+               Op::Call(callee) if Some(callee) != copy => Some(callee),
+               _ => None,
+            }
+         })
+         .collect::<Vec<_>>();
+      Some((calls, usize::try_from(field).ok()?, stored))
    })
 }
 
@@ -440,19 +587,20 @@ fn unset_bytes(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Vec<usize> {
 /// `(offset, bytes)` of the largest block `new` copies into its return slot.
 /// macOS also copies a smaller one with `rep movsb` before it.
 fn inner_copy(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
-   let (destination, length) = copy_regs(ix.isa)?;
+   let pairs = copy_regs(ix.isa)?;
    // arm64 builds make the copy in an outlined stub.
    let steps = new.flat_steps();
    let copies = steps.iter().enumerate().filter_map(|(at, step)| {
       let Op::Offset { reg, offset, .. } = step.op else {
          return None;
       };
-      if reg != destination {
-         return None;
-      }
       let size = steps[at + 1..].iter().take(4).find_map(|step| {
          match step.op {
-            Op::Imm { reg, value } if reg == length => usize::try_from(value).ok(),
+            Op::Imm { reg: held, value }
+               if pairs.contains(&(reg, held)) =>
+            {
+               usize::try_from(value).ok()
+            },
             _ => None,
          }
       })?;
@@ -469,7 +617,7 @@ fn inner_block(ix: &Index<'_>, new: &Func<'_>) -> Option<(usize, usize)> {
 /// `(offset, bytes)` of the longest block moved by loads and stores at a
 /// fixed distance from one base to another outside the frame, the copy
 /// 101321's arm64 `new` makes with `ldur q` and `stp q` in place of `memcpy`.
-fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
+pub(super) fn moved_block(isa: Isa, steps: &[Step]) -> Option<(usize, usize)> {
    let mut pieces = moved_pieces(isa, steps);
    pieces.sort_unstable();
    let mut best = None::<(isize, isize)>;

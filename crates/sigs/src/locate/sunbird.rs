@@ -643,15 +643,23 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
    }
    #[cfg(not(desktop_locators))]
    let _ = ix;
-   let [(a, a_site), (b, b_site)] = sites[..] else {
-      return Err(format!("upload limit tiers matched {} times", sites.len()));
-   };
-   let ((outer, _), (inner, site)) = if callers(image, b).contains(&a) {
-      ((a, a_site), (b, b_site))
-   } else if callers(image, a).contains(&b) {
-      ((b, b_site), (a, a_site))
-   } else {
-      return Err("upload limit functions don't call each other".to_owned());
+   // 101321 has the tiers in an unrelated function too.
+   let pairs: Vec<(usize, (usize, usize))> = sites
+      .iter()
+      .flat_map(|&(inner, site)| {
+         let callers = callers(image, inner);
+         sites
+            .iter()
+            .filter(move |&&(outer, _)| outer != inner && callers.contains(&outer))
+            .map(move |&(outer, _)| (outer, (inner, site)))
+      })
+      .collect();
+   let [(outer, (inner, site))] = pairs[..] else {
+      return Err(format!(
+         "upload limit tiers matched {} times, {} calling each other",
+         sites.len(),
+         pairs.len()
+      ));
    };
    let reg = image
       .read(site, 1)
@@ -694,13 +702,20 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
 fn upload_limit_sysv(ix: &Index<'_>, sites: &[(usize, usize)]) -> Found<UploadLimit> {
    let mut funcs = sites.iter().map(|&(func, _)| func).collect::<Vec<_>>();
    funcs.sort_unstable();
-   funcs.dedup();
-   let [func] = funcs.as_slice() else {
-      return Err(format!("upload limit tiers are in {} functions", funcs.len()));
+   // the builder picks a tier twice, and 101321 has the tiers once elsewhere.
+   let twice = funcs
+      .chunk_by(|a, b| a == b)
+      .filter(|same| same.len() == 2)
+      .map(|same| same[0])
+      .collect::<Vec<_>>();
+   let [func] = twice.as_slice() else {
+      return Err(format!("upload limit tiers are in {} functions", twice.len()));
    };
-   if sites.len() != 2 {
-      return Err(format!("upload limit tiers matched {} times", sites.len()));
-   }
+   let sites = sites
+      .iter()
+      .copied()
+      .filter(|&(site, _)| site == *func)
+      .collect::<Vec<_>>();
    let function = ix.func(*func)?;
    let steps = function.steps();
    let returns = steps

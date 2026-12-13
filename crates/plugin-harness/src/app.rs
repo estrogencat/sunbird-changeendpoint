@@ -363,6 +363,41 @@ pub enum Change {
    Ignored { user: u64 },
    /// The account no longer blocks or ignores `user`.
    Forgiven { user: u64 },
+   /// The rest of the session arrives, with the presences of the friends
+   /// [`User::befriend`] made.
+   Presences,
+   /// The account's settings change, as [`App::hide_game_activity`] makes
+   /// them.
+   Settings,
+}
+
+#[derive(Serialize)]
+struct SettingsProto {
+   #[serde(rename = "type")]
+   kind:  u8,
+   proto: &'static str,
+}
+
+#[derive(Serialize)]
+struct SettingsUpdate {
+   settings: SettingsProto,
+   partial:  bool,
+}
+
+#[derive(Serialize)]
+struct Presence {
+   user_id: String,
+   status:  &'static str,
+}
+
+#[derive(Serialize)]
+struct Merged {
+   friends: Vec<Presence>,
+}
+
+#[derive(Serialize)]
+struct Supplemental {
+   merged_presences: Merged,
 }
 
 #[derive(Serialize)]
@@ -494,10 +529,56 @@ impl Change {
          Self::Blocked { user } => ("RELATIONSHIP_ADD", relationship(user, 2, false)),
          Self::Ignored { user } => ("RELATIONSHIP_ADD", relationship(user, 0, true)),
          Self::Forgiven { user } => ("RELATIONSHIP_REMOVE", relationship(user, 0, false)),
+         Self::Presences => {
+            let friends = RECORDER
+               .discord(|discord| discord.online_friends())
+               .into_iter()
+               .map(|user| {
+                  Presence {
+                     user_id: user.to_string(),
+                     status:  "online",
+                  }
+               })
+               .collect();
+            let supplemental = Supplemental {
+               merged_presences: Merged { friends },
+            };
+            ("READY_SUPPLEMENTAL", serde_json::to_string(&supplemental))
+         },
+         Self::Settings => {
+            // The plugins read the settings from the cache, not the frame.
+            let update = SettingsUpdate {
+               settings: SettingsProto {
+                  kind:  1,
+                  proto: "",
+               },
+               partial:  false,
+            };
+            ("USER_SETTINGS_PROTO_UPDATE", serde_json::to_string(&update))
+         },
       };
       let data = data.expect("a change's fields are strings, numbers and bools");
       format!(r#"{{"t":"{event}","d":{data}}}"#)
    }
+}
+
+/// A call's `CALL_CREATE` or `CALL_UPDATE`, the second of which names nobody
+/// in it.
+#[derive(Serialize, Deserialize)]
+struct Call {
+   #[serde(rename = "channel_id")]
+   channel:      String,
+   ringing:      Vec<String>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   voice_states: Vec<Caller>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Caller {
+   #[serde(rename = "user_id")]
+   user:    String,
+   #[serde(rename = "channel_id")]
+   channel: String,
 }
 
 /// What a plugin draws above the account's own panel.
@@ -1034,6 +1115,11 @@ impl App {
       RECORDER.discord(|discord| discord.shows_game())
    }
 
+   /// Hides what the account plays from others, as Discord's own setting does.
+   pub fn hide_game_activity(&self) {
+      RECORDER.discord(Discord::hide_game);
+   }
+
    /// A new DM.
    #[must_use]
    pub fn dm(&self) -> Channel {
@@ -1320,6 +1406,65 @@ impl App {
             .expect("the plugin settles"),
          "the Discord build has no event for {change:?}"
       );
+   }
+
+   /// Has `caller` start a call in `dm` that rings the account, and tells
+   /// whether Discord then rings for it.
+   ///
+   /// # Panics
+   ///
+   /// When the Discord build has no `CALL_CREATE`, or the plugin leaves a
+   /// payload that is no call.
+   #[must_use]
+   pub fn called(&self, dm: Channel, caller: User) -> bool {
+      let callers = vec![Caller {
+         user:    caller.0.to_string(),
+         channel: dm.0.to_string(),
+      }];
+
+      self.rings("CALL_CREATE", dm, callers)
+   }
+
+   /// Has the call in `dm` ring the account again, and tells whether Discord
+   /// then rings for it.
+   ///
+   /// # Panics
+   ///
+   /// When the Discord build has no `CALL_UPDATE`, or the plugin leaves a
+   /// payload that is no call.
+   #[must_use]
+   pub fn rung_again(&self, dm: Channel) -> bool {
+      self.rings("CALL_UPDATE", dm, Vec::new())
+   }
+
+   fn rings(&self, event: &str, dm: Channel, voice_states: Vec<Caller>) -> bool {
+      let call = Call {
+         channel: dm.0.to_string(),
+         ringing: vec![ACCOUNT.to_string()],
+         voice_states,
+      };
+      let data = serde_json::to_string(&call).expect("a call's fields are strings");
+
+      while self.session.taken().is_some() {}
+      assert!(
+         self
+            .session
+            .receive(&format!(r#"{{"t":"{event}","d":{data}}}"#))
+            .expect("the plugin settles"),
+         "the Discord build has no {event}"
+      );
+
+      let Some(taken) = self.session.taken() else {
+         return false;
+      };
+      let left = serde_json::from_str::<Call>(&taken).expect("the plugin leaves a call");
+      left.ringing.contains(&ACCOUNT.to_string())
+   }
+
+   /// Whether a click on voice channel `channel` joins it.
+   #[must_use]
+   pub fn joins_voice(&self, channel: Channel) -> bool {
+      phoenix_runtime::wasm_voice_join(channel.0)
    }
 
    /// The panel the plugin draws above the account's own, when it draws one.

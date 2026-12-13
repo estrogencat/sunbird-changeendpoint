@@ -28,6 +28,8 @@ mod socket;
 #[cfg(target_os = "android")] mod store;
 mod themes;
 
+#[cfg(target_os = "ios")] pub use foundation::force_engine;
+
 pub(crate) use phoenix_runtime::highlight;
 
 use std::{

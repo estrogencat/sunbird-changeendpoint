@@ -98,6 +98,7 @@ extern "C" fn init() {
    #[cfg(target_os = "ios")]
    {
       logging();
+      phoenix_runtime_mobile::force_engine();
       ios::start_with_phoenix();
    }
    #[cfg(not(any(target_os = "ios", target_os = "macos", target_os = "linux")))]

@@ -3,16 +3,17 @@
 //!
 //! Every signed-in account runs its own client. Phoenix keeps them in an app
 //! global as 48-byte records holding the user id, the client and the account
-//! number, and its debug commands read an account's store through a pointer to
-//! the client: `total_mentions` hands the store to the count the app badge
-//! uses.
+//! number, and everything reads an account's store through a pointer to the
+//! client. The app badge adds its mentions up from that store.
 //!
-//! Every list of accounts in the switcher formats an account's
-//! `#discriminator` with one helper, called once per row.
+//! Every list of accounts formats an account's `#discriminator` with one
+//! helper, called once per row.
 //!
 //! Adding an account first asks one check whether fewer than five are signed
 //! in, and saving them drops every account past the fifth.
 //! `phoenix.ui.liftAccountLimit` turns both off.
+
+use phoenix_hook::pattern::Pattern;
 
 use crate::{
    Found,
@@ -26,6 +27,7 @@ use crate::{
       Value,
       flow,
    },
+   locate::counts,
 };
 
 fn x86_desktop(ix: &Index<'_>) -> bool {
@@ -38,7 +40,7 @@ fn x86_desktop(ix: &Index<'_>) -> bool {
 pub const RECORD_SIZE: usize = 0x30;
 /// Where a record keeps the account's user id.
 pub const RECORD_USER: usize = 0x18;
-/// Where a record keeps the account's client, which the debug commands take a
+/// Where a record keeps the account's client, which the store reader takes a
 /// pointer to.
 pub const RECORD_CLIENT: usize = 0x20;
 /// Where a record keeps the account number Phoenix logs.
@@ -47,7 +49,15 @@ pub const RECORD_INDEX: usize = 0x28;
 /// its card is named after.
 pub const ACCOUNT_KEY: usize = 0x60;
 
-const COMMAND: &[u8] = b"total_mentions";
+/// How many instructions the store reader has loaded the store by.
+const READER_HEAD: usize = 16;
+/// How many of the store reader's callers are asked how they release it.
+const READERS: usize = 64;
+/// Only callers this small are asked.
+const READER_SIZE: usize = 0x400;
+/// How many instructions the discriminator helper has tested the text by.
+const TAG_HEAD: usize = 20;
+const TAG_SIZE: usize = 0x100;
 /// The stack slots `rbp` addresses in Win64 frames.
 const RBP: Reg = 5;
 const RAX: Reg = 0;
@@ -66,10 +76,10 @@ pub struct AccountPings {
    pub store_field: usize,
    /// `fn(&mut Guard)`.
    pub release:     usize,
-   /// The `&Location` the command hands `read_store`.
+   /// A `&Location` one of its callers hands `read_store`.
    pub location:    usize,
-   /// `u32 fn(&Store, except: Option<ChannelId>)`, the option as a tag and an
-   /// id.
+   /// `u32 fn(&Store, now: u64)`, with the time in unix milliseconds that
+   /// mutes end by.
    pub mentions:    usize,
    /// `Option<&Global> fn(&App)` for the global holding the records.
    pub global:      usize,
@@ -90,61 +100,26 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
    if !x86_desktop(ix) {
       return Err("account pings are only decoded on Windows and Linux x86-64".to_owned());
    }
-   let poll = command_poll(ix)?;
-   let steps = poll.steps();
-   let calls = poll.calls_at();
-   let (read_at, read_site, read_store, store_field) = calls
-      .iter()
-      .enumerate()
-      .find_map(|(at, &(site, callee))| {
-         store_reader(ix, callee).map(|field| (at, site, callee, field))
-      })
-      .ok_or_else(|| {
-         format!(
-            "total_mentions store reader not found among {:x?}",
-            calls.iter().map(|&(site, callee)| (site, callee)).collect::<Vec<_>>()
-         )
-      })?;
-   let (Some(out), Some(location_reg)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
-      return Err("no argument registers".to_owned());
-   };
-   let location = before(&steps, read_site)
-      .rev()
-      .find_map(|step| {
-         match step.op {
-            Op::Addr { reg, target } if reg == location_reg => Some(target),
-            _ => None,
-         }
-      })
-      .ok_or("total_mentions hands read_store no location")?;
-   let guard = frame_arg(ix, &steps, read_site, out)
-      .ok_or("read_store's guard is not on the stack")?;
-   let &(_, mentions) = calls.get(read_at + 1).ok_or("total_mentions counts nothing")?;
-   let release = calls
-      .get(read_at + 2..)
-      .unwrap_or_default()
-      .iter()
-      .find(|&&(site, _)| frame_arg(ix, &steps, site, out) == Some(guard))
-      .map(|&(_, callee)| callee)
-      .ok_or("total_mentions never releases its store")?;
+   let (read_store, store_field) = read_store(ix)?;
+   let (release, location) = release_of(ix, read_store)?;
+   let mentions = total_mentions(ix)?;
    let (global, records) = accounts_global(ix)?;
-   let (list, shared) = match ix
+   let (tag, discrim) = tag_helper(ix)?;
+   // builds without the manage accounts list draw every row the same way.
+   let list = ix
       .literal(b"account-card:")
       .and(&ix.literal(b"account-avatar-"))
       .one("manage accounts list")
-   {
-      Ok(list) => (list, false),
-      Err(err) => (switcher_rows(ix).ok_or(err)?, true),
-   };
-   let (tag, discrim) = list
-      .calls()
-      .into_iter()
-      .find_map(|callee| tag_helper(ix, callee).map(|field| (callee, field)))
-      .ok_or("the manage accounts list formats no discriminator")?;
+      .ok();
    let sites = ix
       .call_sites(tag)
       .into_iter()
-      .map(|site| (site, shared || (list.start..list.end).contains(&site)))
+      .map(|site| {
+         (
+            site,
+            list.is_none_or(|list| (list.start..list.end).contains(&site)),
+         )
+      })
       .collect::<Vec<_>>();
    if sites.len() < 2 || !sites.iter().any(|&(_, inline)| inline) {
       return Err(format!("the discriminator helper {tag:#x} has calls {sites:x?}"));
@@ -163,46 +138,83 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
    })
 }
 
-/// The `total_mentions` debug command's future: its table entry is the name's
-/// pointer and length then a function boxing the future, whose vtable's fourth
-/// word polls it. Phoenix builds two tables of the same commands.
-fn command_poll<'ix>(ix: &'ix Index<'_>) -> Found<Func<'ix>> {
-   let len = u64::try_from(COMMAND.len()).map_err(|err| err.to_string())?;
-   let builders = ix
-      .text(COMMAND)
+/// The client's store reader, the most called of the functions shaped like it,
+/// and the client field it reads.
+fn read_store(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let heads = if ix.isa == (Isa::X86_64 { win64: true }) {
+      ix.image.scan(WIN64_READER)
+   } else {
+      let client = ix.isa.arg(1).ok_or("no argument registers")?;
+      ix.heads(READER_HEAD, |head| store_load(head, client).is_some())
+         .iter()
+         .map(|func| func.start)
+         .collect()
+   };
+   heads
       .into_iter()
-      .flat_map(|name| {
-         let mut entry = u64::try_from(name).unwrap_or(0).to_le_bytes().to_vec();
-         entry.extend(len.to_le_bytes());
-         ix.text(&entry)
-      })
-      .filter_map(|entry| ix.image.read_usize(entry + 16))
-      .collect::<Vec<_>>();
-   builders
-      .iter()
-      .filter_map(|&builder| ix.func(builder).ok())
-      .find_map(|builder| future_poll(ix, &builder))
-      .ok_or_else(|| format!("total_mentions boxes no future in {builders:x?}"))
+      .filter_map(|at| Some((ix.call_sites(at).len(), at, store_reader(ix, at)?)))
+      .max()
+      .map(|(_, at, field)| (at, field))
+      .ok_or_else(|| "no client store reader".to_owned())
 }
 
-/// The poll of the future `builder` boxes, from the vtable it loads last.
-fn future_poll<'ix>(ix: &'ix Index<'_>, builder: &Func<'_>) -> Option<Func<'ix>> {
-   builder
-      .steps()
-      .iter()
-      .rev()
-      .find_map(|step| {
-         let Op::Addr { target, .. } = step.op else {
-            return None;
-         };
-         let size = ix.image.read_usize(target + 8)?;
-         let align = ix.image.read_usize(target + 16)?;
-         let poll = ix.image.read_usize(target + 24)?;
-         (size > 0 && size < 0x1000 && align.is_power_of_two() && align <= 16)
-            .then(|| ix.func(poll).ok())
-            .flatten()
-      })
+/// What most of the store reader's callers release its guard with, and the
+/// `&Location` one of them reads it with.
+fn release_of(ix: &Index<'_>, read_store: usize) -> Found<(usize, usize)> {
+   let (Some(out), Some(location_reg)) = (ix.isa.arg(0), ix.isa.arg(2)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let mut location = None;
+   let mut votes = std::collections::BTreeMap::<usize, usize>::new();
+   let callers = ix
+      .call_sites(read_store)
+      .into_iter()
+      .filter_map(|site| Some((site, ix.function(site)?)))
+      .filter(|(_, func)| func.size() <= READER_SIZE)
+      .take(READERS);
+   for (site, func) in callers {
+      let steps = func.steps();
+      let Some(guard) = frame_arg(ix, &steps, site, out) else {
+         continue;
+      };
+      let released = func
+         .calls_at()
+         .into_iter()
+         .filter(|&(after, _)| after > site)
+         .find(|&(after, _)| frame_arg(ix, &steps, after, out) == Some(guard));
+      if let Some((_, release)) = released {
+         *votes.entry(release).or_default() += 1;
+      }
+      location = location.or_else(|| {
+         before(&steps, site).rev().take(8).find_map(|step| {
+            match step.op {
+               Op::Addr { reg, target } if reg == location_reg => Some(target),
+               _ => None,
+            }
+         })
+      });
+   }
+   let release = votes
+      .into_iter()
+      .max_by_key(|&(_, votes)| votes)
+      .map(|(release, _)| release)
+      .ok_or("no caller releases the store")?;
+   Ok((release, location.ok_or("no caller hands read_store a location")?))
 }
+
+/// The mentions the Home badge adds to the requests it counts, the first
+/// count it makes of the whole store besides those.
+fn total_mentions(ix: &Index<'_>) -> Found<usize> {
+   let pending = counts::pending_counts(ix)?;
+   let badge = ix.func(counts::home_badge(ix, &pending)?.func)?;
+   counts::store_calls(ix, &badge)?
+      .into_iter()
+      .find(|callee| ![pending.friend_requests, pending.message_requests].contains(callee))
+      .ok_or_else(|| "the Home badge counts no mentions".to_owned())
+}
+
+/// `mov rax, [rdx]; mov rdx, [rax + field]; add rdx, 0x10; jmp read`.
+const WIN64_READER: Pattern = Pattern::new("48 8B 02 48 8B 90 ?? ?? ?? ?? 48 83 C2 10 E9");
 
 /// the client's store field loader, as the offset to the store's lock. Windows
 /// leaves this reader without unwind data, so its opening is read directly.
@@ -216,8 +228,10 @@ fn store_reader(ix: &Index<'_>, at: usize) -> Option<usize> {
          _ => None,
       };
    }
-   let client = ix.isa.arg(1)?;
-   let steps = ix.func(at).ok()?.steps();
+   store_load(&ix.func(at).ok()?.steps(), ix.isa.arg(1)?)
+}
+
+fn store_load(steps: &[Step], client: Reg) -> Option<usize> {
    steps.windows(3).find_map(|window| {
       let (
          Op::Load {
@@ -465,46 +479,23 @@ fn overflow_split(head: &[Step], saved: Reg) -> bool {
    sized && truncates
 }
 
-/// The discriminator helper: `cmp qword [account + field], -1`, then a test of
-/// the text against `"0"`, as the field.
-/// The switcher's row, where builds without the manage accounts list (2383)
-/// format the tag: a few small wrappers below the menu naming Manage
-/// Accounts. The account picker draws its rows through the same builder.
-fn switcher_rows<'ix>(ix: &'ix Index<'_>) -> Option<Func<'ix>> {
-   const DEPTH: usize = 4;
-   const WRAPPER: usize = 0x800;
-   let menu = ix
-      .literal(b"SWITCH_ACCOUNTS_MANAGE_ACCOUNTS")
-      .and(&ix.literal(b"manage-accounts"))
-      .one("account switch menu")
-      .ok()?;
-   let mut level = vec![menu];
-   for _ in 0..DEPTH {
-      let mut next = Vec::new();
-      for func in &level {
-         let calls = func.calls();
-         if calls.iter().any(|&callee| tag_helper(ix, callee).is_some()) {
-            return Some(*func);
-         }
-         next.extend(
-            calls
-               .into_iter()
-               .filter_map(|callee| ix.func(callee).ok())
-               .filter(|callee| callee.size() <= WRAPPER),
-         );
-      }
-      level = next;
+/// The discriminator helper and the account's discriminator field: `cmp qword
+/// [account + field], -1`, then a test of the text against `"0"`.
+fn tag_helper(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let account = ix.isa.arg(1).ok_or("no argument registers")?;
+   let helpers = ix
+      .heads(TAG_HEAD, |head| tag_field(head, account).is_some())
+      .iter()
+      .filter(|func| func.size() <= TAG_SIZE)
+      .filter_map(|func| Some((func.start, tag_field(&func.steps(), account)?)))
+      .collect::<Vec<_>>();
+   match helpers.as_slice() {
+      &[helper] => Ok(helper),
+      _ => Err(format!("discriminator helpers {helpers:x?}")),
    }
-   None
 }
 
-fn tag_helper(ix: &Index<'_>, callee: usize) -> Option<usize> {
-   let func = ix.func(callee).ok()?;
-   if func.size() > 0x100 {
-      return None;
-   }
-   let account = ix.isa.arg(1)?;
-   let steps = func.steps();
+fn tag_field(steps: &[Step], account: Reg) -> Option<usize> {
    let field = steps.iter().find_map(|step| {
       match step.op {
          Op::CmpMem {
