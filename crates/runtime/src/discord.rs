@@ -75,6 +75,8 @@ pub enum DiscordError {
    NotOnThisPlatform,
    #[error("{what} is not found in this Discord build")]
    NotInBuild { what: &'static str },
+   #[error("Discord refused the {setting} setting")]
+   SettingRefused { setting: &'static str },
    #[error("Discord's window has not drawn yet")]
    NoWindow,
    #[error("{path}: Discord did not send it")]
@@ -139,9 +141,27 @@ impl RequestHook {
 /// request or response hook sees.
 #[must_use]
 pub fn private(path: &str) -> bool {
-   ["/auth/", "/oauth2/"]
-      .iter()
-      .any(|prefix| path.starts_with(prefix))
+   [
+      "/auth/",
+      "/mfa/",
+      "/oauth2/",
+      "/phone-verifications/",
+      "/users/@me/delete",
+      "/users/@me/disable",
+      "/users/@me/email/",
+      "/users/@me/mfa/",
+      "/users/@me/phone",
+   ]
+   .iter()
+   .any(|prefix| path.starts_with(prefix))
+}
+
+/// Whether `body` is an account edit carrying the password, or the reply
+/// with the token a password change returns. Avatar and banner edits share
+/// the path, and hooks still see those.
+fn private_edit(path: &str, body: &[u8]) -> bool {
+   path.split(['?', '#']).next() == Some("/users/@me")
+      && crate::traffic::secret(path, &String::from_utf8_lossy(body))
 }
 
 static REQUEST_HOOKS: LazyLock<Mutex<Vec<RequestHook>>> = LazyLock::new(Mutex::default);
@@ -531,7 +551,7 @@ pub fn observe_request(
       bytes: body.len(),
    });
    let matched = matching_request_hooks(method, path);
-   if matched.is_empty() {
+   if matched.is_empty() || private_edit(path, body) {
       return Observed::Now(RequestAction::Pass);
    }
    let (wasm, js) = matched
@@ -665,7 +685,7 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
    for awaited in &in_flight.awaited {
       let _ = awaited.send(status);
    }
-   if in_flight.hooks.is_empty() {
+   if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
       return (status, body);
    }
    let original = body.clone();
@@ -1001,6 +1021,19 @@ mod tests {
    }
 
    #[test]
+   fn only_account_edits_with_credentials_are_private() {
+      for body in [
+         r#"{"password":"a","new_password":"b"}"#,
+         r#"{"username":"c","password":"a"}"#,
+         r#"{"id":"1","token":"d"}"#,
+      ] {
+         assert!(private_edit("/users/@me", body.as_bytes()), "{body}");
+      }
+      assert!(!private_edit("/users/@me", br#"{"avatar":null,"banner":null}"#));
+      assert!(!private_edit("/channels/1/webhooks", br#"{"token":"d"}"#));
+   }
+
+   #[test]
    fn hooks_never_see_credential_paths() {
       let permissions = Arc::new(Permissions::Declared(
          [Permission::DiscordRead, Permission::DiscordWrite].into(),
@@ -1022,7 +1055,14 @@ mod tests {
       for path in [
          "/auth/login",
          "/auth/mfa/totp",
+         "/mfa/finish",
          "/oauth2/authorize?client_id=1",
+         "/phone-verifications/verify",
+         "/users/@me/delete",
+         "/users/@me/disable",
+         "/users/@me/email/verify-code",
+         "/users/@me/mfa/totp/enable",
+         "/users/@me/phone",
       ] {
          assert!(
             !matching_request_hooks("POST", path).contains(&id),

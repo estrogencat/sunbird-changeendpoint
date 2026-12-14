@@ -22,6 +22,8 @@ pub mod chat;
 #[cfg(desktop_locators)]
 pub mod clickable;
 #[cfg(desktop_locators)]
+pub mod codecs;
+#[cfg(desktop_locators)]
 pub mod commands;
 #[cfg(desktop_locators)]
 pub mod composer;
@@ -810,6 +812,15 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "codec list",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = codecs::codec_list(ix)?;
+         Ok(format!("{} {found:x?}", hookable(ix, found.serialize)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "stay after forward",
       families: DESKTOP,
       run:      |ix| forward::stay_after_forward(ix).map(|patch| format!("{patch:x?}")),
@@ -1385,6 +1396,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "user settings set",
+      families: DESKTOP,
+      run:      |ix| settings::user_settings_set(ix).map(|func| format!("{func:#x}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "animation frame",
       families: DESKTOP,
       run:      |ix| modal::animation_frame(ix).map(|func| format!("{func:#x}")),
@@ -1685,6 +1702,29 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "account actions",
+      families: DESKTOP,
+      run:      |ix| {
+         match user_panel::account_actions(ix)? {
+            user_panel::AccountActions::DivId => Ok("Div::id (account-input-pair)".to_owned()),
+            user_panel::AccountActions::Node {
+               pair,
+               append,
+               child_node,
+               component,
+            } => {
+               let pair = hookable(ix, pair)?;
+               let child_node = hookable(ix, child_node)?;
+               Ok(format!(
+                  "pair {pair}, append {append:#x} -> child_node {child_node}, component \
+                   {component:x?}"
+               ))
+            },
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "sound volume",
       families: DESKTOP,
       run:      |ix| {
@@ -1939,6 +1979,7 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          let row = channel::channel_row(ix)?;
+         let args = row.args.ok_or("no window or app in the row")?;
          let (frame, entry) = if ix.isa == crate::index::Isa::Aarch64 {
             let setter = hookable(ix, row.setter)?;
             ("sp".to_owned(), format!(", setter {setter}, name [sp+{:#x}]", row.name))
@@ -1946,15 +1987,14 @@ pub const LOCATORS: &[Locator] = &[
             (row.frame.to_string(), String::new())
          };
          Ok(format!(
-            "{} (label call {:#x}, channel [{frame}+{:#x}], label +{:#x}, {}{entry})",
+            "{} (label call {:#x}, channel [{frame}+{:#x}], label +{:#x}, window +{:#x}, app \
+             +{:#x}{entry})",
             hookable(ix, row.func)?,
             row.site,
             row.channel,
             row.label,
-            row.args.map_or_else(
-               || "no window".to_owned(),
-               |args| format!("window +{:#x}, app +{:#x}", args.window, args.app)
-            )
+            args.window,
+            args.app
          ))
       },
    },

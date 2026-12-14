@@ -1865,7 +1865,7 @@ fn front_session(
    // are told is in front, so a request never goes out as another account
    // than the last switch named.
    let front = phoenix_runtime::state()
-      .and_then(|state| phoenix_runtime::store::main_account(&state.files_dir()));
+      .and_then(|state| phoenix_runtime::store::front_account(&state.files_dir()));
    // What the account's own clients sign in with, compared with each session
    // Discord's requests carried and dropped when this returns.
    let held = front

@@ -30,8 +30,11 @@ let
     };
   } "zstd -d --long=27 $src -o $out";
 
+  # Without VMX or SVM Windows skips its own hypervisor (virtualization-based security), which runs
+  # nested and on Intel builders slow enough that Discord misses its start. The hv-* flags keep the
+  # guest's timers in step with the host.
   qemu = disk: ''
-    qemu-system-x86_64 -enable-kvm -machine q35 -cpu host -smp 4 -m 6G -display none -vga std \
+    qemu-system-x86_64 -enable-kvm -machine q35 -cpu host,-vmx,-svm,hv-relaxed,hv-vapic,hv-spinlocks=0x1fff,hv-vpindex,hv-runtime,hv-time,hv-synic,hv-stimer,hv-frequencies,hv-tlbflush,hv-ipi -smp 4 -m 6G -display none -vga std \
       -drive if=pflash,format=raw,readonly=on,file=${firmware}/OVMF_CODE.fd \
       -drive if=pflash,format=raw,file=vars.fd \
       -drive file=${disk},if=none,id=system,format=qcow2 -device nvme,drive=system,serial=system'';

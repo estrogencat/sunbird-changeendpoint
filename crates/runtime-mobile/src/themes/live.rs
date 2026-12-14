@@ -334,6 +334,7 @@ impl Live {
       // Guessing would flip a user who pinned a theme against the system's
       // appearance, so without it the change waits on a restart.
       let Some(dark) = system_dark() else {
+         log::info!("themes: the system appearance is unknown, so the change shows on restart");
          self.pending = true;
          return;
       };
@@ -346,6 +347,14 @@ impl Live {
             };
          } else {
             // The pulse would replace the user's theme with `plain(dark)`.
+            let shown = Base::ALL
+               .get(usize::from(cell.base))
+               .map_or_else(|| format!("base {}", cell.base), |base| format!("{base:?}"));
+            log::info!(
+               "themes: Discord shows {shown} where the system appearance gives {:?}, so the \
+                change shows after a restart",
+               plain(dark)
+            );
             self.pending = true;
          }
          return;
@@ -357,6 +366,10 @@ impl Live {
             return;
          },
          Sent::Missing => {
+            log::warn!(
+               "themes: this build has no @appearance event or dark field, so the change shows \
+                after a restart"
+            );
             self.pending = true;
             return;
          },

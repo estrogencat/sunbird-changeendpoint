@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "always-super"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "dearrow"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "fix-embeds"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -180,7 +180,7 @@ dependencies = [
 
 [[package]]
 name = "game-activity-toggle"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "read-all"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "silent-typing"
-version = "1.3.0"
+version = "1.3.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -612,8 +612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "stream-codec-selector"
+version = "1.1.1"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "sunbird-sdk"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -622,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.8.2"
+version = "0.8.3"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -661,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "text-replace"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "sunbird-sdk",
 ]

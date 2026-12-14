@@ -1278,7 +1278,8 @@ declare namespace Phoenix {
     /// On desktop the result may be a Promise: the request waits for it (without holding a
     /// thread) up to 60s and is dropped after that, and the client's later messages queue behind
     /// it. Mobile sends the request on unchanged while a Promise is pending. No hook sees
-    /// `/auth/*` or `/oauth2/*`, whose bodies carry passwords, MFA codes and tokens.
+    /// requests that carry passwords, MFA codes or login tokens, like `/auth/*`, `/mfa/*` and a
+    /// password change.
     onRequest(
       filter: RequestFilter,
       handler: (req: InterceptedRequest) => RequestHookResult | Promise<RequestHookResult>
@@ -1287,7 +1288,7 @@ declare namespace Phoenix {
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
     /// change the status too (desktop only: mobile keeps the reply's status), synchronously or as
     /// a Promise; runs off Phoenix's UI thread with a 4s fallback to the original reply. Like
-    /// `onRequest`, never sees `/auth/*` or `/oauth2/*`.
+    /// `onRequest`, never sees replies that carry login tokens.
     onResponse(
       filter: RequestFilter,
       handler: (res: InterceptedResponse) => ResponseHookResult | Promise<ResponseHookResult>

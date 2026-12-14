@@ -243,6 +243,18 @@ impl Recorder {
       })
    }
 
+   /// The id and label of every row the plugins added to `menu`, oldest first.
+   pub fn actions(&self, menu: MenuTarget) -> Vec<(u64, String)> {
+      self.with(|state| {
+         state
+            .actions
+            .iter()
+            .filter(|(known, ..)| *known == menu)
+            .map(|(_, label, id)| (*id, label.clone()))
+            .collect()
+      })
+   }
+
    /// The id and label of the button the plugins last mounted in `slot`.
    pub fn button(&self, slot: MountSlot) -> Option<(u64, String)> {
       self.with(|state| {
@@ -437,6 +449,17 @@ impl Platform for Recorder {
       Ok(())
    }
 
+   fn set_game_activity(&self, shown: bool) -> Result<(), DiscordError> {
+      if !self.asked(
+         "set_game_activity",
+         format!("set_game_activity {shown}"),
+      ) {
+         return Err(DiscordError::NotOnThisPlatform);
+      }
+      self.with(|state| state.discord.set_shows_game(shown));
+      Ok(())
+   }
+
    fn front_account(&self) -> FrontAccount {
       FrontAccount::User(ACCOUNT)
    }
@@ -584,6 +607,7 @@ impl Platform for Recorder {
       self.free(&format!("{holding:?}"));
       self.with(|state| {
          match holding {
+            Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
             Holding::Tweak(held) => state.tweaks.retain(|(id, _)| *id != held),
             Holding::Hidden(held) => state.hidden.retain(|(id, _)| *id != held),
          }
@@ -838,6 +862,12 @@ impl Platform for Recorder {
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       if !self.asked("take", format!("take {plugin:?} {tweak:?}")) {
          return Err(UiRefusal::NotOnThisPlatform);
+      }
+      if let Tweak::StreamCodecs(options) = tweak {
+         phoenix_runtime::codecs::ready();
+         let holding = phoenix_runtime::codecs::take(options)?;
+         self.keep(format!("{holding:?}"));
+         return Ok(holding);
       }
       let held = self.with(|state| {
          let held = state.next();

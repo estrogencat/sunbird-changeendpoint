@@ -301,6 +301,7 @@ impl Platform for Mobile {
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
       match tweak {
+         Tweak::StreamCodecs(options) => phoenix_runtime::codecs::take(options),
          Tweak::NoHaptics => Ok(Holding::Tweak(bridge::disable_haptics(plugin.to_owned()))),
          Tweak::OpenUnloadedUsers => Ok(Holding::Tweak(patches::mentions::take())),
          #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
@@ -340,6 +341,7 @@ impl Platform for Mobile {
          Holding::Tweak(id) if favorite_media::release(id) => {},
          Holding::Tweak(id) if patches::mentions::release(id) => {},
          Holding::Tweak(id) => bridge::enable_haptics(id),
+         Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
          Holding::Hidden(id) => patches::hidden::unhide(id),
       }
    }

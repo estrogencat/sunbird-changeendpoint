@@ -77,14 +77,48 @@ struct Patch {
 
 #[derive(Deserialize)]
 struct Health {
-   patches: Vec<Patch>,
+   patches:     Vec<Patch>,
+   /// Slots where Discord actually rendered a plugin button (absent on older
+   /// loaders and mobile clients).
+   #[serde(default)]
+   drawn_slots: Option<Vec<MountSlot>>,
+}
+
+/// Slots always visible on screen (even on the Friends / Home view).
+pub const ALWAYS_SLOTS: [(MountSlot, &str); 2] = [
+   (MountSlot::AccountActions, "account-actions"),
+   (MountSlot::ServerList, "server-list"),
+];
+
+/// Slots visible while a guild text channel is open (`GifPicker` only draws
+/// while its popout is open).
+pub const CHANNEL_SLOTS: [(MountSlot, &str); 2] = [
+   (MountSlot::ComposerActions, "composer-actions"),
+   (MountSlot::HeaderActions, "header-actions"),
+];
+
+/// Slots the client at `shell` reports as drawn, or `None` when the loader
+/// does not report `drawn_slots`.
+///
+/// # Errors
+///
+/// When `/health` cannot be read or parsed.
+pub fn drawn_slots(shell: &str, token: &str) -> Result<Option<Vec<MountSlot>>, Error> {
+   let health = ask(shell, token, "GET", "/health", &[])?;
+   let health = serde_json::from_str::<Health>(&health).map_err(|_| {
+      Error::Shape {
+         path: "/health".to_owned(),
+      }
+   })?;
+   Ok(health.drawn_slots)
 }
 
 #[derive(Deserialize)]
 pub struct Plugin {
-   name:                String,
-   pub enabled:  bool,
-   pub error:    Option<String>,
+   pub name:      String,
+   pub enabled:   bool,
+   pub supported: bool,
+   pub error:     Option<String>,
 }
 
 /// The most fields of a table the harness does not write that a report names.
@@ -314,8 +348,10 @@ pub fn check_canary(
    ask(shell, token, "PUT", "/plugins/canary", wasm)?;
    ask(shell, token, "POST", "/plugins/canary/enable", &[])?;
    let log = read();
+   let drawn = drawn_slots(shell, token);
    ask(shell, token, "DELETE", "/plugins/canary", &[])?;
    let log = log?;
+   let drawn = drawn?;
 
    let mut report = Report::default();
    let mut said = log
@@ -343,6 +379,162 @@ pub fn check_canary(
          "Discord drew none of the canary's decorations: open a channel with messages first"
             .to_owned(),
       );
+   }
+   if let Some(drawn) = drawn {
+      let in_channel = said.iter().any(|line| line.starts_with("drew message-"));
+      for (slot, name) in ALWAYS_SLOTS.into_iter().chain(CHANNEL_SLOTS) {
+         if drawn.contains(&slot) {
+            report.notes.push(format!("drew {name}"));
+         } else if said.iter().any(|line| *line == format!("got {name}"))
+            && (ALWAYS_SLOTS.contains(&(slot, name)) || in_channel)
+         {
+            report.failures.push(format!(
+               "slot {name} was accepted by mount() but Discord never drew it"
+            ));
+         }
+      }
+   }
+   Ok(report)
+}
+
+#[derive(Serialize)]
+struct Record {
+   record: bool,
+   reset:  bool,
+}
+
+#[derive(Deserialize)]
+struct Recorded {
+   supported: bool,
+   elements:  Vec<Seen>,
+}
+
+#[derive(Deserialize)]
+struct Seen {
+   path: Vec<String>,
+}
+
+/// Has the client record the ID path of each container it lays out, or stop.
+pub fn record_elements(shell: &str, token: &str, record: bool) -> Result<(), Error> {
+   const PATH: &str = "/themes/elements";
+   let body = serde_json::to_vec(&Record {
+      record,
+      reset: record,
+   })
+   .map_err(|_| {
+      Error::Shape {
+         path: PATH.to_owned(),
+      }
+   })?;
+   ask(shell, token, "POST", PATH, &body).map(drop)
+}
+
+/// A slot whose buttons Sunbird names.
+struct Place {
+   slot:   &'static str,
+   /// The hook that draws them.
+   hook:   &'static str,
+   /// Of their element IDs.
+   prefix: &'static str,
+   /// The ID of Discord's element they are drawn inside.
+   anchor: &'static str,
+}
+
+const PLACES: [Place; 3] = [
+   Place {
+      slot:   "composer-actions",
+      hook:   "composer_buttons",
+      prefix: "sunbird-composer-",
+      anchor: "emoji-tooltip",
+   },
+   Place {
+      slot:   "account-actions",
+      hook:   "user_panel",
+      prefix: "sunbird-account-",
+      anchor: "account-row",
+   },
+   Place {
+      slot:   "header-actions",
+      hook:   "toolbar",
+      prefix: "sunbird-header-",
+      anchor: "channel-header",
+   },
+];
+
+/// Fails where a slot the canary got, by its `log`, laid out none of its
+/// buttons, or one outside the element that slot's buttons go in. Reads what
+/// [`record_elements`] recorded.
+pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
+   const PATH: &str = "/themes/elements";
+   let got = PLACES
+      .into_iter()
+      .filter(|place| log.contains(&format!("canary: got {}", place.slot)))
+      .collect::<Vec<_>>();
+   let mut report = Report::default();
+   let start = Instant::now();
+
+   let recorded = loop {
+      let answer = ask(shell, token, "GET", PATH, &[])?;
+      let recorded = serde_json::from_str::<Recorded>(&answer).map_err(|_| {
+         Error::Shape {
+            path: PATH.to_owned(),
+         }
+      })?;
+      let all = got.iter().all(|place| {
+         recorded.elements.iter().any(|seen| {
+            seen
+               .path
+               .last()
+               .is_some_and(|id| id.starts_with(place.prefix))
+         })
+      });
+      if !recorded.supported || all || start.elapsed() >= DRAW {
+         break recorded;
+      }
+      thread::sleep(Duration::from_millis(250));
+   };
+   if !recorded.supported {
+      report
+         .notes
+         .push("this client records no element paths, so button places are unchecked".to_owned());
+      return Ok(report);
+   }
+
+   for Place {
+      slot,
+      hook,
+      prefix,
+      anchor,
+   } in got
+   {
+      let paths = recorded
+         .elements
+         .iter()
+         .filter(|seen| seen.path.last().is_some_and(|id| id.starts_with(prefix)))
+         .map(|seen| &seen.path)
+         .collect::<Vec<_>>();
+      match paths
+         .iter()
+         .find(|path| !path.iter().any(|id| id == anchor))
+      {
+         _ if paths.is_empty() => {
+            report.failures.push(format!(
+               "{hook}: Discord laid out none of the {slot} buttons, which go in {anchor}"
+            ));
+         },
+         Some(path) => {
+            report.failures.push(format!(
+               "{hook}: a {slot} button was laid out outside {anchor}, at {}",
+               path.join(" > ")
+            ));
+         },
+         None => {
+            report.notes.push(format!(
+               "{slot}: {} buttons laid out inside {anchor}",
+               paths.len()
+            ));
+         },
+      }
    }
    Ok(report)
 }

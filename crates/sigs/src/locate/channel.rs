@@ -949,6 +949,16 @@ fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccess
             _ => None,
          }
       };
+      let mut store = |reg: Reg, slot: isize| {
+         found.stores.push((index, slot, regs[usize::from(reg)]));
+         let spilled = args
+            .iter()
+            .zip(&held)
+            .find(|(_, mask)| mask[index] & 1 << reg != 0);
+         found
+            .spills
+            .extend(spilled.map(|(&arg, _)| (index, arg, slot)));
+      };
       match step.op {
          Op::Store {
             value,
@@ -959,23 +969,25 @@ fn frame_accesses(ix: &Index<'_>, steps: &[Step], args: [Reg; 2]) -> FrameAccess
             let Some(slot) = at(base, offset) else {
                return;
             };
-            found.writes.push((index, slot, isize::from(size)));
             if let (Value::Reg(reg), 8) = (value, size) {
-               found.stores.push((index, slot, regs[usize::from(reg)]));
-               let spilled = args
-                  .iter()
-                  .zip(&held)
-                  .find(|(_, mask)| mask[index] & 1 << reg != 0);
-               found
-                  .spills
-                  .extend(spilled.map(|(&arg, _)| (index, arg, slot)));
+               store(reg, slot);
             }
+            found.writes.push((index, slot, isize::from(size)));
          },
          Op::StorePair {
-            base, offset, size, ..
+            values,
+            base,
+            offset,
+            size,
          } => {
-            let write = at(base, offset).map(|slot| (index, slot, 2 * isize::from(size)));
-            found.writes.extend(write);
+            let Some(slot) = at(base, offset) else {
+               return;
+            };
+            if size == 8 {
+               store(values[0], slot);
+               store(values[1], slot + 8);
+            }
+            found.writes.push((index, slot, 2 * isize::from(size)));
          },
          Op::Offset { base, offset, .. } => {
             found.writes.extend(at(base, offset).map(|slot| (index, slot, 0)));

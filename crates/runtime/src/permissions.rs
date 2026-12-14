@@ -285,8 +285,15 @@ pub fn url_host(url: &str) -> Option<String> {
    })
 }
 
+/// The sentence punctuation a link in text does not end in.
+const CLOSING: [char; 13] = [
+   '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
+];
+
 /// Whether `url` is `original` with query pairs dropped, as tracker stripping
-/// leaves it. Which pairs go is still a choice an attacker's link offers.
+/// leaves it. Which pairs go is still a choice an attacker's link offers. So
+/// is a `/ref=` end of the path, which Amazon tracks with. A path that lost its
+/// whole query has also lost the [`CLOSING`] it ended in to [`Links::plain`].
 fn trimmed(original: &str, url: &str) -> bool {
    fn split(text: &str) -> (&str, &str, Option<&str>) {
       let (rest, fragment) = text
@@ -298,7 +305,12 @@ fn trimmed(original: &str, url: &str) -> bool {
 
    let (base, query, fragment) = split(original);
    let (trimmed_base, trimmed_query, trimmed_fragment) = split(url);
-   if base != trimmed_base || fragment != trimmed_fragment {
+   let same = base == trimmed_base
+      || (trimmed_query.is_empty() && base.trim_end_matches(CLOSING) == trimmed_base);
+   let referred = base
+      .strip_prefix(trimmed_base)
+      .is_some_and(|cut| cut.starts_with("/ref="));
+   if !(same || referred) || fragment != trimmed_fragment {
       return false;
    }
    let mut pairs = query.split('&');
@@ -358,9 +370,7 @@ impl Links {
          let end = text[start..]
             .find(char::is_whitespace)
             .map_or(text.len(), |length| start + length);
-         let url = text[start..end].trim_end_matches([
-            '.', ',', '!', '?', ';', ':', ']', ')', '>', '"', '\'', '*', '~',
-         ]);
+         let url = text[start..end].trim_end_matches(CLOSING);
          self.0.entry(url.to_owned()).or_default().extend(found);
       }
       for (at, _) in text.match_indices(BADGE) {

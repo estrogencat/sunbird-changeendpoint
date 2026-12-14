@@ -271,6 +271,7 @@ fn decorate(sret: *mut RawAnyElement) {
    }
    drop(buttons);
    write_any(column, sret);
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
 }
 
 /// A button as wide as a server's icon, its label small and centered on the

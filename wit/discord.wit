@@ -55,8 +55,8 @@ interface discord {
       endpoint: endpoint,
    }
 
-   /// Dropping it stops the calls. No interceptor sees `/auth/*` or `/oauth2/*`, whose bodies carry
-   /// passwords, MFA codes and tokens.
+   /// Dropping it stops the calls. No interceptor sees requests or replies that carry passwords,
+   /// MFA codes or login tokens, like `/auth/*`, `/mfa/*` and a password change.
    resource interceptor;
 
    get: async func(path: string) -> result<response, request-error>;
@@ -107,9 +107,15 @@ interface discord-write {
    }
 
    send: async func(request: write) -> result<response, request-error>;
+   /// Always an error: Discord 2.0.101321 removed the client's named commands. Kept so plugins
+   /// built with it still load.
+   command: async func(name: string, args: string) -> result<string, string>;
    /// Marks each server in `guilds` read through the server menu's own Mark As Read. Desktop
    /// only.
    mark-read: async func(guilds: list<snowflake>) -> result<_, string>;
+   /// Changes whether Discord shares the games the account plays, through Discord's own user
+   /// settings update. Desktop only.
+   set-game-activity: async func(shown: bool) -> result<_, string>;
    /// Opens Discord's own authorize screen for OAuth2 application `client-id` and returns the
    /// redirect URL (`redirect-uri?code=...`) once the user approves, within 10 minutes. The URL
    /// holds a credential.

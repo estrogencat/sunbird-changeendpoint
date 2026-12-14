@@ -192,6 +192,12 @@ pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
 }
 
+/// Preferences for the next stream. The host validates the codec names.
+#[must_use]
+pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> String {
+   format!("stream-codecs:{video}:{fallback}:{audio}:{force}")
+}
+
 names! {
    /// API endpoints the host matches by name, for `discord.endpoint.named`.
    Api {

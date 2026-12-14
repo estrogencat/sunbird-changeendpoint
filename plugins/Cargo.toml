@@ -59,6 +59,7 @@ members  = [
   "silent-typing",
   "spoiler-mode",
   "spotify-tweaks",
+  "stream-codec-selector",
   "taptap",
   "text-replace",
   "translate",

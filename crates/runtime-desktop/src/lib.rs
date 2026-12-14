@@ -22,6 +22,7 @@ mod channel_order;
 mod channel_gate;
 mod channels;
 mod clients;
+mod codecs;
 mod commands;
 mod completions;
 mod composer;
@@ -120,6 +121,7 @@ mod upload_limit;
 mod unread_badge;
 mod user_link;
 mod user_panel;
+mod user_settings;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
@@ -346,6 +348,7 @@ struct HealthReply {
    patches:        Vec<health::Patch>,
    window_seen:    bool,
    modal_rendered: bool,
+   drawn_slots:    Vec<MountSlot>,
 }
 
 /// Whether Discord's code is x86-64, which every locator in
@@ -523,6 +526,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("clients", || clients::install(&image, &ix));
+   feature("user_settings", || user_settings::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("mark_read", || read_state::install(&ix));
    feature("builtin_commands", || builtins::install(&image, &ix));
@@ -572,6 +576,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(any(x86_desktop, arm64_desktop))]
    feature("voice_join", || voice_join::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
+   feature("codecs", || codecs::install(&image, &ix));
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("wheel", || wheel::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -872,6 +877,10 @@ impl Platform for Desktop {
       read_state::mark_read(guilds)
    }
 
+   fn set_game_activity(&self, shown: bool) -> Result<(), DiscordError> {
+      user_settings::set_game_activity(shown)
+   }
+
    fn front_account(&self) -> FrontAccount {
       // Discord's own record of the account switched to last, a file it
       // writes on every switch. Asking a client instead runs Discord's
@@ -880,7 +889,7 @@ impl Platform for Desktop {
       let Some(state) = phoenix_runtime::state() else {
          return FrontAccount::NotReady;
       };
-      phoenix_runtime::store::main_account(&state.files_dir())
+      phoenix_runtime::store::front_account(&state.files_dir())
          .and_then(|id| id.parse().ok())
          .map_or(FrontAccount::Untracked, FrontAccount::User)
    }
@@ -1120,6 +1129,7 @@ impl Platform for Desktop {
          Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
             Hold::QuickReactions(count)
          },
+         Tweak::StreamCodecs(options) => return phoenix_runtime::codecs::take(options),
          Tweak::SoundVolume(percent) if percent <= 100 => Hold::SoundVolume(percent),
          Tweak::QuickReactions(_) | Tweak::SoundVolume(_) => return Err(UiRefusal::Failed),
          Tweak::NoHaptics
@@ -1152,6 +1162,7 @@ impl Platform for Desktop {
 
    fn let_go(&self, holding: Holding) {
       match holding {
+         Holding::StreamCodecs(id) => phoenix_runtime::codecs::release(id),
          Holding::Tweak(id) | Holding::Hidden(id) => holds::release(id),
       }
    }
@@ -1487,6 +1498,8 @@ impl Platform for Desktop {
    fn notify(&self, notice: Notice<'_>) {
       match notice {
          Notice::UpdateAvailable(update) => {
+            // The newest update notice, waiting for banners to draw.
+            static PENDING: Mutex<Option<(notices::Notice, String)>> = Mutex::new(None);
             let mut parts = Vec::new();
             if let Some(version) = &update.loader {
                if let Some(why) = managed::kept(version)
@@ -1515,7 +1528,46 @@ impl Platform for Desktop {
             } else {
                parts.join(" · ")
             };
-            phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
+            // The same buttons the Updater tab offers: Restart once the batch is
+            // staged, Apply Updates while it still needs installing.
+            let actions = if update.loader.is_some() && update_is_staged(update) {
+               vec![notices::NoticeAction::new("Restart", true, restart_after_update)]
+            } else if !update.plugins.is_empty()
+               || (update.loader.is_some() && recovery::installs_loader())
+            {
+               vec![notices::NoticeAction::new(
+                  "Update",
+                  true,
+                  phoenix_runtime::update::apply,
+               )]
+            } else {
+               Vec::new()
+            };
+            let notice = notices::Notice {
+               duration: actions.is_empty().then_some(notices::DURATION),
+               actions,
+               ..notices::Notice::plain("Sunbird", "Sunbird update available", Some(&body))
+            };
+            // The startup check usually beats the overlay hook, and waiting for
+            // it here would hold up the launcher refresh that follows the check.
+            // One waiter shows the newest notice in PENDING, so checks that land
+            // while it waits don't stack banners.
+            let waiting = PENDING
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .replace((notice, body))
+               .is_some();
+            if !waiting {
+               std::thread::spawn(|| {
+                  notices::wait_ready(channel_gate::BANNER_WAIT);
+                  let pending = PENDING.lock().unwrap_or_else(PoisonError::into_inner).take();
+                  if let Some((notice, body)) = pending
+                     && notices::show(notice).is_none()
+                  {
+                     phoenix_ui_desktop::notify("Sunbird update available", Some(&body));
+                  }
+               });
+            }
          },
          Notice::PluginsUpdated(names) if !names.is_empty() => {
             let body = format!("Reloaded: {}", names.join(", "));
@@ -1572,6 +1624,7 @@ impl Platform for Desktop {
                patches:        health::snapshot().patches,
                window_seen:    modal::window_seen(),
                modal_rendered: modal::rendered(),
+               drawn_slots:    health::drawn_slots(),
             }))
          },
          ("GET", "/themes/tokens") => {

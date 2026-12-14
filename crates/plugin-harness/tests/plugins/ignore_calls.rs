@@ -1,5 +1,6 @@
 use plugin_harness::{
    Change,
+   Host,
    scenario,
 };
 
@@ -79,4 +80,32 @@ scenario!(silences_every_call_quietly_with_the_notice_off, |app| {
    assert!(!app.called(app.dm(), app.user()));
 
    assert_eq!(app.toasts(), [""; 0]);
+});
+
+scenario!(ignores_and_forgives_a_person_from_their_menu, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   app.change(Change::SignedIn);
+   let (dm, caller) = (app.dm(), app.user());
+   let rows = app.user_actions();
+   let [ignore, stop] = rows.as_slice() else {
+      panic!("{} rows on the menu", rows.len());
+   };
+   assert_eq!(ignore.label(), "Ignore Calls");
+   assert_eq!(stop.label(), "Stop Ignoring Calls");
+   assert!(ignore.shown_on(caller) && !stop.shown_on(caller));
+
+   ignore.press(caller);
+   assert!(!ignore.shown_on(caller) && stop.shown_on(caller));
+   assert!(!app.called(dm, caller));
+
+   stop.press(caller);
+   assert!(app.rung_again(dm));
+
+   assert_eq!(app.toasts(), [
+      "Added them to the ignore list, so their calls won't ring",
+      "Silenced an incoming call",
+      "Took them off the ignore list",
+   ]);
 });

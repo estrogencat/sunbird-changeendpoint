@@ -337,6 +337,10 @@ pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
       phoenix_sigs::locate::frames::window_frames(ix)
    });
 pub static MARK_READ: Locator<MarkRead> = Locator::new("menu::mark_read", |ix| menu::mark_read(ix));
+pub static USER_SETTINGS_SET: Locator<usize> =
+   Locator::new("settings::user_settings_set", |ix| {
+      phoenix_sigs::locate::settings::user_settings_set(ix)
+   });
 pub static BUILTIN_TABLE: Locator<BuiltinTable> =
    Locator::new("commands::builtin_table", |ix| commands::builtin_table(ix));
 pub static BUILTIN_CODE: Locator<BuiltinCode> = Locator::new("commands::builtin_code", |ix| {

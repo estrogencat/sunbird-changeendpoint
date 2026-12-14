@@ -136,6 +136,7 @@ let
     desktopLocators
     desktopBuilds
     androidLocators
+    mobileColors
     ;
   pluginChecks = import ./plugin-checks.nix {
     inherit
@@ -162,19 +163,27 @@ in
 androidChecks
 // desktopLocators
 // androidLocators
+// mobileColors
 // pluginChecks
 // lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 {
-  live-linux-x86_64 = import ./live.nix {
-    inherit
-      pkgs
-      harness
-      loader
-      plugins
-      tls
-      ;
-    distro = package "linux-x86_64" pins.distros."linux-x86_64";
-    inherit (pins.distros."linux-x86_64") version;
-  };
+  live-linux-x86_64 =
+    let
+      live =
+        loader:
+        import ./live.nix {
+          inherit
+            pkgs
+            harness
+            loader
+            plugins
+            tls
+            ;
+          distro = package "linux-x86_64" pins.distros."linux-x86_64";
+          inherit (pins.distros."linux-x86_64") version;
+        };
+    in
+    # `.dev` runs the same check on a loader that builds in a third of the time.
+    live loader // { dev = live (build "dev-fast" "phoenix-loader"); };
   live-windows-x86_64 = import ./live-windows.nix {
     inherit
       pkgs

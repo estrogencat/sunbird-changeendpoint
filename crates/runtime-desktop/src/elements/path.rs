@@ -100,7 +100,7 @@ impl<'a> Stack<'a> {
       // SAFETY: 24 bytes of the entry, checked above.
       let (ptr, len) = unsafe { SharedString::text_at(entry[at..].as_ptr()) }?;
       let fits = match entry[at] {
-         SharedString::STATIC => self.names.in_image(ptr, len),
+         SharedString::STATIC => self.names.in_image(ptr, len) || crate::gpui::interned(ptr, len),
          _ => true,
       };
       // SAFETY: the `SharedString`'s own bytes while its entry is on the

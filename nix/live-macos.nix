@@ -16,7 +16,9 @@ let
   # Cirrus Labs' macOS 26 with nothing added: the user admin, password admin, signed in to the
   # desktop, with ssh on and sudo that asks nothing.
   image = "ghcr.io/cirruslabs/macos-tahoe-vanilla@sha256:eeec54bfe1f076e27786c5d92b89187a05b1d109b5071eb2dcdf02d596e34640";
-  ssh = "sshpass -p admin ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PubkeyAuthentication=no";
+  # One connection carries every command: the guest refuses the right password about once in
+  # 60 sign-ins during its first minute up.
+  ssh = "sshpass -p admin ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o PubkeyAuthentication=no -o ControlMaster=auto -o ControlPath=guest.ssh -o ControlPersist=yes";
 in
 pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
   {
@@ -53,7 +55,7 @@ pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
     # nix/live-macos/guests.sh on the builder boots the guest, since no build may.
     ask=/Users/Shared/sunbird-live/asks/$$-$RANDOM
     mkdir -m 777 $ask
-    trap 'touch $ask/done; kill $(jobs -p) 2> /dev/null' EXIT
+    trap 'touch $ask/done; kill $(jobs -p) 2> /dev/null; ${ssh} -O exit admin@$address 2> /dev/null' EXIT
     echo ${image} > $ask/image
     until [ -e $ask/address ]; do
       [ ! -e $ask/failed ]

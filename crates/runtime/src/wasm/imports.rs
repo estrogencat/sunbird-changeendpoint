@@ -1438,11 +1438,34 @@ impl<T: Send> discord_write::HostWithStore<T> for HasSelf<Guest> {
       api(&owner(accessor), method, request.path, request.body).await
    }
 
+   #[expect(clippy::unused_async_trait_impl, reason = "the generated trait declares it async")]
+   async fn command(
+      _accessor: &Accessor<T, Self>,
+      name: String,
+      _args: String,
+   ) -> Result<String, String> {
+      Err(format!("Discord has no {name} command anymore"))
+   }
+
    async fn mark_read(accessor: &Accessor<T, Self>, guilds: Vec<u64>) -> Result<(), String> {
       off_thread(&owner(accessor), move || {
          crate::platform()
             .ok_or(crate::discord::DiscordError::NotStarted)
             .and_then(|platform| platform.mark_read(&guilds))
+            .map_err(|err| err.to_string())
+      })
+      .await
+      .ok_or("no thread")?
+   }
+
+   async fn set_game_activity(
+      accessor: &Accessor<T, Self>,
+      shown: bool,
+   ) -> Result<(), String> {
+      off_thread(&owner(accessor), move || {
+         crate::platform()
+            .ok_or(crate::discord::DiscordError::NotStarted)
+            .and_then(|platform| platform.set_game_activity(shown))
             .map_err(|err| err.to_string())
       })
       .await

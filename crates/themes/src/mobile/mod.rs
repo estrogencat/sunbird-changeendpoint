@@ -19,10 +19,10 @@ pub use paint::{
 };
 pub use slots::{
    Confidence,
+   LISTS,
    Mismatch,
    RAW_ALIASES,
    RawRef,
-   SLOTS,
    Slot,
    SlotMap,
 };

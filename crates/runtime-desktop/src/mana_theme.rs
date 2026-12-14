@@ -370,7 +370,7 @@ fn validate_get_mut(get_mut: GetMutFn, colors_size: usize) -> bool {
 const fn layout_within_bounds(size: usize, colors_size: usize, layout: ManaThemeLayout) -> bool {
    size >= 0x30
       && colors_size >= 0x400
-      && colors_size.is_multiple_of(8)
+      && colors_size.is_multiple_of(4)
       && layout.theme_ref + 16 <= size
       && layout.colors_ref + 16 <= size
       && layout.pre_filter + 16 <= size
@@ -1912,7 +1912,10 @@ pub(crate) mod tests {
       sync::{
          Mutex,
          PoisonError,
-         atomic::Ordering,
+         atomic::{
+            AtomicUsize,
+            Ordering,
+         },
       },
    };
 
@@ -1935,6 +1938,7 @@ pub(crate) mod tests {
       commit_generation,
       flush_pending_inner,
       handle_set_global,
+      layout_within_bounds,
       load_persisted,
       patch_window_theme,
       poll_watched_once,
@@ -2041,6 +2045,85 @@ pub(crate) mod tests {
       patch_window_theme(&hooks, dark.as_mut_ptr());
       assert!(!crate::elements::flush(ThemeMode::Dark), "already in effect");
       assert!(repaints(), "a window's own mode");
+      STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
+      set_css("");
+      reset_for_test();
+   }
+
+   /// `SemanticColors` ends in an `f32` saturation no token names (`+0xbc0` of
+   /// 0xbc4 on 2.0.101321), which Discord reads from the table it is handed to
+   /// draw status colors.
+   #[test]
+   fn the_installed_table_keeps_the_unnamed_tail() {
+      const COLORS: usize = 0x404;
+      const TAIL: u32 = 0x1234_5678;
+      static INSTALLED: AtomicUsize = AtomicUsize::new(0);
+      unsafe extern "C" fn set_global(_: *mut c_void, theme: *mut u8) {
+         // SAFETY: a `ManaTheme` with its static `colors_ref` payload at 24.
+         let colors = unsafe { theme.add(24).cast::<usize>().read_unaligned() };
+         INSTALLED.store(colors, Ordering::Release);
+      }
+      unsafe extern "C" fn sync_pool(_: *const c_void, _: *mut c_void) -> bool {
+         true
+      }
+      unsafe extern "C" fn sync_theme(_: *mut c_void) {}
+      unsafe extern "C" fn drop_in_place(_: *mut u8) {}
+      unsafe extern "C" fn get_mut(table: *mut u8, name: *const u8, len: usize) -> *mut u32 {
+         // SAFETY: a token's name, as `lookup_token_mut` passes it.
+         match unsafe { std::slice::from_raw_parts(name, len) } {
+            b"background-base-low" => table.cast(),
+            b"text-default" => table.wrapping_add(4).cast(),
+            _ => std::ptr::null_mut(),
+         }
+      }
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let layout = ManaThemeLayout {
+         theme_ref:        0,
+         colors_ref:       16,
+         pre_filter:       32,
+         arc_theme_colors: 0,
+         arc_colors_data:  0,
+         base_theme:       48,
+         gradient_tag:     49,
+         gradient_none:    0,
+      };
+      assert!(layout_within_bounds(56, COLORS, layout));
+      let hooks = Hooks {
+         orig_set_global: set_global,
+         sync_pool,
+         sync_theme,
+         drop_in_place,
+         get_mut,
+         size: 56,
+         colors_size: COLORS,
+         layout,
+         dummy_colors: Box::new([0; COLORS.div_ceil(8)]),
+      };
+      let mut table = [0_u32; COLORS / 4];
+      table[0] = 0xFF00_0000;
+      table[1] = 0xFFFF_FFFF;
+      table[COLORS / 4 - 1] = TAIL;
+      let mut words = [0_u64; 7];
+      words[3] = table.as_ptr() as u64;
+      words[4] = u64::MAX;
+      let mut theme = AlignedBuf {
+         words: words.to_vec(),
+         len:   hooks.size,
+      };
+      set_css(":root { --text-default: #ff0000; }");
+      handle_set_global(&hooks, std::ptr::null_mut(), theme.as_mut_ptr(), &mut false);
+      let installed = INSTALLED.load(Ordering::Acquire) as *const u32;
+      assert_ne!(installed, table.as_ptr(), "a themed table is installed");
+      // SAFETY: a ring slot of at least `COLORS` bytes, which `STATE` keeps.
+      let (text, tail) = unsafe {
+         (
+            installed.add(1).read(),
+            installed.add(COLORS / 4 - 1).read(),
+         )
+      };
+      assert_ne!(text, 0xFFFF_FFFF, "the theme's token is written");
+      assert_eq!(tail, TAIL, "the unnamed tail is Discord's");
       STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
       set_css("");
       reset_for_test();

@@ -177,6 +177,7 @@ fn wait<T>(
    limit: Duration,
    mut step: impl FnMut() -> Option<T>,
 ) -> Result<T, Error> {
+   println!("wait  {what}");
    let start = Instant::now();
    let mut poll = Duration::from_millis(25);
 
@@ -331,6 +332,73 @@ impl Live<'_> {
       Ok(())
    }
 
+   /// Turns on every plugin that is off and supported here, and fails where
+   /// one then stays off.
+   fn plugins(&self, token: &str) -> Result<Report, Error> {
+      let shell = self.shell;
+      let mut report = Report::default();
+      let list = || {
+         ask(shell, token, "GET", "/plugins", &[]).and_then(|plugins| {
+            serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| {
+               Error::Shape {
+                  path: "/plugins".to_owned(),
+               }
+            })
+         })
+      };
+
+      let off = list()?
+         .into_iter()
+         .filter(|plugin| plugin.supported && !plugin.enabled)
+         .collect::<Vec<_>>();
+      for plugin in &off {
+         let path = format!("/plugins/{}/enable", plugin.name);
+         if let Err(error) = ask(shell, token, "POST", &path, &[]) {
+            report
+               .failures
+               .push(format!("plugin {} did not turn on: {error}", plugin.name));
+         }
+      }
+      if !off.is_empty() {
+         thread::sleep(probe::SETTLE);
+      }
+
+      let listed = list()?;
+      let built = fs::read_dir(self.data.join("sunbird").join("plugins"))
+         .into_iter()
+         .flatten()
+         .filter_map(Result::ok)
+         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "wasm"))
+         .count();
+      let started = listed
+         .iter()
+         .filter(|plugin| plugin.enabled && plugin.error.is_none())
+         .count();
+      let unsupported = listed.iter().filter(|plugin| !plugin.supported).count();
+      report.notes.push(format!(
+         "{started} of {} supported plugins started ({} turned on here), {unsupported} not \
+          supported on this client",
+         listed.len() - unsupported,
+         off.len()
+      ));
+      for plugin in listed
+         .iter()
+         .filter(|plugin| plugin.supported && !plugin.enabled)
+      {
+         report.failures.push(format!(
+            "plugin {} stayed off after it was turned on",
+            plugin.name
+         ));
+      }
+      if listed.len() < built {
+         report.failures.push(format!(
+            "the client lists {} plugins of the {built} in its folder",
+            listed.len()
+         ));
+      }
+      Ok(report)
+   }
+
    /// Runs every step, and reports what did not hold.
    ///
    /// # Errors
@@ -359,28 +427,7 @@ impl Live<'_> {
       // Plugins start once the account is in.
       thread::sleep(probe::SETTLE);
 
-      let mut report = Report::default();
-      let listed = ask(shell, token, "GET", "/plugins", &[])?;
-      let listed = serde_json::from_str::<Vec<Plugin>>(&listed).map_err(|_| shape("/plugins"))?;
-      let built = fs::read_dir(home.join("plugins"))
-         .into_iter()
-         .flatten()
-         .filter_map(Result::ok)
-         .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "wasm"))
-         .count();
-      let started = listed
-         .iter()
-         .filter(|plugin| plugin.enabled && plugin.error.is_none())
-         .count();
-      report
-         .notes
-         .push(format!("{started} of {} plugins started", listed.len()));
-      if listed.len() < built {
-         report.failures.push(format!(
-            "the client lists {} plugins of the {built} in its folder",
-            listed.len()
-         ));
-      }
+      let mut report = self.plugins(token)?;
       report.take(probe::probe(shell, token)?);
 
       let spot = ask(self.fake, "", "GET", "/harness/channel", &[])?;
@@ -401,6 +448,8 @@ impl Live<'_> {
       // some builds only when that client does.
       thread::spawn(move || second.wait());
 
+      probe::record_elements(shell, token, true)?;
+      let mut drawn = Report::default();
       report.take(probe::check_canary(shell, token, self.canary, || {
          let start = Instant::now();
 
@@ -409,14 +458,26 @@ impl Live<'_> {
             let remaining = (DRAWN + probe::DRAW).saturating_sub(start.elapsed());
             let initialized = log.contains("canary: got cache");
             let drew_message = log.contains("canary: drew message-");
-
             if remaining.is_zero() || (initialized && drew_message) {
-               return Ok(log);
+               let drew_slots = probe::drawn_slots(shell, token)?.is_none_or(|drawn| {
+                  probe::ALWAYS_SLOTS
+                     .iter()
+                     .chain(&probe::CHANNEL_SLOTS)
+                     .all(|(slot, name)| {
+                        !log.contains(&format!("canary: got {name}")) || drawn.contains(slot)
+                     })
+               });
+               if remaining.is_zero() || drew_slots {
+                  drawn = probe::placed(shell, token, &log)?;
+                  return Ok(log);
+               }
             }
 
             thread::sleep(remaining.min(Duration::from_millis(250)));
          }
       })?);
+      probe::record_elements(shell, token, false)?;
+      report.take(drawn);
 
       report.take(probe::buttons(shell, token)?);
 

@@ -83,7 +83,8 @@ pub struct ManaTheme {
    pub size:          usize,
    /// `SemanticColors::get_mut(&mut self, name: &str) -> Option<&mut u32>`.
    pub get_mut:       usize,
-   /// `size_of::<SemanticColors>()` decoded from `get_mut`'s max token offset.
+   /// `size_of::<SemanticColors>()`, a multiple of 4 that need not be of 8,
+   /// decoded from the whole-table copies in `get_mut`'s callers.
    pub colors_size:   usize,
    /// Field and `Arc` payload offsets decoded from `drop_in_place` and `eq`.
    pub layout:        ManaThemeLayout,
@@ -489,8 +490,9 @@ fn reads_color(steps: &[crate::index::Step], arg0: u8) -> bool {
    })
 }
 
-/// Decodes `size_of::<SemanticColors>()` from the largest 4-byte-aligned field
-/// offset added to `self` inside `SemanticColors::get_mut`.
+/// Decodes `size_of::<SemanticColors>()` from the copies of a whole table in
+/// `SemanticColors::get_mut`'s callers, past the largest 4-byte-aligned field
+/// offset it adds to `self`.
 fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
    let arg0 = ix
       .isa
@@ -516,8 +518,32 @@ fn decode_colors_size(ix: &Index<'_>, get_mut: usize) -> Found<usize> {
       .max()
       .filter(|&off| off >= 0x400)
       .ok_or_else(|| format!("SemanticColors max token offset not found in {get_mut:#x}"))?;
+   let named_end = max_off + 4;
 
-   Ok((max_off + 4).next_multiple_of(8))
+   // The struct ends in an `f32` no token names: the saturation (1.0 unless
+   // the user lowers it) Discord draws status and other custom colors at,
+   // `+0xbb4` on 2.0.100825 and `+0xbc0` on 2.0.101321. Cut off, Discord reads
+   // it past an installed table and draws those colors grey, so the size is
+   // the length `get_mut`'s callers copy a whole table by, not the named end.
+   // A stray bound at the named end shows up beside it, once.
+   let mut sizes = func
+      .flat_callers()
+      .iter()
+      .flat_map(Func::flat_steps)
+      .filter_map(|step| {
+         let Op::Imm { value, .. } = step.op else {
+            return None;
+         };
+         usize::try_from(value).ok()
+      })
+      .filter(|size| (named_end..=named_end + 0x40).contains(size) && size.is_multiple_of(4))
+      .collect::<Vec<_>>();
+   sizes.sort_unstable();
+   sizes
+      .chunk_by(|a, b| a == b)
+      .max_by_key(|copies| (copies.len(), copies[0]))
+      .map(|copies| copies[0])
+      .ok_or_else(|| format!("no caller of {get_mut:#x} copies a whole SemanticColors"))
 }
 
 /// Tracks registers and stack spill slots holding `arg0` through a small

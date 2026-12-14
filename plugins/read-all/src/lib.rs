@@ -65,11 +65,20 @@ fn plural(count: usize, word: &str) -> String {
 }
 
 /// The server, or `None` for a DM, of each channel with messages past its
-/// read state or a mention in it.
-const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c JOIN \
-                      read_states r ON r.k = substr(c.k, -20) WHERE CAST(json_extract(CAST(c.v AS \
-                      TEXT), '$.last_message_id') AS INTEGER) > CAST(json_extract(CAST(r.v AS \
-                      TEXT), '$.ack_message_id') AS INTEGER) OR json_extract(CAST(r.v AS TEXT), \
+/// read state or a mention in it. A channel's cached row can lag its read
+/// state's `last_message_id`, and a channel never opened has no read state, so
+/// it counts from when the account joined its server (a snowflake from
+/// `joined_at_ms`).
+const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c LEFT \
+                      JOIN read_states r ON r.k = substr(c.k, -20) LEFT JOIN guilds g ON g.k = \
+                      substr(c.k, 1, 20) WHERE max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(r.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER)), coalesce(CAST(json_extract(CAST(r.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(c.v AS \
+                      TEXT), '$.last_message_id') AS INTEGER))) > \
+                      coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS \
+                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - \
+                      1420070400000) * 4194304) OR json_extract(CAST(r.v AS TEXT), \
                       '$.mention_count') > 0";
 
 /// Servers muted until a time still to come, or for good.
@@ -162,7 +171,7 @@ struct ReadAll;
    grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.2.0",
+   version: "1.2.1",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {

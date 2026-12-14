@@ -244,7 +244,7 @@ fn with_div(slot: *mut RawDiv, edit: impl FnOnce(RawDiv) -> RawDiv) {
 /// chat bar's.
 fn cells() -> Vec<(RawDiv, f32)> {
    let buttons = lock(&BUTTONS);
-   buttons
+   let built: Vec<(RawDiv, f32)> = buttons
       .iter()
       .filter_map(|entry| {
          let mut element = if entry.menu.is_empty() {
@@ -267,7 +267,12 @@ fn cells() -> Vec<(RawDiv, f32)> {
          let rems = GAP_REMS + if select { SELECT_REMS } else { buttons::ICON_REMS };
          push_any(&mut cell, &mut element).then_some((cell, rems))
       })
-      .collect()
+      .collect();
+   drop(buttons);
+   if !built.is_empty() {
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::GifPicker);
+   }
+   built
 }
 
 static SELECT_VTBL: RcFnVtbl = RcFnVtbl::for_u64(select_changed as *const c_void);

@@ -111,7 +111,7 @@ impl Body {
 /// Logins, MFA and `OAuth2` grants, and any body with a token or password
 /// field (like a password change and its reply, which holds the new token).
 // ponytail: key match on compact JSON, misses a credential under another name.
-fn secret(path: &str, text: &str) -> bool {
+pub(crate) fn secret(path: &str, text: &str) -> bool {
    path.starts_with("/auth/")
       || path.starts_with("/oauth2/")
       || ["\"token\"", "\"password\""]

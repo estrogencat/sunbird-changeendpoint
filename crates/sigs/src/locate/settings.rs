@@ -1612,6 +1612,36 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
    optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
 }
 
+/// Discord's generic user-setting setter, `fn(sret, client, key, key_len, value)` in
+/// `ops/settings.rs`.
+///
+/// It is the `ops/settings.rs` function with several callers that calls one helper
+/// dozens of times: each dotted-key branch validates its value and calls the same
+/// apply helper. The result is an 0x80-byte `Result` whose error enum leaves
+/// `0xFFFFFFFF` as the niche encoding of `Ok(())`.
+pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
+   const CALLERS: usize = 4;
+   const REPEATS: usize = 50;
+
+   let mut found = Vec::new();
+   for func in ix.source("ops/settings.rs") {
+      if func.callers().len() < CALLERS {
+         continue;
+      }
+      let mut counts = HashMap::<usize, usize>::new();
+      for (_, callee) in func.calls_at() {
+         *counts.entry(callee).or_default() += 1;
+      }
+      if counts.values().copied().max().unwrap_or(0) >= REPEATS {
+         found.push(func.start);
+      }
+   }
+   let setter = one("user settings setter", &found)?;
+   Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
+      .check(ix, "user settings setter", setter)?;
+   Ok(setter)
+}
+
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.
 ///
 /// The one function that loads both its `layer-trap-` focus-trap id and

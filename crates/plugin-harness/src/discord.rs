@@ -154,6 +154,10 @@ impl Discord {
       self.hidden = true;
    }
 
+   pub const fn set_shows_game(&mut self, shown: bool) {
+      self.hidden = !shown;
+   }
+
    pub fn set_language(&mut self, language: &str) {
       language.clone_into(&mut self.language);
    }
