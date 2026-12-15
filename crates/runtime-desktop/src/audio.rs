@@ -8,10 +8,13 @@ const IDENTITY: [f32; 5] = [0.0, 0.0, 1.0, 0.0, 0.0];
 #[cfg(windows)]
 const MEDIA_CORE: &str = "discord_media_core.dll";
 
+#[cfg(target_os = "linux")]
+const MEDIA_CORE: &str = "libdiscord_media_core.so";
+
 pub fn install(image: &Image<'static>) {
    match sunbird::high_pass_coefficients(image) {
       Ok(table) => flatten(image, table),
-      #[cfg(windows)]
+      #[cfg(any(windows, target_os = "linux"))]
       Err(_) => {
          let spawned = std::thread::Builder::new()
             .name("sunbird-audio".to_owned())
@@ -20,7 +23,7 @@ pub fn install(image: &Image<'static>) {
             log::warn!("audio: {err}, the capture high-pass filter stays on");
          }
       },
-      #[cfg(not(windows))]
+      #[cfg(not(any(windows, target_os = "linux")))]
       Err(err) => log::warn!("audio: {err}, the capture high-pass filter stays on"),
    }
 }
@@ -41,7 +44,7 @@ fn flatten(image: &Image<'static>, table: usize) {
 }
 
 /// Waits for the media core to load and flattens its table.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn flatten_media_core() {
    const TRIES: u32 = 240;
    for _ in 0..TRIES {

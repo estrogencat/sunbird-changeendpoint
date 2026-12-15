@@ -50,7 +50,7 @@ use crate::{
 
 /// The four hooks, in the order of `Paints::subject`.
 const GLYPH: usize = 0;
-const IMAGE: usize = 1;
+pub(super) const IMAGE: usize = 1;
 const SVG: usize = 2;
 const QUAD: usize = 3;
 const ENDINGS: [Target; 4] = [Target::Text, Target::Image, Target::Icon, Target::Box];
@@ -98,6 +98,13 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
 /// # Safety
 /// `x` are the arguments of the hooked paint function `kind`.
 unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
+   if kind == IMAGE && crate::channel_icons::painting_row()
+      && let Some(found) = FOUND.get()
+      && crate::channel_icons::uses_paint_image(found.paints.image)
+   {
+      static SQUARE: Floats = [0.0; 4];
+      x[found.paints.subject[IMAGE]] = SQUARE.as_ptr() as usize;
+   }
    let window = x[0];
    let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {

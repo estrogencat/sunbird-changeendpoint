@@ -332,7 +332,7 @@ pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg
    )
 });
 pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
-   Locator::new("paint::paints", |ix| locate::paint::paints(ix));
+   Locator::new("paint::paints_shared", |ix| locate::paint::paints(ix));
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
@@ -459,6 +459,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ACCESS_GATE,
       // reads the counts that counts.rs hooks.
       &ACCOUNT_PINGS,
+      // older builds cached a miss after channel icons patched paint_image.
+      &ELEMENT_PAINTS,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
       &TEXT_FIELDS,

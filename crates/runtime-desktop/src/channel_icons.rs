@@ -25,22 +25,15 @@ type PaintFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 type MaskFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
 type MaskFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-type PaintImageFn =
-   unsafe extern "C" fn(usize, usize, usize, *const f32, usize, usize, usize) -> usize;
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-type PaintImageFn =
-   unsafe extern "C" fn(usize, usize, usize, *const f32, usize, usize, usize, usize) -> usize;
 
 /// The paint slot in a GPUI element's vtable, after drop, size, align and
 /// three other methods.
 const PAINT_SLOT: usize = 6;
-const SQUARE: [f32; 4] = [0.0; 4];
 
 static PAINT: OnceLock<(usize, PaintFn)> = OnceLock::new();
 static PAINT_HOOK: Once = Once::new();
 static MASK: OnceLock<MaskFn> = OnceLock::new();
-static PAINT_IMAGE: OnceLock<PaintImageFn> = OnceLock::new();
+static PAINT_IMAGE: OnceLock<usize> = OnceLock::new();
 /// Pictures built for channel rows this frame, by element and animation state.
 static ROW_PICTURES: Mutex<Option<HashMap<usize, bool>>> = Mutex::new(None);
 
@@ -146,14 +139,13 @@ fn hook(image: &Image<'static>, func: usize, detour: usize) -> Result<usize, Str
 fn unmask(image: &Image<'static>, ix: &Index<'_>) {
    let hooked = sunbird::picture_mask(image, ix).and_then(|found| {
       let mask = hook(image, found.mask, mask_detour as *const () as usize)?;
-      let paint = hook(image, found.paint_image, paint_image_detour as *const () as usize)?;
-      Ok((mask, paint))
+      Ok((mask, found.paint_image))
    });
    match hooked {
-      // SAFETY: the trampolines replay each prologue and jump back.
-      Ok((mask, paint)) => unsafe {
-         let _ = MASK.set(std::mem::transmute::<usize, MaskFn>(mask));
-         let _ = PAINT_IMAGE.set(std::mem::transmute::<usize, PaintImageFn>(paint));
+      Ok((mask, paint)) => {
+         // SAFETY: the trampoline replays the mask prologue and jumps back.
+         let _ = MASK.set(unsafe { std::mem::transmute::<usize, MaskFn>(mask) });
+         let _ = PAINT_IMAGE.set(paint);
       },
       Err(err) => log::warn!("channel icons: {err}, pictures stay round"),
    }
@@ -215,7 +207,7 @@ unsafe extern "C" fn paint_detour(element: usize, arg2: usize, arg3: usize, arg4
    result
 }
 
-fn painting_row() -> bool {
+pub fn painting_row() -> bool {
    PAINTING.with(|depth| depth.get() > 0)
 }
 
@@ -244,36 +236,8 @@ unsafe extern "C" fn mask_detour(arg1: usize, arg2: usize, arg3: usize, arg4: us
    unsafe { MASK.wait()(arg1, arg2, arg3, arg4) }
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe extern "C" fn paint_image_detour(
-   window: usize,
-   bounds: usize,
-   mask_bounds: usize,
-   radii: *const f32,
-   arg5: usize,
-   arg6: usize,
-   arg7: usize,
-) -> usize {
-   let radii = if painting_row() { SQUARE.as_ptr() } else { radii };
-   // SAFETY: forwards every argument to the original, with square corners during row paint.
-   unsafe { PAINT_IMAGE.wait()(window, bounds, mask_bounds, radii, arg5, arg6, arg7) }
-}
-
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-unsafe extern "C" fn paint_image_detour(
-   window: usize,
-   bounds: usize,
-   mask_bounds: usize,
-   radii: *const f32,
-   arg5: usize,
-   arg6: usize,
-   arg7: usize,
-   arg8: usize,
-) -> usize {
-   let radii = if painting_row() { SQUARE.as_ptr() } else { radii };
-   // SAFETY: forwards every argument to the original, with corners Phoenix
-   // reads the same way.
-   unsafe { PAINT_IMAGE.wait()(window, bounds, mask_bounds, radii, arg5, arg6, arg7, arg8) }
+pub fn uses_paint_image(target: usize) -> bool {
+   PAINT_IMAGE.get() == Some(&target)
 }
 
 // 101321 moved the app pointer to the ninth argument on Windows.

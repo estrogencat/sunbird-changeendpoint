@@ -110,10 +110,14 @@ extern "C" fn shim() {
 /// split does with five or fewer accounts.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
-extern "C" fn split_shim() {
+unsafe extern "C" fn split_shim(out: *mut [usize; 3], saved: *mut [usize; 3]) -> *mut [usize; 3] {
    core::arch::naked_asm!(
       "cmp byte ptr [rip + {lifted}], 0",
       "je 2f",
+      // the output pointer arrives in rdi on System V. leave the fallback untouched.
+      ".if {sysv}",
+      "mov rcx, rdi",
+      ".endif",
       "mov qword ptr [rcx], 0",
       "mov qword ptr [rcx + 8], 8",
       "mov qword ptr [rcx + 16], 0",
@@ -122,6 +126,7 @@ extern "C" fn split_shim() {
       "2:",
       "jmp qword ptr [rip + {split}]",
       lifted = sym LIFTED,
+      sysv = const cfg!(not(target_os = "windows")) as u8,
       split = sym SPLIT,
    );
 }
@@ -145,4 +150,22 @@ extern "C" fn shim() {
       lifted = sym LIFTED,
       check = sym CHECK,
    );
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn lifted_split_returns_empty_without_changing_saved_accounts() {
+      let mut saved = [6, 8, 6];
+      let mut out = [usize::MAX; 3];
+      LIFTED.store(true, Ordering::Release);
+      // SAFETY: both headers are writable and the lifted path never reads account data.
+      let result = unsafe { split_shim(&raw mut out, &raw mut saved) };
+      LIFTED.store(false, Ordering::Release);
+      assert_eq!(result, &raw mut out);
+      assert_eq!(out, [0, 8, 0]);
+      assert_eq!(saved, [6, 8, 6]);
+   }
 }

@@ -450,7 +450,7 @@ pub fn account_overflow(ix: &Index<'_>) -> Found<usize> {
    let Some(saved) = ix.isa.arg(1) else {
       return Err("no argument registers".to_owned());
    };
-   let found = ix.heads(OVERFLOW_HEAD, |head| overflow_split(head, saved));
+   let found = ix.heads(OVERFLOW_HEAD, |head| overflow_split(head, saved, ix.isa.arg(4)));
    let splits = found.iter().map(|func| func.start).collect::<Vec<_>>();
    match splits.as_slice() {
       &[split] => Ok(split),
@@ -459,7 +459,7 @@ pub fn account_overflow(ix: &Index<'_>) -> Found<usize> {
    }
 }
 
-fn overflow_split(head: &[Step], saved: Reg) -> bool {
+fn overflow_split(head: &[Step], saved: Reg, size_arg: Option<Reg>) -> bool {
    let Some(at) = head.windows(3).position(|steps| {
       matches!(
          (steps[0].op, steps[1].op, steps[2].op),
@@ -470,9 +470,12 @@ fn overflow_split(head: &[Step], saved: Reg) -> bool {
       return false;
    };
    let rest = &head[at + 3..];
-   let sized = rest
-      .iter()
-      .any(|step| matches!(step.op, Op::Store { value: Value::Imm(SAVED_ACCOUNT), .. }));
+   // the allocator's fifth argument is on the stack on Windows and in r8 on Linux.
+   let sized = rest.iter().any(|step| match (size_arg, step.op) {
+      (None, Op::Store { value: Value::Imm(SAVED_ACCOUNT), .. }) => true,
+      (Some(arg), Op::Imm { reg, value: SAVED_ACCOUNT }) => reg == arg,
+      _ => false,
+   });
    let truncates = rest.iter().any(|step| {
       matches!(step.op, Op::Store { value: Value::Imm(MOST_SIGNED_IN), offset: 16, size: 8, .. })
    });

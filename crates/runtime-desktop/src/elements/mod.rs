@@ -2,7 +2,7 @@
 //! as each is laid out or painted.
 //!
 //! What the rules need is located in `install`, as Discord starts, and a
-//! function is hooked only while the rules in effect need it: the UI thread's
+//! function is hooked while channel icons or the rules need it. The UI thread's
 //! theme flush puts each hook in or takes it out. A hook whose rules went out
 //! of effect before it did passes its call straight on.
 //!
@@ -356,6 +356,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    });
    match found {
       Ok(found) => {
+         // channel icons share the image hook with themes, including before the first flush.
+         if crate::channel_icons::uses_paint_image(found.paints.image)
+            && let Err(err) = paint::HOOKS[paint::IMAGE].set(found.paints.image, true)
+         {
+            return off(format!("paint image did not hook: {err}"));
+         }
          let _ = FOUND.set(found);
       },
       Err(err) => off(err),
@@ -388,7 +394,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text)),
-      (picture, ending(Target::Image)),
+      (picture, ending(Target::Image) || FOUND.get().is_some_and(|found| {
+         crate::channel_icons::uses_paint_image(found.paints.image)
+      })),
       (svg, ending(Target::Icon)),
       (quad, ending(Target::Box)),
    ]
