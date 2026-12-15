@@ -61,6 +61,13 @@ pub fn parse(input: &str) -> Result<Link, Error> {
 
    match host.to_ascii_lowercase().as_str() {
       "github.com" => {
+         // release assets redirect to the bundle and have no raw source URL.
+         if let [_, repo, "releases", "download", _, asset] = segments.as_slice() {
+            return Ok(Link::File {
+               url:  format!("https://{rest}"),
+               name: name_of(input, &[*asset], Some(repo))?,
+            });
+         }
          let [owner, repo, kind, _reference, file @ ..] = segments.as_slice() else {
             return Err(Error::PluginGitHubPage {
                url: input.to_owned(),
@@ -339,6 +346,16 @@ mod tests {
          Ok(Link::File { url, name }) => (url, name),
          other => panic!("{input}: {other:?}"),
       }
+   }
+
+   #[test]
+   fn keeps_release_downloads_as_direct_links() {
+      for name in ["spacebar", "account-switcher-pings", "lift-account-limit"] {
+         let url = format!("https://github.com/o/r/releases/download/latest/{name}.js");
+         assert_eq!(file(&url), (url, name.to_owned()));
+      }
+      assert!(parse("https://github.com/o/r/releases/tag/latest").is_err());
+      assert!(parse("https://github.com/o/r/releases/download/latest/source.zip").is_err());
    }
 
    #[test]
