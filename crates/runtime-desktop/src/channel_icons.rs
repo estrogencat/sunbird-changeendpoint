@@ -19,18 +19,7 @@ const GROUP_PICTURE: usize = 3;
 /// `nop word [rax+rax+0]`, as long as the `jne` it replaces.
 const NOP6: [u8; 6] = [0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00];
 
-type LookupFn = unsafe extern "C" fn(
-   *mut u8,
-   u64,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-   usize,
-) -> *mut u8;
-
-static ORIGINAL: OnceLock<LookupFn> = OnceLock::new();
+static ORIGINAL: OnceLock<usize> = OnceLock::new();
 type PaintFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 type MaskFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize) -> usize;
@@ -129,23 +118,20 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
       log::warn!("channel icons: kind check patch failed: {err}");
       return;
    }
-   // SAFETY: `detour` takes the lookup's eight arguments and returns what it
-   // returns.
-   let trampoline = match unsafe {
-      image.hook_entry(
-         found.lookup,
-         detour as *const () as usize,
-      )
-   } {
+   let detour = match found.args {
+      8 => lookup_eight as *const () as usize,
+      9 => lookup_nine as *const () as usize,
+      _ => return,
+   };
+   // SAFETY: the locator checked the lookup's argument count.
+   let trampoline = match unsafe { image.hook_entry(found.lookup, detour) } {
       Ok(trampoline) => trampoline,
       Err(err) => {
          log::warn!("channel icons: hook failed: {err}");
          return;
       },
    };
-   // SAFETY: the trampoline replays the prologue and jumps back into the
-   // function.
-   let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, LookupFn>(trampoline) });
+   let _ = ORIGINAL.set(trampoline);
    log::info!("channel icons: hooked @ {:#x}", found.lookup);
    unmask(image, ix);
 }
@@ -290,37 +276,43 @@ unsafe extern "C" fn paint_image_detour(
    unsafe { PAINT_IMAGE.wait()(window, bounds, mask_bounds, radii, arg5, arg6, arg7, arg8) }
 }
 
-unsafe extern "C" fn detour(
-   out: *mut u8,
-   channel: u64,
-   kind: usize,
-   arg4: usize,
-   arg5: usize,
-   arg6: usize,
-   arg7: usize,
-   arg8: usize,
-) -> *mut u8 {
-   let ours = !matches!(kind & 0xFFFF, 1 | 3) && has_icon(channel);
-   let animated = ours && has_animated_icon(channel);
-   let kind = if ours { GROUP_PICTURE } else { kind };
-   // SAFETY: forwards every argument to the original.
-   let result = unsafe { ORIGINAL.wait()(out, channel, kind, arg4, arg5, arg6, arg7, arg8) };
-   if ours && !out.is_null() && MASK.get().is_some() {
-      // SAFETY: `out` is the `Option<AnyElement>` the original just wrote:
-      // zero in its first word for none, else the element and its vtable in
-      // the next two.
-      let [first, element, vtable] = unsafe { out.cast::<[usize; 3]>().read_unaligned() };
-      if first != 0 && element != 0 && vtable != 0 {
-         hook_paint(vtable);
-         if PAINT.get().is_some_and(|&(hooked, _)| hooked == vtable) {
-            row_pictures(|pictures| {
-               if pictures.len() > 4096 {
-                  pictures.clear();
-               }
-               pictures.insert(element, animated);
-            });
+// 101321 moved the app pointer to the ninth argument on Windows.
+macro_rules! picture_lookup {
+   ($name:ident, $($arg:ident: $ty:ty),+) => {
+      unsafe extern "C" fn $name(out: *mut u8, channel: u64, kind: usize, $($arg: $ty),+) -> *mut u8 {
+         type Lookup = unsafe extern "C" fn(*mut u8, u64, usize, $($ty),+) -> *mut u8;
+         let ours = !matches!(kind & 0xFFFF, 1 | 3) && has_icon(channel);
+         let kind = if ours { GROUP_PICTURE } else { kind };
+         // SAFETY: install selected this signature for the original trampoline.
+         let original = unsafe { std::mem::transmute::<usize, Lookup>(*ORIGINAL.wait()) };
+         // SAFETY: forward the caller's output and all arguments except the row kind.
+         let result = unsafe { original(out, channel, kind, $($arg),+) };
+         if ours && !out.is_null() && MASK.get().is_some() {
+            // SAFETY: the lookup just initialized this picture.
+            unsafe { track_picture(out, has_animated_icon(channel)) };
          }
+         result
+      }
+   };
+}
+
+picture_lookup!(lookup_eight, a: usize, b: usize, c: usize, d: usize, e: usize);
+picture_lookup!(lookup_nine, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize);
+
+unsafe fn track_picture(out: *mut u8, animated: bool) {
+   // SAFETY: `out` is the `Option<AnyElement>` the original just wrote:
+   // zero in its first word for none, else the element and its vtable in
+   // the next two.
+   let [first, element, vtable] = unsafe { out.cast::<[usize; 3]>().read_unaligned() };
+   if first != 0 && element != 0 && vtable != 0 {
+      hook_paint(vtable);
+      if PAINT.get().is_some_and(|&(hooked, _)| hooked == vtable) {
+         row_pictures(|pictures| {
+            if pictures.len() > 4096 {
+               pictures.clear();
+            }
+            pictures.insert(element, animated);
+         });
       }
    }
-   result
 }

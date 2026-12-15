@@ -41,6 +41,10 @@ use phoenix_sigs::{
    },
    locate::{
       self,
+      accounts::{
+         self,
+         AccountPings,
+      },
       autocomplete::{
          self,
          Autocomplete,
@@ -393,6 +397,8 @@ pub static GIF_ITEM: Locator<GifItem> =
    Locator::new("gif_menu::gif_item", |ix| gif_menu::gif_item(ix));
 pub static AUTOCOMPLETE: Locator<Autocomplete> =
    Locator::new("autocomplete::autocomplete", |ix| autocomplete::autocomplete(ix));
+pub static ACCOUNT_PINGS: Locator<AccountPings> =
+   Locator::new("accounts::account_pings", |ix| accounts::account_pings(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static UNREAD_BADGE: Locator<locate::CodePatch> =
@@ -451,6 +457,8 @@ pub static FOLDER_GRID: Locator<locate::folder_icon::FolderGrid> =
 pub fn prefetch(ix: &LazyIndex<'_>) {
    let locators: &[&dyn Prefetch] = &[
       &ACCESS_GATE,
+      // reads the counts that counts.rs hooks.
+      &ACCOUNT_PINGS,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
       &TEXT_FIELDS,

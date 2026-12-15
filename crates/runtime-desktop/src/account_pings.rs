@@ -34,9 +34,7 @@ use phoenix_hook::{
    },
 };
 use phoenix_sigs::{
-   index::Index,
    locate::accounts::{
-      self,
       ACCOUNT_KEY,
       AccountPings,
       RECORD_CLIENT,
@@ -87,8 +85,8 @@ struct Counted {
 
 /// Points the discriminator helper's calls at [`tag_detour`] from
 /// [`crate::prepare`], before Discord's threads run.
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
-   let found = match accounts::account_pings(ix) {
+pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let found = match crate::located::ACCOUNT_PINGS.get(ix) {
       Ok(found) => found,
       Err(err) => {
          log::warn!("account pings: {err}, the switcher stays as it is");

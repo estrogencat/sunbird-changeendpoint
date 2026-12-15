@@ -66,7 +66,7 @@ const GLOBAL_DEPTH: usize = 3;
 /// Functions this small or smaller are walked on the way to the global.
 const SMALL: usize = 0x200;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AccountPings {
    /// `fn(out: &mut Guard, client: &Client, location: &Location)`, which
    /// read-locks the client's store. Its guard's first word points `0x10`

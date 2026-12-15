@@ -1021,6 +1021,7 @@ pub struct ChannelRowPicture {
    /// The 6-byte `jne` after it that drops the picture unless the row's kind
    /// is 1 or 3.
    pub kind_check: usize,
+   pub args: usize,
 }
 
 pub fn channel_row_picture(image: &Image<'_>, ix: &Index<'_>) -> Found<ChannelRowPicture> {
@@ -1056,7 +1057,11 @@ pub fn channel_row_picture(image: &Image<'_>, ix: &Index<'_>) -> Found<ChannelRo
       })
       .collect();
    let kind_check = one("channel row picture kind check", &checks)?;
-   Ok(ChannelRowPicture { lookup, kind_check })
+   let args = super::stack_arity(ix, &ix.func(lookup)?);
+   let Some(args @ (8 | 9)) = args else {
+      return Err(format!("unsupported channel picture argument count: {args:?}"));
+   };
+   Ok(ChannelRowPicture { lookup, kind_check, args })
 }
 
 #[cfg(desktop_locators)]
