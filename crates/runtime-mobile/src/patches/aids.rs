@@ -7,6 +7,7 @@ pub const MESSAGE_ACTIONS: &str = "message.actions.root";
 pub const MESSAGE_DELETE: &str = "message.actions.delete";
 pub const MESSAGE_ROW: &str = "message-row";
 pub const PROFILE_TAB_PAGES: &str = "profile-tab-pages";
+pub const PROFILE_SCROLL: &str = "profile-scroll";
 pub const SUGGESTIONS: &str = "suggestions";
 pub const AVATAR: &str = "Avatar";
 /// The emoji picker under the message box. Reactions open a sheet of their own.

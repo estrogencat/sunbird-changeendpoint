@@ -2,13 +2,11 @@
 
 use std::{
    ffi::c_void,
-   ptr,
+   mem,
    sync::{
+      Mutex,
       OnceLock,
-      atomic::{
-         AtomicPtr,
-         Ordering,
-      },
+      PoisonError,
    },
 };
 
@@ -23,7 +21,7 @@ type DropEvent = unsafe fn(*mut u8);
 static ORIGINAL: OnceLock<Dispatch> = OnceLock::new();
 static DROP_EVENT: OnceLock<DropEvent> = OnceLock::new();
 static KEY_DOWN: OnceLock<KeyDown> = OnceLock::new();
-static AFTER: AtomicPtr<[u8; 1]> = AtomicPtr::new(ptr::null_mut());
+static AFTER: Mutex<&[&[u8; 1]]> = Mutex::new(&[]);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = match crate::located::KEYSTROKE_DISPATCH.get(ix) {
@@ -99,11 +97,11 @@ fn alt_gr() -> bool {
    false
 }
 
-/// Presses `key` as [`press`] does once the input GPUI is dispatching now
-/// returns. A key-down inside a mouse listener redraws a dirty window while
+/// Presses `keys` in turn as [`press`] does once the input GPUI is dispatching
+/// now returns. A key-down inside a mouse listener redraws a dirty window while
 /// GPUI holds that frame's mouse listeners, and the redraw panics.
-pub fn press_after_input(key: &'static [u8; 1]) {
-   AFTER.store(ptr::from_ref(key).cast_mut(), Ordering::Relaxed);
+pub fn press_after_input(keys: &'static [&'static [u8; 1]]) {
+   *AFTER.lock().unwrap_or_else(PoisonError::into_inner) = keys;
 }
 
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
@@ -188,13 +186,10 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
       result.1 = true;
    }
-   let after = AFTER.swap(ptr::null_mut(), Ordering::Relaxed);
-   // SAFETY: `after` came from a `&'static` key, and this dispatcher's
-   // window and app stay live until it returns.
-   unsafe {
-      if let Some(key) = after.as_ref() {
-         press(window, app, key);
-      }
+   let after = mem::take(&mut *AFTER.lock().unwrap_or_else(PoisonError::into_inner));
+   for key in after {
+      // SAFETY: this dispatcher's window and app stay live until it returns.
+      unsafe { press(window, app, key) };
    }
    result
 }

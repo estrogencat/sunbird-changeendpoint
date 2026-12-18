@@ -21,6 +21,10 @@ use wasmtime::component::{
 
 use crate::{
    ChoiceSpec,
+   DmListLayoutSpec,
+   DmSectionEvent,
+   DmSectionOrder,
+   DmSectionSpec,
    Gesture,
    IconSpec,
    MenuTarget,
@@ -54,7 +58,13 @@ struct Registration {
    tag:     u32,
 }
 
+struct DmListOwner {
+   id:      u64,
+   session: Weak<Session>,
+}
+
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+static DM_LIST_OWNER: Mutex<Option<DmListOwner>> = Mutex::new(None);
 
 /// A plugin's row, which it takes down when dropped.
 pub struct Action(WasmAction);
@@ -387,6 +397,59 @@ pub fn voice_join(channel: u64) -> bool {
    true
 }
 
+/// Plugins asking about single clicks, as `(mount id, session, tag)`.
+static CLICKS: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's clicks on, like [`add_tap`].
+pub(crate) fn add_click(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut clicks = lock(&CLICKS);
+   if clicks.is_empty() {
+      platform.message_clicks(true).map_err(refusal)?;
+   }
+   clicks.push((id, session, tag));
+   drop(clicks);
+   Ok(())
+}
+
+pub(crate) fn remove_click(id: u64) {
+   let mut clicks = lock(&CLICKS);
+   clicks.retain(|(click, ..)| *click != id);
+   if clicks.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.message_clicks(false);
+   }
+}
+
+/// Asks every plugin, so one that only watches still hears a click another
+/// takes.
+#[must_use]
+pub fn clicked(message: &str) -> bool {
+   let clicks = lock(&CLICKS).clone();
+   let lease = lease_of(message);
+   let mut taken = false;
+   for (_, session, tag) in clicks {
+      let Some(session) = session.upgrade() else {
+         continue;
+      };
+      let root = lease.root();
+      let took = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.click.as_ref() else {
+            return Ok(false);
+         };
+         let message = accessor.with(|mut access| access.get().table.push(root))?;
+         let borrowed = Resource::new_borrow(message.rep());
+         let took = handler.call_message_clicked(accessor, tag, borrowed).await;
+         accessor.with(|mut access| access.get().table.delete(message))?;
+         took
+      });
+      taken |= took == Some(true);
+   }
+   lease.end();
+   taken
+}
+
 fn lease_of(message: &str) -> Lease {
    let parsed = serde_json::from_str::<Json>(message).unwrap_or(Json::Null);
    Lease::new(&Doc::shared(parsed), false)
@@ -527,6 +590,119 @@ pub fn gif_press(id: u64, gif: PickedGif) {
       Box::pin(async move {
          match instance.gif.as_ref() {
             Some(handler) => handler.call_on_gif_action(accessor, tag, gif).await,
+            None => Ok(()),
+         }
+      })
+   }));
+}
+
+pub(crate) fn dm_list_layout_from_wit(layout: ui::DmListLayout) -> DmListLayoutSpec {
+   DmListLayoutSpec {
+      sections:               layout
+         .sections
+         .into_iter()
+         .map(|section| {
+            DmSectionSpec {
+               id:        section.id,
+               name:      section.name,
+               color:     section.color,
+               channels:  section.channels,
+               collapsed: section.collapsed,
+               order:     match section.order {
+                  ui::DmSectionOrder::Recent => DmSectionOrder::Recent,
+                  ui::DmSectionOrder::Custom => DmSectionOrder::Custom,
+               },
+            }
+         })
+         .collect(),
+      dm_section_collapsible: layout.dm_section_collapsible,
+      dm_section_collapsed:   layout.dm_section_collapsed,
+   }
+}
+
+fn dm_section_event_to_wit(event: DmSectionEvent) -> ui::DmSectionEvent {
+   match event {
+      DmSectionEvent::Toggle(id) => ui::DmSectionEvent::Toggle(id),
+      DmSectionEvent::ContextMenu(id) => ui::DmSectionEvent::ContextMenu(id),
+      DmSectionEvent::ToggleDmSection => ui::DmSectionEvent::ToggleDmSection,
+      DmSectionEvent::MoveSection(mv) => {
+         ui::DmSectionEvent::MoveSection(ui::DmSectionMove {
+            section: mv.section,
+            target:  mv.target,
+            after:   mv.after,
+         })
+      },
+      DmSectionEvent::MoveChannel(mv) => {
+         ui::DmSectionEvent::MoveChannel(ui::DmChannelMove {
+            channel: mv.channel,
+            section: mv.section,
+            target:  mv.target,
+            after:   mv.after,
+         })
+      },
+   }
+}
+
+pub(crate) fn set_dm_list(
+   id: u64,
+   session: Weak<Session>,
+   layout: ui::DmListLayout,
+) -> Result<(), ui::UiError> {
+   let spec = dm_list_layout_from_wit(layout);
+   if spec.has_duplicate_section_ids() {
+      return Err(ui::UiError::Invalid);
+   }
+   let mut owner = lock(&DM_LIST_OWNER);
+   if let Some(existing) = owner.as_ref()
+      && existing.session.strong_count() > 0
+   {
+      return Err(ui::UiError::Refused);
+   }
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   platform.set_dm_list(id, spec).map_err(refusal)?;
+   *owner = Some(DmListOwner { id, session });
+   drop(owner);
+   Ok(())
+}
+
+pub(crate) fn update_dm_list(id: u64, layout: ui::DmListLayout) {
+   let spec = dm_list_layout_from_wit(layout);
+   if spec.has_duplicate_section_ids() {
+      log::warn!("wasm dm_list: rejecting layout update with duplicate section IDs");
+      return;
+   }
+   let owned = lock(&DM_LIST_OWNER)
+      .as_ref()
+      .is_some_and(|owner| owner.id == id);
+   if owned && let Some(platform) = crate::platform() {
+      platform.update_dm_list(id, spec);
+   }
+}
+
+pub(crate) fn remove_dm_list(id: u64) {
+   let mut owner = lock(&DM_LIST_OWNER);
+   if owner.as_ref().is_some_and(|held| held.id == id) {
+      *owner = None;
+      drop(owner);
+      if let Some(platform) = crate::platform() {
+         platform.remove_dm_list(id);
+      }
+   }
+}
+
+pub fn dm_section(expected_owner: Option<u64>, event: DmSectionEvent) {
+   let session = lock(&DM_LIST_OWNER)
+      .as_ref()
+      .filter(|owner| expected_owner.is_none_or(|want| owner.id == want))
+      .and_then(|owner| owner.session.upgrade());
+   let Some(session) = session else {
+      return;
+   };
+   let event = dm_section_event_to_wit(event);
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         match instance.dm_list.as_ref() {
+            Some(handler) => handler.call_on_dm_section(accessor, event).await,
             None => Ok(()),
          }
       })

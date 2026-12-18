@@ -275,6 +275,9 @@ pkgs.runCommand "sunbird-site${lib.optionalString prerelease "-prerelease"}"
       mkdir $out/assets
       mv web/plugins/sunbird-windows-*.exe $out/assets/
       cp web/plugins/libphoenix-linux-*.so $out/assets/
+      # DNS and web filters list the site for the same reason. The Windows launcher reads these from
+      # the release when one answers in the site's place (Origin::releases in crates/inject).
+      cp web/plugins/phoenix-windows-*.dll web/version.json $out/assets/
     ''}
     tar --sort=name --mtime=@${toString commit.lastModified} --owner=0 --group=0 --numeric-owner \
       -cf - -C web pkg plugins version.json discord.json | gzip -9n > $out/site.tar.gz

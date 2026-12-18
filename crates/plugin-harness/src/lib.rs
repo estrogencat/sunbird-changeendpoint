@@ -8,7 +8,6 @@
 
 mod app;
 mod cache;
-mod calls;
 mod discord;
 mod live;
 mod probe;
@@ -24,6 +23,7 @@ pub use app::{
    Button,
    Change,
    Channel,
+   ChannelAction,
    Draft,
    Event,
    Message,
@@ -40,11 +40,20 @@ pub use app::{
 };
 pub use discord::Device;
 pub use live::Live;
+pub use phoenix_runtime::HeldKeys;
 pub use probe::{
    Report,
    buttons,
    canary,
    probe,
+};
+pub use phoenix_runtime::{
+   DmChannelMove,
+   DmListLayoutSpec,
+   DmSectionEvent,
+   DmSectionMove,
+   DmSectionOrder,
+   DmSectionSpec,
 };
 pub use recorder::Host;
 pub use server::{

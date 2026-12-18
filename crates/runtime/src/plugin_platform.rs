@@ -1,5 +1,15 @@
 //! The host targets declared in a plugin manifest or catalog entry.
 
+use std::env::consts::{
+   ARCH,
+   OS,
+};
+
+use crate::{
+   Platform,
+   platform,
+};
+
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(untagged)]
 pub enum PluginPlatform {
@@ -11,13 +21,14 @@ pub enum PluginPlatform {
    AnyOf(Vec<String>),
 }
 
+pub fn host() -> (&'static str, &'static str) {
+   platform().map_or((OS, ARCH), <dyn Platform>::host)
+}
+
 impl PluginPlatform {
    #[must_use]
    pub fn supported(&self) -> bool {
-      let (os, arch) = crate::platform().map_or(
-         (std::env::consts::OS, std::env::consts::ARCH),
-         <dyn crate::Platform>::host,
-      );
+      let (os, arch) = host();
       self.matches(os, arch)
    }
 

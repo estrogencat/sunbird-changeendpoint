@@ -166,16 +166,13 @@ static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 
 /// Each detour's own original, stored right after the hook that made it: a
 /// detour without one has nowhere to send the call.
-static ROWS_ORIG: [OnceLock<MenuRowsFn>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ORIG: [OnceLock<BuildTargetFn>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
-   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static ROWS_ORIG: [OnceLock<MenuRowsFn>; 4] = [const { OnceLock::new() }; 4];
+static TARGET_ORIG: [OnceLock<BuildTargetFn>; 4] = [const { OnceLock::new() }; 4];
+static TARGET_ROWS_SLOT: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// Which argument after the return slot each builder takes its id in.
-static TARGET_ID_ARG: [OnceLock<usize>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static TARGET_ID_ARG: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 /// The item type each rows step walks, when it isn't the message menu's.
-static ROWS_ITEMS: [OnceLock<ItemMenu>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static ROWS_ITEMS: [OnceLock<ItemMenu>; 4] = [const { OnceLock::new() }; 4];
 static SELECT_ORIG: OnceLock<(ItemSelectFn, u64)> = OnceLock::new();
 /// The id prefix of the rows [`append_item_rows`] adds, short enough that
 /// `smol_str` keeps the whole id inline.
@@ -192,7 +189,7 @@ pub fn supports(target: MenuTarget) -> bool {
    match target {
       MenuTarget::Message => MENU_SYMS.get().is_some(),
       MenuTarget::User => TARGET_ORIG[0].get().is_some(),
-      MenuTarget::Channel => TARGET_ORIG[1].get().is_some(),
+      MenuTarget::Channel => TARGET_ORIG[1].get().is_some() || TARGET_ORIG[3].get().is_some(),
       MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
    }
 }
@@ -831,6 +828,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       ("person", &menus.user),
       ("channel", &menus.channel),
       ("server", &menus.guild),
+      ("group dm", &menus.group_dm),
    ]
    .map(|(what, menu)| {
       menu
@@ -850,6 +848,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       rows_detour::<0> as *const () as usize,
       rows_detour::<1> as *const () as usize,
       rows_detour::<2> as *const () as usize,
+      rows_detour::<3> as *const () as usize,
    ];
    let mut hooked_rows = Vec::with_capacity(unique.len());
    let items_of = |step: usize| {
@@ -888,6 +887,7 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       target_detour::<0> as *const () as usize,
       target_detour::<1> as *const () as usize,
       target_detour::<2> as *const () as usize,
+      target_detour::<3> as *const () as usize,
    ];
    for (kind_idx, menu) in menus.into_iter().enumerate() {
       let Some((what, menu)) = menu else {
@@ -956,7 +956,7 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
    };
    let target = match KIND {
       0 => Target::User(id),
-      1 => Target::Channel(id),
+      1 | 3 => Target::Channel(id),
       _ => Target::Guild(id),
    };
    let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
@@ -1137,6 +1137,37 @@ fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> boo
    answer
 }
 
+/// Whether `action`, a row or a submenu row, shows on `target`'s menu.
+fn is_action_visible(action: &ActionMeta, target: Target) -> bool {
+   if !action.has_visible {
+      return true;
+   }
+   let kind = target.kind();
+   match (action.owner, target) {
+      (Owner::Wasm { action: id, .. }, Target::Message { id: message, channel }) => {
+         shown(action.id, target, || {
+            phoenix_runtime::wasm_action_asked(id, &message_json(message, channel))
+         })
+      },
+      (Owner::Wasm { action: id, .. }, _) => {
+         shown(action.id, target, || {
+            phoenix_runtime::wasm_menu_asked(id, kind, target.id())
+         })
+      },
+      (Owner::Tab(_), _) => true,
+      (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
+         phoenix_runtime::try_engine().map(|engine| {
+            crate::js::ui::check_action_visible(&engine, action.id, id, channel)
+         })
+      }),
+      (Owner::Js, _) => shown(action.id, target, || {
+         phoenix_runtime::try_engine().map(|engine| {
+            crate::js::ui::check_menu_visible(&engine, action.id, kind, target.id())
+         })
+      }),
+   }
+}
+
 /// The actions registered for `target`'s menu, and the top-level ones it
 /// shows.
 fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
@@ -1158,34 +1189,7 @@ fn menu_actions(target: Target) -> (Vec<ActionMeta>, Vec<ActionMeta>) {
    let visible = actions
       .iter()
       .filter(|action| action.parent.is_none())
-      .filter(|action| {
-         if !action.has_visible {
-            return true;
-         }
-         match (action.owner, target) {
-            (Owner::Wasm { action: id, .. }, Target::Message { id: message, channel }) => {
-               shown(action.id, target, || {
-                  phoenix_runtime::wasm_action_asked(id, &message_json(message, channel))
-               })
-            },
-            (Owner::Wasm { action: id, .. }, _) => {
-               shown(action.id, target, || {
-                  phoenix_runtime::wasm_menu_asked(id, kind, target.id())
-               })
-            },
-            (Owner::Tab(_), _) => true,
-            (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
-               phoenix_runtime::try_engine().map(|engine| {
-                  crate::js::ui::check_action_visible(&engine, action.id, id, channel)
-               })
-            }),
-            (Owner::Js, _) => shown(action.id, target, || {
-               phoenix_runtime::try_engine().map(|engine| {
-                  crate::js::ui::check_menu_visible(&engine, action.id, kind, target.id())
-               })
-            }),
-         }
-      })
+      .filter(|action| is_action_visible(action, target))
       .cloned()
       .collect();
    (actions, visible)
@@ -1226,7 +1230,7 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
       } else {
          // Without one of Discord's submenus to copy, the children go flat.
          let mut inline: Vec<ActionMeta> = children.cloned().collect();
-         relabel(&mut inline, PendingSubmenu {
+         submenu_rows(&mut inline, PendingSubmenu {
             parent: action.id,
             target,
          });
@@ -1263,7 +1267,7 @@ fn append_item_rows(layout: &ItemMenu, vec: *mut RawMenuVec, target: Target) {
       if children.is_empty() {
          rows.push(action.clone());
       } else {
-         relabel(&mut children, PendingSubmenu {
+         submenu_rows(&mut children, PendingSubmenu {
             parent: action.id,
             target,
          });
@@ -1465,6 +1469,13 @@ fn submenu_item(
 static LABELS: LazyLock<Mutex<MenuCache<Vec<ChoiceSpec>>>> =
    LazyLock::new(|| Mutex::new(MenuCache::new()));
 
+/// A submenu's rows as they show: relabeled, then without those whose
+/// `visible` says no, so a relabel answer still lines up with every row.
+fn submenu_rows(children: &mut Vec<ActionMeta>, pending: PendingSubmenu) {
+   relabel(children, pending);
+   children.retain(|child| is_action_visible(child, pending.target));
+}
+
 /// Gives `children` the labels the plugin would write for the thing this menu
 /// is on, so a row can read "Unfavorite" rather than "Favorite".
 ///
@@ -1575,7 +1586,7 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
                .collect()
          },
       );
-      relabel(&mut children, pending);
+      submenu_rows(&mut children, pending);
       for child in &children {
          if let Some(mut item) = action_item(syms, child, pending.target) {
             // SAFETY: `out` is the empty `Vec<MenuItem>` written above, grown

@@ -2,6 +2,8 @@
   pkgs,
   crane,
   fenix,
+  # A sunbird-tools/plugins checkout, whose plugins the plugin checks start and test too.
+  pluginsRepo,
 }:
 
 let
@@ -139,11 +141,17 @@ let
     mobileColors
     ;
   pluginChecks = import ./plugin-checks.nix {
+    plugins = pkgs.symlinkJoin {
+      name = "sunbird-tested-plugins";
+      paths = [
+        plugins
+        (plugins.repo pluginsRepo)
+      ];
+    };
     inherit
       pkgs
       craneNightly
       harness
-      plugins
       pins
       standIn
       desktopBuilds

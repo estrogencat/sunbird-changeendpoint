@@ -23,6 +23,7 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicUsize,
          Ordering,
       },
@@ -76,7 +77,7 @@ pub enum DiscordError {
    #[error("{what} is not found in this Discord build")]
    NotInBuild { what: &'static str },
    #[error("Discord refused the {setting} setting")]
-   SettingRefused { setting: &'static str },
+   SettingRefused { setting: String },
    #[error("Discord's window has not drawn yet")]
    NoWindow,
    #[error("{path}: Discord did not send it")]
@@ -176,6 +177,65 @@ pub enum RequestAction {
    Replace(Vec<u8>),
    /// Answer the request with this status and body instead of sending it.
    Respond { status: u16, body: Vec<u8> },
+   /// Send the request to `path` under the same API base, with `body`.
+   Rewrite { path: String, body: Vec<u8> },
+}
+
+/// The longest path an `onRequest` hook may send a request to.
+const MAX_REWRITE: usize = 2048;
+
+/// `path` with its `%XX` escapes decoded, for checks a server would make
+/// after decoding.
+fn unescaped(path: &str) -> String {
+   let bytes = path.as_bytes();
+   let mut out = Vec::with_capacity(bytes.len());
+   let mut at = 0;
+   while at < bytes.len() {
+      let escaped = (bytes[at] == b'%')
+         .then(|| bytes.get(at + 1..at + 3))
+         .flatten()
+         .and_then(|hex| u8::from_str_radix(str::from_utf8(hex).ok()?, 16).ok());
+      if let Some(byte) = escaped {
+         out.push(byte);
+         at += 3;
+      } else {
+         out.push(bytes[at]);
+         at += 1;
+      }
+   }
+   String::from_utf8_lossy(&out).to_ascii_lowercase()
+}
+
+/// Whether an `onRequest` hook may send a request for `from` to `to` under
+/// the same API base instead.
+///
+/// `to` must be an absolute path with no host, fragment, backslash, white
+/// space, dot segment or escaped slash, and neither path a private one. The
+/// host stays the API's, whatever the path holds.
+#[must_use]
+pub fn rewrite_allowed(from: &str, to: &str) -> bool {
+   let route = to.split('?').next().unwrap_or(to);
+   let plain = unescaped(route);
+   to.len() <= MAX_REWRITE
+      && route.starts_with('/')
+      && !route.starts_with("//")
+      && !to.contains(|char: char| {
+         matches!(char, '#' | '\\') || char.is_whitespace() || char.is_control()
+      })
+      && !plain.contains('\\')
+      && plain.matches('/').count() == route.matches('/').count()
+      && !plain
+         .split('/')
+         .any(|segment| matches!(segment, "." | ".."))
+      && !private(&unescaped(from))
+      && !private(&plain)
+}
+
+/// `url` with its path under the API base swapped for `path`, or `None` when
+/// `url` is not an API URL.
+#[must_use]
+pub fn rewritten_url(url: &str, path: &str) -> Option<String> {
+   Some(format!("{}{path}", api_base(url)?))
 }
 
 /// How long a request waits for `onRequest` promises before it is dropped.
@@ -474,6 +534,58 @@ pub struct InFlight {
    logged:  Option<u64>,
    /// Callers of [`await_response`] it answers.
    awaited: Vec<mpsc::Sender<i32>>,
+   /// How Free Listen Along answers it, when it is a Spotify request.
+   spotify: SpotifyAnswer,
+}
+
+/// What Free Listen Along does to the answer of one of Discord's Spotify
+/// requests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotifyAnswer {
+   Untouched,
+   /// The profile, read as a Premium account's.
+   Premium,
+   /// Setting repeat, answered with `204` and no body.
+   Empty,
+}
+
+/// Where Discord reads the connected Spotify account's profile, whose
+/// `product` decides whether it offers Listen Along.
+const SPOTIFY_PROFILE: &str = "https://api.spotify.com/v1/me";
+/// Where Discord turns repeat off before following the host.
+const SPOTIFY_REPEAT: &str = "https://api.spotify.com/v1/me/player/repeat";
+
+static SPOTIFY_PREMIUM: AtomicBool = AtomicBool::new(false);
+
+/// Answers Discord's reads of the Spotify profile as a Premium account's.
+///
+/// Discord then offers Listen Along on a free account, as Vencord's
+/// `SpotifyCrack` makes it. It reads the profile at start, so a change shows
+/// from the next one.
+pub fn premium_spotify(on: bool) {
+   SPOTIFY_PREMIUM.store(on, Ordering::Relaxed);
+}
+
+/// How Free Listen Along answers `method url`, when it is on and that is one
+/// of the Spotify requests it changes.
+fn spotify_answer(method: &str, url: &str) -> Option<SpotifyAnswer> {
+   if !SPOTIFY_PREMIUM.load(Ordering::Relaxed) {
+      return None;
+   }
+   match (method, url.split(['?', '#']).next()?) {
+      ("GET", SPOTIFY_PROFILE) => Some(SpotifyAnswer::Premium),
+      ("PUT", SPOTIFY_REPEAT) => Some(SpotifyAnswer::Empty),
+      _ => None,
+   }
+}
+
+/// `profile` with its `product` set to `premium`, or `None` when it isn't a
+/// profile.
+fn premium_profile(profile: &[u8]) -> Option<Vec<u8>> {
+   let mut profile =
+      serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(profile).ok()?;
+   *profile.get_mut("product")? = "premium".into();
+   serde_json::to_vec(&profile).ok()
 }
 
 /// Callers of [`await_response`] whose request has not gone out yet.
@@ -583,6 +695,17 @@ pub fn observe_request(
 /// The `onResponse` hooks waiting for the response to `method url`, if any.
 #[must_use]
 pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
+   if let Some(spotify) = spotify_answer(method, url) {
+      return Some(InFlight {
+         method: method.to_owned(),
+         path: url.to_owned(),
+         hooks: Vec::new(),
+         at: Instant::now(),
+         logged: None,
+         awaited: Vec::new(),
+         spotify,
+      });
+   }
    let path = api_path(url)?;
    let hooks = matching_response_hooks(method, path);
    let bare = path.split('?').next().unwrap_or(path);
@@ -604,6 +727,7 @@ pub fn watch_response(method: &str, url: &str) -> Option<InFlight> {
          at: Instant::now(),
          logged: None,
          awaited,
+         spotify: SpotifyAnswer::Untouched,
       }
    })
 }
@@ -635,6 +759,7 @@ pub fn watch_logged(
          at:      Instant::now(),
          logged:  None,
          awaited: Vec::new(),
+         spotify: SpotifyAnswer::Untouched,
       }
    });
    in_flight.logged = Some(id);
@@ -684,6 +809,14 @@ pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i
    }
    for awaited in &in_flight.awaited {
       let _ = awaited.send(status);
+   }
+   match in_flight.spotify {
+      SpotifyAnswer::Premium => return (status, premium_profile(&body).unwrap_or(body)),
+      // A free account's repeat change came back as 200 with a body, and
+      // Listen Along then did not follow the host, so it gets the empty 204
+      // Spotify documents.
+      SpotifyAnswer::Empty if status == 200 => return (204, Vec::new()),
+      SpotifyAnswer::Empty | SpotifyAnswer::Untouched => {},
    }
    if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
       return (status, body);
@@ -889,6 +1022,16 @@ mod tests {
    use super::*;
 
    #[test]
+   fn spotify_profiles_read_as_premium() {
+      let profile = premium_profile(br#"{"id":"a","product":"free","country":"TR"}"#).unwrap();
+      let profile = serde_json::from_slice::<serde_json::Value>(&profile).unwrap();
+      assert_eq!(profile["product"], "premium");
+      assert_eq!(profile["country"], "TR");
+      assert_eq!(premium_profile(br#"{"error":{"status":401}}"#), None);
+      assert_eq!(premium_profile(b"not json"), None);
+   }
+
+   #[test]
    fn a_held_request_waits_for_its_verdict() {
       let verdict = Arc::new(Verdict::default());
       let later = Later {
@@ -905,6 +1048,48 @@ mod tests {
          later.poll(Waker::noop()),
          Some(RequestAction::Drop)
       ));
+   }
+
+   #[test]
+   fn a_hook_may_send_a_request_to_another_api_path() {
+      let from = "/channels/1/messages/2/reactions/%F0%9F%91%8D/@me";
+      for to in [
+         "/channels/3/messages/2/reactions/%F0%9F%91%8D/@me",
+         "/channels/3/messages/2/reactions/blob:4/@me",
+         "/channels/3/messages?limit=50",
+      ] {
+         assert!(rewrite_allowed(from, to), "{to}");
+      }
+      for to in [
+         "channels/3",
+         "//evil.example/channels/3",
+         "/channels/3#x",
+         "/channels/3/../../users/@me",
+         "/channels/3/%2E%2E/users/@me",
+         "/channels/3%2Fmessages",
+         "/channels\\3",
+         "/channels/3 /messages",
+         "/channels/3\n",
+         "/auth/login",
+         "/%61uth/login",
+         "/OAuth2/authorize",
+      ] {
+         assert!(!rewrite_allowed(from, to), "{to}");
+      }
+      assert!(!rewrite_allowed("/auth/login", "/channels/3/messages"));
+      assert!(!rewrite_allowed(
+         from,
+         &format!("/{}", "a".repeat(MAX_REWRITE))
+      ));
+      assert_eq!(
+         rewritten_url(
+            "https://discord.com/api/v9/channels/1/messages",
+            "/channels/3/messages"
+         )
+         .as_deref(),
+         Some("https://discord.com/api/v9/channels/3/messages")
+      );
+      assert_eq!(rewritten_url("https://example.com/x", "/channels/3"), None);
    }
 
    const BASE: &str = "https://discord.com/api/v9";

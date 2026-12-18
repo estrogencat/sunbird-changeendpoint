@@ -3,6 +3,7 @@ use phoenix_runtime::{
    Tweak,
 };
 use plugin_harness::{
+   App,
    Change,
    Host,
    scenario,
@@ -11,8 +12,18 @@ use plugin_harness::{
 const NO_NITRO: &str =
    "Always super needs Nitro: Discord sends super reactions only from Nitro accounts";
 
+/// What the plugin holds while on. Phones have no super reactions tweak, so
+/// there it resends each reaction as a super one instead.
+fn held(app: &App) -> Vec<Tweak> {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      Vec::new()
+   } else {
+      vec![Tweak::SuperReactions]
+   }
+}
+
 scenario!(holds_super_reactions_until_switched_off, |app| {
-   assert_eq!(app.tweaks(), [Tweak::SuperReactions]);
+   assert_eq!(app.tweaks(), held(app));
 
    app.setting("enabled").switch(false);
 
@@ -37,7 +48,7 @@ scenario!(holds_super_reactions_again_when_switched_on, |app| {
    app.setting("enabled").switch(false);
    app.setting("enabled").switch(true);
 
-   assert_eq!(app.tweaks(), [Tweak::SuperReactions]);
+   assert_eq!(app.tweaks(), held(app));
 });
 
 scenario!(relabels_the_chat_bar_button_from_settings, |app| {

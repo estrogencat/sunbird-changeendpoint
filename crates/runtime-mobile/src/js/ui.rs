@@ -15,6 +15,7 @@ use phoenix_runtime::{
    },
    local,
 };
+use phoenix_ui_mobile::recolor::ColorMap;
 use rquickjs::{
    CatchResultExt,
    Ctx,
@@ -344,6 +345,43 @@ pub fn remover<'js>(
    Ok(function)
 }
 
+/// `phoenix.ui.addSettingsEntry`, a plugin's row in Discord's Settings list.
+fn add_settings_entry<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rquickjs::Result<()> {
+   let owner = plugin.to_owned();
+   ui.set(
+      "addSettingsEntry",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         let label = options.get::<_, String>("label")?;
+         let icon = checked_icon(&ctx, &owner, options.get::<_, Option<String>>("icon")?)?;
+         let on_press = options.get::<_, Function<'js>>("onPress")?;
+         let id = crate::settings::add_entry(owner.clone(), label, icon);
+         ctx.userdata::<Mobile<'js>>()
+            .ok_or_else(|| Exception::throw_internal(&ctx, "no registry"))?
+            .entries
+            .borrow_mut()
+            .insert(id, (owner.clone(), on_press));
+         remover(
+            &ctx,
+            move |ctx| {
+               crate::settings::remove_entry(id);
+               if let Some(registry) = ctx.userdata::<Mobile<'_>>() {
+                  registry.entries.borrow_mut().remove(&id);
+               }
+            },
+            None,
+         )
+         // A row with no remover would stay until the plugin unloads.
+         .inspect_err(|_| {
+            crate::settings::remove_entry(id);
+            if let Some(registry) = ctx.userdata::<Mobile<'js>>() {
+               registry.entries.borrow_mut().remove(&id);
+            }
+         })
+      })?,
+   )?;
+   Ok(())
+}
+
 /// `phoenix.ui`, the UI patch targets.
 /// `phoenix.ui`, with the raw view tree only when `tree` grants it.
 pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Result<Object<'js>> {
@@ -384,6 +422,17 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
          remover(&ctx, move |_| crate::bridge::enable_haptics(handle), None)
       })?,
    )?;
+   let owner = plugin.to_owned();
+   ui.set(
+      "remapColors",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         let map = color_map(&ctx, &options)?;
+         let handle = patches::colors::add(owner.clone(), map);
+         remover(&ctx, move |_| patches::colors::remove(handle), None)
+            .inspect_err(|_| patches::colors::remove(handle))
+      })?,
+   )?;
+   add_settings_entry(ctx, plugin, &ui)?;
    // Go Live is Desktop Phoenix only.
    ui.set(
       "unlockStreamQuality",
@@ -395,6 +444,19 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Function<'js>> {
          let handle = remover(&ctx, |_| {}, None)?;
          handle.set("update", Function::new(ctx.clone(), || {})?)?;
+         Ok(handle)
+      })?,
+   )?;
+   // Floating panels are drawn on Desktop Phoenix only, where a phone has no
+   // window to float them over. The handle answers as a closed panel's.
+   ui.set(
+      "showFloatingPanel",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| -> rquickjs::Result<Object<'js>> {
+         let handle = Object::new(ctx.clone())?;
+         handle.set("id", 0)?;
+         for method in ["update", "setHeader", "move", "minimize", "close"] {
+            handle.set(method, Function::new(ctx.clone(), || false)?)?;
+         }
          Ok(handle)
       })?,
    )?;
@@ -624,9 +686,11 @@ fn add_contribution<'js>(
       Target::Header | Target::Composer | Target::Action | Target::GifPicker => {
          (label.is_some(), "label and onPress")
       },
-      Target::Content | Target::Timestamp | Target::Member | Target::Author => {
-         (evaluate.is_some(), "render")
-      },
+      Target::Content
+      | Target::Timestamp
+      | Target::Member
+      | Target::ProfileName
+      | Target::Author => (evaluate.is_some(), "render"),
       Target::Profile | Target::Tab | Target::TabPage => {
          (label.is_some() && evaluate.is_some(), "title and render")
       },
@@ -680,6 +744,71 @@ fn add_contribution<'js>(
       },
       Some((id, target)),
    )
+}
+
+/// Reads `remapColors`' options: `argb` and `rgb`, each a list of
+/// `[from, to]` pairs.
+fn color_map(ctx: &Ctx<'_>, options: &Object<'_>) -> rquickjs::Result<ColorMap> {
+   /// More pairs than any palette needs. Lengths are read as plain numbers
+   /// first, since converting a list longer than `i32::MAX` panics in rquickjs.
+   const MAX_PAIRS: f64 = 4096.0;
+   let mut map = ColorMap::default();
+   for (key, max) in [("argb", u32::MAX), ("rgb", 0x00FF_FFFF)] {
+      let Some(pairs) = options.get::<_, Option<Object<'_>>>(key)? else {
+         continue;
+      };
+      let table = if key == "rgb" {
+         &mut map.rgb
+      } else {
+         &mut map.exact
+      };
+      let count = pairs.get::<_, f64>("length")?;
+      if count.fract() != 0.0 || !(0.0..=MAX_PAIRS).contains(&count) {
+         return Err(Exception::throw_type(
+            ctx,
+            &format!("remapColors {key} takes a list of up to {MAX_PAIRS} pairs"),
+         ));
+      }
+      let color = |value: f64| {
+         (value.fract() == 0.0 && (0.0..=f64::from(max)).contains(&value)).then(|| {
+            #[expect(
+               clippy::cast_possible_truncation,
+               clippy::cast_sign_loss,
+               reason = "checked to be a whole number in range"
+            )]
+            let value = value as u32;
+            value
+         })
+      };
+      #[expect(
+         clippy::cast_possible_truncation,
+         clippy::cast_sign_loss,
+         reason = "checked to be a whole number up to MAX_PAIRS"
+      )]
+      for at in 0..count as u32 {
+         let pair = pairs.get::<_, Object<'_>>(at)?;
+         if pair.get::<_, f64>("length")?.total_cmp(&2.0).is_ne() {
+            return Err(Exception::throw_type(
+               ctx,
+               &format!("remapColors {key} entries are [from, to] pairs"),
+            ));
+         }
+         let (Some(from), Some(to)) = (color(pair.get(0)?), color(pair.get(1)?)) else {
+            return Err(Exception::throw_type(
+               ctx,
+               &format!("remapColors {key} entries are [from, to] colours up to {max:#X}"),
+            ));
+         };
+         table.insert(from, to);
+      }
+   }
+   if map.is_empty() {
+      return Err(Exception::throw_type(
+         ctx,
+         "remapColors needs argb or rgb pairs",
+      ));
+   }
+   Ok(map)
 }
 
 #[expect(clippy::cast_possible_truncation, reason = "colors are 32-bit ARGB")]

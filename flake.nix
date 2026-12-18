@@ -8,6 +8,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    plugins = {
+      url = "github:sunbird-tools/plugins";
+      flake = false;
+    };
   };
 
   outputs =
@@ -16,6 +20,7 @@
       nixpkgs,
       fenix,
       crane,
+      plugins,
       ...
     }:
     let
@@ -125,6 +130,7 @@
         };
         crane = crane;
         fenix = fenix.packages.x86_64-linux;
+        pluginsRepo = plugins;
       };
 
       checks.aarch64-linux = {
@@ -133,6 +139,7 @@
             pkgs = nixpkgs.legacyPackages.aarch64-linux;
             inherit crane;
             fenix = fenix.packages.aarch64-linux;
+            pluginsRepo = plugins;
           })
           clippy-host
           test

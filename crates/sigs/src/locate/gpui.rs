@@ -1360,6 +1360,60 @@ pub(super) fn argument_spill(
    found
 }
 
+/// A register the callee keeps that holds an incoming register's value at the
+/// call site, for a render that never spills it.
+pub(super) fn argument_kept(
+   ix: &Index<'_>,
+   steps: &[Step],
+   at: usize,
+   incoming: Reg,
+) -> Option<Reg> {
+   let kept = !ix.isa.caller_saved() & !(1 << ix.isa.sp());
+   let mut found = None;
+   trace(ix, steps.get(..=at)?, |step, regs| {
+      if step.at == steps[at].at {
+         found = (0..16).find(|&reg| kept & 1 << reg != 0 && regs.get(reg) == Expr::Arg(incoming));
+      }
+   });
+   found
+}
+
+/// Where a render keeps its Window at the call `at`, off `frame`: the argument
+/// slot before the Context whose App one of its first calls takes, spilled
+/// from its register or still where the caller passed it.
+pub(super) fn window_slot(ix: &Index<'_>, steps: &[Step], at: usize, frame: Reg) -> Option<usize> {
+   let early = steps.get(at.min(63))?.at;
+   let mut context = None;
+   let mut base = None;
+   trace(ix, steps.get(..=at)?, |step, regs| {
+      if context.is_none() && step.at <= early && flow::calls(step) {
+         context = (1..7).find(|&slot| {
+            slot_expr(ix.isa, slot).is_some_and(|cx| {
+               let app = cx.field(0, 8);
+               (0..4)
+                  .filter_map(|n| ix.isa.arg(n))
+                  .any(|reg| regs.get(reg) == app)
+            })
+         });
+      }
+      if step.at == steps[at].at
+         && let Expr::Stack(at) = regs.get(frame)
+      {
+         base = Some(at);
+      }
+   });
+   match slot_expr(ix.isa, context? - 1)? {
+      Expr::Arg(incoming) => argument_spill(ix, steps, at, frame, incoming),
+      Expr::Field(passed, 0, 8) => {
+         let Expr::Stack(passed) = *passed else {
+            return None;
+         };
+         usize::try_from(passed - base?).ok()
+      },
+      _ => None,
+   }
+}
+
 fn view_stack(ix: &Index<'_>, func: usize) -> Option<(usize, usize)> {
    let steps = ix.func(func).ok()?.steps();
    let window = Expr::Arg(ix.isa.arg(0)?);

@@ -91,10 +91,9 @@ struct StreamCodecSelector;
    settings: Options,
    grants: [],
    description: "Choose preferred video and audio codecs and a fallback video codec for streams",
-   version: "1.1.1",
+   version: "1.1.2",
    author: "xx8008",
    enabled: false,
-   unlisted: true,
 )]
 impl Plugin for StreamCodecSelector {
    async fn init() -> Result<(), String> {

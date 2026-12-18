@@ -308,8 +308,13 @@ pub struct BuiltinCode {
    /// `collect(out, iter) -> Vec<Command>`, `iter` opening with the table's
    /// start and end.
    pub collect:      Callee,
-   /// `convert(out, state, entry, intl, intl_vtable) -> Command`.
+   /// The `builtin_commands.rs` function converting an entry, which the
+   /// matcher and lookup call directly.
    pub convert:      Callee,
+   /// `make(out, state, entry, intl, intl_vtable) -> Command`, what `collect`
+   /// calls: `convert` itself, or a shim calling it as `convert(out, entry,
+   /// intl, intl_vtable, u32, bool)` with the last two read off `state`.
+   pub make:         Callee,
    /// `matcher(out, state, channel, text, len, intl, intl_vtable) ->
    /// Option<Matched>`, `Matched` being the command, the section's `String`,
    /// a flag byte, then the `&str` after the name.
@@ -339,7 +344,8 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
          .ok_or("getBuiltInCommands calls nothing")?,
    )?;
    let collected = collect.calls();
-   let convert = ix.func(convert_of(ix, &collect).ok_or("no built-in command convert")?)?;
+   let (convert, make) = convert_of(ix, &collect).ok_or("no built-in command convert")?;
+   let (convert, make) = (ix.func(convert)?, ix.func(make)?);
    let matcher = ix
       .loaders(table.table..table.table + 1)
       .filter(|func| func.start != listing.start && func.calls().contains(&convert.start))
@@ -355,7 +361,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
       .one("built-in command by id")?;
    for (func, most, what) in [
       (collect.start, 2, "collect"),
-      (convert.start, 5, "convert"),
+      (make.start, 5, "convert"),
       (matcher.func, 7, "matcher"),
       (by_id.start, 7, "lookup by id"),
    ] {
@@ -364,6 +370,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    Ok(BuiltinCode {
       collect: Callee::of(ix, &collect),
       convert: Callee::of(ix, &convert),
+      make: Callee::of(ix, &make),
       matcher,
       by_id: Callee::of(ix, &by_id),
       command_size,
@@ -389,9 +396,9 @@ fn listing<'ix>(ix: &'ix Index<'_>, table: &BuiltinTable) -> Found<Func<'ix>> {
       .one("getBuiltInCommands")
 }
 
-/// The one `builtin_commands.rs` function `collect` calls, directly or, from 101321 on Windows
-/// and 2.0.101557 on macOS arm64, through a small shim.
-fn convert_of(ix: &Index<'_>, collect: &Func<'_>) -> Option<usize> {
+/// The one `builtin_commands.rs` function `collect` calls, and what it calls to reach it: the
+/// function itself, or from 101321 on Windows and 2.0.101557 on macOS arm64 a small shim.
+fn convert_of(ix: &Index<'_>, collect: &Func<'_>) -> Option<(usize, usize)> {
    let converts = ix
       .source("state-core/src/builtin_commands.rs")
       .iter()
@@ -402,13 +409,20 @@ fn convert_of(ix: &Index<'_>, collect: &Func<'_>) -> Option<usize> {
       .iter()
       .copied()
       .filter(|call| converts.contains(call))
+      .map(|call| (call, call))
       .collect::<Vec<_>>();
    let found = if direct.is_empty() {
       calls
          .iter()
          .filter_map(|&call| ix.func(call).ok().filter(|shim| shim.size() <= MAX_SHIM))
-         .flat_map(|shim| shim.calls())
-         .filter(|call| converts.contains(call))
+         .flat_map(|shim| {
+            let start = shim.start;
+            shim
+               .calls()
+               .into_iter()
+               .filter(|call| converts.contains(call))
+               .map(move |call| (call, start))
+         })
          .collect()
    } else {
       direct

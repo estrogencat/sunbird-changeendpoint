@@ -326,11 +326,21 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
          *placements.entry(tooltip).or_default() |= matches!(value, Value::Imm(_));
       }
    }
+   // Windows 2.0.101321 callers store the placement into the value right
+   // after `new` returns, before copying all of it.
+   let targets = [&[new.start][..], &stubs].concat();
+   for caller in new.flat_callers().iter() {
+      for field in stored_after(ix.isa, caller, &targets, &unset) {
+         placements.insert(field, true);
+      }
+   }
    if placements.is_empty() {
       placements = setter_placements(ix, new, &unset);
    }
-   // arm64 callers also set the byte before the placement this way, from a
-   // flag they computed. Only the placement is ever set to a constant side.
+   // Callers also set the byte before the placement this way, from a flag
+   // they computed. Only the placement is ever set to a constant, and where
+   // no caller does that in a way seen here, it is the unset byte after the
+   // flag (101321 on Windows and arm64).
    let constant = placements
       .iter()
       .filter_map(|(&tooltip, &constant)| constant.then_some(tooltip))
@@ -339,8 +349,9 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
       placements.keys().collect::<Vec<_>>().as_slice(),
       constant.as_slice(),
    ) {
-      ([tooltip], _) => Ok(**tooltip),
       (_, [tooltip]) => Ok(*tooltip),
+      ([flag], []) if unset.contains(&(**flag + 1)) => Ok(**flag + 1),
+      ([tooltip], _) => Ok(**tooltip),
       _ => {
          Err(format!(
             "Clickable::new {:#x} callers' tooltip placements: {placements:x?}",
@@ -348,6 +359,35 @@ fn tooltip_of(ix: &Index<'_>, new: &Func<'_>, simd: bool) -> Found<usize> {
          ))
       },
    }
+}
+
+/// The unset bytes `func` stores a constant to within a few steps after
+/// calling one of `targets`.
+fn stored_after(isa: Isa, func: &Func<'_>, targets: &[usize], unset: &[usize]) -> Vec<usize> {
+   const REACH: usize = 4;
+   let steps = func.steps();
+   let mut fields = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      if !matches!(step.op, Op::Call(callee) if targets.contains(&callee)) {
+         continue;
+      }
+      fields.extend(steps[at + 1..].iter().take(REACH).filter_map(|step| {
+         match step.op {
+            Op::Store {
+               value,
+               offset,
+               size: 1,
+               ..
+            } if matches!(value, Value::Imm(_)) || isa.is_zero(value) => {
+               usize::try_from(offset)
+                  .ok()
+                  .filter(|field| unset.contains(field))
+            },
+            _ => None,
+         }
+      }));
+   }
+   fields
 }
 
 /// The placements `new`'s callers set through byte setters, which macOS x64

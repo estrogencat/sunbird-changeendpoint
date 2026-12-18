@@ -69,6 +69,10 @@ struct Gateway {
    /// itself is hooked too ([`call_handler_through`]).
    originals: Vec<AtomicUsize>,
    hooked:    Vec<AtomicU8>,
+   /// Events whose plugins already ran on the frame before Phoenix's session
+   /// took it ([`intercept_ahead`]), so the registry passes them on as they
+   /// are.
+   ahead:     Vec<AtomicBool>,
    /// What this build's handlers return for success.
    ok:        usize,
 }
@@ -423,6 +427,7 @@ pub fn swap(
       .map(|(_, entry)| AtomicUsize::new(entry.handler))
       .collect();
    let hooked = registry.iter().map(|_| AtomicU8::new(0)).collect();
+   let ahead = registry.iter().map(|_| AtomicBool::new(false)).collect();
    let ok = registry
       .ok_word(image, Isa::HOST)
       .and_then(|word| usize::try_from(word).map_err(|err| err.to_string()))
@@ -433,6 +438,7 @@ pub fn swap(
          registry,
          originals,
          hooked,
+         ahead,
          ok,
       })
       .map_err(|_| Error::AlreadyStarted)?;
@@ -525,11 +531,27 @@ pub fn check_optimistic_delete(channel_id: u64, message_id: u64) -> bool {
 /// the registry, like `READY`, and returns the replacement JSON.
 ///
 /// Its `after` hooks run before Phoenix applies it, and it cannot be dropped.
+#[must_use]
 pub fn intercept(event: EventId, data: &str) -> Option<String> {
+   intercept_with(event, data, false)
+}
+
+/// [`intercept`] for a frame read before Phoenix's session takes it, like the
+/// phone's `@ws` messages. Should the session then also dispatch the event
+/// through the registry, the plugins are not run on it again.
+#[must_use]
+pub fn intercept_ahead(event: EventId, data: &str) -> Option<String> {
+   intercept_with(event, data, true)
+}
+
+fn intercept_with(event: EventId, data: &str, ahead: bool) -> Option<String> {
    let gateway = GATEWAY.get()?;
    let owners = gateway.owners(event);
    if owners == 0 || IN_JS.get() {
       return None;
+   }
+   if ahead {
+      gateway.ahead[event.index()].store(true, Ordering::Release);
    }
    let state = STATE.get()?;
    let name = &gateway.registry.entry(event).name;
@@ -910,6 +932,9 @@ unsafe fn run_detour(
       _ => {},
    }
 
+   if gateway.ahead[id.index()].swap(false, Ordering::AcqRel) {
+      return call(event);
+   }
    let owners = gateway.owners(id);
    let (true, Some(state), false) = (owners != 0, STATE.get(), IN_JS.get()) else {
       return call(event);

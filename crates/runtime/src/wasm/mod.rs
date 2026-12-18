@@ -126,6 +126,8 @@ pub enum WasmError {
    Manifest { name: String },
    #[error("{name}: needs Sunbird {min} or newer")]
    TooOld { name: String, min: String },
+   #[error("{name}: needs a Discord build from {min} or later, update Discord")]
+   DiscordTooOld { name: String, min: String },
    /// The plugin imports a function or type this host lacks: one added after
    /// this Sunbird, or one removed since the plugin was built.
    #[error("{name}: built for another Sunbird, check for updates ({detail})")]
@@ -148,6 +150,7 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   min_discord: Option<String>,
    #[serde(default)]
    restart:     bool,
 }
@@ -247,6 +250,7 @@ pub struct Exports {
    settings:      Option<handlers::settings_handler::Guest>,
    ui:            Option<handlers::ui_handler::Guest>,
    menu:          Option<handlers::menu_handler::Guest>,
+   click:         Option<handlers::click_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -261,6 +265,7 @@ pub struct Exports {
    voice:         Option<handlers::voice_join_handler::Guest>,
    account:       Option<handlers::account_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
+   dm_list:       Option<handlers::dm_list_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -284,6 +289,7 @@ impl Exports {
          settings:      optional!(settings_handler),
          ui:            optional!(ui_handler),
          menu:          optional!(menu_handler),
+         click:         optional!(click_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),
@@ -298,6 +304,7 @@ impl Exports {
          voice:         optional!(voice_join_handler),
          account:       optional!(account_handler),
          gateway_send:  optional!(gateway_send_handler),
+         dm_list:       optional!(dm_list_handler),
       })
    }
 }
@@ -782,6 +789,7 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         min_discord: manifest.min_discord,
          restart:     manifest.restart,
       };
       let crc = crc32fast::hash(bytes);
@@ -1497,6 +1505,15 @@ fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
          min:  min.clone(),
       });
    }
+   if manifest.platform.supported()
+      && let Some(min) = &manifest.min_discord
+      && crate::update::discord_outdated(min)
+   {
+      return Err(WasmError::DiscordTooOld {
+         name: name.to_owned(),
+         min:  min.clone(),
+      });
+   }
    Ok(manifest)
 }
 
@@ -1568,6 +1585,17 @@ mod platform_tests {
       assert!(plugin.session().is_none());
       assert!(host.toggled().0.iter().any(|enabled| enabled == name));
       host.unload(name);
+   }
+
+   #[test]
+   fn a_discord_with_no_build_date_runs_every_plugin() {
+      // Tests have no platform, so the running Discord's day is unknown.
+      let bytes = component(r#"{"description":"dated","min-discord":"2999-01-01"}"#);
+      assert_eq!(
+         manifest(&bytes).unwrap().min_discord.as_deref(),
+         Some("2999-01-01")
+      );
+      assert!(vet("dated", &bytes).is_ok());
    }
 
    #[test]

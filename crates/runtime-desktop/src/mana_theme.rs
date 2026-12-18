@@ -39,7 +39,10 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::locate::mana_theme::ManaThemeLayout;
+use phoenix_sigs::locate::mana_theme::{
+   GradientLayout,
+   ManaThemeLayout,
+};
 use phoenix_themes::{
    Color,
    Picked,
@@ -79,6 +82,7 @@ struct Hooks {
    size:            usize,
    colors_size:     usize,
    layout:          ManaThemeLayout,
+   gradient:        Option<GradientLayout>,
    /// Harmless static placeholder installed into `BaseSnapshot`'s tag-0 slot
    /// so snapshotting never allocates or leaks a color table on Discord theme
    /// switches.
@@ -98,6 +102,12 @@ static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
+/// The color Discord's own gradient shows where the user area floats, packed
+/// as `0xRRGGBBAA << 32 | share`, `0` for none. A Sunbird theme clears the
+/// gradient, so [`SUNBIRD_THEMED`] turns it off.
+static GRADIENT_TINT: AtomicU64 = AtomicU64::new(0);
+/// Lock-free mirror of `ThemeState::patched_installed` for render passes.
+static SUNBIRD_THEMED: AtomicBool = AtomicBool::new(false);
 /// Lock-free active `--radius-scale` factor (`f32::NAN` bits = unset), synced
 /// from the resolved active mode's palette.
 static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
@@ -448,6 +458,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       size: found.size,
       colors_size: found.colors_size,
       layout: found.layout,
+      gradient: found.gradient,
       dummy_colors,
    });
    match found.pool_set {
@@ -1182,6 +1193,90 @@ pub fn sunbird_palette() -> SunbirdPalette {
    }
 }
 
+/// `color` with Discord's gradient mixed in the way its own surfaces show it,
+/// or `color` itself while there is no gradient or a Sunbird theme is on.
+#[must_use]
+pub fn gradient_tinted(color: Color) -> Color {
+   let packed = GRADIENT_TINT.load(Ordering::Relaxed);
+   if packed == 0 || SUNBIRD_THEMED.load(Ordering::Relaxed) {
+      return color;
+   }
+   #[expect(clippy::cast_possible_truncation, reason = "unpacks two u32 halves")]
+   let (tint, share) = (
+      Color::from_rgba_u32((packed >> 32) as u32),
+      f32::from_bits(packed as u32),
+   );
+   color.mix(tint, share)
+}
+
+/// What the gradient in `theme` (a `ManaTheme` whose gradient tag is `tag`)
+/// shows at the window's bottom left, where the user area floats, and the
+/// share of it Discord's surfaces let through. Discord lays an overlay of
+/// opacity `SURFACE` times the gradient's own factor over it, which for a
+/// custom gradient is `0.6 + 0.4 * (0.3 + 0.7 * (1 - mix / 100))` rounded to
+/// hundredths and for a preset its strength. `SURFACE` is the sidebar's 0.85
+/// on 2.0.101321. The window is taken as 16:10, close enough for where a
+/// corner falls.
+fn gradient_tint(hooks: &Hooks, theme: &[u8], tag: u8) -> Option<(Color, f32)> {
+   const ASPECT: f32 = 1.6;
+   const SURFACE: f32 = 0.85;
+
+   let layout = hooks.gradient?;
+   if tag == hooks.layout.gradient_none {
+      return None;
+   }
+   let byte = |offset: usize| theme.get(layout.at.checked_add(offset)?).copied();
+   let word = |offset: usize| -> Option<u32> {
+      let at = layout.at.checked_add(offset)?;
+      Some(u32::from_le_bytes(
+         theme.get(at..at.checked_add(4)?)?.try_into().ok()?,
+      ))
+   };
+   let float = |offset: usize| word(offset).map(f32::from_bits);
+   let count = usize::from(byte(layout.count)?).min(layout.capacity);
+   let stops = (0..count)
+      .map(|stop| {
+         let at = layout.stops + stop * 8;
+         Some((Color::from_rgba_u32(word(at)?), float(at + 4)?))
+      })
+      .collect::<Option<Vec<_>>>()?;
+   let angle = float(layout.angle)?.to_radians();
+   let factor = if byte(layout.custom)? == 1 {
+      let mix = f32::from(byte(layout.mix)?.min(100));
+      let base = (0.7f32.mul_add(1.0 - mix / 100.0, 0.3) * 100.0).round() / 100.0;
+      0.4f32.mul_add(base, 0.6)
+   } else {
+      float(layout.strength)?
+   };
+   if stops.is_empty() || !angle.is_finite() || !factor.is_finite() {
+      return None;
+   }
+   // CSS angles point up at 0 and turn clockwise, so the gradient runs along
+   // `(sin, -cos)` with y down, and the bottom left corner sits at
+   // `(-ASPECT, 1) / 2` from the middle.
+   let (sin, cos) = angle.sin_cos();
+   let along = (-ASPECT).mul_add(sin, -cos) / 2.0;
+   let length = (ASPECT * sin).abs() + cos.abs();
+   let at = (0.5 + along / length) * 100.0;
+   let color = match stops.iter().position(|&(_, position)| position >= at) {
+      None => stops[stops.len() - 1].0,
+      Some(0) => stops[0].0,
+      Some(next) => {
+         let (from, start) = stops[next - 1];
+         let (to, end) = stops[next];
+         from.mix(
+            to,
+            if end > start {
+               (at - start) / (end - start)
+            } else {
+               0.0
+            },
+         )
+      },
+   };
+   Some((color, SURFACE.mul_add(-factor, 1.0).clamp(0.0, 1.0)))
+}
+
 fn store_palette_cache(pal: SunbirdPalette) {
    for (slot, word) in PALETTE_CACHE.iter().zip(pal.to_rgba_words()) {
       slot.store(word, Ordering::Relaxed);
@@ -1398,6 +1493,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
          state.flushed_radius_bits = radius_bits;
          state.repaint = false;
          state.patched_installed = true;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          drop(state);
          PENDING_APPLY.store(true, Ordering::Release);
          return install_theme(hooks, app, theme);
@@ -1414,6 +1510,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
       state.active_colors = Some(colors);
       state.active_mode = mode;
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       drop(state);
       patched
    };
@@ -1584,7 +1681,9 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let old_base = {
          let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
          state.active_colors = None;
+         GRADIENT_TINT.store(0, Ordering::Relaxed);
          state.patched_installed = false;
+         SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
          store_palette_cache(SunbirdPalette::default());
          sync_radius_scale(None);
          state.base.take()
@@ -1645,6 +1744,12 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let base_raw = base.raw.clone();
       let orig_grad = base.orig_gradient_tag;
       let orig_static = base.orig_static_colors_ptr;
+      GRADIENT_TINT.store(
+         gradient_tint(hooks, base_raw.as_bytes(), orig_grad).map_or(0, |(color, share)| {
+            u64::from(color.to_rgba_u32()) << 32 | u64::from(share.to_bits())
+         }),
+         Ordering::Relaxed,
+      );
       let (colors, mode, hits, radius) =
          build_active_colors(hooks, &base.colors, base_mode, state.active_spec.as_ref());
       sync_radius_scale(radius);
@@ -1667,6 +1772,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       state.active_colors = Some(colors);
       state.active_mode = if hits > 0 { mode } else { base_mode };
       state.patched_installed = hits > 0;
+      SUNBIRD_THEMED.store(state.patched_installed, Ordering::Relaxed);
       PENDING_APPLY.store(false, Ordering::Release);
       // When Discord switches themes while running, as READY's settings sync
       // does on a build's first start, the table installed here leaves
@@ -2017,6 +2123,7 @@ pub(crate) mod tests {
             gradient_tag:     49,
             gradient_none:    0,
          },
+         gradient: None,
          dummy_colors: Box::new([0; COLORS / 8]),
       };
       let tables = [[0xFF00_0000_u32, 0xFFFF_FFFF, 0, 0], [0xFFFF_FFFF, 0xFF00_0000, 0, 0]];
@@ -2098,6 +2205,7 @@ pub(crate) mod tests {
          size: 56,
          colors_size: COLORS,
          layout,
+         gradient: None,
          dummy_colors: Box::new([0; COLORS.div_ceil(8)]),
       };
       let mut table = [0_u32; COLORS / 4];

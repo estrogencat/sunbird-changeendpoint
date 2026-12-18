@@ -244,6 +244,64 @@ mod tests {
          Some(Color::rgba(122, 162, 247, 128))
       );
       assert_eq!(parse_css_color("transparent"), Some(Color::TRANSPARENT));
+      // BetterDiscord channel triplets (Dark Matter --accent: 37, 172, 232).
+      assert_eq!(
+         parse_css_color("37, 172, 232"),
+         Some(Color::rgb(37, 172, 232))
+      );
+      assert_eq!(parse_css_color("0,0,0"), Some(Color::rgb(0, 0, 0)));
+      assert_eq!(parse_css_color("300, 400, 0"), None);
+      assert_eq!(parse_css_color("37, 172"), None);
+      assert_eq!(parse_css_color("32px"), None);
+      assert_eq!(parse_css_color("inset 0 -1px 0 0 rgba(0, 0, 0, 0.3)"), None);
+      assert_eq!(parse_css_color("url('https://example.com/bg.png')"), None);
+      // oklch (Midnight accent scale).
+      assert_eq!(parse_css_color("oklch(1 0 0)"), Some(Color::WHITE));
+      assert_eq!(parse_css_color("oklch(0 0 0)"), Some(Color::rgb(0, 0, 0)));
+      assert_eq!(
+         parse_css_color("oklch(0.5 0 0)"),
+         Some(Color::rgb(99, 99, 99))
+      );
+      assert_eq!(
+         parse_css_color("oklch(70% 0.15 240)"),
+         Some(Color::rgb(38, 169, 241))
+      );
+      assert_eq!(
+         parse_css_color("oklch(0.5 0 0 / 50%)"),
+         Some(Color::rgba(99, 99, 99, 128))
+      );
+      assert_eq!(parse_css_color("oklch(0.5 0)"), None);
+      // CSS whitespace (tab, newline) separates oklch arguments too.
+      assert_eq!(
+         parse_css_color("oklch(70%\n0.15\t240)"),
+         parse_css_color("oklch(70% 0.15 240)")
+      );
+      // color-mix in hsl (Midnight derived accents).
+      assert_eq!(
+         parse_css_color("color-mix(in hsl, #ff0000 50%, #0000ff)"),
+         Some(Color::rgba(255, 0, 255, 255))
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in hsl, #ff0000 25%, #0000ff)"),
+         Some(Color::rgba(128, 0, 255, 255))
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in srgb, #ff0000, #0000ff)"),
+         None
+      );
+      // Prelude spacing is whitespace, not the exact string "in hsl".
+      assert_eq!(
+         parse_css_color("color-mix(in  hsl, #ff0000 50%, #0000ff)"),
+         Some(Color::rgba(255, 0, 255, 255))
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in\thsl, #ff0000 50%, #0000ff)"),
+         parse_css_color("color-mix(in hsl, #ff0000 50%, #0000ff)")
+      );
+      assert_eq!(
+         parse_css_color("color-mix(in hsl longer, #ff0000, #0000ff)"),
+         None
+      );
       let hsl = parse_css_color("hsl(240deg, 100%, 50%)").expect("hsl");
       assert_eq!(hsl, Color::rgb(0, 0, 255));
       assert_eq!(Color::rgb(20, 20, 30).readable_foreground(), Color::WHITE);

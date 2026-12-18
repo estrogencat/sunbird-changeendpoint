@@ -34,6 +34,8 @@ pub enum Target {
    Messages,
    Members,
    Dms,
+   /// Profile popouts and the friends widget, which draw member decorations.
+   Profiles,
    Channels,
    ServerRail,
    ServerTooltip(u64),
@@ -266,6 +268,13 @@ pub fn register(target: Target, entity: EntityId) {
    if APP.get().is_some() {
       queue().register(target, entity);
    }
+}
+
+pub fn has_target(target: Target) -> bool {
+   queue()
+      .registrations
+      .iter()
+      .any(|&(registered, _)| registered == target)
 }
 
 pub fn invalidate(targets: &[Target]) -> bool {

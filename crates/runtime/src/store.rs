@@ -113,11 +113,15 @@ pub enum StoreError {
 /// The cache of the account Phoenix shows.
 ///
 /// Desktop keeps every signed-in account syncing, so the newest write can be
-/// any of them: it names the one in front in `session.json`. Otherwise, the
+/// any of them: [`front_account`] names the one in front. Otherwise, the
 /// account written to last.
 pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
+   cache_of(files, front_account(files).as_deref())
+}
+
+fn cache_of(files: &Path, front: Option<&str>) -> Result<PathBuf, StoreError> {
    let dir = files.join("store");
-   if let Some(path) = front_account(files)
+   if let Some(path) = front
       .map(|id| dir.join(id).join("cache.sqlite"))
       .filter(|path| path.is_file())
    {
@@ -134,15 +138,45 @@ pub fn database(files: &Path) -> Result<PathBuf, StoreError> {
       .ok_or(StoreError::Missing { dir })
 }
 
-/// The account Desktop runs, `session.json`'s user.
+/// The account Desktop runs.
 ///
-/// Desktop starts with it and its switcher rewrites it. `desktop.main_account`
-/// in `device_prefs.json` is read only without one, since Desktop leaves it
-/// naming an account it no longer runs, such as one whose token is gone.
-/// Desktop on Windows moves `session.json` into `%APPDATA%\DiscordPhoenix`
-/// and keeps it in the data root on a run that can't, so the newer copy wins.
+/// `desktop.main_account` follows the switcher, while 2.0.101321 on Windows
+/// leaves `session.json` naming the account it started with. It counts only
+/// while a client of that account runs ([`crate::Platform::runs_account`]),
+/// since Desktop also leaves it naming an account it no longer runs, such as
+/// one whose token is gone. Otherwise `session.json`'s user, which Desktop on
+/// Windows moves into `%APPDATA%\DiscordPhoenix` and keeps in the data root
+/// on a run that can't, so the newer copy wins.
 #[must_use]
 pub fn front_account(files: &Path) -> Option<String> {
+   let explicit = env::var_os("LIBDISCORD_ROAMING_DIR")
+      .filter(|dir| !dir.is_empty())
+      .map(PathBuf::from);
+   // Discord's own Stable, PTB and Canary installs share the default roaming
+   // folder, so its prefs count only for the install it belongs to.
+   let own = explicit.is_some()
+      || env::var_os("LOCALAPPDATA")
+         .filter(|dir| !dir.is_empty())
+         .is_some_and(|dir| files == PathBuf::from(dir).join("DiscordPhoenix"));
+   let roaming = explicit.or_else(|| {
+      cfg!(windows)
+         .then(|| env::var_os("APPDATA"))
+         .flatten()
+         .filter(|dir| !dir.is_empty())
+         .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
+   });
+   front_in(files, roaming.as_deref(), own, |user| {
+      crate::platform().is_some_and(|platform| platform.runs_account(user))
+   })
+}
+
+/// [`front_account`] from `files` and `roaming`, whose prefs count when `own`.
+fn front_in(
+   files: &Path,
+   roaming: Option<&Path>,
+   own: bool,
+   runs: impl Fn(u64) -> bool,
+) -> Option<String> {
    #[derive(serde::Deserialize)]
    struct Session {
       user_id: String,
@@ -154,17 +188,9 @@ pub fn front_account(files: &Path) -> Option<String> {
       main_account: Option<String>,
    }
 
-   let roaming = env::var_os("LIBDISCORD_ROAMING_DIR")
-      .filter(|dir| !dir.is_empty())
-      .map(PathBuf::from)
-      .or_else(|| {
-         cfg!(windows)
-            .then(|| env::var_os("APPDATA"))
-            .flatten()
-            .filter(|dir| !dir.is_empty())
-            .map(|dir| PathBuf::from(dir).join("DiscordPhoenix"))
-      });
-   let session = [Some(files.to_path_buf()), roaming]
+   // An id, never a path.
+   let id = |id: &String| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
+   let session = [Some(files), roaming]
       .into_iter()
       .flatten()
       .filter_map(|dir| {
@@ -174,17 +200,22 @@ pub fn front_account(files: &Path) -> Option<String> {
          Some((written, session.user_id))
       })
       .max()
-      .map(|(_, id)| id);
-   let main = || {
-      fs::read(files.join("device_prefs.json"))
-         .ok()
-         .and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok())
-         .and_then(|prefs| prefs.main_account)
-   };
-   // An id, never a path.
-   session
-      .or_else(main)
-      .filter(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+      .map(|(_, user)| user)
+      .filter(id);
+   let prefs = [Some(files), roaming.filter(|_| own)];
+   let main = ["roaming_prefs.json", "device_prefs.json"]
+      .into_iter()
+      .flat_map(|name| prefs.into_iter().flatten().map(move |dir| dir.join(name)))
+      .find_map(|path| {
+         serde_json::from_slice::<Prefs>(&fs::read(path).ok()?)
+            .ok()?
+            .main_account
+            .filter(id)
+      });
+   let switched = main
+      .clone()
+      .filter(|user| user.parse::<u64>().is_ok_and(&runs));
+   switched.or(session).or(main)
 }
 
 /// The JSON in row `key` of Phoenix's `meta` table, like `me` or `selected`.
@@ -369,30 +400,42 @@ mod tests {
             .unwrap();
          dir.join("cache.sqlite")
       };
+      // Only `files`, so a real Discord's roaming folder never counts.
+      let database = |runs: &dyn Fn(u64) -> bool| {
+         cache_of(&files, front_in(&files, None, false, runs).as_deref()).unwrap()
+      };
+      let nothing_runs = |_| false;
       let front = cache("1", 60);
       let newest = cache("2", 0);
-      cache("3", 120);
-      assert_eq!(database(&files).unwrap(), newest);
-      let prefs = |main: &str| {
+      let switched = cache("3", 120);
+      assert_eq!(database(&nothing_runs), newest);
+      let prefs = |name: &str, main: &str| {
          fs::write(
-            files.join("device_prefs.json"),
+            files.join(name),
             format!(r#"{{"desktop.main_account":"{main}","other":1}}"#),
          )
          .unwrap();
       };
-      prefs("1");
-      assert_eq!(database(&files).unwrap(), front);
+      prefs("device_prefs.json", "1");
+      assert_eq!(database(&nothing_runs), front);
       for unusable in ["4", "../2", ""] {
-         prefs(unusable);
-         assert_eq!(database(&files).unwrap(), newest);
+         prefs("device_prefs.json", unusable);
+         assert_eq!(database(&nothing_runs), newest);
       }
-      prefs("3");
+      prefs("device_prefs.json", "3");
       fs::write(
          files.join("session.json"),
          r#"{"user_id":"1","server_time_ms":1}"#,
       )
       .unwrap();
-      assert_eq!(database(&files).unwrap(), front);
+      assert_eq!(database(&nothing_runs), front);
+      // The switcher moves `desktop.main_account` and leaves `session.json`.
+      assert_eq!(database(&|user| user == 3), switched);
+      prefs("roaming_prefs.json", "../3");
+      assert_eq!(database(&|user| user == 3), switched);
+      prefs("roaming_prefs.json", "2");
+      assert_eq!(database(&|user| user == 3), front);
+      assert_eq!(database(&|user| user == 2), newest);
       fs::remove_dir_all(&files).unwrap();
    }
 }

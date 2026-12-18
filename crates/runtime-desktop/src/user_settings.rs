@@ -1,7 +1,7 @@
 //! Discord's own user settings update,
-//! [`phoenix_sigs::locate::settings::user_settings_set`], used to change
-//! `status.show_current_game` locally instead of sending a raw settings-proto
-//! request.
+//! [`phoenix_sigs::locate::settings::user_settings_set`], used to turn the
+//! account's switches on and off locally instead of sending a raw
+//! settings-proto request.
 
 use std::{
    ffi::c_void,
@@ -11,7 +11,7 @@ use std::{
 use phoenix_runtime::discord::DiscordError;
 
 /// `status.show_current_game`'s dotted key in Discord's settings handler.
-const GAME_ACTIVITY: &[u8] = b"status.show_current_game";
+pub const GAME_ACTIVITY: &str = "status.show_current_game";
 
 /// The tagged value Discord's settings handler takes for a bool setting.
 const BOOL_TAG: u64 = 0x8000_0000_0000_0001;
@@ -53,10 +53,10 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-/// Changes whether the account shares the games it plays through Discord's own
-/// settings update, which validates the setting, updates local state and
-/// schedules Discord's settings save.
-pub fn set_game_activity(shown: bool) -> Result<(), DiscordError> {
+/// Turns switch `key` on or off for the account in front through Discord's
+/// own settings update, which validates the setting, updates local state and
+/// schedules Discord's settings save. A key that names no switch is refused.
+pub fn set_switch(key: &str, on: bool) -> Result<(), DiscordError> {
    let setter = *SETTER.get().ok_or(DiscordError::NotInBuild {
       what: "Discord's user settings setter",
    })?;
@@ -64,19 +64,19 @@ pub fn set_game_activity(shown: bool) -> Result<(), DiscordError> {
    let handle = client;
    let value = BoolValue {
       tag:   BOOL_TAG,
-      value: u64::from(shown),
+      value: u64::from(on),
    };
    let mut out = [0u8; RESULT_SIZE];
    // SAFETY: `setter` is the located `ops/settings.rs` handler, wrapped as
    // x86-style sret on arm64; `handle` is one of the client `Arc`s kept alive
    // by `clients`, passed as the one-word `&Client` handle Discord's callers
-   // use; and `GAME_ACTIVITY` and `value` outlive the call.
+   // use; and `key` and `value` outlive the call.
    let _ = unsafe {
       std::mem::transmute::<usize, SetFn>(setter)(
          out.as_mut_ptr(),
          (&raw const handle).cast(),
-         GAME_ACTIVITY.as_ptr(),
-         GAME_ACTIVITY.len(),
+         key.as_ptr(),
+         key.len(),
          &raw const value,
       )
    };
@@ -85,7 +85,7 @@ pub fn set_game_activity(shown: bool) -> Result<(), DiscordError> {
       Ok(())
    } else {
       Err(DiscordError::SettingRefused {
-         setting: "status.show_current_game",
+         setting: key.to_owned(),
       })
    }
 }

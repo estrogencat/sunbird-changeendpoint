@@ -78,12 +78,27 @@ pub struct Progress {
 }
 
 impl Progress {
-   fn show(&self, text: String, permille: u32) {
+   pub(crate) fn show(&self, text: String, permille: u32) {
       *self.text.lock().unwrap_or_else(PoisonError::into_inner) = text;
       self.permille.store(permille, Ordering::Relaxed);
    }
 
-   fn canceled(&self) -> bool {
+   /// Shows `received` of `total` bytes in MB after `prefix`, and fills the
+   /// bar when `total` is known.
+   pub(crate) fn downloading(&self, prefix: &str, received: u64, total: Option<u64>) {
+      let permille = total.filter(|size| *size > 0).map_or(0, |size| {
+         u32::try_from(received.saturating_mul(1000) / size)
+            .unwrap_or(1000)
+            .min(1000)
+      });
+      let detail = total.map_or_else(
+         || format!("{} MB", received >> 20),
+         |size| format!("{} of {} MB", received >> 20, size >> 20),
+      );
+      self.show(format!("{prefix}{detail}"), permille);
+   }
+
+   pub(crate) fn canceled(&self) -> bool {
       self.cancel.load(Ordering::Relaxed)
    }
 }
@@ -184,22 +199,28 @@ fn download(package: &Package, to: &Path, progress: &Progress) -> misstep::Resul
    let mut chunk = Vec::new();
    let mut done = 0;
    let mut total = package.size;
+   let label = format!("Downloading Discord {}: ", package.version);
    while total.is_none_or(|total| done < total) {
       let end = total.map_or(done + CHUNK, |total| total.min(done + CHUNK)) - 1;
       let mut tries = 1;
       let size = loop {
          chunk.clear();
-         let got = crate::http::range(&package.url, done, end, Duration::from_secs(60), |bytes| {
-            if progress.canceled() {
-               misstep::bail!("canceled");
-            }
-            chunk.extend_from_slice(bytes);
-            Ok(())
-         });
+         let got = crate::http::range(
+            &package.url,
+            done,
+            end,
+            Duration::from_secs(60),
+            &progress.cancel,
+            |bytes, size| {
+               chunk.extend_from_slice(bytes);
+               progress.downloading(&label, done + chunk.len() as u64, size);
+               Ok(())
+            },
+         );
          match got {
             Err(_) if tries < TRIES && !progress.canceled() => {
+               thread::sleep(Duration::from_secs(u64::from(tries) * 2));
                tries += 1;
-               thread::sleep(Duration::from_secs(2));
             },
             got => break got?,
          }
@@ -219,15 +240,7 @@ fn download(package: &Package, to: &Path, progress: &Progress) -> misstep::Resul
       hash.update(&chunk);
       file.write_all(&chunk).context("writing the download")?;
       done += want;
-      progress.show(
-         format!(
-            "Downloading Discord {}: {} of {} MB",
-            package.version,
-            done >> 20,
-            size >> 20
-         ),
-         u32::try_from(done * 1000 / size).unwrap_or(1000),
-      );
+      progress.downloading(&label, done, Some(size));
    }
    file.flush().context("writing the download")?;
    if !crate::distro::hex(&hash.finalize()).eq_ignore_ascii_case(&package.sha256) {

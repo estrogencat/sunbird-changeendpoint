@@ -153,6 +153,8 @@ struct Served {
    /// lands inside another frame.
    gateways: Mutex<Vec<TcpStream>>,
    sequence: AtomicU32,
+   /// How many writes of the account's settings the client sent.
+   written:  AtomicU32,
    /// Who `POST /harness/<change>` acts as.
    cast:     Cast,
    /// The server of that channel.
@@ -191,6 +193,15 @@ pub struct Where {
    pub channel: u64,
 }
 
+/// The fake's answer to `GET /harness/settings`: the account's settings as
+/// the client last wrote them.
+#[derive(Serialize, Deserialize)]
+pub struct Written {
+   /// How many writes the client sent to `/users/@me/settings-proto/1`.
+   pub writes:     u32,
+   pub shows_game: bool,
+}
+
 /// A change's answer, and the event to dispatch for it.
 type Change = (Vec<u8>, Option<(&'static str, String)>);
 
@@ -203,6 +214,19 @@ impl Served {
             channel: self.cast.channel,
          };
          return serde_json::to_vec(&spot).ok().map(|spot| (spot, None));
+      }
+      if (method, change) == (Some("GET"), "settings") {
+         let written = Written {
+            writes:     self.written.load(Ordering::Relaxed),
+            shows_game: self
+               .discord
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .shows_game(),
+         };
+         return serde_json::to_vec(&written)
+            .ok()
+            .map(|written| (written, None));
       }
       if method != Some("POST") {
          return None;
@@ -306,10 +330,10 @@ fn answer(mut stream: TcpStream, world: &Served) -> io::Result<()> {
    }
 
    let path = target.split('?').next().unwrap_or_default();
+   let len = header("content-length").and_then(|len| len.parse::<usize>().ok());
+   let mut content = vec![0; len.unwrap_or_default().min(BLOCK)];
+   stream.read_exact(&mut content)?;
    if let Some(change) = path.strip_prefix("/harness/") {
-      let len = header("content-length").and_then(|len| len.parse::<usize>().ok());
-      let mut content = vec![0; len.unwrap_or_default().min(BLOCK)];
-      stream.read_exact(&mut content)?;
       let content = String::from_utf8_lossy(&content);
       let told = world.change(method, change, &content);
       let Some((body, event)) = told else {
@@ -332,8 +356,13 @@ fn answer(mut stream: TcpStream, world: &Served) -> io::Result<()> {
       .unwrap_or_default()
       .split('/')
       .collect::<Vec<&str>>();
-   let discord = discord.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut discord = discord.lock().unwrap_or_else(PoisonError::into_inner);
    let body = match (method, route.as_slice()) {
+      (Some("GET"), ["users", "@me", "settings-proto", "1"]) => Some(discord.settings_reply()),
+      (Some("PATCH"), ["users", "@me", "settings-proto", "1"]) => {
+         world.written.fetch_add(1, Ordering::Relaxed);
+         discord.write_settings(&content)
+      },
       (Some("GET"), ["users", "@me"]) => Some(discord.me_reply()),
       (Some("GET"), ["users", "@me", "relationships"]) => Some(discord.relationships_reply()),
       (Some("GET"), ["channels", channel, "messages"]) => {
@@ -435,6 +464,7 @@ pub fn serve(address: &str) -> io::Result<()> {
       discord: Mutex::new(discord),
       gateways: Mutex::default(),
       sequence: AtomicU32::default(),
+      written: AtomicU32::default(),
       cast: Cast {
          channel,
          friend,

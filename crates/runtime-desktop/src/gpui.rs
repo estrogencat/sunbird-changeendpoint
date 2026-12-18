@@ -62,7 +62,7 @@ mod general;
 pub mod hosted;
 mod markup;
 mod page;
-mod plugin_page;
+pub mod plugin_page;
 mod plugins;
 mod themes;
 
@@ -296,6 +296,23 @@ pub unsafe fn push_listener(
          }
       },
    }
+}
+
+/// Whether `vec` reads as the `Vec` of two-word boxes a push extends: no more
+/// items than room, a capacity whose bytes fit an allocation, and a buffer
+/// aligned for them (dangling while it holds none). A push past a capacity it
+/// trusts writes outside the buffer.
+pub fn holds_listeners(vec: *const u8) -> bool {
+   // SAFETY: `vec` points into the live `Interactivity` the caller read it
+   // from, at a `[cap, ptr, len]` the locator found there.
+   let held = unsafe { vec.cast::<crate::discord::RawVec>().read_unaligned() };
+   held.len <= held.cap
+      && held
+         .cap
+         .checked_mul(2 * size_of::<usize>())
+         .is_some_and(|bytes| isize::try_from(bytes).is_ok())
+      && !held.ptr.is_null()
+      && held.ptr.addr().is_multiple_of(align_of::<usize>())
 }
 
 pub type RawDiv = Scratch<{ layout::DIV_CAP }>;
@@ -690,7 +707,8 @@ enum Action {
    EditPluginCode(String),
    OpenInstallUrl,
    InstallFromFile,
-   UninstallPlugin(String),
+   ExportPlugins,
+   ImportPlugins,
    InstallCatalog(String),
    ServerActivity(String),
    ServerTweak(servers_tab::Tweak),
@@ -953,10 +971,9 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
                }
             });
          },
-         Action::UninstallPlugin(name) => {
-            if let Err(err) = phoenix_runtime::uninstall(&name) {
-               log::warn!("sunbird settings: uninstall {name}: {err}");
-            }
+         Action::ExportPlugins => plugins::export_list(),
+         Action::ImportPlugins => {
+            std::thread::spawn(plugins::import_list);
          },
          Action::Servers(press) => servers_tab::press(press),
          Action::ImportThemeFile => themes::import_file(),
@@ -981,19 +998,62 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
 fn open_add_repository() {
    crate::modal::open_prompt(crate::modal::Prompt {
       title:     "Plugin repository: an https:// index URL or a GitHub owner/repo".to_owned(),
-      on_submit: Arc::new(|text| {
-         match phoenix_runtime::repos::add(&text) {
-            Ok(url) => {
-               let label = phoenix_runtime::repos::label(&url);
-               phoenix_ui_desktop::toast(&format!("Added repository {label}"));
-            },
-            Err(err) => {
-               log::warn!("sunbird settings: add repository: {err}");
-               phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
-            },
-         }
-      }),
+      on_submit: Arc::new(confirm_repository),
    });
+}
+
+/// Asks before adding repository `text`, since its plugins run with the
+/// user's Discord session and nobody has checked them.
+fn confirm_repository(text: String) {
+   use crate::modal::{
+      ModalButton,
+      ModalSection,
+      PageModalSpec,
+   };
+
+   let page_id = Arc::new(OnceLock::<u64>::new());
+   let close_id = Arc::clone(&page_id);
+   let body = format!(
+      "Plugins from {text} run inside Discord as you: they can read your messages, send messages \
+       and change your account. Sunbird does not review them.\n\nAdd it only if you trust whoever \
+       runs it."
+   );
+   let id = crate::modal::open_page(PageModalSpec {
+      title:    "Add this repository?".to_owned(),
+      sections: vec![
+         ModalSection::Text {
+            title: Some("Unreviewed plugins".to_owned()),
+            text:  body,
+         },
+         ModalSection::Footer(vec![ModalButton {
+            label:    "Add Repository".to_owned(),
+            icon:     None,
+            size:     None,
+            danger:   true,
+            primary:  false,
+            on_press: Arc::new(move || {
+               if let Some(&id) = close_id.get() {
+                  crate::modal::close_page(id);
+               }
+               let text = text.clone();
+               std::thread::spawn(move || {
+                  match phoenix_runtime::repos::add(&text) {
+                     Ok(url) => {
+                        let label = phoenix_runtime::repos::label(&url);
+                        phoenix_ui_desktop::toast(&format!("Added repository {label}"));
+                     },
+                     Err(err) => {
+                        log::warn!("sunbird settings: add repository: {err}");
+                        phoenix_ui_desktop::toast(&format!("Could not add repository: {err}"));
+                     },
+                  }
+               });
+            }),
+         }]),
+      ],
+      frames:   Vec::new(),
+   });
+   let _ = page_id.set(id);
 }
 
 /// Installs plugin `name` as repository `repo` last listed it.
@@ -1184,6 +1244,21 @@ impl Style {
          // `div_style_mut` returned, and the write is inside it.
          unsafe { self.ptr.add(field).cast::<T>().write_unaligned(value) };
       }
+   }
+
+   /// The `T` at `field`, as the `Div` has it.
+   pub fn read<T: Copy>(&self, field: usize) -> Option<T> {
+      (field + size_of::<T>() <= self.at.bytes).then(|| {
+         // SAFETY: `ptr` is the live `StyleRefinement` of `at.bytes` bytes,
+         // and the read is inside it.
+         unsafe { self.ptr.add(field).cast::<T>().read_unaligned() }
+      })
+   }
+
+   /// A field's bytes as [`Style::read`] took them from another `Div`, for
+   /// fields that own nothing.
+   pub fn raw<const N: usize>(&self, field: usize, bytes: [u8; N]) {
+      self.put(field, bytes);
    }
 
    /// A one-byte enum field.
@@ -1562,9 +1637,18 @@ impl Builder {
       if let Some(label) = self.text_line(chosen, text, 15.0) {
          picker = self.push_div(picker, label);
       }
-      let chevron = if open { "\u{25b4}" } else { "\u{25be}" };
-      if let Some(chevron) = self.text_line(chevron, muted, 14.0) {
-         picker = self.push_div(picker, chevron);
+      // The chevron Discord's own select draws, so a multi-select beside a
+      // native select looks the same.
+      let icon = if open { "icons/ChevronSmallUp.svg" } else { "icons/ChevronSmallDown.svg" };
+      let drawn = SVG.get().is_some_and(|svgs| {
+         let mut chevron = svg_icon(self, svgs, icon, gpui_px(20.0), muted);
+         self.push_any(&mut picker, &mut chevron)
+      });
+      if !drawn {
+         let glyph = if open { "\u{25b4}" } else { "\u{25be}" };
+         if let Some(chevron) = self.text_line(glyph, muted, 14.0) {
+            picker = self.push_div(picker, chevron);
+         }
       }
       let picker = clickable(picker, None);
       if !open {
@@ -1616,21 +1700,57 @@ impl Builder {
       });
    }
 
-   /// An 18px icon drawn from `svg`, or `fallback` as text when icons cannot
-   /// be drawn, running `action` when pressed.
-   fn icon_button(&self, svg: &str, fallback: &str, action: Action) -> Option<RawDiv> {
-      self.tinted_icon_button(svg, fallback, self.theme.muted, action)
+   /// An 18px icon drawn from `svg` with `label` as its tooltip, or
+   /// `fallback` as text when icons cannot be drawn, running `action` when
+   /// pressed. `id` names the tooltip's element.
+   fn icon_button(
+      &self,
+      id: &str,
+      svg: &str,
+      fallback: &str,
+      label: &str,
+      action: Action,
+   ) -> Option<RawAnyElement> {
+      self.tinted_icon_button(id, svg, fallback, label, self.theme.muted, action)
+   }
+
+   /// Discord's `mana` icon as a toolbar button running `action`, with
+   /// `label` as its tooltip, or `label` as text where icons cannot be drawn.
+   /// `id` names the tooltip's element.
+   fn tool_button(
+      &self,
+      id: &str,
+      mana: &str,
+      label: &str,
+      color: [f32; 4],
+      action: Action,
+   ) -> Option<RawAnyElement> {
+      let mut cell = chain(self.sym.div_flex, self.raw_div());
+      self.style_div(&mut cell, |s| {
+         s.lengths(&s.at.padding, gpui_px(6.0));
+         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+      });
+      let path = crate::icons::path(&phoenix_runtime::IconSpec::Mana(mana.to_owned()));
+      if let (Some(svgs), Some(path)) = (SVG.get(), path) {
+         let mut icon = svg_icon(self, svgs, path, gpui_px(20.0), color);
+         self.push_any(&mut cell, &mut icon);
+      } else {
+         cell = self.push_div(cell, self.text_line(label, color, 13.0)?);
+      }
+      crate::composer::buttons::with_tooltip(self.clickable(cell, action), id, label)
    }
 
    /// [`Self::icon_button`] in `color`, like the theme's danger red for a
    /// destructive action.
    fn tinted_icon_button(
       &self,
+      id: &str,
       svg: &str,
       fallback: &str,
+      label: &str,
       color: [f32; 4],
       action: Action,
-   ) -> Option<RawDiv> {
+   ) -> Option<RawAnyElement> {
       let mut button = chain(self.sym.div_flex, self.raw_div());
       self.style_div(&mut button, |s| {
          s.lengths(&s.at.padding, gpui_px(4.0));
@@ -1642,7 +1762,7 @@ impl Builder {
       } else {
          button = self.push_div(button, self.text_line(fallback, color, 16.0)?);
       }
-      Some(self.clickable(button, action))
+      crate::composer::buttons::with_tooltip(self.clickable(button, action), id, label)
    }
 
    fn text_line(&self, text: &str, color_hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
@@ -1984,6 +2104,23 @@ pub fn text_block(title: &str, subtitle: &str) -> Option<RawDiv> {
    Some(Builder::new(SYMBOLS.get()?).text_block(title, subtitle))
 }
 
+/// One line of styled text, as tall as its own line height. `weight` is a
+/// font weight like 600 for semibold, where the build's style has the field.
+pub fn text_line(
+   text: &str,
+   color_hsla: [f32; 4],
+   font_px: f32,
+   weight: Option<f32>,
+) -> Option<RawDiv> {
+   Builder::new(SYMBOLS.get()?).text_line_weighted(text, color_hsla, font_px, weight)
+}
+
+/// `prepared` drawn like a message's text, in Discord's text color.
+pub fn markup_div(prepared: &crate::markup::Prepared) -> Option<RawDiv> {
+   let b = Builder::new(SYMBOLS.get()?);
+   Some(markup::draw(&b, prepared, 0, Some(crate::markup::palette().text)))
+}
+
 pub fn write_any(div: RawDiv, sret: *mut RawAnyElement) {
    if let Some(sym) = SYMBOLS.get() {
       Builder::new(sym).write_any(div, sret);
@@ -2181,7 +2318,10 @@ pub fn wrap_with_accessories(
       } in lines
       {
          if let Some(markup) = markup {
-            acc_box = b.push_div(acc_box, markup::draw(&b, markup, message, *color));
+            acc_box = b.push_div(
+               acc_box,
+               markup::draw(&b, markup, message, color.map(argb_to_hsla)),
+            );
             continue;
          }
          let hsla = color.map_or(muted, argb_to_hsla);

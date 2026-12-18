@@ -6,7 +6,7 @@ use std::sync::PoisonError;
 use super::{Action, BtnSize, BtnVariant, Builder, RawDiv, UI_STATE};
 use crate::{
    discover,
-   modal::{FieldKind, SettingField},
+   modal::ServerField,
    servers::{self, Identity, Server, Tweaks},
 };
 
@@ -189,13 +189,10 @@ pub fn press(press: Press) {
          }));
       },
       Press::Add => {
-         crate::modal::open_setting_editor(SettingField {
-            plugin: "Servers".to_owned(),
+         crate::modal::open_server_editor(ServerField {
             key: "add".to_owned(),
             title: "Add a Server".to_owned(),
             initial: String::new(),
-            kind: FieldKind::Server,
-            then: None,
          });
       },
       Press::Edit { key, field } => {
@@ -213,13 +210,10 @@ pub fn press(press: Press) {
             .iter()
             .find(|(name, _)| *name == field)
             .map_or(field, |(_, title)| title);
-         crate::modal::open_setting_editor(SettingField {
-            plugin: "Servers".to_owned(),
+         crate::modal::open_server_editor(ServerField {
             key: format!("{key}/{field}"),
             title: format!("{} {title}", label(&key, server)),
             initial,
-            kind: FieldKind::Server,
-            then: None,
          });
       },
    }

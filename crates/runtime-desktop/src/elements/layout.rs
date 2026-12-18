@@ -1141,6 +1141,11 @@ mod tests {
          CALLS.set(calls);
          7
       }
+      // Recording turns the hooks on for every thread, which would read the
+      // fake registers as pointers.
+      let _guard = crate::mana_theme::tests::TEST_LOCK
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner);
       let original = hook!("original", note).detour as *mut std::ffi::c_void;
       let passed = Call {
          x: [1, 2, 3, 4, 5, 6, 7, 8],

@@ -147,6 +147,10 @@ const BUTTONS_PX: f32 = 28.0;
 /// rounding.
 const IMAGE_GAP_PX: f32 = 8.0;
 const IMAGE_RADIUS_PX: f32 = 4.0;
+/// The gap under each card and its rounding, matching Discord's own cards
+/// in the floating user area.
+const CARD_GAP_PX: f32 = 8.0;
+const CARD_RADIUS_PX: f32 = 8.0;
 
 /// How tall `panel` draws.
 fn height(panel: &Panel) -> f32 {
@@ -309,6 +313,14 @@ pub fn inside() -> bool {
    IN_PANEL.get()
 }
 
+/// Whether the panels join the host div, which from 2.0.101321 floats over
+/// the server rail and the channel list. Those scroll on under it, so a panel
+/// there is a card of its own, as Discord's voice and account cards are,
+/// rather than a see-through row.
+fn floating() -> bool {
+   ANCHOR.get() == Some(&Anchor::Host)
+}
+
 /// Whether `id` names the div the plugin panels join.
 pub fn is_anchor(id: &[u8]) -> bool {
    ANCHOR.get().is_some_and(|anchor| anchor.id() == id)
@@ -349,6 +361,7 @@ pub fn join(stack: *mut RawDiv) {
       for panel in panels.iter() {
          let px = height(panel);
          if let Some(card) = card(panel, top, px) {
+            let px = if floating() { px + CARD_GAP_PX } else { px };
             room.push(px);
             cards.push(card);
             top += px;
@@ -372,6 +385,32 @@ pub fn join(stack: *mut RawDiv) {
    }));
 }
 
+/// Leaves room under the end of the server rail (`rail`) and of the channel
+/// list (`channels`) for the plugin panels floating over them, since Discord
+/// keeps those clear of its own cards only. Discord pads `channels` itself
+/// after naming it, so that one takes a margin.
+pub fn clear_under(id: &[u8], div: *mut RawDiv) {
+   if id != b"rail" && id != b"channels" || !floating() {
+      return;
+   }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      let panels = PANELS.lock().unwrap_or_else(PoisonError::into_inner);
+      let room: f32 = panels.iter().map(|panel| height(panel) + CARD_GAP_PX).sum();
+      drop(panels);
+      if room > 0.0 {
+         // SAFETY: `div` holds the div `Div::id` just returned.
+         style_div(unsafe { &mut *div }, |s| {
+            let field = if id == b"rail" {
+               s.at.padding[2]
+            } else {
+               s.at.margin[2]
+            };
+            s.length(field, gpui_px(room));
+         });
+      }
+   }));
+}
+
 /// The room one panel takes in the stack.
 fn spacer(px: f32) -> Option<RawDiv> {
    let mut spacer = raw_div()?;
@@ -384,8 +423,9 @@ fn spacer(px: f32) -> Option<RawDiv> {
 }
 
 /// Panel `index`: its title over its subtitle, then its buttons spread across
-/// the width, set off from what follows by a line in the theme's border color.
-/// It has no background of its own, so it shows the account area's.
+/// the width. Over the floating user area it is a card of its own, and
+/// otherwise a row set off from what follows by a line in the theme's border
+/// color, showing the account area's background.
 fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
    let palette = mana_theme::sunbird_palette();
    let line = mana_theme::color_to_hsla(palette.border, None);
@@ -402,7 +442,16 @@ fn card(panel: &Panel, top: f32, px: f32) -> Option<RawDiv> {
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
       s.set(s.at.white_space, WHITE_SPACE_NOWRAP);
       s.lengths(&s.at.padding, gpui_px(8.0));
-      s.length(s.at.border_widths[2], gpui_px(1.0));
+      if floating() {
+         s.solid_background(mana_theme::color_to_hsla(
+            mana_theme::gradient_tinted(palette.bg_surface),
+            None,
+         ));
+         s.lengths(&s.at.corner_radii, gpui_px(CARD_RADIUS_PX));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+      } else {
+         s.length(s.at.border_widths[2], gpui_px(1.0));
+      }
       s.hsla(s.at.border_color, line);
    });
    card = push_div(card, heading(panel)?);

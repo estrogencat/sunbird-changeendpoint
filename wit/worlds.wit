@@ -74,6 +74,7 @@ world plugin {
    export settings-handler;
    export ui-handler;
    export menu-handler;
+   export click-handler;
    export commands-handler;
    export arguments-handler;
    export suggestions-handler;
@@ -88,4 +89,5 @@ world plugin {
    export voice-join-handler;
    export account-handler;
    export gateway-send-handler;
+   export dm-list-handler;
 }

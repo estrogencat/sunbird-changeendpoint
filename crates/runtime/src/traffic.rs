@@ -109,12 +109,13 @@ impl Body {
 }
 
 /// Logins, MFA and `OAuth2` grants, and any body with a token or password
-/// field (like a password change and its reply, which holds the new token).
+/// field (like a password change and its reply, which holds the new token, or
+/// the connections list, which holds each linked account's access token).
 // ponytail: key match on compact JSON, misses a credential under another name.
 pub(crate) fn secret(path: &str, text: &str) -> bool {
    path.starts_with("/auth/")
       || path.starts_with("/oauth2/")
-      || ["\"token\"", "\"password\""]
+      || ["\"token\"", "\"password\"", "\"access_token\""]
          .iter()
          .any(|key| text.contains(key))
 }
@@ -298,6 +299,11 @@ mod tests {
       assert!(Body::of("/users/@me", b"{\"token\":\"x\"}").text.is_none());
       assert!(
          Body::of("/users/@me", b"{\"password\":\"x\"}")
+            .text
+            .is_none()
+      );
+      assert!(
+         Body::of("/users/@me/connections", b"[{\"access_token\":\"x\"}]")
             .text
             .is_none()
       );

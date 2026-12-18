@@ -53,6 +53,7 @@ use rquickjs::{
    Ctx,
    Exception,
    Function,
+   IntoJs,
    JsLifetime,
    Object,
    Runtime,
@@ -61,6 +62,7 @@ use rquickjs::{
       Opt,
       Rest,
    },
+   qjs,
 };
 
 pub use crate::js::source_error::{
@@ -107,7 +109,10 @@ use crate::{
       UrlHost,
       url_host,
    },
-   update::outdated,
+   update::{
+      discord_outdated,
+      outdated,
+   },
 };
 
 /// How long one plugin callback or promise job runs before `QuickJS`
@@ -413,16 +418,31 @@ impl Engine {
    /// plugin's pending jobs.
    fn drain(&self) {
       self.budget.restart();
-      while !self.budget.spent() {
-         match self.runtime.execute_pending_job() {
-            Ok(true) => {},
-            Ok(false) => {
-               self.overruns.set(0);
-               JOBS_LEFT.store(false, Ordering::Release);
-               return;
-            },
-            Err(err) => log::error!("a promise job threw: {err}"),
+      // drain_jobs runs the whole queue. Short jobs can keep queuing more
+      // without ever hitting the interpreter's interrupt check.
+      let empty = self.context.with(|ctx| {
+         while !self.budget.spent() {
+            let mut owner = std::ptr::null_mut();
+            // SAFETY: Context::with holds the live runtime's lock. QuickJS
+            // writes a borrowed context to owner, which we never retain.
+            let status = unsafe {
+               qjs::JS_ExecutePendingJob(qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), &raw mut owner)
+            };
+            if status == 0 {
+               return true;
+            }
+            if status < 0 {
+               // The pending exception is shared by the runtime's contexts.
+               drop(ctx.catch());
+               log::error!("a promise job threw");
+            }
          }
+         false
+      });
+      if empty {
+         self.overruns.set(0);
+         JOBS_LEFT.store(false, Ordering::Release);
+         return;
       }
       let overruns = self.overruns.get() + 1;
       if overruns < OVERRUNS {
@@ -443,13 +463,11 @@ impl Engine {
    fn starve(&self) {
       self.runtime.set_memory_limit(1);
       let mut failed = 0_u64;
-      loop {
-         match self.runtime.execute_pending_job() {
-            Ok(true) => {},
-            Ok(false) => break,
-            Err(_) => failed += 1,
+      self.context.with(|ctx| {
+         while ctx.drain_jobs().is_err() {
+            failed += 1;
          }
-      }
+      });
       self.runtime.set_memory_limit(HEAP_LIMIT);
       log::error!("promise jobs ran past {BUDGET:?}, {failed} more failed to finish");
    }
@@ -526,6 +544,16 @@ impl Engine {
             if let Some(min) = loaded.header.min_sunbird.as_deref().filter(|min| outdated(min)) {
                return Err(Error::Js(format!(
                   "needs Sunbird {min}, update Sunbird first"
+               )));
+            }
+            if let Some(min) = loaded
+               .header
+               .min_discord
+               .as_deref()
+               .filter(|min| discord_outdated(min))
+            {
+               return Err(Error::Js(format!(
+                  "needs a Discord build from {min} or later, update Discord first"
                )));
             }
             source
@@ -994,6 +1022,21 @@ fn camel_case(name: &str) -> String {
       .collect()
 }
 
+/// `phoenix.here()`: the open channel, its server and the signed-in user, as
+/// the platform reads them from Discord's own store. Ids stay strings, since
+/// snowflakes do not fit a JS number.
+fn here_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+   let here = crate::platform().map_or_default(<dyn crate::Platform>::here);
+   let out = Object::new(ctx.clone())?;
+   let id = |value: Option<String>| -> rquickjs::Result<Value<'js>> {
+      value.map_or_else(|| Ok(Value::new_null(ctx.clone())), |id| id.into_js(ctx))
+   };
+   out.set("channelId", id(here.channel)?)?;
+   out.set("guildId", id(here.guild)?)?;
+   out.set("userId", id(here.me)?)?;
+   Ok(out)
+}
+
 /// The `phoenix` object one plugin receives, holding only what `permissions`
 /// grants.
 fn api<'js>(
@@ -1029,6 +1072,10 @@ fn api<'js>(
       api.set("native", native)?;
    }
    api.set("platform", PLATFORM)?;
+   api.set(
+      "here",
+      Function::new(ctx.clone(), |ctx: Ctx<'js>| here_object(&ctx))?,
+   )?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
    api.set("settings", settings_object(ctx, plugin)?)?;
@@ -1249,6 +1296,26 @@ mod tests {
    use super::*;
 
    #[test]
+   fn promise_jobs_resume_on_the_next_entry_after_the_budget_expires() {
+      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      let budget = Arc::clone(&engine.budget);
+      engine.console.with(|ctx| {
+         let expire = Function::new(ctx.clone(), move || {
+            budget.deadline.store(0, Ordering::Relaxed);
+         })
+         .unwrap();
+         ctx.globals().set("expire", expire).unwrap();
+         ctx.eval::<(), _>("Promise.resolve().then(expire).then(() => globalThis.done = true)")
+            .unwrap();
+      });
+      engine.drain();
+      assert!(engine.runtime.is_job_pending());
+      engine.with(|_| {});
+      assert!(!engine.runtime.is_job_pending());
+      assert!(engine.console.with(|ctx| ctx.globals().get::<_, bool>("done").unwrap()));
+   }
+
+   #[test]
    fn a_file_that_cannot_be_read_leaves_the_other_plugins() {
       let dir = std::env::temp_dir().join(format!("phoenix-installed-{}", std::process::id()));
       fs::create_dir_all(&dir).unwrap();
@@ -1294,6 +1361,22 @@ mod tests {
          .install("p", "throw new Error('disabled code ran');".into(), true)
          .unwrap();
       assert!(matches!(engine.plugins["p"].state, PluginState::Off));
+   }
+
+   #[test]
+   fn here_reads_ids_as_strings_or_null() {
+      let engine = Engine::new(&GatewayRegistry::default()).expect("engine initializes");
+      let here = engine.with(|ctx| {
+         let here = here_object(&ctx).expect("here runs without a platform");
+         ctx.json_stringify(here)
+            .ok()
+            .flatten()
+            .and_then(|json| json.to_string().ok())
+      });
+      assert_eq!(
+         here.as_deref(),
+         Some(r#"{"channelId":null,"guildId":null,"userId":null}"#)
+      );
    }
 
    #[test]

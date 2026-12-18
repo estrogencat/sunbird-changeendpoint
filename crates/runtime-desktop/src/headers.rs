@@ -717,9 +717,10 @@ pub fn append_to_node(
 /// Appends the decorations' icons to `node` in `icon_size` px boxes, or their
 /// text where they drew none, and returns the node's handle. With
 /// `pad_icons`, icons also get a space after them, before text or whatever
-/// follows: the header's name carries the gap before the next thing in the
-/// row (the guild tag), so icons placed after the name would otherwise touch
-/// it. Member rows space their children themselves.
+/// follows, and the last item does too: the header's name carries the gap
+/// before the next thing in the row (the guild or APP tag), so what is placed
+/// after the name would otherwise touch it. Member rows space their children
+/// themselves.
 fn append_drawn(
    nodes: &Nodes,
    mut node: *mut c_void,
@@ -781,7 +782,7 @@ fn append_drawn(
       }
    }
    if pad_icons
-      && after_icons
+      && (after_icons || after_text)
       && let Some(fns) = &nodes.text
    {
       node = append_text(node, nodes.child_node, fns, " ", None);

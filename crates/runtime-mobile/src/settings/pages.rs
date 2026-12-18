@@ -2,7 +2,14 @@
 
 use phoenix_runtime::{
    PluginInfo,
-   update::Catalog,
+   repos::{
+      self,
+      Fetch,
+   },
+   update::{
+      Catalog,
+      Listed,
+   },
 };
 use phoenix_ui_mobile::{
    Prop,
@@ -15,10 +22,12 @@ use crate::settings::{
    Field,
    ICON_CHECK,
    ICON_CONSOLE,
+   ICON_EXPORT,
    ICON_FILE,
    ICON_PLUGIN,
    ICON_RELOAD,
    ICON_THEMES,
+   ICON_UNINSTALL,
    Press,
    cards::{
       BLURPLE,
@@ -36,7 +45,6 @@ use crate::settings::{
       pill,
       row,
    },
-   console::log_line,
    rows::{
       InputKind,
       button_row,
@@ -330,14 +338,7 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
             false,
          )];
       },
-      Catalog::Failed(err) => {
-         let mut line = log_line(&[(
-            format!("The plugin list did not load: {err}"),
-            Color::Error.argb(),
-         )]);
-         line.set(Prop::FONT_FAMILY, None);
-         return vec![line];
-      },
+      Catalog::Failed(err) => return vec![load_failed(&err)],
       Catalog::Loaded(listed) => listed,
    };
    let mut rows = vec![switch_row(
@@ -350,31 +351,9 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
    )];
    // A row keeps its index in the catalog, which its press names it by.
    rows.extend(listed.iter().enumerate().filter_map(|(index, plugin)| {
-      let present = plugins.iter().find(|other| other.name == plugin.name);
-      if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
-         return Some(value_row(&plugin.name, "Unsupported"));
-      }
-      if present.is_some() && hide_installed {
-         return None;
-      }
-      let subtitle = plugin.warning.as_ref().map_or_else(
-         || plugin.description.clone(),
-         |warning| format!("{} \u{26A0} {warning}", plugin.description),
-      );
-      let trailing = match present {
-         None if installing.contains(&plugin.name) => {
-            label("Installing...", 14.0, 600, Color::Muted.argb())
-         },
-         None => pill("Install", Press::Listed(index)),
-         Some(other) if other.installed => {
-            let mut button = pill("Uninstall", Press::Listed(index));
-            button.set(prop!("background"), Some(Value::I64(RED)));
-            button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
-            button
-         },
-         Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
-      };
-      Some(listed_row(&plugin.name, &subtitle, trailing))
+      let present = plugins.iter().any(|other| other.name == plugin.name);
+      (!(present && hide_installed))
+         .then(|| plugin_row(plugin, plugins, installing, true, Press::Listed(index)))
    }));
    if hide_installed && rows.len() == 1 {
       rows.push(button_row(
@@ -385,6 +364,102 @@ fn listed_rows(plugins: &[PluginInfo], installing: &[String], hide_installed: bo
       ));
    }
    rows
+}
+
+/// A section for each repository the user added: its plugins, like the
+/// site's, over a row that removes it.
+fn repo_sections(plugins: &[PluginInfo], installing: &[String]) -> Vec<Tree> {
+   let sources = repos::sources();
+   repos::list()
+      .iter()
+      .enumerate()
+      .map(|(at, repo)| {
+         let mut rows = match &repo.state {
+            Fetch::Unfetched | Fetch::Loading => {
+               vec![button_row(
+                  "Loading the plugin list...",
+                  ICON_PLUGIN,
+                  None,
+                  false,
+               )]
+            },
+            Fetch::Failed(err) => {
+               vec![
+                  load_failed(err),
+                  button_row("Try again", ICON_RELOAD, Some(Press::RefetchRepos), false),
+               ]
+            },
+            Fetch::Loaded(listed) => {
+               listed
+                  .iter()
+                  .enumerate()
+                  .map(|(index, plugin)| {
+                     // A copy from the site or another repository is not this
+                     // one's to uninstall.
+                     let ours = sources.get(&plugin.name) == Some(&repo.url);
+                     plugin_row(
+                        plugin,
+                        plugins,
+                        installing,
+                        ours,
+                        Press::RepoListed(at, index),
+                     )
+                  })
+                  .collect()
+            },
+         };
+         rows.push(button_row(
+            "Remove repository",
+            ICON_UNINSTALL,
+            Some(Press::RemoveRepo(at)),
+            false,
+         ));
+         section(&repo.label(), rows)
+      })
+      .collect()
+}
+
+fn load_failed(err: &str) -> Tree {
+   line(
+      &format!("The plugin list did not load: {err}"),
+      Color::Error.argb(),
+   )
+}
+
+/// A listed plugin with its Install button, or Uninstall when the downloaded
+/// copy is `ours`, the one this list installed.
+fn plugin_row(
+   plugin: &Listed,
+   plugins: &[PluginInfo],
+   installing: &[String],
+   ours: bool,
+   press: Press,
+) -> Tree {
+   let present = plugins.iter().find(|other| other.name == plugin.name);
+   if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
+      return value_row(&plugin.name, "Unsupported");
+   }
+   let subtitle = plugin.warning.as_ref().map_or_else(
+      || plugin.description.clone(),
+      |warning| format!("{} \u{26A0} {warning}", plugin.description),
+   );
+   let trailing = match present {
+      None if installing.contains(&plugin.name) => {
+         label("Installing...", 14.0, 600, Color::Muted.argb())
+      },
+      None => pill("Install", press),
+      Some(other) if other.installed && ours => {
+         let mut button = pill("Uninstall", press);
+         button.set(prop!("background"), Some(Value::I64(RED)));
+         button.set(
+            prop!("activeBackground"),
+            Some(Value::I64(RED & 0xCCFF_FFFF)),
+         );
+         button
+      },
+      Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+   };
+   listed_row(&plugin.name, &subtitle, trailing)
 }
 
 /// A switch row's layout with `trailing` in the switch's place.
@@ -458,14 +533,38 @@ pub fn install_sections(
          Some(Press::PickFile),
          false,
       )]),
+      section("Plugin list", vec![
+         button_row(
+            "Copy your plugin list",
+            ICON_EXPORT,
+            Some(Press::ExportList),
+            false,
+         ),
+         button_row(
+            "Import a sunbird-plugins.json",
+            ICON_FILE,
+            Some(Press::ImportList),
+            false,
+         ),
+      ]),
    ];
    if let Some((message, color)) = status {
-      let mut line = log_line(&[(message.clone(), *color)]);
-      line.set(Prop::FONT_FAMILY, None);
-      line.set(Prop::FONT_SIZE, Some(Value::F64(14.0)));
-      line.set(Prop::LINE_HEIGHT, Some(Value::F64(18.0)));
-      sections.push(section("", vec![line]));
+      sections.push(section("", vec![line(message, *color)]));
    }
+   sections.push(section("From a repository", vec![
+      text_field(
+         Field::Repository,
+         Some(ICON_PLUGIN),
+         "owner/repo or an https:// index URL",
+         "",
+         InputKind::Text,
+      ),
+      line(
+         "Sunbird does not review plugins from repositories. Add only those of people you trust.",
+         Color::Muted.argb(),
+      ),
+   ]));
+   sections.extend(repo_sections(plugins, installing));
    sections.push(section("From Sunbird", listed_rows(plugins, installing, hide_installed)));
    sections
 }

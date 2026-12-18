@@ -161,15 +161,19 @@ pub struct Channel {
    pub flags:           u64,
    pub position:        u32,
    pub last_message_id: Option<String>,
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub recipient_ids:   Vec<String>,
 }
 
 /// A channel's row of `read_states`, keyed by the channel.
 #[derive(Serialize, Deserialize)]
 pub struct ReadState {
-   pub ack_message_id: Option<String>,
-   pub mention_count:  u32,
-   pub badge_count:    u32,
-   pub flags:          u64,
+   pub ack_message_id:  Option<String>,
+   /// Often newer than the channel row's own `last_message_id`.
+   pub last_message_id: Option<String>,
+   pub mention_count:   u32,
+   pub badge_count:     u32,
+   pub flags:           u64,
 }
 
 /// When a mute ends, `None` for good.

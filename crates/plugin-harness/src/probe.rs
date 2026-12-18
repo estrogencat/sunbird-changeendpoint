@@ -309,8 +309,8 @@ fn script(shell: &str, token: &str, step: &'static str, body: &str) -> Result<St
 }
 
 #[derive(Serialize)]
-struct Press {
-   slot: MountSlot,
+pub struct Press {
+   pub slot: MountSlot,
 }
 
 #[derive(Serialize)]
@@ -325,9 +325,9 @@ pub const DRAW: Duration = Duration::from_secs(6);
 /// Installs `wasm`, the built `plugins/canary`, on the client at `shell` and
 /// reads from the log which places it got and which Discord drew.
 ///
-/// A place the client refuses fails, unless the client's platform has no
-/// such place. So does a client that drew none of them, since then no render
-/// hook landed or no channel was open to draw in.
+/// Keep a text message and its header visible. Each message decoration must
+/// draw, even if Discord also drew decorations elsewhere. A refusal fails
+/// unless the client's platform has no such place.
 ///
 /// # Errors
 ///
@@ -345,41 +345,66 @@ pub fn check_canary(
    wasm: &[u8],
    read: impl FnOnce() -> Result<String, Error>,
 ) -> Result<Report, Error> {
+   let before = ask(shell, token, "GET", "/logs", &[])?;
    ask(shell, token, "PUT", "/plugins/canary", wasm)?;
-   ask(shell, token, "POST", "/plugins/canary/enable", &[])?;
-   let log = read();
+
+   let result = ask(shell, token, "POST", "/plugins/canary/enable", &[]).and_then(|_| read());
    let drawn = drawn_slots(shell, token);
+
    ask(shell, token, "DELETE", "/plugins/canary", &[])?;
-   let log = log?;
+   let log = result?;
    let drawn = drawn?;
-
    let mut report = Report::default();
-   let mut said = log
-      .lines()
-      .filter_map(|line| line.split_once("canary: ").map(|(_, said)| said))
-      .collect::<Vec<&str>>();
-   said.sort_unstable();
-   said.dedup();
 
-   for line in &said {
-      match line.split_once(' ') {
-         Some(("refused", place)) if place.ends_with("not-on-this-platform") => {
-            report.notes.push(format!("this platform has no {place}"));
-         },
-         Some(("refused", place)) => report.failures.push(format!("refused {place}")),
-         _ => report.notes.push((*line).to_owned()),
-      }
-   }
-   if !said.iter().any(|line| line.starts_with("got ")) {
+   let Some((start, run)) = log
+      .rsplit_once("[canary] canary: start ")
+      .and_then(|(_, rest)| rest.split_once('\n'))
+      .filter(|(start, _)| !before.contains(*start))
+   else {
       report
          .failures
-         .push("the canary logged nothing, so it did not start".to_owned());
-   } else if !said.iter().any(|line| line.starts_with("drew ")) {
-      report.failures.push(
-         "Discord drew none of the canary's decorations: open a channel with messages first"
-            .to_owned(),
-      );
+         .push("no fresh canary start in the log".to_owned());
+      return Ok(report);
+   };
+
+   let mut missing = vec![
+      "message-content",
+      "message-content-markup",
+      "message-header",
+   ];
+
+   match start.split_once(' ') {
+      Some(("desktop", _)) => missing.push("message-text"),
+      Some(("mobile", _)) => {},
+      _ => {
+         report.failures.push("unknown canary client".to_owned());
+         return Ok(report);
+      },
    }
+
+   let said = run
+      .lines()
+      .filter_map(|line| line.split_once("[canary] canary: ").map(|(_, text)| text))
+      .collect::<Vec<_>>();
+
+   for &line in &said {
+      if let Some(place) = line.strip_prefix("drew ") {
+         missing.retain(|name| *name != place);
+      } else if line.starts_with("refused ") && !line.ends_with(": not-on-this-platform") {
+         report.failures.push(line.to_owned());
+         continue;
+      }
+
+      report.notes.push(line.to_owned());
+   }
+
+   if !missing.is_empty() {
+      report.failures.push(format!(
+         "missing draws for {}, keep a text message and its header visible",
+         missing.join(", ")
+      ));
+   }
+
    if let Some(drawn) = drawn {
       let in_channel = said.iter().any(|line| line.starts_with("drew message-"));
       for (slot, name) in ALWAYS_SLOTS.into_iter().chain(CHANNEL_SLOTS) {
@@ -394,6 +419,7 @@ pub fn check_canary(
          }
       }
    }
+
    Ok(report)
 }
 

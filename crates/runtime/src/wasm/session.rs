@@ -92,6 +92,10 @@ const IO_PER_PLUGIN: usize = 8;
 /// How long an I/O thread waits for work before it exits.
 const IDLE: Duration = Duration::from_secs(30);
 
+/// Another step held a plugin's store past the wait, so the call never ran.
+#[derive(Debug)]
+pub struct Busy;
+
 pub(crate) struct Live {
    pub(crate) store:    Store<Guest>,
    pub(crate) instance: Arc<Exports>,
@@ -167,16 +171,36 @@ impl Session {
 
    /// Runs `call` on the caller's thread within [`BLOCKING_BUDGET`]. `None`
    /// when the store is gone, busy past [`LOCK_WAIT`], or trapped.
-   #[expect(
-      clippy::significant_drop_tightening,
-      reason = "`live` moves into `release`, which drops it"
-   )]
    pub(crate) fn blocking<R>(
       self: &Arc<Self>,
       call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
    ) -> Option<R> {
+      self.blocking_or_busy(true, call).ok().flatten()
+   }
+
+   /// Like [`Self::blocking`], telling a store another step still holds apart
+   /// from one that is gone or trapped. Without `wait`, a held store is busy
+   /// at once, so UI threads never wait on plugins.
+   pub(crate) fn blocking_or_busy<R>(
+      self: &Arc<Self>,
+      wait: bool,
+      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+   ) -> Result<Option<R>, Busy> {
+      let live = if wait {
+         self.hold(Some(LOCK_WAIT))
+      } else {
+         self.try_hold()
+      }
+      .ok_or(Busy)?;
+      Ok(self.run_held(live, call))
+   }
+
+   fn run_held<R>(
+      self: &Arc<Self>,
+      mut live: Held<'_>,
+      call: impl AsyncFnOnce(&Accessor<Guest>, &Exports) -> wasmtime::Result<R>,
+   ) -> Option<R> {
       let host = host()?;
-      let mut live = self.hold(Some(LOCK_WAIT))?;
       let Live { store, instance } = live.as_mut()?;
       let instance = Arc::clone(instance);
       store.data_mut().blocking = true;
@@ -204,6 +228,20 @@ impl Session {
          self.schedule();
       }
       value
+   }
+
+   fn try_hold(&self) -> Option<Held<'_>> {
+      let mut held = self.held.try_lock().ok()?;
+      if *held {
+         return None;
+      }
+      let live = self.live.try_lock().ok()?;
+      *held = true;
+      drop(held);
+      Some(Held {
+         session: self,
+         live:    ManuallyDrop::new(live),
+      })
    }
 
    /// Holds the store once its holder lets go, waiting `wait` at most.

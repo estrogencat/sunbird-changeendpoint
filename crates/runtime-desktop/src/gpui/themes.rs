@@ -56,8 +56,6 @@ use serde_json::Value;
 
 use super::{
    Action,
-   BtnSize,
-   BtnVariant,
    Builder,
    RawDiv,
    plugins::{
@@ -265,6 +263,8 @@ pub(super) fn confirm_delete(file: String) {
          },
          ModalSection::Footer(vec![ModalButton {
             label:    "Delete".to_owned(),
+            icon:     None,
+            size:     None,
             danger:   true,
             primary:  false,
             on_press: Arc::new(move || {
@@ -275,6 +275,7 @@ pub(super) fn confirm_delete(file: String) {
             }),
          }]),
       ],
+      frames:   Vec::new(),
    });
    let _ = page_id.set(id);
 }
@@ -370,7 +371,7 @@ pub(super) fn open_settings(file: String) {
          file,
          params: spec.meta.params,
       };
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields(&format!("sunbird-tree-{tree}-"));
       let closed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || close(tree));
       settings.shown = crate::modal::open_page_closing(dialog(&settings), Some(closed));
       let older = SETTINGS
@@ -442,7 +443,7 @@ fn change(tree: u64, event: Option<PageEvent>) {
    drop(slot);
    if reset {
       // The text boxes show what they were created with until refilled.
-      crate::modal::refill_page_fields();
+      crate::modal::refill_page_fields(&format!("sunbird-tree-{tree}-"));
    }
    crate::modal::replace_page(shown, page);
    save_soon();
@@ -454,7 +455,8 @@ fn pick(settings: &mut Settings, event: PageEvent) -> bool {
    let (key, value) = match event {
       PageEvent::Typed(key, text) => (key, Value::String(text)),
       PageEvent::Toggled(key, on) => (key, Value::Bool(on)),
-      PageEvent::Pressed(_) | PageEvent::Dismissed => return false,
+      // A theme's numbers are sliders, so no pair reports here.
+      PageEvent::Pressed(_) | PageEvent::Dragged { .. } | PageEvent::Dismissed => return false,
    };
    let Some(param) = (key / KEYS)
       .checked_sub(1)
@@ -639,18 +641,23 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
          crate::modal::ModalSection::Footer(vec![
             crate::modal::ModalButton {
                label:    "Reset".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  false,
                on_press: Arc::new(move || change(tree, None)),
             },
             crate::modal::ModalButton {
                label:    "Done".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  true,
                on_press: Arc::new(move || done(tree)),
             },
          ]),
       ],
+      frames:   Vec::new(),
    }
 }
 
@@ -788,6 +795,7 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
          "Themes",
          cards,
          "Import a .theme.css file or link, or put one in the themes folder.",
+         None,
       ),
    )
 }
@@ -804,28 +812,31 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    ) {
       row = b.push_div(row, about);
    }
-   let mut actions = b.h_row(6.0, false);
-   for (id, label, variant, action) in [
-      (
-         "sunbird-theme-import-file",
-         "+ File",
-         BtnVariant::Primary,
-         Action::ImportThemeFile,
-      ),
+   // Icons with tooltips, like the plugins page's.
+   let mut actions = b.h_row(2.0, false);
+   for (id, icon, label, action) in [
       (
          "sunbird-theme-import-url",
-         "+ URL",
-         BtnVariant::Secondary,
+         "LinkPlus",
+         "Install from URL",
          Action::ImportThemeUrl,
       ),
       (
+         "sunbird-theme-import-file",
+         "FileUp",
+         "Install from File",
+         Action::ImportThemeFile,
+      ),
+      (
          "sunbird-theme-folder",
-         "Open Folder",
-         BtnVariant::Secondary,
+         "Folder",
+         "Open Themes Folder",
          Action::OpenThemesFolder,
       ),
    ] {
-      actions = b.push_button(actions, id, label, variant, BtnSize::Small, action);
+      if let Some(mut tool) = b.tool_button(id, icon, label, b.theme.muted, action) {
+         b.push_any(&mut actions, &mut tool);
+      }
    }
    row = b.push_div(row, actions);
    bar = b.push_div(bar, row);
@@ -872,20 +883,35 @@ fn card(b: &Builder, theme: ThemeFile, active: Option<&str>, supported: bool) ->
    let text = card_text(b, &theme.name, &desc, None);
    let mut controls = b.h_row(8.0, false);
    if theme.settings
-      && let Some(gear) = b.icon_button(
+      && let Some(mut gear) = b.icon_button(
+         &format!("sunbird-theme-settings-{}", theme.file),
          GEAR_SVG,
          "\u{2699}",
+         "Settings",
          Action::ThemeSettings(theme.file.clone()),
       )
    {
-      controls = b.push_div(controls, gear);
+      b.push_any(&mut controls, &mut gear);
    }
-   for (svg, fallback, color, action) in [
-      (PENCIL_SVG, "Edit", b.theme.muted, Action::EditTheme(theme.file.clone())),
-      (TRASH_SVG, "Delete", b.theme.danger, Action::DeleteTheme(theme.file.clone())),
+   for (what, svg, label, color, action) in [
+      (
+         "edit",
+         PENCIL_SVG,
+         "Edit",
+         b.theme.muted,
+         Action::EditTheme(theme.file.clone()),
+      ),
+      (
+         "delete",
+         TRASH_SVG,
+         "Delete",
+         b.theme.danger,
+         Action::DeleteTheme(theme.file.clone()),
+      ),
    ] {
-      if let Some(icon) = b.tinted_icon_button(svg, fallback, color, action) {
-         controls = b.push_div(controls, icon);
+      let id = format!("sunbird-theme-{what}-{}", theme.file);
+      if let Some(mut icon) = b.tinted_icon_button(&id, svg, label, label, color, action) {
+         b.push_any(&mut controls, &mut icon);
       }
    }
    if supported {

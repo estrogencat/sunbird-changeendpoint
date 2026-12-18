@@ -318,10 +318,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       .get(ix)
       .inspect_err(|err| log::warn!("built-in commands: {err}, so they list as Built-In"))
       .ok();
-   let convert = if code.convert.slot_x8 {
-      crate::sret_wrap(code.convert.func)
+   let convert = if code.make.slot_x8 {
+      crate::sret_wrap(code.make.func)
    } else {
-      Ok(code.convert.func)
+      Ok(code.make.func)
    };
    let convert = match convert {
       Ok(convert) => convert,
@@ -2478,6 +2478,7 @@ mod tests {
       let code = BuiltinCode {
          collect:      callee,
          convert:      callee,
+         make:         callee,
          matcher:      callee,
          by_id:        callee,
          command_size: 0x238,

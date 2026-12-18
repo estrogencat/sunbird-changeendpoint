@@ -33,6 +33,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicU64,
          Ordering,
       },
       mpsc::{
@@ -84,6 +85,7 @@ const ICON_UNINSTALL: &str = "res://ic_mana_puzzle_piece_minus";
 const ICON_CONSOLE: &str = "res://ic_mana_angle_brackets";
 const ICON_FILE: &str = "res://ic_mana_image_file_up";
 const ICON_THEMES: &str = "res://ic_mana_paintbrush_thick";
+const ICON_EXPORT: &str = "res://ic_mana_cloud_upload";
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
 /// last render, which every install follows with a fresh one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,9 +98,19 @@ enum Press {
    EditCode(usize),
    SaveCode(usize),
    PickFile,
+   /// Copies the plugin list, and applies one the user picks.
+   ExportList,
+   ImportList,
    /// Installs or uninstalls a plugin the site lists, by its index in
    /// [`phoenix_runtime::update::catalog`].
    Listed(usize),
+   /// The same for a plugin one of [`phoenix_runtime::repos::list`] lists, by
+   /// the repository's index there and the plugin's in its index.
+   RepoListed(usize, usize),
+   /// Removes a repository, by its index in [`phoenix_runtime::repos::list`].
+   RemoveRepo(usize),
+   /// Fetches every repository's plugin list again.
+   RefetchRepos,
    Toggle(usize),
    Reload(usize),
    Uninstall(usize),
@@ -134,6 +146,8 @@ enum Press {
    ToggleChannel,
    /// Whether the install page leaves out the plugins that are already on.
    ToggleHideInstalled,
+   /// A plugin's row under Sunbird's in Discord's Settings list, by its id.
+   PluginEntry(u64),
    Back,
 }
 
@@ -174,6 +188,8 @@ enum Field {
    ThemeUrl,
    /// A number or color `@param`, indexed like [`Press::ThemeParam`].
    ThemeParam(usize, usize),
+   /// A plugin repository to add.
+   Repository,
    /// A text or number setting, indexed like [`Press::Setting`].
    Setting(usize, usize),
    /// A plugin's code, by its index in [`phoenix_runtime::plugins`].
@@ -259,6 +275,8 @@ struct Settings {
    installing:     Vec<String>,
    /// Whether the install page leaves out the plugins that are already installed.
    hide_installed: bool,
+   /// Whether a repository is being added now. Only one is at a time.
+   adding_repo:    bool,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -281,6 +299,7 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       theme_status:   None,
       installing:     Vec::new(),
       hide_installed: false,
+      adding_repo:    false,
    })
 });
 
@@ -336,7 +355,11 @@ pub fn start() {
                   .collect::<Vec<_>>();
                state.drafts.retain(|field, _| {
                   match *field {
-                     Field::Eval | Field::Install | Field::ThemeUrl | Field::ThemeParam(..) => true,
+                     Field::Eval
+                     | Field::Install
+                     | Field::Repository
+                     | Field::ThemeUrl
+                     | Field::ThemeParam(..) => true,
                      Field::Setting(index, _) | Field::Code(index) => {
                         old.get(index)
                            .is_some_and(|name| names.get(index).is_some_and(|new| new == name))
@@ -374,6 +397,58 @@ fn open_discord_update() {
       let _ = worker.send(Job::Press(Press::OpenMain));
       let _ = worker.send(Job::Press(Press::OpenDiscordUpdate));
    }
+}
+
+/// A plugin's row under Sunbird's in Discord's Settings list
+/// (`phoenix.ui.addSettingsEntry`).
+struct PluginEntry {
+   id:     u64,
+   plugin: String,
+   label:  String,
+   icon:   String,
+}
+
+static ENTRIES: Mutex<Vec<PluginEntry>> = Mutex::new(Vec::new());
+
+/// Adds `plugin`'s row, shown from the next time Settings opens. Returns its
+/// id, which its presses carry.
+pub fn add_entry(plugin: String, label: String, icon: Option<String>) -> u64 {
+   static NEXT: AtomicU64 = AtomicU64::new(1);
+   let id = NEXT.fetch_add(1, Ordering::Relaxed);
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push(PluginEntry {
+         id,
+         plugin,
+         label,
+         icon: icon.unwrap_or_else(|| ICON_PLUGIN.to_owned()),
+      });
+   id
+}
+
+pub fn remove_entry(id: u64) {
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|entry| entry.id != id);
+}
+
+pub fn forget_entries(plugin: &str) {
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .retain(|entry| entry.plugin != plugin);
+}
+
+/// The rows plugins added, as `(id, label, icon)` in the order they came.
+fn plugin_entries() -> Vec<(u64, String, String)> {
+   ENTRIES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .map(|entry| (entry.id, entry.label.clone(), entry.icon.clone()))
+      .collect()
 }
 
 /// Rebuilds the open pages, for state that changed outside them.

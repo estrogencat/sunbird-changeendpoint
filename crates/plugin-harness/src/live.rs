@@ -21,15 +21,20 @@ use std::{
 
 use phoenix_runtime::{
    Chosen,
+   MountSlot,
    store,
 };
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 
 use crate::{
    probe::{
       self,
       Error,
       Plugin,
+      Press,
       Report,
       Set,
       ask,
@@ -38,6 +43,7 @@ use crate::{
    server::{
       Told,
       Where,
+      Written,
    },
 };
 
@@ -64,6 +70,14 @@ const LONGEST: &str = match str::from_utf8(&[b'x'; 4000]) {
    Ok(longest) => longest,
    Err(_) => "",
 };
+
+/// The unit action that toggles Discord's keyboard shortcuts dialog.
+const SHORTCUTS: &str = "nav::ToggleShortcuts";
+/// The keyboard shortcuts dialog's container.
+const DIALOG: &str = "keyboard-shortcuts";
+/// Far fewer unit actions than 2.0.101321 registers, and more than a registry
+/// read wrong gives.
+const FEWEST: usize = 100;
 
 /// The pieces a random message is put together from.
 const PIECES: [&str; 20] = [
@@ -305,6 +319,142 @@ impl Live<'_> {
          })
    }
 
+   /// game-activity-toggle turns `status.show_current_game` off and back on
+   /// through Discord's own settings code, which sends each write to the fake.
+   fn game_activity_toggle(&self, token: &str, report: &mut Report) -> Result<(), Error> {
+      const BUTTONS: &str = "/plugins/game-activity-toggle/buttons";
+      const SETTINGS: &str = "/harness/settings";
+      let written = || {
+         let told = ask(self.fake, "", "GET", SETTINGS, &[])?;
+         serde_json::from_str::<Written>(&told).map_err(|_| {
+            Error::Shape {
+               path: SETTINGS.to_owned(),
+            }
+         })
+      };
+      let press = serde_json::to_vec(&Press {
+         slot: MountSlot::AccountActions,
+      })
+      .map_err(|_| {
+         Error::Shape {
+            path: BUTTONS.to_owned(),
+         }
+      })?;
+
+      // Each press waits for its write, since Discord may send two quick ones
+      // as one.
+      for _ in 0..2 {
+         let before = written()?;
+         ask(self.shell, token, "POST", BUTTONS, &press)?;
+         let flipped = wait("Discord writing the account's settings", TAKEN, || {
+            written()
+               .ok()
+               .filter(|now| now.writes > before.writes && now.shows_game != before.shows_game)
+         });
+         if flipped.is_err() {
+            report.failures.push(format!(
+               "game-activity-toggle's press sent Discord no settings write showing the game {}",
+               if before.shows_game { "hidden" } else { "shown" }
+            ));
+            break;
+         }
+      }
+      Ok(())
+   }
+
+   /// Discord's action registry lists its unit actions, and
+   /// [`SHORTCUTS`] dispatched through its own `Window::dispatch_action`
+   /// opens the keyboard shortcuts dialog, as its keybind does, and closes it
+   /// again. The debug shell's element recording tells whether the containers
+   /// Discord laid out since the last reset hold [`DIALOG`], or nothing when
+   /// it laid none out.
+   fn gpui_action(&self, token: &str, report: &mut Report) -> Result<(), Error> {
+      const ACTIONS: &str = "/gpui/actions";
+      const ELEMENTS: &str = "/themes/elements";
+
+      #[derive(Serialize)]
+      struct Dispatch {
+         name: &'static str,
+      }
+      #[derive(Serialize)]
+      struct Record {
+         record: bool,
+         reset:  bool,
+      }
+      #[derive(Deserialize)]
+      struct Recorded {
+         elements: Vec<Seen>,
+      }
+      #[derive(Deserialize)]
+      struct Seen {
+         path: Vec<String>,
+      }
+
+      let shape = |path: &str| {
+         Error::Shape {
+            path: path.to_owned(),
+         }
+      };
+      let units = ask(self.shell, token, "GET", ACTIONS, &[])?;
+      let units = serde_json::from_str::<Vec<String>>(&units).map_err(|_| shape(ACTIONS))?;
+      report.notes.push(format!(
+         "{} GPUI unit actions in Discord's registry",
+         units.len()
+      ));
+      if units.len() < FEWEST || !units.iter().any(|name| name == SHORTCUTS) {
+         report.failures.push(format!(
+            "Discord's action registry read as {} unit actions without {SHORTCUTS}",
+            units.len()
+         ));
+         return Ok(());
+      }
+
+      let dispatch =
+         serde_json::to_vec(&Dispatch { name: SHORTCUTS }).map_err(|_| shape(ACTIONS))?;
+      let record = |on: bool| {
+         let body = serde_json::to_vec(&Record {
+            record: on,
+            reset:  true,
+         })
+         .map_err(|_| shape(ELEMENTS))?;
+         ask(self.shell, token, "POST", ELEMENTS, &body).map(drop)
+      };
+      let drawn = || -> Result<Option<bool>, Error> {
+         let recorded = ask(self.shell, token, "GET", ELEMENTS, &[])?;
+         let recorded = serde_json::from_str::<Recorded>(&recorded).map_err(|_| shape(ELEMENTS))?;
+         Ok((!recorded.elements.is_empty()).then(|| {
+            recorded
+               .elements
+               .iter()
+               .any(|seen| seen.path.iter().any(|id| id == DIALOG))
+         }))
+      };
+
+      record(true)?;
+      ask(self.shell, token, "POST", ACTIONS, &dispatch)?;
+      let opened = wait("Discord drawing its keyboard shortcuts", DRAWN, || {
+         drawn().ok().flatten().filter(|&shown| shown)
+      });
+      if opened.is_err() {
+         report.failures.push(format!(
+            "dispatching {SHORTCUTS} drew no keyboard shortcuts dialog"
+         ));
+      } else {
+         ask(self.shell, token, "POST", ACTIONS, &dispatch)?;
+         let closed = wait("Discord closing its keyboard shortcuts", DRAWN, || {
+            let shown = drawn().ok().flatten();
+            let _ = record(true);
+            shown.filter(|&shown| !shown)
+         });
+         if closed.is_err() {
+            report.failures.push(format!(
+               "dispatching {SHORTCUTS} again left the keyboard shortcuts dialog open"
+            ));
+         }
+      }
+      record(false)
+   }
+
    /// block-keywords drops the event, so Discord never stores the message.
    fn block_keywords(&self, token: &str, report: &mut Report) -> Result<(), Error> {
       const SETTING: &str = "/plugins/block-keywords/setting";
@@ -479,6 +629,8 @@ impl Live<'_> {
       probe::record_elements(shell, token, false)?;
       report.take(drawn);
 
+      self.game_activity_toggle(token, &mut report)?;
+      self.gpui_action(token, &mut report)?;
       report.take(probe::buttons(shell, token)?);
 
       let pushes = SAID

@@ -231,8 +231,16 @@ fn text_of(payload: &Value) -> Option<String> {
 
 impl Settings {
    pub(super) fn entry_ops(&mut self) -> (Entry, Vec<Op>) {
-      let row = button_row(TITLE, ICON_PLUGIN, Some(Press::OpenMain), true);
-      let mut section = section("", vec![row]);
+      let mut rows = vec![button_row(TITLE, ICON_PLUGIN, Some(Press::OpenMain), true)];
+      for (id, label, icon) in super::plugin_entries() {
+         rows.push(button_row(
+            &label,
+            &icon,
+            Some(Press::PluginEntry(id)),
+            true,
+         ));
+      }
+      let mut section = section("", rows);
       let mut ops = Vec::new();
       let root = self.build(&mut section, None, &mut ops);
       (

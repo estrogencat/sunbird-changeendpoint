@@ -532,7 +532,7 @@ pub fn render_now<T>(slow: &AtomicBool, render: impl FnOnce(&Engine) -> T) -> Op
 
 /// What one inline render may cost Discord's frame before renders move to
 /// workers.
-const INLINE_BUDGET: Duration = Duration::from_millis(2);
+pub const INLINE_BUDGET: Duration = Duration::from_millis(2);
 
 /// What `message-header` decorators drew for `message_id`, for its header.
 pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {

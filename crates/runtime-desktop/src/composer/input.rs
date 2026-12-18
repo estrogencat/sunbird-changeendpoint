@@ -65,6 +65,8 @@ struct Edit {
    channel: u64,
    text:    Arc<String>,
    done:    mpsc::Sender<()>,
+   /// Whether the message box takes the focus once it holds the text.
+   focus:   bool,
 }
 
 pub(super) fn install(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
@@ -156,8 +158,9 @@ pub fn located() -> bool {
    INPUT.get().is_some()
 }
 
-/// Inserts `text` into `channel`'s message box when it next draws, for
-/// GPUI's own thread, which [`insert`] refuses since it waits on that draw.
+/// Inserts `text` into `channel`'s message box when it next draws and gives
+/// the box the focus, for GPUI's own thread, which [`insert`] refuses since it
+/// waits on that draw.
 pub fn queue(channel: u64, text: &str) {
    let (done, _) = mpsc::channel();
    PENDING
@@ -167,6 +170,7 @@ pub fn queue(channel: u64, text: &str) {
          channel,
          text: Arc::new(text.to_owned()),
          done,
+         focus: true,
       });
    super::buttons::invalidate_composers();
 }
@@ -191,6 +195,7 @@ fn request(
          channel,
          text: Arc::clone(&text),
          done,
+         focus: false,
       });
    redraw();
    if reply.recv_timeout(timeout).is_ok() {
@@ -330,10 +335,26 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    // SAFETY: the pane owns this editor entity. Its render has returned and
    // released its child leases. The Context still borrows the App.
    let (editor, app) = unsafe { (pane.add(input.editor), cx.read()) };
+   let mut focus = false;
    for edit in edits {
       // SAFETY: as above, on GPUI's thread.
       if unsafe { insert_text(input.insert, editor, app, &edit.text) } {
+         focus |= edit.focus;
          let _ = edit.done.send(());
       }
    }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if focus {
+      // SAFETY: the live Window this render draws into, on GPUI's thread, and
+      // the pane's editor `Entity`, which opens with its id.
+      unsafe {
+         crate::ctrl_enter::focus(
+            window.cast_mut().cast::<u8>(),
+            editor.cast::<u64>().read_unaligned(),
+         );
+      }
+   }
+   // Linux arm64 has no rich text focus to give.
+   #[cfg(not(any(x86_desktop, target_os = "macos")))]
+   let _ = focus;
 }

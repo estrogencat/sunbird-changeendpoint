@@ -26,6 +26,7 @@ use crate::patches::{
       message_part,
    },
    menu::SheetBody,
+   profile::profile_avatar,
    tabs,
 };
 
@@ -48,6 +49,9 @@ pub enum Target {
    Action,
    /// The end of a profile's main tab.
    Profile,
+   /// After the display name in a profile's header, drawing the member
+   /// decorations.
+   ProfileName,
    /// A tab after a profile's own tabs. Plugins add these; the page that goes
    /// with each is drawn at [`Target::TabPage`].
    Tab,
@@ -62,13 +66,14 @@ pub enum Target {
 }
 
 impl Target {
-   pub const ALL: [Self; 11] = [
+   pub const ALL: [Self; 12] = [
       Self::Header,
       Self::Composer,
       Self::Content,
       Self::Timestamp,
       Self::Action,
       Self::Profile,
+      Self::ProfileName,
       Self::Tab,
       Self::TabPage,
       Self::Member,
@@ -80,6 +85,7 @@ impl Target {
    pub const fn drawn_by(self) -> Self {
       match self {
          Self::TabPage => Self::Tab,
+         Self::ProfileName => Self::Member,
          other => other,
       }
    }
@@ -91,7 +97,9 @@ impl Target {
          Self::Content => matches!(message_part(aid), Some((MessagePart::Content, _))),
          Self::Timestamp => matches!(message_part(aid), Some((MessagePart::Timestamp, _))),
          Self::Action => aid == aids::MESSAGE_ACTIONS,
-         Self::Profile | Self::Tab | Self::TabPage => aid == aids::PROFILE_TAB_PAGES,
+         Self::Profile | Self::ProfileName | Self::Tab | Self::TabPage => {
+            aid == aids::PROFILE_TAB_PAGES
+         },
          Self::Member => {
             aids::snowflake(aid, aids::MEMBER_ROW_PREFIX).is_some()
                || aids::snowflake(aid, aids::DM_ROW_PREFIX).is_some()
@@ -153,6 +161,10 @@ impl Target {
                place:  Place::User(seen.profile_user.clone()),
             })
          },
+         Self::ProfileName => {
+            let user = seen.profile_user.clone()?;
+            after(mirror, profile_name(mirror, id)?, Place::User(Some(user)))
+         },
          Self::Tab => {
             let strip = tab_row(mirror, id)?;
             Some(Placement {
@@ -173,7 +185,7 @@ impl Target {
                Some(user) => Place::User(Some(user.to_owned())),
                None => Place::Channel(aids::snowflake(aid, aids::DM_ROW_PREFIX)?.to_owned()),
             };
-            after(mirror, member_name(mirror, id)?.0, place)
+            after(mirror, member_name(mirror, id, aid)?.0, place)
          },
          Self::Author => after(mirror, id, Place::Message(message_part(aid)?.1.to_owned())),
          Self::GifPicker => {
@@ -193,6 +205,7 @@ impl Target {
          Self::Content
             | Self::Timestamp
             | Self::Profile
+            | Self::ProfileName
             | Self::TabPage
             | Self::Member
             | Self::Author
@@ -203,7 +216,7 @@ impl Target {
    /// without tags, which would leave decorations at the row's far end.
    pub fn stretched_name(mirror: &Mirror, id: i32, aid: &str) -> Option<i32> {
       aids::snowflake(aid, aids::DM_ROW_PREFIX)?;
-      match member_name(mirror, id)? {
+      match member_name(mirror, id, aid)? {
          (name, 2) => Some(name),
          _ => None,
       }
@@ -216,21 +229,59 @@ impl Target {
    }
 }
 
-/// The name in member or DM row `id`, the first leaf of its name column,
-/// and how deep it is there.
-///
-/// `row > [avatar, column > [names > [name, tags…], …]]`, where a DM with
-/// tags has its names one row further down, and one without has the name
-/// right in the row with the time.
-fn member_name(mirror: &Mirror, id: i32) -> Option<(i32, usize)> {
-   let mut name = *mirror.kids(id).get(1)?;
-   for depth in 0..4 {
-      let Some(first) = mirror.kids(name).first() else {
-         return Some((name, depth));
-      };
-      name = *first;
+/// Whether there is text at or under `node`, at most six levels down.
+fn has_text(mirror: &Mirror, node: i32) -> bool {
+   mirror
+      .search(node, 6, &|node| {
+         (mirror.kind(node) == Some(&ViewKind::Text)).then_some(())
+      })
+      .is_some()
+}
+
+/// The display name of the profile whose tab pages are `pages`: the first
+/// text in the block after the avatar's, at the nearest level that has one.
+fn profile_name(mirror: &Mirror, pages: i32) -> Option<i32> {
+   let mut avatar = profile_avatar(mirror, pages)?;
+   loop {
+      let parent = mirror.parent(avatar)?;
+      let siblings = mirror.kids(parent);
+      if let Some(at) = siblings.iter().position(|node| *node == avatar)
+         && let Some(info) = siblings.get(at + 1)
+         && let Some(heading) = mirror.kids(*info).first()
+         && let Some(name) = mirror.kids(*heading).first().copied()
+         && has_text(mirror, name)
+      {
+         return Some(name);
+      }
+      if mirror.accessibility_id(parent) == Some(aids::PROFILE_SCROLL) {
+         return None;
+      }
+      avatar = parent;
    }
-   None
+}
+
+/// The display-name node in member or DM row `id`, and how deep it sits under
+/// the row's content column.
+///
+/// Member rows hold `column > names > [name, tags…]` (depth 2). DM rows wrap
+/// `names` in `top > [names, time]` (depth 3), or put plain `Text` directly in
+/// `top` (depth 2). Stopping at `max_depth` keeps Nitro display-name wrapper
+/// views intact so icons sit in `names` beside the wrapper rather than inside
+/// its gradient layers.
+fn member_name(mirror: &Mirror, id: i32, aid: &str) -> Option<(i32, usize)> {
+   let max_depth = if aids::snowflake(aid, aids::DM_ROW_PREFIX).is_some() {
+      3
+   } else {
+      2
+   };
+   let mut name = *mirror.kids(id).get(1)?;
+   for depth in 0..max_depth {
+      if mirror.kind(name) == Some(&ViewKind::Text) {
+         return Some((name, depth));
+      }
+      name = *mirror.kids(name).first()?;
+   }
+   has_text(mirror, name).then_some((name, max_depth))
 }
 
 /// Right after `node`, among its siblings.
@@ -564,14 +615,14 @@ impl Templates {
                .collect()
          },
          Target::Action => self.action_group(contributions, place, outcome),
-         Target::Member | Target::Author => {
+         Target::Member | Target::Author | Target::ProfileName => {
             contributions
                .iter()
                .filter_map(|contribution| {
                   let Some(Outcome::Text(Some(rendered))) = outcome(contribution) else {
                      return None;
                   };
-                  decoration(&rendered, target == Target::Member)
+                  decoration(&rendered, target != Target::Author)
                })
                .collect()
          },
@@ -915,4 +966,115 @@ pub fn text(props: &Props, rendered: &Rendered) -> Draft {
       node.set(Prop::COLOR, Some(Value::I64(color)));
    }
    node
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_ui_mobile::Op;
+
+   use super::*;
+
+   fn kids(id: i32, ids: &[i32]) -> Op {
+      Op::Children {
+         id,
+         ids: ids.to_vec(),
+      }
+   }
+
+   fn create(id: i32, kind: ViewKind, aid: Option<&str>) -> Op {
+      let props = aid.map_or_else(Vec::new, |aid| {
+         vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
+      });
+      Op::Create { id, kind, props }
+   }
+
+   #[test]
+   fn places_dm_row_after_plain_and_nitro_names() {
+      let mut mirror = Mirror::default();
+      let ops = [
+         Op::Root { id: 1 },
+         create(1, ViewKind::View, None),
+         // Plain DM row: dm.row > [avatar, col > [top > [names > [Text], time], sub]]
+         create(10, ViewKind::View, Some("dm.row:100000000000000001")),
+         create(11, ViewKind::View, None),
+         create(12, ViewKind::View, None),
+         create(13, ViewKind::View, None),
+         create(14, ViewKind::View, None),
+         create(15, ViewKind::Text, None),
+         create(16, ViewKind::Text, None),
+         create(17, ViewKind::View, None),
+         kids(10, &[11, 12]),
+         kids(12, &[13, 17]),
+         kids(13, &[14, 16]),
+         kids(14, &[15]),
+         // Nitro DM row with a guild tag:
+         // names > [styled_wrap > frame > stack > [glow > Text, Text], tag]
+         create(20, ViewKind::View, Some("dm.row:100000000000000002")),
+         create(21, ViewKind::View, None),
+         create(22, ViewKind::View, None),
+         create(23, ViewKind::View, None),
+         create(24, ViewKind::View, None),
+         create(25, ViewKind::View, None),
+         create(26, ViewKind::View, None),
+         create(27, ViewKind::View, None),
+         create(28, ViewKind::View, None),
+         create(29, ViewKind::Text, None),
+         create(30, ViewKind::Text, None),
+         create(31, ViewKind::View, None),
+         create(32, ViewKind::Text, None),
+         create(33, ViewKind::Text, None),
+         kids(20, &[21, 22]),
+         kids(22, &[23, 33]),
+         kids(23, &[24, 32]),
+         kids(24, &[25, 31]),
+         kids(25, &[26]),
+         kids(26, &[27]),
+         kids(27, &[28, 30]),
+         kids(28, &[29]),
+         // Nitro server member row: col > names > [styled_wrap > frame > Text, tag]
+         create(
+            40,
+            ViewKind::View,
+            Some("channel.details.member:100000000000000003"),
+         ),
+         create(41, ViewKind::View, None),
+         create(42, ViewKind::View, None),
+         create(43, ViewKind::View, None),
+         create(44, ViewKind::View, None),
+         create(45, ViewKind::View, None),
+         create(46, ViewKind::Text, None),
+         create(47, ViewKind::View, None),
+         kids(40, &[41, 42]),
+         kids(42, &[43]),
+         kids(43, &[44, 47]),
+         kids(44, &[45]),
+         kids(45, &[46]),
+         kids(1, &[10, 20, 40]),
+      ];
+      mirror.apply(&ops, true);
+      let seen = Seen::default();
+
+      let plain = Target::Member
+         .place(&mirror, 10, "dm.row:100000000000000001", &seen)
+         .unwrap();
+      assert_eq!(plain.parent, 14);
+      assert_eq!(plain.before, None);
+
+      let nitro_dm = Target::Member
+         .place(&mirror, 20, "dm.row:100000000000000002", &seen)
+         .unwrap();
+      assert_eq!(nitro_dm.parent, 24);
+      assert_eq!(nitro_dm.before, Some(31));
+
+      let nitro_member = Target::Member
+         .place(
+            &mirror,
+            40,
+            "channel.details.member:100000000000000003",
+            &seen,
+         )
+         .unwrap();
+      assert_eq!(nitro_member.parent, 43);
+      assert_eq!(nitro_member.before, Some(47));
+   }
 }

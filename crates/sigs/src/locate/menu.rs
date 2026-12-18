@@ -1043,9 +1043,10 @@ pub struct ItemMenu {
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct TargetMenus {
-   pub user:    Found<TargetMenu>,
-   pub channel: Found<TargetMenu>,
-   pub guild:   Found<TargetMenu>,
+   pub user:     Found<TargetMenu>,
+   pub channel:  Found<TargetMenu>,
+   pub group_dm: Found<TargetMenu>,
+   pub guild:    Found<TargetMenu>,
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1267,20 +1268,23 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
       }
    };
    let menus = TargetMenus {
-      user:    menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
-      channel: menu("channel", &[
+      user:     menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
+      channel:  menu("channel", &[
          b"COLLAPSE_ALL_CATEGORIES",
          b"EDIT_CHANNEL",
          b"COPY_ID_CHANNEL",
       ]),
-      guild:   menu("server", &[
+      group_dm: menu("group dm", &[b"EDIT_GDM", b"LEAVE_GROUP_DM", b"COPY_ID_CHANNEL"]),
+      guild:    menu("server", &[
          b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
          b"MOVE_TO_MENU",
          b"REPORT_SERVER_NO_NAME",
       ]),
    };
-   match (&menus.user, &menus.channel, &menus.guild) {
-      (Err(user), Err(channel), Err(guild)) => Err(format!("{user}; {channel}; {guild}")),
+   match (&menus.user, &menus.channel, &menus.group_dm, &menus.guild) {
+      (Err(user), Err(channel), Err(group_dm), Err(guild)) => {
+         Err(format!("{user}; {channel}; {group_dm}; {guild}"))
+      },
       _ => Ok(menus),
    }
 }

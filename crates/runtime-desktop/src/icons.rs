@@ -69,6 +69,22 @@ pub fn register(svg: &str) -> Option<&'static str> {
    Some(path)
 }
 
+/// The first `fill="#rrggbb"` in `svg` as opaque ARGB. GPUI draws an SVG as
+/// one shape tinted a single color, so a page icon takes its own fill the way
+/// phones, which show the SVG as an image, already draw it.
+pub fn fill(svg: &str) -> Option<u32> {
+   let (_, rest) = svg.split_once("fill=\"#")?;
+   let hex = rest
+      .get(..6)
+      .filter(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))?;
+   if rest.as_bytes().get(6) != Some(&b'"') {
+      return None;
+   }
+   u32::from_str_radix(hex, 16)
+      .ok()
+      .map(|rgb| 0xFF00_0000 | rgb)
+}
+
 /// The asset path GPUI's `svg()` draws `icon` from: a plugin's SVG source
 /// filed by [`register`], or one of Discord's own `icons/<Name>.svg` Mana
 /// icons. URL icons have none.
@@ -155,4 +171,18 @@ fn copy_icon(path: &str) -> Option<Loaded> {
       ptr,
       len: svg.len(),
    })
+}
+
+#[cfg(test)]
+mod tests {
+   #[test]
+   fn fill_reads_the_first_hex_fill() {
+      assert_eq!(
+         super::fill(r##"<svg><path fill="#23a55a" d="M0"/></svg>"##),
+         Some(0xFF23_A55A)
+      );
+      assert_eq!(super::fill(r#"<svg><path fill="red" d="M0"/></svg>"#), None);
+      assert_eq!(super::fill(r##"<svg fill="#fff"/>"##), None);
+      assert_eq!(super::fill("<svg/>"), None);
+   }
 }

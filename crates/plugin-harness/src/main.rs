@@ -20,8 +20,8 @@
 //! still parse as the rows the harness's Discord writes. It only reads, and
 //! exits 1 when one of them does not hold.
 //! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
-//! moment and fails on a place the client refused it or when Discord drew
-//! none of its decorations, which needs a channel with messages on screen.
+//! moment and checks the message decorations. Keep a channel with a text
+//! message and its header on screen.
 
 use std::{
    collections::BTreeMap,

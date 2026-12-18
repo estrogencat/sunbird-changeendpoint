@@ -1179,7 +1179,7 @@ pub(crate) fn same_code(ix: &Index<'_>, first: usize, second: usize) -> bool {
       && body(first).is_some_and(|steps| Some(steps) == body(second))
 }
 
-fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
+pub(crate) fn decode(ix: &Index<'_>, step: &Step) -> Option<Instruction> {
    let code = ix.image.read(step.at, usize::from(step.len))?;
    let insn = Decoder::with_ip(64, code, step.at as u64, DecoderOptions::NONE).decode();
    (!insn.is_invalid()).then_some(insn)
@@ -1195,7 +1195,7 @@ pub(crate) fn hookable(ix: &Index<'_>, step: &Step) -> bool {
 }
 
 /// The register x86 frame slots are addressed from, `rbp` on Win64.
-const fn x86_frame(win64: bool) -> (Reg, Frame) {
+pub(crate) const fn x86_frame(win64: bool) -> (Reg, Frame) {
    if win64 {
       (5, Frame::Reg(Register::RBP))
    } else {
@@ -1203,14 +1203,14 @@ const fn x86_frame(win64: bool) -> (Reg, Frame) {
    }
 }
 
-const fn loaded(step: &Step) -> Option<usize> {
+pub(crate) const fn loaded(step: &Step) -> Option<usize> {
    match step.op {
       Op::Addr { target, .. } | Op::Global { target, .. } => Some(target),
       _ => None,
    }
 }
 
-const fn callee(step: &Step) -> Option<usize> {
+pub(crate) const fn callee(step: &Step) -> Option<usize> {
    match step.op {
       Op::Call(target) => Some(target),
       _ => None,
