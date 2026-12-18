@@ -7,11 +7,14 @@ on:
       - plugins/lift-account-limit/**
       - plugins/spacebar/**
       - web/tools/bundle-plugins.ts
+      - web/tools/fork-index.ts
       - .github/workflows/fork-plugins.yml
   workflow_dispatch:
 
 permissions:
   contents: write
+  pages: write
+  id-token: write
 
 concurrency:
   group: fork-plugins-latest
@@ -39,17 +42,19 @@ jobs:
             node --check "dist/$name.js"
             grep -q '^// @version ' "dist/$name.js"
           done
+          node web/tools/fork-index.ts dist "${plugins[@]}"
       - name: refresh the latest release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          assets=(dist/account-switcher-pings.js dist/lift-account-limit.js dist/spacebar.js)
+          assets=(dist/account-switcher-pings.js dist/lift-account-limit.js dist/spacebar.js dist/external.json)
           notes="$RUNNER_TEMP/plugins.md"
           {
-            echo "Built from $GITHUB_SHA. Paste a link into Sunbird to install or reinstall a plugin."
+            echo "Built from $GITHUB_SHA. Add https://estrogencat.github.io/sunbird-changeendpoint/index.json (or estrogencat/sunbird-changeendpoint) as a plugin repository in Sunbird, or paste a link to install or reinstall a plugin."
             echo
             for file in "${assets[@]}"; do
+              if [ "${file##*/}" = external.json ]; then continue; fi
               echo "- [${file##*/}]($GITHUB_SERVER_URL/$GH_REPO/releases/download/latest/${file##*/})"
             done
           } > "$notes"
@@ -61,3 +66,16 @@ jobs:
             gh release create latest "${assets[@]}" --target "$GITHUB_SHA" \
               --title "Sunbird plugins" --notes-file "$notes" --latest=false
           fi
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist
+
+  pages:
+    needs: publish
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
