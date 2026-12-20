@@ -27,6 +27,7 @@ use std::{
       RandomState,
    },
    io::ErrorKind,
+   path::Path,
    sync::{
       Arc,
       atomic::{
@@ -191,6 +192,8 @@ pub struct Engine {
    /// Drains in a row that ran out of budget with jobs left.
    overruns: Cell<u32>,
    plugins:  BTreeMap<String, Loaded>,
+   /// A successor may be installed after the user's other choices are saved.
+   pending:  BTreeSet<String>,
 }
 
 /// The deadline `QuickJS`'s interrupt handler checks, which every entry into
@@ -262,6 +265,13 @@ impl Loaded {
 
 type ChosenMap = BTreeMap<String, BTreeMap<String, Chosen>>;
 
+const CUSTOM_ICONS: &str = "custom-folder-icons";
+const PLAIN_ICONS: &str = "plain-folder-icons";
+pub(super) const RETIRED: [(&str, &str); 2] = [
+   (CUSTOM_ICONS, "better-folders"),
+   (PLAIN_ICONS, "better-folders"),
+];
+
 /// Which plugins the user turned off or on against their default and how
 /// they set each plugin's settings, kept in `home/plugins.json`.
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -287,6 +297,56 @@ impl Default for Choices<'_> {
          staff:        false,
          remote_shell: false,
       }
+   }
+}
+
+impl Choices<'_> {
+   fn read(path: &Path, dir: &Path) -> Result<Self, Error> {
+      let bytes = match fs::read(path) {
+         Ok(bytes) => bytes,
+         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
+         Err(err) => return Err(io_error(path)(err)),
+      };
+      let mut choices = serde_json::from_slice::<Self>(&bytes).unwrap_or_else(|err| {
+         log::error!("{}: {err}", path.display());
+         Self::default()
+      });
+      let mut changed = false;
+      let settings = choices.settings.to_mut();
+      for (old, new) in RETIRED {
+         let disabled = choices.disabled.remove(old);
+         let enabled = choices.enabled.remove(old);
+         let saved = settings.remove(old);
+         if !enabled && !disabled && saved.is_none() {
+            continue;
+         }
+         changed = true;
+         // Only overrides are saved. Custom icons were on by default while installed.
+         let default_on = old == CUSTOM_ICONS && dir.join(format!("{old}.wasm")).is_file();
+         if !disabled && (enabled || default_on) {
+            choices.disabled.remove(new);
+            choices.enabled.insert(new.to_owned());
+            if old == PLAIN_ICONS {
+               let target = settings.entry(new.to_owned()).or_default();
+               target.insert("plainFolderIcons".to_owned(), Chosen::Switch(true));
+            }
+         }
+         if old == CUSTOM_ICONS
+            && let Some(saved) = saved
+         {
+            let target = settings.entry(new.to_owned()).or_default();
+            for (key, value) in saved {
+               target.entry(key).or_insert(value);
+            }
+         }
+      }
+      // The wasm host reads the file again before starting any components.
+      if changed {
+         let bytes =
+            serde_json::to_vec(&choices).map_err(|err| Error::PluginSetup(err.to_string()))?;
+         crate::atomic_file::replace(path, &bytes).map_err(io_error(path))?;
+      }
+      Ok(choices)
    }
 }
 
@@ -399,6 +459,7 @@ impl Engine {
          budget,
          overruns: Cell::new(0),
          plugins: BTreeMap::new(),
+         pending: BTreeSet::new(),
       })
    }
 
@@ -779,6 +840,7 @@ impl Engine {
    pub fn hand_over(&mut self, name: &str) {
       self.unload(name);
       self.plugins.remove(name);
+      self.pending.remove(name);
    }
 
    pub fn reload(&mut self, name: &str) {
@@ -799,6 +861,11 @@ impl Engine {
          return;
       }
       let (mut disabled, mut enabled) = (BTreeSet::new(), BTreeSet::new());
+      for name in &self.pending {
+         if !self.plugins.contains_key(name) && crate::wasm_owner(name).is_none() {
+            enabled.insert(name.clone());
+         }
+      }
       for (name, loaded) in &self.plugins {
          if loaded.header.default_off {
             if loaded.state.requested() {
@@ -1215,17 +1282,8 @@ pub fn load_plugins(
    state: &'static State,
    bundled: Vec<(String, String)>,
 ) -> Result<Vec<String>, Error> {
-   let choices_path = state.choices_path();
-   let choices = match fs::read(&choices_path) {
-      Ok(bytes) => {
-         serde_json::from_slice::<Choices>(&bytes).unwrap_or_else(|err| {
-            log::error!("{}: {err}", choices_path.display());
-            Choices::default()
-         })
-      },
-      Err(err) if err.kind() == ErrorKind::NotFound => Choices::default(),
-      Err(err) => return Err(io_error(&choices_path)(err)),
-   };
+   let dir = state.plugins_dir();
+   let choices = Choices::read(&state.choices_path(), &dir)?;
    crate::STAFF.store(choices.staff, std::sync::atomic::Ordering::Release);
    crate::set_remote_shell_flag(choices.remote_shell);
    if let Some(platform) = crate::platform() {
@@ -1236,7 +1294,7 @@ pub fn load_plugins(
       .into_iter()
       .map(|(name, source)| (name, Loaded::new(source, Origin::Bundled)))
       .collect::<BTreeMap<String, Loaded>>();
-   for (name, source) in installed(&state.plugins_dir())? {
+   for (name, source) in installed(&dir)? {
       match plugins.get_mut(&name) {
          Some(loaded) => loaded.install(source),
          None => {
@@ -1244,7 +1302,6 @@ pub fn load_plugins(
          },
       }
    }
-   let dir = state.plugins_dir();
    plugins.retain(|name, _| {
       let replaced = dir.join(format!("{name}.wasm")).exists();
       if replaced {
@@ -1265,6 +1322,12 @@ pub fn load_plugins(
       .js
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
+   engine.pending = choices.enabled;
+   engine.pending.retain(|name| {
+      RETIRED.iter().any(|(_, new)| name == new)
+         && !plugins.contains_key(name)
+         && !dir.join(format!("{name}.wasm")).is_file()
+   });
    engine.with(|ctx| {
       if let Some(registry) = ctx.userdata::<Registry<'_>>() {
          *registry.chosen.borrow_mut() = choices.settings.into_owned();
@@ -1294,6 +1357,58 @@ pub fn load_plugins(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn folder_icons_move_into_better_folders_once() {
+      let home = std::env::temp_dir().join(format!("sunbird-folders-{}", std::process::id()));
+      let dir = home.join("plugins");
+      let path = home.join("plugins.json");
+      fs::create_dir_all(&dir).unwrap();
+      fs::write(dir.join("custom-folder-icons.wasm"), []).unwrap();
+      let old = r#"{
+         "enabled": ["plain-folder-icons", "other"],
+         "disabled": ["custom-folder-icons", "better-folders", "off"],
+         "settings": {
+            "custom-folder-icons": {"folder-1": "https://a.test/1", "folder-2": "old"},
+            "better-folders": {"folder-2": "new", "sidebar": false}
+         },
+         "staff": true
+      }"#;
+      fs::write(&path, old).unwrap();
+      let saved = Choices::read(&path, &dir).unwrap();
+      assert_eq!(
+         saved.enabled,
+         BTreeSet::from(["better-folders".into(), "other".into()])
+      );
+      assert_eq!(saved.disabled, BTreeSet::from(["off".into()]));
+      assert!(saved.staff);
+      assert_eq!(saved.settings.len(), 1);
+      assert_eq!(
+         saved.settings["better-folders"],
+         BTreeMap::from([
+            ("folder-1".into(), Chosen::Text("https://a.test/1".into())),
+            ("folder-2".into(), Chosen::Text("new".into())),
+            ("sidebar".into(), Chosen::Switch(false)),
+            ("plainFolderIcons".into(), Chosen::Switch(true)),
+         ])
+      );
+      let migrated = fs::read(&path).unwrap();
+      assert_eq!(migrated, serde_json::to_vec(&saved).unwrap());
+      Choices::read(&path, &dir).unwrap();
+      assert_eq!(fs::read(&path).unwrap(), migrated);
+
+      let edited = r#"{"settings": {"better-folders": {"plainFolderIcons": false}}}"#;
+      fs::write(&path, edited).unwrap();
+      Choices::read(&path, &dir).unwrap();
+      assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+      let custom = r#"{"settings": {"custom-folder-icons": {"folder-1": "picture"}}}"#;
+      fs::write(&path, custom).unwrap();
+      let saved = Choices::read(&path, &dir).unwrap();
+      assert!(saved.enabled.contains("better-folders"));
+      assert!(!saved.settings["better-folders"].contains_key("plainFolderIcons"));
+      fs::remove_dir_all(home).unwrap();
+   }
 
    #[test]
    fn promise_jobs_resume_on_the_next_entry_after_the_budget_expires() {

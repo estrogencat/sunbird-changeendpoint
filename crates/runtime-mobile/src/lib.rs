@@ -14,6 +14,7 @@ mod favorite_media;
 #[cfg(target_os = "android")] mod fonts;
 #[cfg(target_os = "android")] mod gate;
 #[cfg(target_os = "ios")] mod foundation;
+#[cfg(target_os = "ios")] mod objc;
 mod host;
 #[cfg(target_os = "android")] mod install;
 mod js;

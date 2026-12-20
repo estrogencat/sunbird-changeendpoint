@@ -26,7 +26,6 @@ use crate::settings::{
    Job,
    LOG_QUEUED,
    Press,
-   TITLE,
    WORKER,
    settings,
    theme::Color,
@@ -38,16 +37,11 @@ fn plugin(index: usize) -> Option<PluginInfo> {
 
 /// Makes the runtime calls `job` asks for. They take the engine lock, so they
 /// run before the settings lock is taken.
-pub fn act(job: &Job) {
+pub fn act(job: &Job, haptics: &mut super::haptics::Haptics) {
    match *job {
+      Job::Haptic(ref kind) => haptics.remember(kind),
       Job::Log => LOG_QUEUED.store(false, Ordering::Relaxed),
-      // The editor is multiline: Enter is a newline there, and Save saves.
-      Job::Submit(Field::Code(_))
-      | Job::NavigateTo(_)
-      | Job::Draft(..)
-      | Job::Refresh
-      | Job::ThemeChanged => {},
-      Job::Submit(field) => submit(field),
+      Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh | Job::ThemeChanged => {},
       Job::PickedTheme(ref picked) => {
          let result = match picked {
             Ok(Some((file, bytes))) => crate::themes::looks::import(file, bytes),
@@ -72,11 +66,46 @@ pub fn act(job: &Job) {
             },
          }
       },
-      Job::Press(pressed) => press(pressed),
+      Job::Press(pressed) => {
+         if feedback(pressed) {
+            haptics.play();
+         }
+         press(pressed);
+      },
    }
 }
 
+const fn feedback(pressed: Press) -> bool {
+   matches!(
+      pressed,
+      Press::Toggle(_)
+         | Press::Setting(..)
+         | Press::Choose(..)
+         | Press::ToggleStaff
+         | Press::ToggleRemoteShell
+         | Press::ToggleChannel
+         | Press::ToggleTheme(_)
+         | Press::ThemeParam(..)
+         | Press::ToggleHideInstalled
+         | Press::OpenPlugin(_)
+         | Press::Listed(_)
+         | Press::RepoListed(..)
+   )
+}
+
 fn submit(field: Field) {
+   // The editor is multiline: Enter is a newline there, and Save saves.
+   if matches!(field, Field::Code(_)) {
+      return;
+   }
+   // Search boxes keep their text: "go" only dismisses the keyboard, and the
+   // next keystroke still filters.
+   if matches!(field, Field::Search(_)) {
+      if let Err(err) = crate::host::send(crate::host::Method::KeyboardDismiss, &[], Vec::new()) {
+         log::warn!("settings: the keyboard stays up: {err}");
+      }
+      return;
+   }
    let Some(draft) = settings().drafts.remove(&field) else {
       return;
    };
@@ -98,7 +127,11 @@ fn submit(field: Field) {
          };
          let value = match setting.control {
             Control::Text(_) | Control::Secret(_) => Chosen::Text(draft.clone()),
-            Control::Number(_) => {
+            Control::Color(_) => {
+               let digits = input.strip_prefix('#').unwrap_or(input);
+               Chosen::Text(format!("#{digits}"))
+            },
+            Control::Number(_) | Control::Slider { .. } => {
                let Ok(number) = input.parse::<f64>() else {
                   log::error!(
                      "[{}] {}: {input:?} is not a number",
@@ -118,13 +151,19 @@ fn submit(field: Field) {
          };
          phoenix_runtime::set_setting(&plugin.name, &setting.key, value);
       },
-      Field::Eval | Field::Install | Field::ThemeUrl | Field::Repository | Field::Code(_) => {},
+      Field::Eval
+      | Field::Install
+      | Field::ThemeUrl
+      | Field::Repository
+      | Field::Search(_)
+      | Field::Code(_) => {},
    }
 }
 
 #[expect(clippy::too_many_lines, reason = "one arm per press")]
 fn press(pressed: Press) {
    match pressed {
+      Press::Submit(field) => submit(field),
       Press::PickFile => crate::picker::pick(crate::settings::picked),
       Press::PickTheme => crate::picker::pick(crate::settings::picked_theme),
       Press::ExportList => export_list(),
@@ -230,6 +269,9 @@ fn press(pressed: Press) {
       },
       Press::PluginEntry(id) => crate::js::settings_entry_pressed(id),
       Press::OpenMain
+      | Press::OpenPlugins
+      | Press::OpenUpdater
+      | Press::OpenImport(_)
       | Press::OpenThemes
       | Press::OpenConsole
       | Press::OpenPlugin(_)
@@ -411,7 +453,9 @@ fn listed(index: usize) {
             phoenix_runtime::update::install_listed(&name)
          });
       },
-      Some(info) if info.installed => uninstall_listed(&info.name),
+      Some(info) if info.installed && !repos::sources().contains_key(&info.name) => {
+         uninstall_listed(&info.name);
+      },
       Some(_) => {},
    }
 }
@@ -603,7 +647,7 @@ fn installed(result: Result<Installed, phoenix_runtime::Error>, from: &str) {
       Ok(installed) => {
          log::info!("{installed} from {from}");
          (
-            format!("{installed}. It is on the {TITLE} page now."),
+            format!("{installed}. Find it in Plugins."),
             Color::String.argb(),
          )
       },

@@ -43,7 +43,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "better-folders"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -118,13 +118,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "custom-folder-icons"
-version = "1.0.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
 name = "dearrow"
 version = "0.3.1"
 dependencies = [
@@ -181,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "fix-embeds"
-version = "1.3.1"
+version = "1.4.3"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -257,6 +250,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hide-media"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "id-arena"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -265,6 +265,13 @@ checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 [[package]]
 name = "ignore-calls"
 version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "image-zoom"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -446,13 +453,6 @@ dependencies = [
 
 [[package]]
 name = "pin-dms"
-version = "0.1.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
-name = "plain-folder-icons"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",

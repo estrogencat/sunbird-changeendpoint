@@ -217,7 +217,7 @@ pub struct Guest {
 pub struct Shared {
    name:        String,
    permissions: Arc<Permissions>,
-   specs:       Mutex<Vec<bindings::sunbird::plugin::settings::Spec>>,
+   specs:       Mutex<Vec<imports::Definition>>,
    shortcuts:   Mutex<Vec<bindings::sunbird::plugin::settings::Shortcut>>,
    chosen:      Mutex<BTreeMap<String, Chosen>>,
    storage:     PathBuf,
@@ -226,6 +226,23 @@ pub struct Shared {
 }
 
 impl Shared {
+   fn accept_setting(&self, key: &str, value: Chosen) -> Option<Chosen> {
+      if let Some(spec) = lock(&self.specs)
+         .iter()
+         .find(|spec| spec.setting.key == key)
+      {
+         return spec.setting.control.accept(value);
+      }
+      lock(&self.shortcuts)
+         .iter()
+         .find(|shortcut| shortcut.key == key)
+         .and_then(|shortcut| {
+            imports::shortcut_setting(shortcut, None)
+               .control
+               .accept(value)
+         })
+   }
+
    /// Hands this plugin's secret settings to the logger to scrub, since its
    /// own log lines and errors pass through the same console as JS plugins'.
    fn redact_secrets(&self) {
@@ -233,7 +250,7 @@ impl Shared {
       let secrets = lock(&self.specs)
          .iter()
          .filter_map(|spec| {
-            match imports::setting_of(spec, chosen.get(&spec.key)).control {
+            match spec.current(&chosen) {
                crate::Control::Secret(value) => Some(value),
                _ => None,
             }
@@ -251,6 +268,7 @@ pub struct Exports {
    ui:            Option<handlers::ui_handler::Guest>,
    menu:          Option<handlers::menu_handler::Guest>,
    click:         Option<handlers::click_handler::Guest>,
+   lens:          Option<handlers::lens_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -290,6 +308,7 @@ impl Exports {
          ui:            optional!(ui_handler),
          menu:          optional!(menu_handler),
          click:         optional!(click_handler),
+         lens:          optional!(lens_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),
@@ -1054,6 +1073,7 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
+            .filter(|name| !crate::js::RETIRED.iter().any(|(old, _)| old == name))
             .map(str::to_owned)
          else {
             continue;
@@ -1142,6 +1162,9 @@ impl Host {
 
    pub fn set_setting(&self, name: &str, key: &str, value: Chosen) {
       let Some(plugin) = self.plugin(name) else {
+         return;
+      };
+      let Some(value) = plugin.shared.accept_setting(key, value) else {
          return;
       };
       lock(&plugin.shared.chosen).insert(key.to_owned(), value.clone());
@@ -1345,8 +1368,13 @@ impl Plugin {
          installed: true,
          header: self.header.clone(),
          settings: specs
-            .iter()
-            .map(|spec| imports::setting_of(spec, chosen.get(&spec.key)))
+            .into_iter()
+            .map(|spec| {
+               Setting {
+                  control: spec.current(&chosen),
+                  ..spec.setting
+               }
+            })
             .chain(
                shortcuts
                   .iter()

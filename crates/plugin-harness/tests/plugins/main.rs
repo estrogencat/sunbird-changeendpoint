@@ -8,6 +8,7 @@
 mod always_expand_roles;
 mod always_super;
 mod anonymise_file_names;
+mod better_folders;
 mod bigger_stream_preview;
 mod block_keywords;
 mod blur_nsfw;
@@ -30,7 +31,9 @@ mod gif_paste;
 mod gif_shuffle;
 mod global_badges;
 mod hide_composer_buttons;
+mod hide_media;
 mod ignore_calls;
+mod image_zoom;
 mod member_count;
 mod message_latency;
 mod message_logger;

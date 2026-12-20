@@ -462,6 +462,8 @@ pub struct Update {
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct Listed {
    pub name:        String,
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub version:     Option<String>,
    pub description: String,
    #[serde(default)]
    pub warning:     Option<String>,
@@ -656,13 +658,19 @@ fn load_catalog() -> Catalog {
    let fetched = crate::fetch::get(&format!("{}plugins/index.json", assets()))
       .map_err(|err| err.to_string())
       .and_then(|body| serde_json::from_slice::<Vec<Listed>>(&body).map_err(|err| err.to_string()));
-   let releases = crate::plugin_registry::fetch();
+   let mut releases = crate::plugin_registry::fetch();
    let fetched = if releases.names.is_empty() {
       fetched
    } else {
       let mut listed = fetched.unwrap_or_default();
       listed.retain(|item| !releases.names.contains(&item.name));
-      listed.extend(releases.available.into_values().map(|release| release.item));
+      releases.unconfirmed.append(&mut releases.available);
+      listed.extend(
+         releases
+            .unconfirmed
+            .into_values()
+            .map(|release| release.item),
+      );
       listed.sort_by(|a, b| a.name.cmp(&b.name));
       Ok(listed)
    };

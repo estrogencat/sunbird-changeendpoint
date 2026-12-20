@@ -42,6 +42,8 @@ pub enum Target {
    View(usize),
    Settings,
    Overlays,
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   Lens,
 }
 
 /// Work for [`with_app`], handed the live `&mut App`.

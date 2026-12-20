@@ -440,6 +440,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "lens-handler",
+         grant:   None,
+         methods: &["lens_changed"],
+         items:   quote! {
+            /// The zoom and size the wheel left the lens of
+            /// `add_image_lens` at, as the press on the picture ended.
+            async fn lens_changed(_tag: Tag, _zoom: f64, _size: f64) {}
+         },
+         forward: quote! {
+            impl #handlers::lens_handler::Guest for SunbirdExports {
+               async fn lens_changed(tag: u32, zoom: f64, size: f64) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::lens_changed(tag, zoom, size).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "menu-handler",
          grant:   None,
          methods: &["menu_action_visible", "menu_children", "menu_action"],
@@ -1227,7 +1247,11 @@ pub fn tag(input: TokenStream) -> TokenStream {
 /// A plugin's settings page as a struct.
 ///
 /// `bool` fields are switches, `String` fields text (`multiline` or
-/// `secret`), `f64` numbers, and `#[derive(Choice)]` enums selects. Each field
+/// `secret` or `color` for "#rrggbb"), `f64` numbers (add `min`, `max` and
+/// optionally `step` for a slider), and `#[derive(Choice)]` enums selects.
+/// A Vec of choices is a multiselect. A () field is a notice (optionally
+/// `danger`) and needs no default. Sliders, colors, multiselects and notices
+/// require `min_sunbird: "2026.12.19.2012"` or newer. Each field
 /// takes `#[setting(key = "..", title = "..", description = "..", default =
 /// ..)]`, and the key is where the value is saved.
 #[proc_macro_derive(Settings, attributes(setting))]

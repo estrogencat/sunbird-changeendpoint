@@ -566,8 +566,10 @@ pub fn placed(shell: &str, token: &str, log: &str) -> Result<Report, Error> {
 }
 
 /// A real id holds the millisecond it was made in above its low 22 bits, and
-/// the harness counts its ids up from far below that.
-const MADE: u32 = 22;
+/// Discord made its first server months after its 2015 epoch, so every real
+/// one sits past 1 << 52 (12 days in). The harness counts its ids up from
+/// 1 << 50.
+const MADE: u32 = 52;
 
 /// Presses every button of every plugin that is on, and fails where a plugin
 /// then holds an error or a hook no longer stands.

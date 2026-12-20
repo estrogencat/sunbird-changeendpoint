@@ -46,6 +46,8 @@ pub mod folder_icon;
 #[cfg(desktop_locators)]
 pub mod elements;
 #[cfg(desktop_locators)]
+pub mod mouse_input;
+#[cfg(desktop_locators)]
 pub mod paint;
 #[cfg(desktop_locators)]
 pub mod folder_toggle;
@@ -82,6 +84,8 @@ pub mod modal;
 pub mod menu;
 #[cfg(desktop_locators)]
 pub mod pending;
+#[cfg(x86_desktop)]
+pub mod picture_draw;
 #[cfg(desktop_locators)]
 pub mod profile_roles;
 #[cfg(desktop_locators)]
@@ -1284,6 +1288,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "mouse input",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let found = gpui::keystroke_dispatch(ix)?;
+            mouse_input::mouse_input(ix, found.dispatch, found.key_down.tag)
+               .map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "selectable text",
       families: DESKTOP,
       // The layouts are read off x86-64 `movups` copies.
@@ -1973,6 +1989,48 @@ pub const LOCATORS: &[Locator] = &[
          hookable(ix, found.build)?;
          Ok(format!("{found:x?}"))
       },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "picture arguments",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            paint::picture(ix, paint::paints(ix)?.image).map(|found| format!("{found:?}"))
+         })
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
+      name:     "picture draw",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+            return Ok("drawn without Direct3D".to_owned());
+         }
+         picture_draw::picture_draw(ix, &mana_theme::scene_draw(ix)?).and_then(|found| {
+            Ok(format!(
+               "{}, pictures +{:#x}, sampler +{:#x}",
+               hookable(ix, found.draw)?,
+               found.pictures,
+               found.sampler
+            ))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "hidden cursor",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || media_viewer::hidden_cursor(ix).map(|tag| tag.to_string()))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "media viewer zoom",
+      families: DESKTOP,
+      run:      |ix| on_profiles_target(ix, || hookable(ix, media_viewer::set_zoom(ix)?)),
    },
    #[cfg(desktop_locators)]
    Locator {

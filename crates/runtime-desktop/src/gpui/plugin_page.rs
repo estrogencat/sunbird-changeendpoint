@@ -15,6 +15,8 @@ use std::{
 use phoenix_runtime::{
    Chosen,
    Control,
+   PageEvent,
+   PageNode,
 };
 
 use super::{
@@ -22,6 +24,7 @@ use super::{
    DesktopCompat,
    run,
    supports_accessories,
+   themes,
 };
 use crate::modal::{
    ChoiceOption,
@@ -37,7 +40,15 @@ static RECORDING: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 /// The page the last gear or info icon opened and its plugin, rebuilt after
 /// each change on it.
-static PLUGIN_PAGE: Mutex<Option<(u64, String)>> = Mutex::new(None);
+static PLUGIN_PAGE: Mutex<Option<PluginPage>> = Mutex::new(None);
+
+#[derive(Clone)]
+struct PluginPage {
+   id:   u64,
+   tree: u64,
+   name: String,
+}
+
 /// The plugin and setting key whose dropdown is open on a plugin's page.
 static OPEN_SELECT: Mutex<OpenSelect> = Mutex::new(OpenSelect {
    opened: 0,
@@ -65,27 +76,35 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
       open.opened += 1;
       open.select = None;
    }
-   if let Some(spec) = page(name) {
+   let tree = themes::next_tree();
+   if let Some(spec) = page(name, tree) {
       crate::modal::prime_page(&spec, app, window);
-      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) =
-         Some((crate::modal::open_page(spec), name.to_owned()));
+      let free = Arc::new(move || crate::modal::recycle_page_later(None, &[tree]));
+      let id = crate::modal::open_page_freeing(spec, free);
+      *PLUGIN_PAGE.lock().unwrap_or_else(PoisonError::into_inner) = Some(PluginPage {
+         id,
+         tree,
+         name: name.to_owned(),
+      });
    }
 }
 
 /// The open plugin page's id, if it is `name`'s. A press handled after
 /// another plugin's page opened must leave that page alone.
-fn page_id(name: &str) -> Option<u64> {
+fn page_id(name: &str) -> Option<(u64, u64)> {
    PLUGIN_PAGE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .as_ref()
-      .filter(|(_, owner)| owner == name)
-      .map(|(id, _)| *id)
+      .filter(|page| page.name == name)
+      .map(|page| (page.id, page.tree))
 }
 
 /// Shows `name`'s page again with what changed, and the cards under it.
 pub(super) fn refresh(name: &str) {
-   if let (Some(id), Some(spec)) = (page_id(name), page(name)) {
+   if let Some((id, tree)) = page_id(name)
+      && let Some(spec) = page(name, tree)
+   {
       crate::modal::replace_page(id, spec);
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -114,7 +133,7 @@ fn page_button(
 
 /// A plugin's modal: what it is and reaches, its actions, and its settings
 /// while it is on.
-fn page(name: &str) -> Option<PageModalSpec> {
+fn page(name: &str, tree: u64) -> Option<PageModalSpec> {
    let plugin = phoenix_runtime::plugins()
       .into_iter()
       .find(|p| p.name == name)?;
@@ -139,8 +158,13 @@ fn page(name: &str) -> Option<PageModalSpec> {
    }
    if plugin.state.is_on() {
       sections.push(ModalSection::Settings);
-      for setting in &plugin.settings {
-         sections.push(setting_section(&plugin.name, setting));
+      for (index, setting) in (1..).zip(&plugin.settings) {
+         sections.push(setting_section(
+            &plugin.name,
+            setting,
+            tree,
+            index * themes::KEYS,
+         ));
       }
    } else {
       sections.push(ModalSection::Text {
@@ -214,7 +238,9 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
    }
    let name = plugin.name.clone();
    actions.push(page_button("Remove", true, move || {
-      let Some(id) = page_id(&name) else { return };
+      let Some((id, _)) = page_id(&name) else {
+         return;
+      };
       let name = name.clone();
       // The page worker also handles the confirmation buttons.
       std::thread::spawn(move || {
@@ -254,8 +280,15 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
 }
 
 /// One setting on a plugin's modal. Each change shows the page again.
-fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSection {
+fn setting_section(
+   plugin: &str,
+   setting: &phoenix_runtime::Setting,
+   tree: u64,
+   node: u32,
+) -> ModalSection {
    let (plugin, key) = (plugin.to_owned(), setting.key.clone());
+   let labelled =
+      |title, control| themes::labelled(node, title, setting.description.as_deref(), control);
    match &setting.control {
       Control::Switch(checked) => {
          ModalSection::Switch {
@@ -293,36 +326,45 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
             danger: *danger,
          }
       },
-      Control::Text(value) => {
-         ModalSection::Field {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.clone(),
-            keep_text:   false,
-            multiline:   setting.multiline,
-            on_change:   Arc::new(move |text| {
-               phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(text));
-            }),
-         }
+      Control::Text(value) => field_section(plugin, setting, value.clone()),
+      Control::Slider {
+         value,
+         min,
+         max,
+         step,
+      } if themes::can_slide(*min, *max, *step) => {
+         let (min, max, step) = (*min, *max, *step);
+         let slider = themes::slider(node, *value, min, max, step);
+         tree_section(
+            &plugin,
+            setting,
+            tree,
+            labelled(format!("{}   {value}", setting.title), slider),
+            move |text| {
+               let value = text.parse::<f64>().ok()?;
+               value
+                  .is_finite()
+                  .then(|| Chosen::Number(themes::snap_step(value, min, max, step)))
+            },
+         )
       },
-      Control::Number(value) => {
-         ModalSection::Field {
-            id:          format!("sunbird-set-{plugin}-{key}"),
-            label:       setting.title.clone(),
-            description: setting.description.clone(),
-            initial:     value.to_string(),
-            keep_text:   false,
-            multiline:   false,
-            // Text that is not a number yet waits for the next change.
-            on_change:   Arc::new(move |text| {
-               if let Ok(number) = text.trim().parse::<f64>()
-                  && number.is_finite()
-               {
-                  phoenix_runtime::set_setting(&plugin, &key, Chosen::Number(number));
-               }
-            }),
-         }
+      Control::Color(value) => {
+         let swatch = themes::color(node, value.clone(), [0; 3]);
+         tree_section(
+            &plugin,
+            setting,
+            tree,
+            labelled(setting.title.clone(), swatch),
+            |text| {
+               let text = text.trim();
+               let digits = text.strip_prefix('#').unwrap_or(text);
+               // The host checks the digits. "#123" on the way to "#123456" must not apply.
+               (digits.len() == 6).then(|| Chosen::Text(format!("#{digits}")))
+            },
+         )
+      },
+      Control::Number(value) | Control::Slider { value, .. } => {
+         field_section(plugin, setting, value.to_string())
       },
       Control::Secret(value) => {
          let owner = plugin.clone();
@@ -338,6 +380,63 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
             editor:      None,
          }
       },
+   }
+}
+
+/// A text or number field, also for a slider this build cannot draw.
+fn field_section(
+   plugin: String,
+   setting: &phoenix_runtime::Setting,
+   initial: String,
+) -> ModalSection {
+   let key = setting.key.clone();
+   let numeric = !matches!(setting.control, Control::Text(_));
+   ModalSection::Field {
+      id: format!("sunbird-set-{plugin}-{key}"),
+      label: setting.title.clone(),
+      description: setting.description.clone(),
+      initial,
+      keep_text: false,
+      multiline: !numeric && setting.multiline,
+      on_change: Arc::new(move |text| {
+         let chosen = if numeric {
+            let Ok(number) = text.trim().parse::<f64>() else {
+               return;
+            };
+            if !number.is_finite() {
+               return;
+            }
+            Chosen::Number(number)
+         } else {
+            Chosen::Text(text)
+         };
+         phoenix_runtime::set_setting(&plugin, &key, chosen);
+      }),
+   }
+}
+
+/// Slider and swatch events run on the page worker. A late drag must
+/// leave a newly opened page alone, even if it belongs to the same plugin.
+fn tree_section(
+   plugin: &str,
+   setting: &phoenix_runtime::Setting,
+   tree: u64,
+   root: PageNode,
+   read: impl Fn(&str) -> Option<Chosen> + Send + Sync + 'static,
+) -> ModalSection {
+   let (plugin, key) = (plugin.to_owned(), setting.key.clone());
+   ModalSection::Tree {
+      page: tree,
+      root,
+      on_event: Arc::new(move |event| {
+         if let PageEvent::Typed(_, text) = event
+            && page_id(&plugin).is_some_and(|(_, current)| current == tree)
+            && let Some(value) = read(&text)
+         {
+            phoenix_runtime::set_setting(&plugin, &key, value);
+            refresh(&plugin);
+         }
+      }),
    }
 }
 
@@ -363,9 +462,9 @@ pub fn refresh_open() {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-   if let Some((id, name)) = current {
+   if let Some(PluginPage { id, name, tree }) = current {
       crate::modal::page_work(move || {
-         if let Some(spec) = page(&name) {
+         if let Some(spec) = page(&name, tree) {
             crate::modal::replace_page(id, spec);
          }
       });
@@ -579,6 +678,28 @@ mod tests {
    }
 
    #[test]
+   fn color_uses_the_theme_swatch_and_field() {
+      let setting = phoenix_runtime::Setting {
+         key:         "accent".into(),
+         title:       "Accent".into(),
+         description: Some("Highlight".into()),
+         control:     phoenix_runtime::Control::Color("#123abc".into()),
+         multiline:   false,
+      };
+      let super::ModalSection::Tree { root, page, .. } = setting_section("test", &setting, 7, 8)
+      else {
+         panic!("color needs a tree");
+      };
+      assert_eq!(page, 7);
+      assert_eq!(root.children.len(), 3);
+      assert!(matches!(
+         root.children[2].kind,
+         phoenix_runtime::PageKind::Row { .. }
+      ));
+      assert_eq!(root.children[2].children.last().unwrap().key, 9);
+   }
+
+   #[test]
    fn secrets_start_collapsed_and_only_expose_presence() {
       for value in ["", "example"] {
          let setting = phoenix_runtime::Setting {
@@ -588,7 +709,7 @@ mod tests {
             control:     phoenix_runtime::Control::Secret(value.into()),
             multiline:   false,
          };
-         assert!(matches!(setting_section("test", &setting),
+         assert!(matches!(setting_section("test", &setting, 0, 0),
             super::ModalSection::Secret { set, editor: None, .. } if set != value.is_empty()));
       }
    }

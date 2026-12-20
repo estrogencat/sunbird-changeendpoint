@@ -27,6 +27,7 @@ use crate::{
    DmSectionSpec,
    Gesture,
    IconSpec,
+   ImageLens,
    MenuTarget,
    PickedGif,
    TapModifiers,
@@ -448,6 +449,56 @@ pub fn clicked(message: &str) -> bool {
    }
    lease.end();
    taken
+}
+
+type Lens = (u64, Weak<Session>, u32, ImageLens);
+
+/// The image lenses plugins have, the last of which the platform shows.
+static LENSES: Mutex<Vec<Lens>> = Mutex::new(Vec::new());
+
+pub(crate) fn add_lens(
+   id: u64,
+   session: Weak<Session>,
+   tag: u32,
+   lens: ImageLens,
+) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut lenses = lock(&LENSES);
+   platform.image_lens(Some((id, lens))).map_err(refusal)?;
+   lenses.push((id, session, tag, lens));
+   drop(lenses);
+   Ok(())
+}
+
+pub(crate) fn remove_lens(id: u64) {
+   let mut lenses = lock(&LENSES);
+   let active = lenses.last().is_some_and(|(held, ..)| *held == id);
+   lenses.retain(|(held, ..)| *held != id);
+   if active && let Some(platform) = crate::platform() {
+      let _ = platform.image_lens(lenses.last().map(|&(id, .., lens)| (id, lens)));
+   }
+}
+
+pub fn lens_changed(id: u64, zoom: f64, size: f64) {
+   let Some((held, session, tag, lens)) = lock(&LENSES).last().cloned() else {
+      return;
+   };
+   if held != id
+      || (lens.zoom.to_bits() == zoom.to_bits() && lens.size.to_bits() == size.to_bits())
+   {
+      return;
+   }
+   let Some(session) = session.upgrade() else {
+      return;
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         let Some(handler) = instance.lens.as_ref() else {
+            return Ok(());
+         };
+         handler.call_lens_changed(accessor, tag, zoom, size).await
+      })
+   }));
 }
 
 fn lease_of(message: &str) -> Lease {

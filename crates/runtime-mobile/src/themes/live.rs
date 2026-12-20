@@ -71,8 +71,8 @@ const STEP: Duration = Duration::from_millis(1500);
 /// was just told about, before it counts as a theme a pulse would replace.
 const SETTLE: Duration = Duration::from_millis(300);
 
-/// The system appearance from the last `@appearance`: 0 before one, 1 dark,
-/// 2 light.
+/// The system appearance from the last `@appearance` or `UIKit` read: 0 before
+/// one, 1 dark, 2 light.
 static APPEARANCE: AtomicU8 = AtomicU8::new(0);
 
 fn keep(dark: bool) {
@@ -211,7 +211,7 @@ pub fn tick(tables: &Tables) {
       && BASE.swap(cell.base, Ordering::AcqRel) != cell.base
    {
       // The Themes page says when the theme has no colors for this base.
-      crate::settings::refresh();
+      crate::settings::repaint();
    }
    if !busy {
       WAKE_ON_RENDER.store(false, Ordering::Release);
@@ -252,21 +252,15 @@ impl Live {
             }
          },
          Step::Away(pulse) => {
-            if let Some(cell) = cell.filter(|cell| cell.base != pulse.from) {
-               let dark = system_dark().unwrap_or(pulse.dark);
-               // The system took the other appearance meanwhile, so the key
-               // stays where it went.
-               let to = if dark == pulse.dark {
-                  pulse.from
-               } else {
-                  cell.base
-               };
-               appear(dark);
+            if cell.is_some_and(|cell| cell.base != pulse.from) {
+               // Back to the appearance the pulse started from, whatever the
+               // system says now.
+               appear(pulse.dark);
                let deadline = now + STEP;
                wake_by(deadline);
                self.step = Step::Back {
                   pulse: Pulse { deadline, ..pulse },
-                  to,
+                  to:    pulse.from,
                };
             } else if now >= pulse.deadline {
                log::warn!(
@@ -331,10 +325,13 @@ impl Live {
       let Some(cell) = cell else {
          return;
       };
-      // Guessing would flip a user who pinned a theme against the system's
-      // appearance, so without it the change waits on a restart.
-      let Some(dark) = system_dark() else {
-         log::info!("themes: the system appearance is unknown, so the change shows on restart");
+      // Without the system's appearance (iOS until UIKit answers), a plain
+      // base says which one the guest shows, and the pulse returns to it.
+      let held = |dark| plain(dark).index() == usize::from(cell.base);
+      let Some(dark) =
+         system_dark().or_else(|| [true, false].into_iter().find(|&dark| held(dark)))
+      else {
+         log::warn!("themes: the system appearance is unknown, so the change shows on restart");
          self.pending = true;
          return;
       };
@@ -350,7 +347,7 @@ impl Live {
             let shown = Base::ALL
                .get(usize::from(cell.base))
                .map_or_else(|| format!("base {}", cell.base), |base| format!("{base:?}"));
-            log::info!(
+            log::warn!(
                "themes: Discord shows {shown} where the system appearance gives {:?}, so the \
                 change shows after a restart",
                plain(dark)
@@ -445,11 +442,61 @@ fn system_dark() -> Option<bool> {
       keep(dark);
       return Some(dark);
    }
+   // The answer lands after this returns, so the next call has it.
+   #[cfg(target_os = "ios")]
+   ask_ios();
    match APPEARANCE.load(Ordering::Relaxed) {
       1 => Some(true),
       2 => Some(false),
       _ => None,
    }
+}
+
+/// Reads the screen's interface style on the main queue, where `UIKit`'s
+/// traits are valid. The screen's, since a window's follows any style the app
+/// overrides it with.
+#[cfg(target_os = "ios")]
+fn ask_ios() {
+   use std::{
+      ffi::c_void,
+      ptr,
+   };
+
+   use crate::{
+      bridge::ios::{
+         _dispatch_main_q,
+         dispatch_async_f,
+      },
+      objc::{
+         Id,
+         class,
+         objc_autoreleasePoolPop,
+         objc_autoreleasePoolPush,
+         send,
+      },
+   };
+
+   extern "C" fn read(_: *mut c_void) {
+      // SAFETY: popped below on the same thread.
+      let pool = unsafe { objc_autoreleasePoolPush() };
+      // A message to nil answers nil or 0, so a missing UIKit reads as
+      // unspecified.
+      let screen = send!(class(c"UIScreen"), "mainScreen"; Id);
+      let traits = send!(screen, "traitCollection"; Id);
+      let style = send!(traits, "userInterfaceStyle"; isize);
+      // SAFETY: the pool pushed above.
+      unsafe { objc_autoreleasePoolPop(pool) };
+      // `UIUserInterfaceStyleLight` and `UIUserInterfaceStyleDark`.
+      match style {
+         1 => keep(false),
+         2 => keep(true),
+         _ => {},
+      }
+   }
+
+   // SAFETY: the main queue lives as long as the process, and `read` takes no
+   // context.
+   unsafe { dispatch_async_f(&raw const _dispatch_main_q, ptr::null_mut(), read) };
 }
 
 /// Has the guest dispatch again by `at`, whether it renders or not.

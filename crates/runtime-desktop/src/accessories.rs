@@ -901,12 +901,17 @@ unsafe extern "C" fn render_row_detour(
 }
 
 /// Wraps the row `sret` rendered for `message_id` with the accessories
-/// plugins returned for it.
+/// plugins returned for it, then listens for clicks on all of it, so a click
+/// on an accessory reaches plugins as a click on its message.
 fn decorate(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
+   add_accessories(sret, message_id, render);
    double_click::wrap_row(sret, message_id);
+}
+
+fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderContext) {
    if !active() {
       return;
    }

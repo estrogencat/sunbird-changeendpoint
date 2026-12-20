@@ -290,12 +290,21 @@ unsafe fn enter(call: &Call) -> Leave {
    let mut leave = Leave::default();
    let inspecting = inspecting();
    let styling = sheet(lays_out).is_some();
-   if adding() || !(inspecting || styling) {
+   let lensing = super::lensing();
+   if adding() || !(inspecting || styling || lensing) {
       return leave;
    }
    let [window, _, env, ..] = call.x;
    // SAFETY: the closure whose first word is the `Div` being laid out.
    let div = if env == 0 { ptr::null_mut() } else { unsafe { *(env as *const *mut u8) } };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if lensing
+      // SAFETY: as above.
+      && let Some((interactivity, name)) = unsafe { own_name(window, div) }
+   {
+      // SAFETY: as above, with what the `Div` boxes.
+      unsafe { super::lens::lay_out(window, div, interactivity, name) };
+   }
    // SAFETY: Discord's live window and the `Div` it is laying out.
    let lit = inspecting && unsafe { inspect(window, div) };
    if styling {
@@ -348,6 +357,45 @@ unsafe fn lay_out(leave: &mut Leave, window: usize, div: *mut u8) {
    {
       // SAFETY: Discord's live window and the `Div` being laid out.
       unsafe { style(found, window, div, depth) };
+   }
+}
+
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+/// The `Interactivity` of `div` and the name of its own ID, if it has both.
+///
+/// # Safety
+/// `window` is the live window laying out `div`, which is null or live.
+unsafe fn own_name<'a>(window: usize, div: *mut u8) -> Option<(*mut u8, &'a [u8])> {
+   let found = FOUND.get().filter(|_| !div.is_null())?;
+   // SAFETY: as `style` reads them, from the `Div` being laid out.
+   let interactivity = unsafe {
+      div.add(found.gpui.div.interactivity)
+         .cast::<*mut u8>()
+         .read_unaligned()
+   };
+   // SAFETY: the live `Interactivity` the `Div` boxes.
+   if interactivity.is_null() || unsafe { *interactivity.add(found.layout.element_id) } == NO_ID {
+      return None;
+   }
+   // SAFETY: the caller's live window, whose ID stack ends in the `Div`'s.
+   let stack = unsafe { found.stack(window) }?;
+   Some((interactivity, stack.name(stack.len().checked_sub(1)?)?))
+}
+
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+/// The base style of the `Div` whose `Interactivity` is `interactivity`.
+///
+/// # Safety
+/// `interactivity` is a live `Div`'s.
+pub(super) unsafe fn base_style(interactivity: *mut u8) -> Option<Style> {
+   let found = FOUND.get()?;
+   // SAFETY: the `Div`'s base style, as `style` reads it.
+   unsafe {
+      let base = interactivity
+         .add(found.styles.style)
+         .cast::<*mut u8>()
+         .read_unaligned();
+      Boxed::open(base, found).map(|boxed| boxed.style)
    }
 }
 

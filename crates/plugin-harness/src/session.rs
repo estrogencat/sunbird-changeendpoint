@@ -123,6 +123,15 @@ pub struct Session {
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
+      Self::start_with_storage(paths, host, name, None)
+   }
+
+   pub(crate) fn start_with_storage(
+      paths: &Paths,
+      host: Host,
+      name: &str,
+      storage: Option<&str>,
+   ) -> Result<Self, Error> {
       let read = |path: &Path| {
          fs::read(path).map_err(|source| {
             Error::Io {
@@ -146,6 +155,14 @@ impl Session {
       };
       fs::create_dir_all(&store).map_err(made)?;
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
+
+      if let Some(storage) = storage {
+         let dir = home.join("storage");
+         let path = dir.join(format!("{name}.json"));
+         fs::create_dir_all(dir)
+            .and_then(|()| fs::write(&path, storage))
+            .map_err(|source| Error::Io { path, source })?;
+      }
 
       RECORDER.run_as(host);
 
@@ -198,10 +215,18 @@ impl Session {
    /// `false` when the build has no such event or its handler refused the
    /// payload.
    pub fn receive(&self, frame: &str) -> Result<bool, Error> {
-      // SAFETY: the stand-in reads `len` bytes of the frame and keeps none.
-      let taken = unsafe { (self.receive)(frame.as_ptr(), frame.len()) };
+      let taken = dispatch(self.receive, frame);
       self.wait()?;
       Ok(taken)
+   }
+
+   /// Also usable on a query worker, where waiting for the plugin would
+   /// wait for that very query.
+   pub(crate) fn delivery(&self, frame: String) -> Box<dyn FnOnce() + Send> {
+      let receive = self.receive;
+      Box::new(move || {
+         dispatch(receive, &frame);
+      })
    }
 
    /// The oldest payload Discord took and this has not returned yet, as the
@@ -226,6 +251,11 @@ impl Session {
    pub fn kept(&self) -> BTreeSet<String> {
       RECORDER.kept()
    }
+}
+
+fn dispatch(receive: Receive, frame: &str) -> bool {
+   // SAFETY: the stand-in stays loaded and reads the frame only during the call.
+   unsafe { receive(frame.as_ptr(), frame.len()) }
 }
 
 impl Drop for Session {

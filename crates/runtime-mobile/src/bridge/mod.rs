@@ -142,8 +142,13 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    {
       phoenix_runtime::remote::record(&crate::debug::Trace::HostCall { module, method });
    }
-   if haptics_disabled() && crate::host::is_module(head, crate::host::Module::Haptics) {
-      return Action::Drop;
+   if crate::host::is_module(head, crate::host::Module::Haptics) {
+      crate::settings::observe_haptic(head, frame);
+      return if haptics_disabled() {
+         Action::Drop
+      } else {
+         Action::Pass
+      };
    }
    if crate::settings::theme::wants(head) {
       let frame = frame();

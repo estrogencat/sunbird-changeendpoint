@@ -16,6 +16,7 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -80,6 +81,69 @@ pub fn avatar_viewer(ix: &Index<'_>) -> Found<AvatarViewer> {
       copy,
       save,
    })
+}
+
+/// GPUI's cursor names in discriminant order. The unset style is a sentinel
+/// (0xff on Linux), so it says nothing about the last valid cursor.
+pub fn hidden_cursor(ix: &Index<'_>) -> Found<u8> {
+   let tags = ix
+      .text(b"Arrow IBeam Crosshair ")
+      .into_iter()
+      .filter_map(|start| cursor_tag(ix.image.read(start, 512)?))
+      .collect::<Vec<_>>();
+   crate::one("CursorStyle::None", &tags)
+}
+
+fn cursor_tag(names: &[u8]) -> Option<u8> {
+   let end = names.windows(5).position(|part| part == b" None")?;
+   let mut count = 0u8;
+   for name in names[..end].split(|&byte| byte == b' ') {
+      if !name.first()?.is_ascii_uppercase() || !name.iter().all(u8::is_ascii_alphabetic) {
+         return None;
+      }
+      count = count.checked_add(1)?;
+   }
+   Some(count)
+}
+
+/// The file of the viewer's own view.
+const VIEW_FILE: &str = "src/viewer/view.rs";
+
+/// `fn(&mut Viewer, scale: f32, anchor: &Option<Point<Pixels>>, &mut
+/// Context)`, which every way to zoom the whole picture ends in: the one
+/// function of the view's file that tests its anchor.
+pub fn set_zoom(ix: &Index<'_>) -> Found<usize> {
+   // Win64 counts the scale among the arguments, System V apart from them.
+   let anchor = match ix.isa {
+      Isa::X86_64 { win64 } => ix.isa.arg(if win64 { 2 } else { 1 }),
+      _ => return Err("the anchor is read off x86-64 only".to_owned()),
+   }
+   .ok_or("no argument registers")?;
+   let zoom = ix
+      .source(VIEW_FILE)
+      .filter(|func| {
+         let mut kept = None;
+         func.steps().iter().any(|step| {
+            match step.op {
+               Op::Move { dst, src } if src == anchor && kept.is_none() => kept = Some(dst),
+               Op::CmpMem {
+                  base,
+                  offset: 0,
+                  size: 4,
+                  value: 1,
+               } => return Some(base) == kept,
+               _ => {},
+            }
+            false
+         })
+      })
+      .one("function setting the viewer's zoom")?;
+   // The lens's detour forwards four arguments, all in registers.
+   if crate::locate::stack_arity(ix, &zoom).is_some() {
+      return Err("the viewer's zoom takes more than four arguments".to_owned());
+   }
+   crate::locate::entry_hookable(ix, zoom.start)?;
+   Ok(zoom.start)
 }
 
 const RSI: Reg = 6;
@@ -377,4 +441,19 @@ fn fields<const N: usize>(ix: &Index<'_>, anchor: &[u8], names: [&[u8]; N]) -> F
       *slot = offset;
    }
    Ok(offsets)
+}
+
+#[cfg(test)]
+mod cursor_tests {
+   use super::cursor_tag;
+
+   #[test]
+   fn counts_the_names_before_none() {
+      assert_eq!(
+         cursor_tag(b"Arrow IBeam Crosshair Progress Noneother"),
+         Some(4)
+      );
+      assert_eq!(cursor_tag(b"Arrow IBeam Crosshair Progress"), None);
+      assert_eq!(cursor_tag(b"Arrow IBeam Crosshair \0garbage None"), None);
+   }
 }

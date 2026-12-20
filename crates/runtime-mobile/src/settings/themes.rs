@@ -14,10 +14,15 @@ use serde_json::Value as JsonValue;
 use crate::{
    settings::{
       Field,
-      ICON_FILE,
       ICON_THEMES,
+      Import,
       Press,
+      Search,
       console::log_line,
+      pages::{
+         empty_results,
+         search_section,
+      },
       rows::{
          InputKind,
          button_row,
@@ -29,7 +34,10 @@ use crate::{
          text_field,
          value_row,
       },
-      tree::Tree,
+      tree::{
+         Filter,
+         Tree,
+      },
    },
    themes::{
       self,
@@ -38,49 +46,50 @@ use crate::{
    },
 };
 
-const ICON_LINK: &str = "res://ic_mana_link_plus";
 const ICON_DELETE: &str = "res://ic_mana_trash";
 
 pub fn sections(status: Option<&(String, i64)>) -> Vec<Tree> {
    let listed = looks::list();
    let active = looks::active_file();
-   let mut sections = health_notices(&themes::health());
-   let rows = if listed.is_empty() {
-      vec![button_row("No themes yet", ICON_THEMES, None, false)]
-   } else {
-      listed
-         .iter()
-         .enumerate()
-         .map(|(index, theme)| {
-            let subtitle = theme
-               .description
-               .clone()
-               .or_else(|| theme.author.as_ref().map(|author| format!("By {author}")));
-            switch_row(
-               Some(ICON_THEMES),
-               &theme.name,
-               subtitle.as_deref(),
-               active.as_deref() == Some(theme.file.as_str()),
-               Press::OpenTheme(index),
-               Press::ToggleTheme(index),
-            )
-         })
-         .collect()
-   };
-   sections.push(section("Themes", rows));
-   sections.push(section("Import from a link", vec![text_field(
-      Field::ThemeUrl,
-      Some(ICON_LINK),
-      "https://.../name.theme.css",
-      "",
-      InputKind::Text,
-   )]));
-   sections.push(section("", vec![button_row(
-      "Import a file",
-      ICON_FILE,
-      Some(Press::PickTheme),
-      false,
-   )]));
+   let mut sections = vec![
+      section("", vec![button_row(
+         Import::Theme.title(),
+         ICON_THEMES,
+         Some(Press::OpenImport(Import::Theme)),
+         true,
+      )]),
+      search_section(Search::Themes),
+   ];
+   sections.extend(health_notices(&themes::health()));
+   sections.push(section("Themes", Vec::new()));
+   for (index, theme) in listed.iter().enumerate() {
+      let subtitle = theme
+         .description
+         .clone()
+         .or_else(|| theme.author.as_ref().map(|author| format!("By {author}")));
+      let row = switch_row(
+         Some(ICON_THEMES),
+         &theme.name,
+         subtitle.as_deref(),
+         active.as_deref() == Some(theme.file.as_str()),
+         Press::OpenTheme(index),
+         Press::ToggleTheme(index),
+      );
+      let mut item = section("", vec![row]);
+      item.filter = Some(Filter::Card(
+         theme.name.as_str().into(),
+         subtitle.unwrap_or_default().into_boxed_str(),
+      ));
+      sections.push(item);
+   }
+   sections.push(empty_results(
+      if listed.is_empty() {
+         "No themes yet"
+      } else {
+         "No themes found"
+      },
+      ICON_THEMES,
+   ));
    if let Some((message, color)) = status {
       let mut line = log_line(&[(message.clone(), *color)]);
       line.set(Prop::FONT_FAMILY, None);

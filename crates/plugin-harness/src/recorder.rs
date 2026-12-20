@@ -15,6 +15,7 @@ use std::{
    path::Path,
    str::FromStr,
    sync::{
+      Arc,
       Mutex,
       MutexGuard,
       PoisonError,
@@ -32,6 +33,7 @@ use phoenix_runtime::{
    HeldKeys,
    Here,
    Holding,
+   ImageLens,
    Look,
    LookError,
    MenuTarget,
@@ -86,7 +88,12 @@ use crate::{
 /// The signed-in user every run sees.
 pub const ACCOUNT: u64 = 1;
 
+type Delivery = Box<dyn FnOnce() + Send>;
+
 struct State {
+   query:    Option<[Delivery; 2]>,
+   answer:   Option<Delivery>,
+   drawn:    Option<(u64, Arc<str>)>,
    trace:    Vec<String>,
    /// How many holds were handed out.
    holds:    u64,
@@ -95,8 +102,9 @@ struct State {
    host:     Host,
    /// Menu rows by the menu they sit in, with their labels.
    actions:  Vec<(MenuTarget, String, u64)>,
-   /// The status each scripted Discord request gets.
-   replies:  Vec<(Api, u16)>,
+   /// The status each scripted Discord request gets, and the body when the
+   /// test gave one.
+   replies:  Vec<ScriptedReply>,
    requests: Vec<Api>,
    toasts:   Vec<String>,
    /// The links the plugins opened in the browser.
@@ -113,17 +121,25 @@ struct State {
    /// The parts of Discord the plugins keep hidden, by the host's id.
    hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
-   web:      Vec<(String, u16, Vec<u8>)>,
+   web:      Vec<(String, Response)>,
+   front:    u64,
+   switch:   Option<u64>,
+   parallel: bool,
+   /// The URLs the plugins asked of them, oldest first.
+   fetched:  Vec<String>,
    /// The panel drawn above the account's own, when one is.
    panel:    Option<PanelSpec>,
    /// The custom Home DM list layout when a plugin holds it.
    dm_list:  Option<(u64, DmListLayoutSpec)>,
+   lens:     Option<(u64, ImageLens)>,
    /// The page the plugins last opened, as last drawn.
    page:     Option<(u64, PageSpec)>,
    /// The options the user takes in the pickers still to come.
    picks:    VecDeque<u32>,
    /// Mounted buttons by slot, as last drawn.
    buttons:  Vec<(MountSlot, ButtonSpec, u64)>,
+   /// Mounted pictures by handle, server folder and URL.
+   icons:    Vec<(u64, u64, String)>,
    /// The keys the user holds down.
    held:     HeldKeys,
    discord:  Discord,
@@ -134,6 +150,14 @@ impl State {
       self.holds += 1;
       self.holds
    }
+}
+
+/// A scripted answer to a request to Discord.
+struct ScriptedReply {
+   request: Api,
+   status:  u16,
+   /// The body; `None` takes the one a 200 would hold.
+   body:    Option<Vec<u8>>,
 }
 
 /// The client the plugins believe they run in.
@@ -229,6 +253,9 @@ impl Recorder {
          self.0.lock().unwrap_or_else(PoisonError::into_inner);
       run(state.get_or_insert_with(|| {
          State {
+            query:    None,
+            answer:   None,
+            drawn:    None,
             trace:    Vec::new(),
             holds:    0,
             kept:     BTreeSet::new(),
@@ -245,11 +272,17 @@ impl Recorder {
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
             web:      Vec::new(),
+            front:    ACCOUNT,
+            switch:   None,
+            parallel: false,
+            fetched:  Vec::new(),
             panel:    None,
             dm_list:  None,
+            lens:     None,
             page:     None,
             picks:    VecDeque::new(),
             buttons:  Vec::new(),
+            icons:    Vec::new(),
             held:     HeldKeys::default(),
             discord:  Discord::default(),
          }
@@ -261,8 +294,30 @@ impl Recorder {
       self.with(|state| state.host = host);
    }
 
+   pub fn on_query(&self, deliveries: [Delivery; 2]) {
+      self.with(|state| state.query = Some(deliveries));
+   }
+
+   pub fn before_answer(&self, deliver: Delivery) {
+      self.with(|state| state.answer = Some(deliver));
+   }
+
+   pub fn draw(&self, id: u64, message: String) {
+      self.with(|state| state.drawn = Some((id, message.into())));
+   }
+
    pub fn reply(&self, request: Api, status: u16) {
-      self.with(|state| state.replies.push((request, status)));
+      self.reply_with(request, status, None);
+   }
+
+   pub fn reply_with(&self, request: Api, status: u16, body: Option<Vec<u8>>) {
+      self.with(|state| {
+         state.replies.push(ScriptedReply {
+            request,
+            status,
+            body,
+         });
+      });
    }
 
    /// The id and label of the row the plugins last added to `menu`.
@@ -318,16 +373,54 @@ impl Recorder {
       self.with(|state| state.panel.clone())
    }
 
+   pub fn lens(&self) -> Option<(u64, ImageLens)> {
+      self.with(|state| state.lens)
+   }
+
    pub fn dm_list(&self) -> Option<DmListLayoutSpec> {
       self.with(|state| state.dm_list.as_ref().map(|(_, layout)| layout.clone()))
    }
 
-   pub fn web(&self, url: &str, status: u16, body: Vec<u8>) {
-      self.with(|state| state.web.push((url.to_owned(), status, body)));
+   pub fn web(&self, url: &str, status: u16, body: Vec<u8>, location: Option<&str>) {
+      let reply = Response {
+         status: i32::from(status),
+         headers: location
+            .into_iter()
+            .map(|next| ("Location".to_owned(), next.to_owned()))
+            .collect(),
+         body,
+      };
+      self.with(|state| state.web.push((url.to_owned(), reply)));
+   }
+
+   pub fn switch_on_fetch(&self, user: u64) {
+      self.with(|state| state.switch = Some(user));
+   }
+
+   pub fn accounts(&self, front: u64, parallel: bool) {
+      self.with(|state| {
+         state.front = front;
+         state.parallel = parallel;
+      });
+   }
+
+   pub fn fetched(&self) -> Vec<String> {
+      self.with(|state| state.fetched.clone())
    }
 
    pub fn tweaks(&self) -> Vec<Tweak> {
       self.with(|state| state.tweaks.iter().map(|(_, tweak)| *tweak).collect())
+   }
+
+   pub fn folder_icon(&self, folder: u64) -> Option<String> {
+      self.with(|state| {
+         state
+            .icons
+            .iter()
+            .rev()
+            .find(|(_, id, _)| *id == folder)
+            .map(|(_, _, url)| url.clone())
+      })
    }
 
    pub fn hidden(&self) -> Vec<String> {
@@ -416,31 +509,59 @@ impl Recorder {
 impl Platform for Recorder {
    fn send(&self, request: &Request) -> Result<Response, FetchError> {
       record(format!("http {} {}", request.method, request.url));
-      let answer = self.with(|state| {
+      self.with(|state| {
+         state.fetched.push(request.url.clone());
+         if let Some(user) = state.switch.take() {
+            state.front = user;
+         }
          state
             .web
             .iter()
             .rev()
             .find(|(url, ..)| request.url.starts_with(url))
-            .map(|(_, status, body)| (*status, body.clone()))
-      });
-      let (status, body) = answer.ok_or_else(|| {
-         FetchError::Platform {
-            url:     request.url.clone(),
-            message: "the scenario has no answer".to_owned(),
-         }
-      })?;
-      Ok(Response {
-         status: i32::from(status),
-         headers: Vec::new(),
-         body,
+            .map(|(_, reply)| {
+               Response {
+                  status:  reply.status,
+                  headers: reply.headers.clone(),
+                  body:    reply.body.clone(),
+               }
+            })
+            .ok_or_else(|| {
+               FetchError::Platform {
+                  url:     request.url.clone(),
+                  message: "the scenario has no answer".to_owned(),
+               }
+            })
+      })
+   }
+
+   fn drawn_message(&self, id: u64) -> Option<Arc<str>> {
+      self.with(|state| {
+         let (known, json) = state.drawn.as_ref()?;
+         (state.host.desktop() && *known == id).then(|| Arc::clone(json))
       })
    }
 
    fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
-      self.with(|state| state.discord.save(database))?;
-      phoenix_runtime::store::sqlite(database, sql, args)
+      let after = if sql.contains("FROM messages") {
+         self
+            .with(|state| state.query.take())
+            .map(|[before, after]| {
+               before();
+               after
+            })
+      } else {
+         None
+      };
+      if database.ends_with(format!("{ACCOUNT}/cache.sqlite")) {
+         self.with(|state| state.discord.save(database))?;
+      }
+      let result = phoenix_runtime::store::sqlite(database, sql, args);
+      if let Some(deliver) = after {
+         deliver();
+      }
+      result
    }
 
    fn discord(
@@ -455,36 +576,50 @@ impl Platform for Recorder {
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
+      if let Some(deliver) = self.with(|state| state.answer.take()) {
+         deliver();
+      }
+      // A scripted reply wins, so a scenario can make even the requests the
+      // fake Discord answers itself fail.
+      let scripted = self.with(|state| {
+         state
+            .replies
+            .iter()
+            .rev()
+            .find(|reply| reply.request == request)
+            .map(|reply| (reply.status, reply.body.clone()))
+      });
+      // What the fake Discord answers itself.
       let read = match request {
          Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
          Api::ServerCounts => Some(self.with(|state| state.discord.counted_reply())),
          Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
          _ => None,
       };
-      if let Some(body) = read {
-         return Ok(Response {
-            status: 200,
-            headers: Vec::new(),
-            body,
-         });
-      }
+      let Some((status, body)) = scripted else {
+         if let Some(body) = read {
+            return Ok(Response {
+               status: 200,
+               headers: Vec::new(),
+               body,
+            });
+         }
+         self.with(|state| state.requests.push(request));
+         return Err(DiscordError::NoSession);
+      };
 
       let answer = request.answer();
-      let status = self.with(|state| {
-         let status = state
-            .replies
-            .iter()
-            .rev()
-            .find(|(known, _)| *known == request)
-            .map(|(_, status)| *status);
-         state.requests.push(request);
-         status
-      });
-      let status = status.ok_or(DiscordError::NoSession)?;
+      self.with(|state| state.requests.push(request));
       Ok(Response {
          status:  i32::from(status),
          headers: Vec::new(),
-         body:    if status == 200 { answer } else { Vec::new() },
+         // A body given wins; a plain 200 gets what the fake Discord or the
+         // request's own answer would hold; other statuses come bare.
+         body:    match (status, body) {
+            (_, Some(body)) => body,
+            (200, None) => read.unwrap_or(answer),
+            _ => Vec::new(),
+         },
       })
    }
 
@@ -525,7 +660,11 @@ impl Platform for Recorder {
    }
 
    fn front_account(&self) -> FrontAccount {
-      FrontAccount::User(ACCOUNT)
+      self.with(|state| FrontAccount::User(state.front))
+   }
+
+   fn only_account(&self, user: u64) -> bool {
+      self.with(|state| !state.parallel && state.front == user)
    }
 
    fn init(&self, _ctx: &Ctx<'_>) -> rquickjs::Result<()> {
@@ -634,6 +773,7 @@ impl Platform for Recorder {
    fn unmount(&self, id: u64) {
       record(format!("unmount {id:?}"));
       self.free(&format!("button {id}"));
+      self.with(|state| state.icons.retain(|(held, ..)| *held != id));
    }
 
    fn remove_shortcut(&self, id: u64) {
@@ -772,7 +912,9 @@ impl Platform for Recorder {
       self.asked(
          format!("set_folder_icon {id:?} {folder:?} {url:?}"),
          Host::desktop_ui,
-      )
+      )?;
+      self.with(|state| state.icons.push((id, folder, url.to_owned())));
+      Ok(())
    }
 
    fn add_shortcut(&self, id: u64, shortcut: ShortcutSpec) -> Result<(), UiRefusal> {
@@ -823,6 +965,21 @@ impl Platform for Recorder {
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       record(format!("double_taps {on:?}"));
       self.set("double taps".to_owned(), on);
+      Ok(())
+   }
+
+   fn image_lens(&self, lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
+      if let Some((_, lens)) = lens {
+         self.asked(format!("image_lens {lens:?}"), |host| {
+            match host {
+               Host::Windows => Ok(()),
+               Host::Linux if !lens.nearest => Ok(()),
+               _ => Err(UiRefusal::NotOnThisPlatform),
+            }
+         })?;
+      }
+      self.set("image lens".to_owned(), lens.is_some());
+      self.with(|state| state.lens = lens);
       Ok(())
    }
 

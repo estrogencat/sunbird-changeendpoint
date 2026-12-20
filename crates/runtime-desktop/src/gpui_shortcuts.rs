@@ -108,6 +108,16 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    let original = *ORIGINAL.wait();
    let layout = KEY_DOWN.wait();
    let mut copy = false;
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   // SAFETY: the event this call owns.
+   let lens = unsafe { crate::elements::lens::input(event) };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if matches!(lens, crate::elements::lens::Input::Drop) {
+      // SAFETY: this call takes ownership of the same input the original would
+      // drop.
+      unsafe { (DROP_EVENT.wait())(event) };
+      return (false, true);
+   }
    // SAFETY: the locator validated the live PlatformInput tag and key-down fields.
    if !event.is_null() && unsafe { event.cast::<u32>().read_unaligned() } == layout.tag {
       // SAFETY: key-down owns the string and five modifier bytes at these offsets.
@@ -182,6 +192,11 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    }
    // SAFETY: forwards the host's live window, owned event, and app unchanged.
    let mut result = unsafe { original(window, event, app) };
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   if let crate::elements::lens::Input::PutBack(at) = lens {
+      // SAFETY: the dispatcher's window stays live until it returns.
+      unsafe { crate::elements::lens::put_back(window, at) };
+   }
    // SAFETY: this dispatcher's app stays live until it returns.
    if copy && !result.1 && unsafe { crate::selectable::copy(app) } {
       result.1 = true;

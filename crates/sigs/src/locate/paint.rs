@@ -176,6 +176,63 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    })
 }
 
+/// The arguments of `paint_image` needed to paint the picture again.
+#[cfg(x86_desktop)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Picture {
+   /// The two `&Bounds` it is painted within: what shows of it, and all of it.
+   pub bounds: [usize; 2],
+   /// Its `Arc<RenderImage>`, which the function takes.
+   pub image:  usize,
+}
+
+/// The arguments of `paint_image`, at `image`.
+///
+/// The flag is the one it reads a byte of, and of the two left beside the
+/// window, the bounds and the corners, it reads through the picture but not
+/// through the frame number.
+#[cfg(x86_desktop)]
+pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
+   let steps = ix.func(image)?.steps();
+   let bounds = (1..8)
+      .filter(|&index| reads(ix, &steps, index) == (u16::MAX, true))
+      .collect::<Vec<_>>();
+   let bounds: [usize; 2] = bounds
+      .try_into()
+      .map_err(|found| format!("paint_image's bounds are arguments {found:?}"))?;
+   let regs = regs_of(ix, &steps);
+   let bytes = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         match step.op {
+            Op::Load {
+               base,
+               offset,
+               size: 1,
+               ..
+            } => {
+               match regs[at][usize::from(base)] {
+                  Val::Stack(slot) => stack_arg(ix, slot + offset),
+                  _ => None,
+               }
+            },
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   let gray = only(bytes, "paint_image's gray flag")?;
+   let corners = subject(ix, &steps, "paint_image's corners")?;
+   let pictures = (1..gray)
+      .filter(|index| !bounds.contains(index) && *index != corners)
+      .filter(|&index| reads(ix, &steps, index) != (0, false))
+      .collect::<Vec<_>>();
+   Ok(Picture {
+      bounds,
+      image: crate::one("paint_image's picture", &pictures)?,
+   })
+}
+
 /// The pointer a rule changes in a paint function: the one argument through
 /// which it, or a function it hands it to, reads exactly the 16 bytes of an
 /// `Hsla` or a set of corners. Bounds and a matrix lead to more ([`reads`]).

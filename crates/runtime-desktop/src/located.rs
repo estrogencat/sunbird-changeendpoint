@@ -355,8 +355,23 @@ pub static ELEMENT_SVG: Locator<locate::svg::SvgLayout> = Locator::new("svg::svg
 });
 pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
    Locator::new("paint::paints_shared", |ix| locate::paint::paints(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
+   locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
+});
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
+   Locator::new("mouse_input::mouse_input", |ix| {
+      let found = KEYSTROKE_DISPATCH.get(ix)?;
+      locate::mouse_input::mouse_input(ix, found.dispatch, found.key_down.tag)
+   });
 pub static SCENE_DRAW: Locator<SceneDraw> =
    Locator::new("mana_theme::scene_draw", |ix| mana_theme::scene_draw(ix));
+#[cfg(all(windows, x86_desktop))]
+pub static PICTURE_DRAW: Locator<locate::picture_draw::PictureDraw> =
+   Locator::new("picture_draw::picture_draw", |ix| {
+      locate::picture_draw::picture_draw(ix, &SCENE_DRAW.get(ix)?)
+   });
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static WINDOW_FRAMES: Locator<phoenix_sigs::locate::frames::WindowFrames> =
    Locator::new("frames::window_frames", |ix| {
@@ -413,6 +428,12 @@ pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    Locator::new("media_viewer::avatar_viewer", |ix| {
       media_viewer::avatar_viewer(ix)
    });
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static HIDDEN_CURSOR: Locator<u8> =
+   Locator::new("media_viewer::hidden_cursor", |ix| media_viewer::hidden_cursor(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static VIEWER_ZOOM: Locator<usize> =
+   Locator::new("media_viewer::set_zoom", |ix| media_viewer::set_zoom(ix));
 pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
@@ -535,6 +556,14 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(all(target_os = "linux", x86_desktop))]
       &LINUX_EVENT_LOOP,
       &MESSAGE_CONTEXT_MENU,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &MOUSE_INPUT,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &VIEWER_ZOOM,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &HIDDEN_CURSOR,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &PICTURE,
       &TARGET_MENUS,
       &DM_ROW,
       #[cfg(x86_desktop)]
@@ -566,6 +595,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEWS,
       &PANE_COMMANDS,
       &SCENE_DRAW,
+      #[cfg(all(windows, x86_desktop))]
+      &PICTURE_DRAW,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &WINDOW_FRAMES,
       &AVATAR_VIEWER,

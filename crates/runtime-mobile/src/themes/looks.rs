@@ -108,7 +108,7 @@ pub fn owns_file(owner: &Owner) -> bool {
 pub fn reload() -> Result<(), String> {
    super::show(load_active_spec(&themes_dir(), &config()).as_slice())
       .map_err(|off| off.to_string())?;
-   crate::settings::refresh();
+   crate::settings::repaint();
    Ok(())
 }
 
@@ -154,7 +154,7 @@ fn show(layers: &[ThemeSpec]) {
    if let Err(off) = super::show(layers) {
       log::warn!("themes: {off}");
    }
-   crate::settings::refresh();
+   crate::settings::repaint();
 }
 
 fn forget_saved() {

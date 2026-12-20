@@ -563,6 +563,27 @@ interface ui {
    set-dm-list: func(layout: dm-list-layout) -> result<dm-list, ui-error>;
    /// Asks `click-handler.message-clicked` on each single left click on a message. Desktop only.
    add-message-click: func(tag: u32) -> result<mounted, ui-error>;
+   /// What `add-image-lens` starts each press with.
+   record image-lens {
+      /// How many times as large the lens shows the picture, from 1 to 50.
+      zoom: f64,
+      /// The lens across, in pixels, from 50 to 1000.
+      size: f64,
+      /// Zoom per wheel notch (0.1 to 5). Shift changes the size by 100 times this value.
+      speed: f64,
+      /// Turning the wheel up adds, where it would take away.
+      inverted: bool,
+      square: bool,
+      /// Shows the picture's pixels as they are, unsmoothed, which only Windows can.
+      nearest: bool,
+   }
+
+   /// Shows a lens over the picture open in Discord's media viewer while the left button is down on
+   /// it, with the picture magnified about the pointer, animated ones too. The wheel changes its
+   /// zoom, and its size with Shift held, for that press; `lens-handler.lens-changed` gets where it
+   /// ended. Until the result is dropped the latest lens shows, and the viewer's own zoom is off.
+   /// Windows and Linux x86-64 only.
+   add-image-lens: func(tag: u32, lens: image-lens) -> result<mounted, ui-error>;
    /// The keys held down in Discord's window right now, read from the OS so a click handler sees
    /// them. `none` on phones and macOS.
    keys-held: func() -> option<held-keys>;
@@ -619,6 +640,12 @@ interface click-handler {
    /// Whether this plugin takes a click on `message` from Discord. Every plugin asking hears each
    /// click. Asked on Discord's UI thread, so slow work belongs in `host.defer`.
    message-clicked: func(tag: u32, message: borrow<message>) -> bool;
+}
+
+interface lens-handler {
+   /// The zoom and size a press on the picture ended with, after `add-image-lens`, when the wheel
+   /// changed either.
+   lens-changed: async func(tag: u32, zoom: f64, size: f64);
 }
 
 /// The handlers for rows in the menus that are about one thing rather than a message, apart from

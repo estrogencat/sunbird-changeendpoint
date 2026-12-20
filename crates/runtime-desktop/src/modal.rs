@@ -2236,7 +2236,20 @@ pub fn listens() -> bool {
 /// `vtbl` keeps GPUI from reading or freeing `data`, so it may be any
 /// non-null value.
 pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
-   let (Some(sym), Some(interactivity)) = (DISMISS_SYM.get(), interactivity(div)) else {
+   // SAFETY: the live div owns this interactivity.
+   interactivity(div).is_some_and(|at| unsafe { listen_mouse_down_at(at, data, vtbl) })
+}
+
+/// [`listen_mouse_down`] on a live `Div`'s boxed `Interactivity`.
+///
+/// # Safety
+/// `interactivity` must belong to a live div on the UI thread.
+pub unsafe fn listen_mouse_down_at(
+   interactivity: *mut u8,
+   data: *mut u8,
+   vtbl: &'static RcFnVtbl,
+) -> bool {
+   let Some(sym) = DISMISS_SYM.get() else {
       return false;
    };
    // SAFETY: `interactivity` is the div's live `Interactivity`, and `push`

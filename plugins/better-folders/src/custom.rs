@@ -3,10 +3,11 @@ use std::{
    collections::BTreeMap,
 };
 
-use sunbird::plugin::{
+use sunbird_sdk::Event;
+
+use crate::sunbird::plugin::{
    gateway::{
       Filter,
-      Payload,
       Subscription,
       subscribe,
    },
@@ -31,7 +32,6 @@ use sunbird::plugin::{
       set_folder_icon,
    },
 };
-use sunbird_sdk::Event;
 
 /// How many server names label a folder that has no name of its own.
 const NAMED_SERVERS: usize = 3;
@@ -40,7 +40,7 @@ const NAMED_SERVERS: usize = 3;
 const SETTINGS_UPDATE: &str = "USER_SETTINGS_PROTO_UPDATE";
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
-enum Hook {
+pub(super) enum Hook {
    ReadySupplemental,
    SettingsUpdate,
 }
@@ -197,21 +197,20 @@ async fn read_folders() -> Result<Vec<Folder>, String> {
 
 fn define_settings() {
    let specs = STATE.with_borrow(|state| {
-      state
-         .folders
-         .iter()
-         .map(|folder| {
+      super::Options::specs()
+         .into_iter()
+         .chain(state.folders.iter().map(|folder| {
             Spec {
                key:         key(folder.id),
                title:       folder.title.clone(),
                description: Some(
                   "A link to a picture (http or https) to show in place of this folder's server \
-                   icons. Leave empty for Discord's own."
+                   icons. Leave empty to use the plain icon or server grid."
                      .to_owned(),
                ),
                kind:        Kind::Text(String::new()),
             }
-         })
+         }))
          .collect::<Vec<_>>()
    });
    define(&specs);
@@ -257,7 +256,7 @@ fn apply() {
 
 /// Reads the folders again, retitles the settings when they changed, and
 /// shows the pictures, unless a newer refresh started meanwhile.
-async fn refresh() {
+pub(super) async fn refresh() {
    let started = STATE.with_borrow_mut(|state| {
       state.refreshes += 1;
       state.refreshes
@@ -287,53 +286,32 @@ async fn refresh() {
    apply();
 }
 
-struct CustomFolderIcons;
-
-#[sunbird_sdk::plugin(
-   tags: Hook,
-   grants: [gateway, http],
-   description: "Shows a picture from a link in place of a server folder's grid of server icons (Desktop, links only)",
-   version: "1.0.1",
-   author: "bilgi42",
-   min_sunbird: "2026.12.13.2208",
-)]
-impl Plugin for CustomFolderIcons {
-   async fn init() -> Result<(), String> {
-      let all = Filter {
-         channel: None,
-         guild:   None,
-         author:  None,
-      };
-      // The cache may not hold the account's settings until Discord connects,
-      // and a folder made later arrives as a settings update.
-      let events = [
-         (Hook::ReadySupplemental, Event::ReadySupplemental.name()),
-         (Hook::SettingsUpdate, SETTINGS_UPDATE),
-      ];
-      let subscriptions = events
-         .into_iter()
-         .filter_map(|(tag, event)| {
-            subscribe(tag.into(), event, all)
-               .map_err(|err| {
-                  write(
-                     Level::Warn,
-                     &format!("no refresh on {event}: {}", err.name()),
-                  );
-               })
-               .ok()
-         })
-         .collect();
-      SUBSCRIPTIONS.set(subscriptions);
-      define_settings();
-      refresh().await;
-      Ok(())
-   }
-
-   async fn gateway_event(_tag: Hook, _payload: &Payload) {
-      refresh().await;
-   }
-
-   async fn setting_changed(_key: String, _value: SettingValue) {
-      refresh().await;
-   }
+pub(super) async fn init() {
+   let all = Filter {
+      channel: None,
+      guild:   None,
+      author:  None,
+   };
+   // The cache may not hold the account's settings until Discord connects,
+   // and a folder made later arrives as a settings update.
+   let events = [
+      (Hook::ReadySupplemental, Event::ReadySupplemental.name()),
+      (Hook::SettingsUpdate, SETTINGS_UPDATE),
+   ];
+   let subscriptions = events
+      .into_iter()
+      .filter_map(|(tag, event)| {
+         subscribe(tag.into(), event, all)
+            .map_err(|err| {
+               write(
+                  Level::Warn,
+                  &format!("no refresh on {event}: {}", err.name()),
+               );
+            })
+            .ok()
+      })
+      .collect();
+   SUBSCRIPTIONS.set(subscriptions);
+   define_settings();
+   refresh().await;
 }

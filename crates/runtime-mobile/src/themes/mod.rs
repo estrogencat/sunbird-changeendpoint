@@ -245,6 +245,18 @@ fn luminance(argb: u32) -> f64 {
    0.0722f64.mul_add(blue, 0.7152f64.mul_add(green, 0.2126 * red)) / 255.0
 }
 
+/// The ARGB color the theme showing painted into slot `name`, if any.
+pub fn painted(name: &str) -> Option<u32> {
+   let tables = ready().ok()?;
+   let base = live::base()?;
+   let slot = tables.map.slot_of(name)?;
+   let rgba = {
+      let painted = PAINTED.lock().unwrap_or_else(PoisonError::into_inner);
+      *painted.as_ref()?.tables[base.index()].get(slot)?
+   };
+   Some(from_rgba(rgba).to_argb_u32())
+}
+
 /// A UI batch went to the host.
 pub fn rendered() {
    live::rendered();

@@ -83,8 +83,12 @@ macro_rules! hook {
 }
 
 mod layout;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub mod lens;
 mod paint;
 mod path;
+#[cfg(all(windows, x86_desktop))]
+pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64;
 
@@ -286,11 +290,25 @@ pub fn recorded() -> Recorded {
       .collect::<Vec<_>>();
    elements.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
    Recorded {
-      supported: FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none(),
+      supported: supported(),
       recording: RECORDING.load(Ordering::Acquire),
       lit: LIT.lock().unwrap_or_else(PoisonError::into_inner).clone(),
       elements,
    }
+}
+
+fn supported() -> bool {
+   FOUND.get().is_some() && OFF.lock().unwrap_or_else(PoisonError::into_inner).is_none()
+}
+
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+fn lensing() -> bool {
+   lens::wanted() && supported()
+}
+
+#[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+const fn lensing() -> bool {
+   false
 }
 
 /// Whether the debug shell records or paints containers, which needs the
@@ -362,6 +380,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          {
             return off(format!("paint image did not hook: {err}"));
          }
+         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+         {
+            lens::install(image, ix);
+            #[cfg(windows)]
+            sharp::install(image, ix);
+         }
          let _ = FOUND.set(found);
       },
       Err(err) => off(err),
@@ -388,17 +412,18 @@ impl Found {
 fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let ending = |target| sheet.is_some_and(|sheet| sheet.index.any_ending_in(target));
    let [glyph, picture, svg, quad] = &paint::HOOKS;
+   let lens = lensing();
    [
-      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting()),
+      (&layout::DIV, sheet.is_some_and(lays_out) || inspecting() || lens),
       // The request also reads the rem size, which painted `px` follow.
       (&layout::NODE, ending(Target::Node) || sheet.is_some_and(paints_px)),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text)),
-      (picture, ending(Target::Image) || FOUND.get().is_some_and(|found| {
+      (picture, ending(Target::Image) || lens || FOUND.get().is_some_and(|found| {
          crate::channel_icons::uses_paint_image(found.paints.image)
       })),
       (svg, ending(Target::Icon)),
-      (quad, ending(Target::Box)),
+      (quad, ending(Target::Box) || lens),
    ]
 }
 
@@ -575,6 +600,7 @@ struct Flushed {
    generation: u64,
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
+   lensing:    bool,
 }
 
 impl Flushed {
@@ -610,13 +636,16 @@ impl Flushed {
          _ => false,
       };
       let recording = inspecting();
+      let lensing = lensing();
+      let lens_changed = lensing != self.lensing;
+      self.lensing = lensing;
       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel);
       if same {
-         if recording != self.recording {
+         if recording != self.recording || lens_changed {
             self.recording = recording;
             sync(sheet(|_| true).as_deref().map(Deref::deref));
          }
-         return fonts || lit;
+         return fonts || lit || lens_changed;
       }
       self.recording = recording;
       self.generation += 1;

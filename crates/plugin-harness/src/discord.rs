@@ -3,6 +3,7 @@
 //! plugins' SQL finds them.
 
 use std::{
+   collections::BTreeMap,
    iter,
    path::Path,
 };
@@ -110,11 +111,16 @@ pub struct Discord {
    hidden:    bool,
    /// The language Discord is set to, American English when empty.
    language:  String,
+   /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
+   pub(crate) cached: BTreeMap<String, Vec<u8>>,
    /// The messages a channel shows, oldest first.
    said:      Vec<Said>,
    last_said: u64,
    /// The users the account blocks.
    blocked:   Vec<u64>,
+
+   /// Server folders in the account's settings, in sidebar order.
+   pub folders: Vec<u64>,
 }
 
 struct Said {
@@ -444,6 +450,9 @@ impl Discord {
          bot:          false,
          premium_type: 2,
       })?];
+      for (key, json) in &self.cached {
+         rows.push(Row(Table::Messages, key.clone(), json.clone()));
+      }
       for user in &self.users {
          rows.push(Row::new(Table::Users, cache::key(*user), &cache::User {
             id:            user.to_string(),
@@ -561,6 +570,23 @@ impl Discord {
             &cache::Relationship {
                id:   friend.to_string(),
                kind: 1,
+            },
+         )?);
+      }
+      if !self.folders.is_empty() {
+         #[derive(Serialize)]
+         struct Folder {
+            id: u64,
+         }
+         #[derive(Serialize)]
+         struct Settings {
+            guild_folders: Vec<Folder>,
+         }
+         rows.push(Row::new(
+            Table::Settings,
+            "settings.v2".to_owned(),
+            &Settings {
+               guild_folders: self.folders.iter().map(|&id| Folder { id }).collect(),
             },
          )?);
       }

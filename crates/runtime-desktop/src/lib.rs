@@ -974,6 +974,10 @@ impl Platform for Desktop {
          .map_or(FrontAccount::Untracked, FrontAccount::User)
    }
 
+   fn only_account(&self, user: u64) -> bool {
+      clients::only(user)
+   }
+
    fn runs_account(&self, user: u64) -> bool {
       clients::runs(user)
    }
@@ -1397,6 +1401,11 @@ impl Platform for Desktop {
 
    fn command_removed(&self, id: u64) {
       commands::remove_wasm(id);
+   }
+
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   fn image_lens(&self, lens: Option<(u64, phoenix_runtime::ImageLens)>) -> Result<(), UiRefusal> {
+      elements::lens::set(lens)
    }
 
    fn message_clicks(&self, on: bool) -> Result<(), UiRefusal> {
