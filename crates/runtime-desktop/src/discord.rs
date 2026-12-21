@@ -742,19 +742,34 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
          let fields = unsafe { fields(req, installed.request) };
          // SAFETY: as above, and `self_ptr` is the transport sending it.
          unsafe { outgoing::observe(self_ptr, req, &fields) };
-         observe(&fields.method, &fields.url, &fields.headers, fields.body)
+         let stale = (fields.method == "GET")
+            .then(|| crate::attachment_links::wait_for(&fields.url))
+            .flatten();
+         (observe(&fields.method, &fields.url, &fields.headers, fields.body), stale)
       }))
       .inspect_err(|_| log::error!("discord desktop: send_detour panicked"))
       .ok()
    };
    let action = match observed {
       None => RequestAction::Pass,
-      // SAFETY: `req` is the live request `send` was handed to own.
-      Some((Observed::Now(action), sent)) => with_sent(action, sent),
-      Some((Observed::Later(later), sent)) => {
-         match unsafe { deferred::wrap(self_ptr, req, later, sent) } {
+      Some(((Observed::Now(action), sent), stale)) => {
+         let action = with_sent(action, sent);
+         match stale {
+            Some(file) if !matches!(action, RequestAction::Drop) => {
+               // SAFETY: `req` is the live request `send` was handed to own.
+               match unsafe { deferred::wrap(self_ptr, req, deferred::Waiting::Link(file, action)) } {
+                  Ok(future) => return future,
+                  Err(action) => action,
+               }
+            },
+            _ => action,
+         }
+      },
+      Some(((Observed::Later(later), sent), _)) => {
+         // SAFETY: as above.
+         match unsafe { deferred::wrap(self_ptr, req, deferred::Waiting::Hooks(later, sent)) } {
             Ok(future) => return future,
-            Err(sent) => with_sent(RequestAction::Pass, sent),
+            Err(action) => action,
          }
       },
    };
@@ -905,6 +920,9 @@ unsafe fn reroute(
 ) -> Option<Rerouted> {
    // SAFETY: forwarded from the caller.
    let original = unsafe { fields(req, installed.request) };
+   if let Some(fresh) = crate::attachment_links::fresh(&original.url) {
+      set_url(req_ref, &fresh);
+   }
    let authorization = original
       .headers
       .iter()
@@ -981,6 +999,25 @@ mod deferred {
       RequestAction,
    };
 
+   /// What a held request waits for.
+   pub enum Waiting {
+      /// Plugin hooks' promises, then the hooks' action on top of what
+      /// `phoenix.messages.onSend` sent.
+      Hooks(Later, Option<Vec<u8>>),
+      /// The server signing an expired attachment link again, then `action`.
+      Link(String, RequestAction),
+   }
+
+   impl Waiting {
+      /// The action when the request can't be held.
+      fn give_up(self) -> RequestAction {
+         match self {
+            Self::Hooks(_, sent) => with_sent(RequestAction::Pass, sent),
+            Self::Link(_, action) => action,
+         }
+      }
+   }
+
    use super::{
       BufferedPollFn,
       BufferedResult,
@@ -1007,9 +1044,7 @@ mod deferred {
       transport: *const c_void,
       /// The request, moved out of `send`'s argument.
       request:   Vec<u64>,
-      later:     Option<Later>,
-      /// `phoenix.messages.onSend`'s body, which the hooks started from.
-      sent:      Option<Vec<u8>>,
+      waiting:   Option<Waiting>,
       inner:     Option<RawPinnedFuture>,
    }
 
@@ -1028,9 +1063,8 @@ mod deferred {
       poll: poll_streamed,
    };
 
-   /// Moves `req` into a future that waits for `later`, or hands `sent`
-   /// back when responses aren't hooked, since a pending result needs their
-   /// layout.
+   /// Moves `req` into a future that waits, or gives up waiting when
+   /// responses aren't hooked, since a pending result needs their layout.
    ///
    /// # Safety
    ///
@@ -1038,18 +1072,17 @@ mod deferred {
    pub unsafe fn wrap(
       transport: *const c_void,
       req: *mut c_void,
-      later: Later,
-      sent: Option<Vec<u8>>,
-   ) -> Result<RawPinnedFuture, Option<Vec<u8>>> {
+      waiting: Waiting,
+   ) -> Result<RawPinnedFuture, RequestAction> {
       let Some(installed) = INSTALLED.get() else {
-         return Err(sent);
+         return Err(waiting.give_up());
       };
       let vtable: *const c_void = match installed.poll {
          Some(Poll::Buffered(_)) => (&raw const BUFFERED).cast(),
          Some(Poll::Streamed { .. }) => (&raw const STREAMED).cast(),
          None => {
             log::warn!("onRequest: responses aren't hooked, so a hook that waits is skipped");
-            return Err(sent);
+            return Err(waiting.give_up());
          },
       };
       let size = installed.request.size;
@@ -1060,8 +1093,7 @@ mod deferred {
       let deferred = Box::new(Deferred {
          transport,
          request,
-         later: Some(later),
-         sent,
+         waiting: Some(waiting),
          inner: None,
       });
       Ok(RawPinnedFuture {
@@ -1081,8 +1113,15 @@ mod deferred {
       // SAFETY: `poll` gets Discord's `&mut Context`. Discord's std declares
       // `Context` and `Waker` as ours does, so they're laid out alike.
       let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
-      let action = with_sent(deferred.later.as_ref()?.poll(waker)?, deferred.sent.take());
-      deferred.later = None;
+      let verdict = match deferred.waiting.as_ref()? {
+         Waiting::Hooks(later, _) => later.poll(waker)?,
+         Waiting::Link(file, _) => crate::attachment_links::ready(file, waker)
+            .then_some(RequestAction::Pass)?,
+      };
+      let action = match deferred.waiting.take()? {
+         Waiting::Hooks(_, sent) => with_sent(verdict, sent),
+         Waiting::Link(_, action) => action,
+      };
       let req = deferred.request.as_mut_ptr().cast();
       // SAFETY: `req` is the request `wrap` moved here, sent once.
       let inner = unsafe { finish(deferred.transport, req, action) };
@@ -1146,7 +1185,7 @@ mod deferred {
       let inner = deferred.inner.take().unwrap_or_else(|| {
          // Dropped before the hooks decided: the request still goes through
          // `send`, with no URL, so Discord's own code frees its fields.
-         deferred.later = None;
+         deferred.waiting = None;
          let req = deferred.request.as_mut_ptr().cast();
          // SAFETY: `req` is the request `wrap` moved here, never sent.
          unsafe { finish(deferred.transport, req, RequestAction::Drop) }
@@ -1937,6 +1976,19 @@ pub fn send(
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
    outgoing::send(method, &url, merged, body)
+}
+
+/// Sends `method url` to any API with the session of an account `holds`
+/// names, through Discord's API transport.
+pub fn send_as(
+   holds: &dyn Fn(&str) -> bool,
+   method: &str,
+   url: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   let (_, merged) = session_request(Account::Holding(holds), "/", headers)?;
+   outgoing::send(method, url, merged, body)
 }
 
 /// The app an authorize GET describes.

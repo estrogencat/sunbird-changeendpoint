@@ -1,8 +1,10 @@
 //! Plugin buttons under Home in the server list, for
-//! `phoenix.ui.addServerListButton`.
+//! `phoenix.ui.addServerListButton`, and the other accounts' servers after
+//! its last server.
 //!
 //! A detour on the function that draws the list's entries puts the buttons in
-//! a column under Home's, the first entry. The list keeps the height it
+//! a column under Home's, the first entry, and the other accounts' servers in
+//! one under the last server or folder. The list keeps the height it
 //! measured for each entry, so when the buttons come or go, the list's render
 //! first has it measure them all again.
 
@@ -19,6 +21,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
+         AtomicUsize,
          Ordering,
       },
       mpsc,
@@ -105,6 +108,8 @@ static HEIGHTS: OnceLock<Heights> = OnceLock::new();
 /// Set when the buttons came or went since the list last measured Home.
 static REMEASURE: AtomicBool = AtomicBool::new(false);
 static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+/// How far from the end the entry carrying the other accounts' servers was.
+static CARRIER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Hooks the server list's entries and its render from [`crate::prepare`].
 /// Both are found before either is hooked: the entries without the render
@@ -295,25 +300,55 @@ extern "C" fn item(
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
    drop(hidden);
-   if index == HOME && !returned.is_null() {
-      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-         if crate::folder_toggle::wants_home() {
-            crate::folder_toggle::listen_home(returned);
-         }
-         decorate(returned);
-      }));
+   if returned.is_null() {
+      return returned;
    }
+   let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+      let home = index == HOME;
+      if home && crate::folder_toggle::wants_home() {
+         crate::folder_toggle::listen_home(returned);
+      }
+      // SAFETY: the list hands the drawer its live `Rail`.
+      let (section, from_end) = match unsafe { crate::folder_column::after_tiles(rail) } {
+         Some((at, before, count)) => ((at == index).then_some(before), count - index),
+         None => (home.then_some(false), usize::MAX),
+      };
+      // the entry carrying the section keeps its old height until the list
+      // measures again. a dm above it shifts every index, and measuring again
+      // then scrolls the list back, so it's counted from the end.
+      if section.is_some() && CARRIER.swap(from_end, Ordering::AcqRel) != from_end {
+         remeasure();
+      }
+      if home || section.is_some() {
+         let app = app_of(a7 as *const usize);
+         gpui::with_app(app, || decorate(returned, home, section));
+      }
+   }));
    returned
 }
 
-/// Puts Home's element, which `sret` holds, in a column above the buttons, or
-/// before them in the server row.
-fn decorate(sret: *mut RawAnyElement) {
+/// The `&mut App` a `Context`, the drawer's last argument, opens with, which
+/// pictures need on builds whose `img` takes one.
+fn app_of(cx: *const usize) -> *mut c_void {
+   if cx.is_null() || !cx.addr().is_multiple_of(align_of::<usize>()) {
+      return ptr::null_mut();
+   }
+   // SAFETY: the list hands the drawer its live `Context` last.
+   ptr::with_exposed_provenance_mut(unsafe { cx.read() })
+}
+
+/// Puts the entry `sret` holds in a column above the buttons when it is Home,
+/// and with the other accounts' servers when it carries them: before the
+/// entry when it is the first button after the servers, else after it.
+fn decorate(sret: *mut RawAnyElement, home: bool, section: Option<bool>) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
-   if buttons.is_empty() {
+   let shown: &[Button] = if home { &buttons } else { &[] };
+   let row = crate::rail_row::drawing();
+   let others = section.is_some() && !row && crate::account_servers::any();
+   let before = section == Some(true);
+   if shown.is_empty() && !others {
       return;
    }
-   let row = crate::rail_row::drawing();
    let stack = if row { h_row(0.0, false) } else { v_stack(GAP_PX) };
    let Some(mut column) = stack else {
       return;
@@ -323,19 +358,22 @@ fn decorate(sret: *mut RawAnyElement) {
       if row {
          crate::rail_row::beside_home(s);
       } else {
-         s.length(s.at.padding[2], gpui_px(GAP_PX));
+         s.length(s.at.padding[if before { 0 } else { 2 }], gpui_px(GAP_PX));
       }
    });
-   // SAFETY: moves Home's element out of `sret`, which gets it back or the
-   // column holding it.
-   let mut home = unsafe { ptr::read(sret) };
-   if !push_any(&mut column, &mut home) {
+   if others && before {
+      column = crate::account_servers::push(column);
+   }
+   // SAFETY: moves the entry's element out of `sret`, which gets it back or
+   // the column holding it.
+   let mut entry = unsafe { ptr::read(sret) };
+   if !push_any(&mut column, &mut entry) {
       // SAFETY: puts back the element read above, which nothing took.
-      unsafe { ptr::write(sret, home) };
+      unsafe { ptr::write(sret, entry) };
       return;
    }
    let mut first = true;
-   for button in buttons.iter() {
+   for button in shown {
       if let Some(mut pill) = pill(button) {
          if row && first {
             style_div(&mut pill, crate::rail_row::next_to_home);
@@ -344,9 +382,15 @@ fn decorate(sret: *mut RawAnyElement) {
          column = push_div(column, pill);
       }
    }
+   let drew_buttons = !shown.is_empty();
    drop(buttons);
+   if others && !before {
+      column = crate::account_servers::push(column);
+   }
    write_any(column, sret);
-   crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
+   if drew_buttons {
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
+   }
 }
 
 /// A button as wide as a server's icon, its label small and centered on the

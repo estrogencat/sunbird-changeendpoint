@@ -19,6 +19,7 @@ use crate::{
    Found,
    index::{
       Func,
+      Funcs,
       Index,
       Isa,
       Op,
@@ -27,7 +28,10 @@ use crate::{
       Value,
       flow,
    },
-   locate::counts,
+   locate::{
+      counts,
+      rail,
+   },
 };
 
 fn x86_desktop(ix: &Index<'_>) -> bool {
@@ -36,15 +40,19 @@ fn x86_desktop(ix: &Index<'_>) -> bool {
          && ix.image.format == phoenix_hook::image::Format::Elf)
 }
 
-/// How many bytes an account record takes in the app global's `Vec`.
+/// How many bytes an account record took before builds that copy the
+/// records with their size in an `imul`.
 pub const RECORD_SIZE: usize = 0x30;
 /// Where a record keeps the account's user id.
 pub const RECORD_USER: usize = 0x18;
 /// Where a record keeps the account's client, which the store reader takes a
 /// pointer to.
 pub const RECORD_CLIENT: usize = 0x20;
-/// Where a record keeps the account number Phoenix logs.
-pub const RECORD_INDEX: usize = 0x28;
+/// Where a record keeps the account number Phoenix logs, its last word.
+#[must_use]
+pub const fn record_index(size: usize) -> usize {
+   size - 8
+}
 /// Where a switcher row's account keeps its key, the account number or user id
 /// its card is named after.
 pub const ACCOUNT_KEY: usize = 0x60;
@@ -85,6 +93,9 @@ pub struct AccountPings {
    pub global:      usize,
    /// Where in the global its `Vec` of records sits.
    pub records:     usize,
+   /// How many bytes each record takes.
+   #[serde(default = "record_size")]
+   pub record_size: usize,
    /// `fn(out: &mut Option<String>, account: &Account, hide: bool)`, which
    /// formats `#discriminator`.
    pub tag:         usize,
@@ -103,7 +114,7 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
    let (read_store, store_field) = read_store(ix)?;
    let (release, location) = release_of(ix, read_store)?;
    let mentions = total_mentions(ix)?;
-   let (global, records) = accounts_global(ix)?;
+   let (global, records, record_size) = accounts_global(ix)?;
    let (tag, discrim) = tag_helper(ix)?;
    // builds without the manage accounts list draw every row the same way.
    let list = ix
@@ -132,6 +143,7 @@ pub fn account_pings(ix: &Index<'_>) -> Found<AccountPings> {
       mentions,
       global,
       records,
+      record_size,
       tag,
       discrim,
       sites,
@@ -296,7 +308,7 @@ fn frame_arg(ix: &Index<'_>, steps: &[Step], site: usize, reg: Reg) -> Option<is
 /// and the records' offset in it. The app state log walks the records it
 /// collects through a function that looks the global up and offsets its
 /// result before cloning them.
-fn accounts_global(ix: &Index<'_>) -> Found<(usize, usize)> {
+fn accounts_global(ix: &Index<'_>) -> Found<(usize, usize, usize)> {
    let start = ix
       .literal(b"client app state queued")
       .one("client app state log")?;
@@ -329,7 +341,7 @@ fn accounts_global(ix: &Index<'_>) -> Found<(usize, usize)> {
 
 /// `call global; add rax, records; ... call clone` in a function making just
 /// those two calls, where `global` adds a large offset to the app it gets.
-fn global_lookup(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
+fn global_lookup(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize)> {
    if func.size() > 0x80 {
       return None;
    }
@@ -339,7 +351,7 @@ fn global_lookup(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
       .enumerate()
       .filter_map(|(at, step)| matches!(step.op, Op::Call(_)).then_some(at))
       .collect::<Vec<_>>();
-   let &[first, _] = calls.as_slice() else {
+   let &[first, second] = calls.as_slice() else {
       return None;
    };
    let Op::Call(global) = steps[first].op else {
@@ -357,11 +369,43 @@ fn global_lookup(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize)> {
    })?;
    let arg = ix.isa.arg(0)?;
    let lookup = ix.func(global).ok()?;
-   let looks_up = lookup.size() < 0x100
+   // 2.0.101652 looks it up by type in the app's globals, a larger function.
+   let looks_up = lookup.size() < 0x200
       && lookup.steps().iter().any(|step| {
          matches!(step.op, Op::Offset { reg, base, offset } if reg == arg && base == arg && offset >= 0x100)
       });
-   looks_up.then_some((global, records))
+   let Op::Call(clone) = steps[second].op else {
+      return None;
+   };
+   looks_up.then(|| (global, records, clone_size(ix, clone).unwrap_or(RECORD_SIZE)))
+}
+
+const fn record_size() -> usize {
+   RECORD_SIZE
+}
+
+/// The element size the `Vec` clone at `clone` multiplies its length by:
+/// `imul r64, r/m64, imm8` near its start.
+fn clone_size(ix: &Index<'_>, clone: usize) -> Option<usize> {
+   let code = ix.image.read(clone, 0x80)?;
+   (0..code.len().saturating_sub(3)).find_map(|at| {
+      let [rex, 0x6B, modrm, ..] = code[at..] else {
+         return None;
+      };
+      if rex & 0xF8 != 0x48 {
+         return None;
+      }
+      let (mode, rm) = (modrm >> 6, modrm & 7);
+      let sib = usize::from(mode != 3 && rm == 4);
+      let disp = match mode {
+         1 => 1,
+         2 => 4,
+         0 if rm == 5 => 4,
+         _ => 0,
+      };
+      let size = usize::from(*code.get(at + 3 + sib + disp)?);
+      (size.is_multiple_of(8) && (RECORD_SIZE..=0x80).contains(&size)).then_some(size)
+   })
 }
 
 /// How many instructions the account limit check spans.
@@ -520,4 +564,151 @@ fn tag_field(steps: &[Step], account: Reg) -> Option<usize> {
       })
    };
    (zero && loads(field + 8) && loads(field + 16)).then_some(field)
+}
+
+/// The app's type name, which updating it names.
+const APP_TYPE: &[u8] = b"discord_desktop::app::DiscordApp";
+const APP_SOURCE: &str = "discord-desktop/src/app.rs";
+const NAV_SOURCE: &str = "nav/workspace_nav.rs";
+const VIEW_SOURCE: &str = "gpui-pre/src/view.rs";
+/// How far into the switch it reads its event.
+const SWITCH_HEAD: usize = 24;
+/// How far into a select it reads the app out of its context.
+const SELECT_HEAD: usize = 16;
+/// How many steps before its call opening a server sets its kind.
+const KIND_REACH: usize = 4;
+/// The kind of place that is a server.
+const GUILD_KIND: u64 = 1;
+
+/// The app's render and the switch the account switcher's event reaches, and
+/// the workspace's selects and the place they open.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct AppSwitch {
+   /// `fn(out, &mut DiscordApp, &mut Window, &mut Context<DiscordApp>) -> out`.
+   pub render:         usize,
+   /// `fn(&mut DiscordApp, &Event, &mut Window, &mut Context<DiscordApp>)`,
+   /// switching on `{1u8, source: u8, _, user: u64}`.
+   pub switch:         usize,
+   /// `fn(&mut Workspace, guild: u64, &mut Context<Workspace>)`.
+   pub select_guild:   usize,
+   /// `fn(&mut Workspace, channel: u64, &mut Context<Workspace>)`.
+   pub select_channel: usize,
+   /// `fn(&mut Workspace, kind: u64, id: u64, bool, &mut Context<Workspace>)`,
+   /// which every select and a switch's restore open a place through.
+   pub open:           usize,
+   /// Whether the switch is the listener closure itself, `fn(&mut self,
+   /// &mut DiscordApp, emitter, &Event, &mut Window, &mut Context)`, as on
+   /// Linux, where neither the closure nor the emitter is read.
+   #[serde(default)]
+   pub closure:        bool,
+}
+
+/// [`AppSwitch`].
+///
+/// GPUI renders a view through a closure naming the view's
+/// type and a `view.rs` panic, whose `call_once` (the fourth word of its
+/// vtable) calls the view's render. The switch reads its event's tag, source
+/// byte and user id first thing. Both selects read the app out of their
+/// context first, and the server's hands its kind to what it opens.
+pub fn app_switch(ix: &Index<'_>) -> Found<AppSwitch> {
+   if !x86_desktop(ix) {
+      return Err("the app's switch is only decoded on Windows and Linux x86-64".to_owned());
+   }
+   let kind = ix.isa.arg(1).ok_or("no register for the kind")?;
+   let context = ix.isa.arg(2).ok_or("no register for the context")?;
+   let app = ix.source(APP_SOURCE);
+   let render = view_render(ix, APP_TYPE, &app)?;
+   let reads = |head: &[Step], base: Reg, offset: isize, size: u8| {
+      head.iter().any(|step| {
+         matches!(step.op, Op::Load { base: from, offset: at, size: bytes, .. }
+            if from == base && at == offset && bytes == size)
+      })
+   };
+   let event = ix.isa.arg(1).ok_or("no register for the event")?;
+   let plain = app
+      .iter()
+      .filter(|func| {
+         let head = func.head(SWITCH_HEAD);
+         reads(&head, event, 0, 1) && reads(&head, event, 1, 1) && reads(&head, event, 8, 8)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<usize>>();
+   let (switch, closure) = if plain.is_empty() {
+      // the closure form puts itself and the emitter around the app, reads
+      // the event's tag first and its user only further in, on the way to
+      // the account switch.
+      let event = ix.isa.arg(3).ok_or("no register for the event")?;
+      let accounts = crate::locate::sunbird::account_switch(ix.image)?;
+      let closures = app
+         .iter()
+         .filter(|func| reads(&func.head(SWITCH_HEAD), event, 0, 1))
+         .filter(|func| func.calls().contains(&accounts))
+         .map(|func| func.start)
+         .collect::<Vec<usize>>();
+      (crate::one("the app's switch", &closures)?, true)
+   } else {
+      (crate::one("the app's switch", &plain)?, false)
+   };
+   let nav = ix.source(NAV_SOURCE);
+   let selects = nav
+      .iter()
+      .filter(|func| reads(&func.head(SELECT_HEAD), context, 0, 8))
+      .collect::<Vec<&Func<'_>>>();
+   let opens = |func: &Func<'_>| {
+      let steps = func.steps();
+      steps.iter().enumerate().find_map(|(at, step)| {
+         if !matches!(step.op, Op::Imm { reg, value: GUILD_KIND } if reg == kind) {
+            return None;
+         }
+         steps[at + 1..].iter().take(KIND_REACH).find_map(|step| {
+            match step.op {
+               Op::Call(target) => Some(target),
+               _ => None,
+            }
+         })
+      })
+   };
+   let guilds = selects
+      .iter()
+      .filter_map(|func| Some((func.start, opens(func)?)))
+      .collect::<Vec<(usize, usize)>>();
+   let (select_guild, open) = crate::one("the workspace's server select", &guilds)?;
+   let channels = selects
+      .iter()
+      .map(|func| func.start)
+      .filter(|&start| start != select_guild)
+      .collect::<Vec<usize>>();
+   let select_channel = crate::one("the workspace's channel select", &channels)?;
+   Ok(AppSwitch { render, switch, select_guild, select_channel, open, closure })
+}
+
+/// The render of the view named `type_name`, among `source`'s functions.
+fn view_render(ix: &Index<'_>, type_name: &[u8], source: &Funcs<'_>) -> Found<usize> {
+   let width = ix.image.pointer_width;
+   let views = ix.source(VIEW_SOURCE);
+   let mut renders = ix
+      .literal(type_name)
+      .iter()
+      .filter(|func| views.iter().any(|view| view.start == func.start))
+      .flat_map(Func::loads)
+      .filter_map(|table| ix.image.read_usize(table + 3 * width))
+      .filter_map(|call| ix.func(rail::through_thunk(ix, jump_target(ix, call))).ok())
+      .flat_map(|call| call.calls())
+      .filter(|&callee| source.iter().any(|func| func.start == callee))
+      .collect::<Vec<usize>>();
+   renders.sort_unstable();
+   renders.dedup();
+   crate::one("the app's render", &renders)
+}
+
+/// Where the `jmp rel32` at `at` leads, or `at` itself. Vtables point at
+/// such thunks outside any function.
+fn jump_target(ix: &Index<'_>, at: usize) -> usize {
+   match ix.image.read(at, 5) {
+      Some(&[0xE9, a, b, c, d]) => {
+         let rel = i32::from_le_bytes([a, b, c, d]) as isize;
+         (at + 5).wrapping_add_signed(rel)
+      },
+      _ => at,
+   }
 }

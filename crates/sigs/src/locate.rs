@@ -64,6 +64,7 @@ pub mod gif_menu;
 #[cfg(desktop_locators)]
 pub mod gif_picker;
 #[cfg(desktop_locators)]
+pub mod guild_badge;
 pub mod guild_icon;
 #[cfg(desktop_locators)]
 pub mod header;
@@ -1795,13 +1796,14 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let found = accounts::account_pings(ix)?;
          Ok(format!(
-            "mentions {:#x} through {:#x} +{:#x} released by {:#x}, global {:#x} +{:#x}, tag {:#x} at +{:#x}, sites {:x?}",
+            "mentions {:#x} through {:#x} +{:#x} released by {:#x}, global {:#x} +{:#x} ({:#x} each), tag {:#x} at +{:#x}, sites {:x?}",
             found.mentions,
             found.read_store,
             found.store_field,
             found.release,
             found.global,
             found.records,
+            found.record_size,
             found.tag,
             found.discrim,
             found.sites
@@ -1813,6 +1815,22 @@ pub const LOCATORS: &[Locator] = &[
       name:     "account limit",
       families: DESKTOP,
       run:      |ix| hookable(ix, accounts::account_limit(ix)?),
+   },
+   #[cfg(target_arch = "x86_64")]
+   Locator {
+      name:     "app switch",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = accounts::app_switch(ix)?;
+         Ok(format!(
+            "render {}, switch {:#x}, selects {:#x} and {}, open {}",
+            hookable(ix, found.render)?,
+            found.switch,
+            found.select_guild,
+            hookable(ix, found.select_channel)?,
+            hookable(ix, found.open)?
+         ))
+      },
    },
    #[cfg(target_arch = "x86_64")]
    Locator {
@@ -2342,6 +2360,12 @@ pub const LOCATORS: &[Locator] = &[
             found.guild
          ))
       },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "server badge",
+      families: DESKTOP,
+      run:      |ix| Ok(format!("{:#x}", guild_badge::guild_badge(ix)?)),
    },
    #[cfg(desktop_locators)]
    Locator {

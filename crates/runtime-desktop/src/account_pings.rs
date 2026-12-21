@@ -38,8 +38,7 @@ use phoenix_sigs::{
       ACCOUNT_KEY,
       AccountPings,
       RECORD_CLIENT,
-      RECORD_INDEX,
-      RECORD_SIZE,
+      record_index,
       RECORD_USER,
    },
 };
@@ -284,7 +283,7 @@ fn read_counts() -> Option<Vec<Counted>> {
       (0..len)
          .filter_map(|record| {
             // SAFETY: each record of the `Vec`, its client checked first.
-            unsafe { count(found, records.add(record * RECORD_SIZE)) }
+            unsafe { count(found, records.add(record * found.record_size)) }
          })
          .collect(),
    )
@@ -300,7 +299,7 @@ unsafe fn count(found: &AccountPings, record: *const u8) -> Option<Counted> {
    let (user, index, client) = unsafe {
       (
          read::<u64>(record.add(RECORD_USER)),
-         read::<u64>(record.add(RECORD_INDEX)),
+         read::<u64>(record.add(record_index(found.record_size))),
          record.add(RECORD_CLIENT),
       )
    };

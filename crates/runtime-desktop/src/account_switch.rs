@@ -97,6 +97,7 @@ unsafe extern "C" fn detour(
    // accounts are told apart by user ID.
    let user = if account.is_null() { None } else { account_user(account) };
    if let Some(user) = user {
+      crate::account_servers::switched(user);
       let known = servers::identity_of_user(user).or_else(|| {
          KNOWN
             .lock()

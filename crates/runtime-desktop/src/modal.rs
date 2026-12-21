@@ -3845,6 +3845,13 @@ unsafe extern "C" fn overlay_render_detour(
             }
          });
       }
+      if !sret.is_null() {
+         let _ = std::panic::catch_unwind(|| {
+            if let Some(menu) = crate::account_servers::overlay() {
+               push_overlay(sret, menu);
+            }
+         });
+      }
       // Banners go here even while Settings is open and draws its own copy over
       // itself: this one lies right under it, and is already there the moment
       // Settings closes instead of after `SETTINGS_RECENT_MS`.

@@ -606,6 +606,24 @@ unsafe fn open_tile(rail: *mut u8, folders: &Folders, index: usize) -> Option<*m
    }
 }
 
+/// The entry right after the server list's last server or folder, its first
+/// button, and whether there is one: otherwise the last server or folder
+/// itself, with the number of entries.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail` the entry drawer was handed.
+pub unsafe fn after_tiles(rail: *const u8) -> Option<(usize, bool, usize)> {
+   let folders = FOLDERS.get()?;
+   // SAFETY: as the caller promises.
+   let (entries, count) = unsafe { vec_of(rail, folders.entries) }?;
+   // SAFETY: each entry under the count opens with its kind.
+   let last = (0..count).rev().find(|&index| unsafe {
+      entries.add(index * folders.entry_size).cast::<u32>().read_unaligned() == folders.tile_kind
+   })?;
+   Some(if last + 1 < count { (last + 1, true, count) } else { (last, false, count) })
+}
+
 /// The entries that are open folders, in the list's order.
 fn open_entries(rail: *mut u8) -> Vec<usize> {
    let Some(folders) = FOLDERS.get() else {

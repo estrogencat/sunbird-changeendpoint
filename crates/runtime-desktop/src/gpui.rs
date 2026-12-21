@@ -2751,6 +2751,11 @@ pub fn with_app<T>(app: *mut c_void, build: impl FnOnce() -> T) -> T {
    build()
 }
 
+/// The `&mut App` [`with_app`] keeps on this thread, or null outside one.
+pub fn current_app() -> *mut c_void {
+   APP.get()
+}
+
 /// Resolves the `Img` builders, after [`locate()`].
 pub fn locate_img(ix: &crate::located::LazyIndex<'_>) {
    let Some(sym) = SYMBOLS.get() else {

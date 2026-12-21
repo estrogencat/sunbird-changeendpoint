@@ -477,6 +477,8 @@ pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
 pub static SELECTION_COPY: Locator<usize> =
    Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
+pub static APP_SWITCH: Locator<accounts::AppSwitch> =
+   Locator::new("accounts::app_switch", |ix| accounts::app_switch(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
 pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
 pub static RAIL_FOLDERS: Locator<rail::Folders> =
@@ -550,6 +552,8 @@ pub static FOLDER_OPEN: Locator<locate::folder_icon::OpenTile> =
    Locator::new("folder_icon::open_tile", |ix| {
       locate::folder_icon::open_tile(ix, FOLDER_GRID.get(ix)?.grid)
    });
+pub static GUILD_BADGE: Locator<usize> =
+   Locator::new("guild_badge::guild_badge", |ix| locate::guild_badge::guild_badge(ix));
 pub static GUILD_ICON: Locator<locate::guild_icon::GuildIcon> =
    Locator::new("guild_icon::guild_icon", |ix| locate::guild_icon::guild_icon(ix));
 pub static FOLDER_TOGGLE: Locator<locate::folder_toggle::FolderToggle> =
@@ -675,6 +679,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &FOLDER_OPEN,
       &FOLDER_TOGGLE,
       &GUILD_ICON,
+      &GUILD_BADGE,
       &SELECTED_SERVER,
       &FOLDER_HOVER,
       &DM_LIST,

@@ -61,6 +61,9 @@ impl Fix {
 
    /// The reshaped answer, or `None` when it needs no change.
    pub fn apply(&self, body: &[u8]) -> Option<Vec<u8>> {
+      if matches!(self, Self::Messages | Self::RefreshUrls(_)) {
+         crate::attachment_links::remember(body);
+      }
       match self {
          Self::Messages => flag_response(body),
          Self::RefreshUrls(asked) => paired_refresh(body, asked),
@@ -223,9 +226,14 @@ fn is_webp_media(media: &Value) -> bool {
 }
 
 /// Flags the webp attachments and embeds of a message and the one it replies to.
+/// Spacebar's `components: null` becomes a list, since Phoenix can't read it
+/// and shows a send as failed until the gateway's copy arrives.
 /// Returns whether anything changed.
 pub fn flag_message(message: &mut Value) -> bool {
-   let mut changed = false;
+   let mut changed = message.get("components").is_some_and(Value::is_null);
+   if changed {
+      message["components"] = Value::Array(Vec::new());
+   }
    if let Some(Value::Array(attachments)) = message.get_mut("attachments") {
       for attachment in attachments {
          if is_webp(attachment) {
@@ -288,6 +296,9 @@ mod tests {
       assert_eq!(out[0]["attachments"][0]["flags"], 32);
       assert!(out[0]["attachments"][1].get("flags").is_none());
       assert!(flag_response(br#"[{"id":"1","attachments":[]}]"#).is_none());
+      let out: serde_json::Value =
+         serde_json::from_slice(&flag_response(br#"{"id":"1","components":null}"#).unwrap()).unwrap();
+      assert_eq!(out["components"], serde_json::json!([]));
       let body = br#"{"id":"1","embeds":[{"type":"image","thumbnail":{"url":"https://x.test/a.webp?b=1"}}]}"#;
       let out: serde_json::Value = serde_json::from_slice(&flag_response(body).unwrap()).unwrap();
       assert_eq!(out["embeds"][0]["thumbnail"]["flags"], 32);

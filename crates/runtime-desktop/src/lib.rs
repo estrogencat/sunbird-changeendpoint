@@ -7,7 +7,10 @@
 mod accessories;
 mod account_limit;
 mod account_pings;
+mod account_servers;
+mod app_switch;
 mod account_switch;
+mod attachment_links;
 mod attachments;
 mod audio;
 mod avatar_viewer;
@@ -586,6 +589,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       selectable::install(&ix);
       scrolling::install(&ix);
       edge_scroll::install(&ix);
+      account_servers::install(&ix);
    }
    #[cfg(all(target_os = "linux", x86_desktop))]
    feature("window_track", || window_track::install(&ix));
@@ -634,6 +638,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("folder_icons", || folder_icons::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
+   feature("app_switch", || app_switch::install(&image, &ix));
    feature("dm_list", || dm_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -2626,7 +2631,10 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
    // Windows may route discord:// to another client. Phoenix forwards a link
    // passed on its command line to the running window.
    #[cfg(windows)]
-   if url.strip_prefix("discord://-/users/").is_some_and(|id| id.parse::<u64>().is_ok()) {
+   if ["discord://-/users/", "discord://-/channels/"]
+      .iter()
+      .any(|path| url.strip_prefix(path).is_some_and(|id| id.parse::<u64>().is_ok()))
+   {
       return std::env::current_exe()
          .and_then(|exe| std::process::Command::new(exe).arg(url).spawn())
          .map(drop)
@@ -2642,4 +2650,9 @@ fn open_url(url: &str) -> Result<(), UiRefusal> {
 /// window messages.
 pub fn open_profile(id: u64) {
    std::thread::spawn(move || open_url(&format!("discord://-/users/{id}")));
+}
+
+/// Opens server `id` on the account on screen, off the UI thread as above.
+pub fn open_guild(id: u64) {
+   std::thread::spawn(move || open_url(&format!("discord://-/channels/{id}")));
 }

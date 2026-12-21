@@ -1326,7 +1326,7 @@ fn clears(ix: &Index<'_>, steps: &[Step], state: Reg) -> bool {
 }
 
 /// Where the `jmp [slot]` thunk at `target` leads, or `target` itself.
-fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
+pub(crate) fn through_thunk(ix: &Index<'_>, target: usize) -> usize {
    let Ok(func) = ix.func(target) else {
       return target;
    };
