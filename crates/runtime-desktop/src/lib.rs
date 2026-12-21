@@ -141,6 +141,7 @@ mod toolbar;
 mod tweaks;
 mod upload_limit;
 mod unread_badge;
+mod unread_pills;
 mod user_link;
 mod user_panel;
 mod user_settings;

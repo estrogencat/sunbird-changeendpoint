@@ -66,9 +66,16 @@ const MINI_ROW_PX: f32 = MINI_PX * 2.0 + MINI_GAP;
 const FOLDER_GAP: f32 = 8.0;
 /// How far the icons sit from the rail's left edge before a move measures it.
 const RAIL_INSET: f32 = 12.0;
+/// The gap the server list's column puts between the tiles, and the divider
+/// before each account's.
+const SECTION_GAP: f32 = 8.0;
+const DIVIDER_PX: f32 = 2.0;
 const PILL_WIDTH: f32 = 4.0;
 const PILL_PX: f32 = 8.0;
 const BADGE_PX: f32 = 16.0;
+const BADGE_RING: f32 = 3.0;
+/// Discord's red for ping counts, darker than the theme's danger color.
+const PING_RED: Color = Color::rgb(0xDA, 0x37, 0x3C);
 const MENU_WIDTH: f32 = 188.0;
 const MENU_ROW_PX: f32 = 32.0;
 const TIP_GAP: f32 = 12.0;
@@ -245,6 +252,55 @@ pub fn any() -> bool {
       .any(|account| !account.entries.is_empty())
 }
 
+/// How tall the other accounts' servers stand as [`push`] draws them, and
+/// where each tile with a ping starts, or `None` with no pings.
+pub fn pinged() -> Option<(f32, Vec<f32>)> {
+   let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+   let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+   let (mut height, mut pinged) = (0.0, Vec::new());
+   let mut place = |px: f32| {
+      if height > 0.0 {
+         height += SECTION_GAP;
+      }
+      let at = height;
+      height += px;
+      at
+   };
+   for account in known.accounts.iter().filter(|account| !account.entries.is_empty()) {
+      place(DIVIDER_PX);
+      for entry in &account.entries {
+         match entry {
+            Entry::Server(server) => {
+               let at = place(ICON_PX);
+               if server.mentions > 0 {
+                  pinged.push(at);
+               }
+            },
+            Entry::Folder { key, servers, .. } if open.contains(key) => {
+               let mut rows = Vec::new();
+               let mut below = ICON_PX + FOLDER_GAP;
+               for server in servers {
+                  if server.mentions > 0 {
+                     rows.push(below);
+                  }
+                  below += ICON_PX + FOLDER_GAP;
+               }
+               let at = place(below);
+               pinged.extend(rows.into_iter().map(|row| at + row));
+            },
+            Entry::Folder { servers, .. } => {
+               let at = place(ICON_PX);
+               if servers.iter().any(|server| server.mentions > 0) {
+                  pinged.push(at);
+               }
+            },
+         }
+      }
+   }
+   drop((open, known));
+   (!pinged.is_empty()).then_some((height, pinged))
+}
+
 /// `column` with a divider and the entries of each other account after it.
 pub fn push(mut column: RawDiv) -> RawDiv {
    let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -292,7 +348,7 @@ fn divider() -> Option<RawDiv> {
    let mut line = h_row(0.0, false)?;
    style_div(&mut line, |s| {
       s.length(s.at.size[0], gpui_px(32.0));
-      s.length(s.at.size[1], gpui_px(2.0));
+      s.length(s.at.size[1], gpui_px(DIVIDER_PX));
       s.lengths(&s.at.corner_radii, gpui_px(1.0));
       s.solid_background(color_to_hsla(palette.text_muted, Some(0.3)));
    });
@@ -511,22 +567,28 @@ fn pill() -> Option<RawDiv> {
    Some(pill)
 }
 
-/// Discord's red ping count on a server's bottom right corner.
+/// Discord's red ping count on a server's bottom right corner, ringed in the
+/// list's background so it cuts into the icon.
 fn badge(mentions: u32) -> Option<RawDiv> {
    let palette = sunbird_palette();
+   let outer = BADGE_RING.mul_add(2.0, BADGE_PX);
    let mut badge = h_row(0.0, false)?;
    style_div(&mut badge, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[1], gpui_px(-4.0));
-      s.length(s.at.inset[2], gpui_px(-4.0));
-      s.length(s.at.min_size[0], gpui_px(BADGE_PX));
-      s.length(s.at.size[1], gpui_px(BADGE_PX));
-      s.length(s.at.padding[1], gpui_px(4.0));
-      s.length(s.at.padding[3], gpui_px(4.0));
-      s.lengths(&s.at.corner_radii, gpui_px(BADGE_PX / 2.0));
+      s.length(s.at.inset[1], gpui_px(-BADGE_RING - 2.0));
+      s.length(s.at.inset[2], gpui_px(-BADGE_RING - 2.0));
+      s.length(s.at.min_size[0], gpui_px(outer));
+      s.length(s.at.size[1], gpui_px(outer));
+      // one digit stays a circle, more stretch it to a pill.
+      if mentions > 9 {
+         s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+      }
+      s.lengths(&s.at.corner_radii, gpui_px(outer / 2.0));
+      s.lengths(&s.at.border_widths, gpui_px(BADGE_RING));
+      s.hsla(s.at.border_color, color_to_hsla(palette.bg_code, None));
       s.set(s.at.justify_content, CENTER);
       s.set(s.at.align_items, CENTER);
-      s.solid_background(color_to_hsla(palette.danger, None));
+      s.solid_background(color_to_hsla(PING_RED, None));
    });
    let count = if mentions > 99 {
       "99+".to_owned()
@@ -534,7 +596,8 @@ fn badge(mentions: u32) -> Option<RawDiv> {
       mentions.to_string()
    };
    let white = color_to_hsla(Color::rgb(0xFF, 0xFF, 0xFF), None);
-   let text = gpui::text_line(&count, white, 11.0, Some(700.0))?;
+   // 12px gets a 16px line, the circle's inside, so the number sits centered.
+   let text = gpui::text_line(&count, white, BADGE_PX - 4.0, Some(700.0))?;
    Some(push_div(badge, text))
 }
 
@@ -669,10 +732,10 @@ fn name_of(db: &Path) -> Option<String> {
 /// first, then the folders and placed servers in the account's order.
 fn entries_of(db: &Path, user: u64) -> Option<Vec<Entry>> {
    let mut servers = servers_of(db, user)?;
-   let (muted_servers, muted_channels) = mutes_of(db).unwrap_or_default();
-   let unread = unread_of(db, &muted_servers, &muted_channels).unwrap_or_default();
+   let notify = notify_of(db).unwrap_or_default();
+   let unread = unread_of(db, &notify).unwrap_or_default();
    for (_, server) in servers.values_mut() {
-      server.muted = muted_servers.contains(&server.id);
+      server.muted = notify.get(&server.id).is_some_and(|server| server.muted);
       if let Some(&(unread, mentions)) = unread.get(&server.id) {
          server.unread = unread;
          server.mentions = mentions;
@@ -786,13 +849,16 @@ fn badge_of(features: &[String], boosted: bool) -> Option<Badge> {
 }
 
 /// Each channel past its read state or with a ping in it, with its server,
-/// as read-all counts them: a channel's row can lag its read state's
-/// `last_message_id`, and one never opened counts from when the account
-/// joined its server. Threads count only once joined, which the cache does
-/// not say, so they are left out.
-const UNREAD: &str = "SELECT guild, channel, unread, mentions FROM (SELECT \
+/// its category and its server's default notifications, as read-all counts
+/// them: a channel's row can lag its read state's `last_message_id`, and one
+/// never opened counts from when the account joined its server. Threads count
+/// only once joined, which the cache does not say, so they are left out.
+const UNREAD: &str = "SELECT guild, channel, unread, mentions, parent, fallback FROM (SELECT \
                       json_extract(CAST(c.v AS TEXT), '$.guild_id') AS guild, substr(c.k, -20) \
-                      AS channel, max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
+                      AS channel, json_extract(CAST(c.v AS TEXT), '$.parent_id') AS parent, \
+                      json_extract(CAST(g.v AS TEXT), \
+                      '$.properties.default_message_notifications') AS fallback, \
+                      max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
                       '$.last_message_id') AS INTEGER), 0), \
                       coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.last_message_id') AS \
                       INTEGER), 0)) > coalesce(CAST(json_extract(CAST(r.v AS TEXT), \
@@ -804,13 +870,10 @@ const UNREAD: &str = "SELECT guild, channel, unread, mentions FROM (SELECT \
                       json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (10, 11, 12)) WHERE \
                       guild IS NOT NULL AND (unread OR mentions > 0)";
 
-/// Each server's unread state and pings, leaving muted servers and channels
-/// out of the unread state the way Discord does.
-fn unread_of(
-   db: &Path,
-   muted_servers: &BTreeSet<u64>,
-   muted_channels: &BTreeSet<u64>,
-) -> Option<BTreeMap<u64, (bool, u32)>> {
+/// Each server's unread state and pings. A channel counts as unread the way
+/// Discord's list shows it: not muted, shown in the server's channel list,
+/// and marked unread on every message rather than only on pings.
+fn unread_of(db: &Path, notify: &BTreeMap<u64, Notify>) -> Option<BTreeMap<u64, (bool, u32)>> {
    let rows = phoenix_runtime::store::query(db, UNREAD, &[])
       .inspect_err(|err| log::warn!("account servers: an account's unread channels: {err}"))
       .ok()?;
@@ -818,15 +881,16 @@ fn unread_of(
       Some(Cell::Integer(value)) => u32::try_from(*value).ok(),
       _ => None,
    };
+   let id = |cell: Option<&Cell>| cell.and_then(Cell::text).and_then(|id| id.parse::<u64>().ok());
+   let none = Notify::default();
    let mut found: BTreeMap<u64, (bool, u32)> = BTreeMap::new();
    for row in &rows.rows {
-      let Some(guild) = row.first().and_then(Cell::text).and_then(|id| id.parse().ok()) else {
+      let Some(guild) = id(row.first()) else {
          continue;
       };
-      let channel: Option<u64> = row.get(1).and_then(Cell::text).and_then(|id| id.parse().ok());
+      let server = notify.get(&guild).unwrap_or(&none);
       let unread = int(row.get(2)).is_some_and(|unread| unread != 0)
-         && !muted_servers.contains(&guild)
-         && channel.is_none_or(|channel| !muted_channels.contains(&channel));
+         && server.unread(id(row.get(1)), id(row.get(4)), int(row.get(5)).unwrap_or(0));
       let entry = found.entry(guild).or_default();
       entry.0 |= unread;
       entry.1 += int(row.get(3)).unwrap_or(0);
@@ -834,27 +898,113 @@ fn unread_of(
    Some(found)
 }
 
-/// The servers and channels muted until a time still to come, or for good.
-fn mutes_of(db: &Path) -> Option<(BTreeSet<u64>, BTreeSet<u64>)> {
+/// `message_notifications` that defers to the level above.
+const INHERIT: u32 = 3;
+const ALL_MESSAGES: u32 = 0;
+/// A server's flags: unread on every message, or only on pings, and showing
+/// only the channels opted into.
+const SERVER_UNREADS_ALL: u32 = 1 << 11;
+const SERVER_UNREADS_MENTIONS: u32 = 1 << 12;
+const OPT_IN_CHANNELS: u32 = 1 << 14;
+/// A channel override's flags, the same two, and being opted into.
+const CHANNEL_UNREADS_MENTIONS: u32 = 1 << 9;
+const CHANNEL_UNREADS_ALL: u32 = 1 << 10;
+const OPTED_IN: u32 = 1 << 12;
+
+/// An account's notification settings for a server.
+#[derive(Default)]
+struct Notify {
+   muted:    bool,
+   flags:    u32,
+   level:    u32,
+   channels: BTreeMap<u64, ChannelNotify>,
+}
+
+/// A channel or category's override.
+#[derive(Default)]
+struct ChannelNotify {
+   muted: bool,
+   flags: u32,
+   level: u32,
+}
+
+impl ChannelNotify {
+   /// Whether it is marked unread on every message, or `None` to defer.
+   const fn all(&self) -> Option<bool> {
+      if self.flags & CHANNEL_UNREADS_ALL != 0 {
+         Some(true)
+      } else if self.flags & CHANNEL_UNREADS_MENTIONS != 0 {
+         Some(false)
+      } else if self.level == INHERIT {
+         None
+      } else {
+         Some(self.level == ALL_MESSAGES)
+      }
+   }
+}
+
+impl Notify {
+   /// Whether a new message in `channel`, in `parent`, marks the server
+   /// unread, with `fallback` the server's own default notifications.
+   fn unread(&self, channel: Option<u64>, parent: Option<u64>, fallback: u32) -> bool {
+      let none = ChannelNotify {
+         level: INHERIT,
+         ..ChannelNotify::default()
+      };
+      let of = |id: Option<u64>| id.and_then(|id| self.channels.get(&id)).unwrap_or(&none);
+      let (own, category) = (of(channel), of(parent));
+      if self.muted || own.muted || category.muted {
+         return false;
+      }
+      if self.flags & OPT_IN_CHANNELS != 0 && (own.flags | category.flags) & OPTED_IN == 0 {
+         return false;
+      }
+      own.all().or_else(|| category.all()).unwrap_or_else(|| {
+         if self.flags & SERVER_UNREADS_ALL != 0 {
+            true
+         } else if self.flags & SERVER_UNREADS_MENTIONS != 0 {
+            false
+         } else {
+            let level = if self.level == INHERIT { fallback } else { self.level };
+            level == ALL_MESSAGES
+         }
+      })
+   }
+}
+
+/// Each server's notification settings, with mutes that end counted only
+/// until then.
+fn notify_of(db: &Path) -> Option<BTreeMap<u64, Notify>> {
    #[derive(serde::Deserialize)]
    struct Settings {
-      guild_id:          Option<String>,
+      guild_id:              Option<String>,
       #[serde(default)]
-      muted:             bool,
-      mute_config:       Option<MuteConfig>,
+      muted:                 bool,
+      mute_config:           Option<MuteConfig>,
       #[serde(default)]
-      channel_overrides: Vec<Override>,
+      flags:                 u32,
+      #[serde(default = "inherit")]
+      message_notifications: u32,
+      #[serde(default)]
+      channel_overrides:     Vec<Override>,
    }
    #[derive(serde::Deserialize)]
    struct Override {
-      channel_id:  String,
+      channel_id:            String,
       #[serde(default)]
-      muted:       bool,
-      mute_config: Option<MuteConfig>,
+      muted:                 bool,
+      mute_config:           Option<MuteConfig>,
+      #[serde(default)]
+      flags:                 u32,
+      #[serde(default = "inherit")]
+      message_notifications: u32,
    }
    #[derive(serde::Deserialize)]
    struct MuteConfig {
       end_time: Option<String>,
+   }
+   const fn inherit() -> u32 {
+      INHERIT
    }
    let rows = phoenix_runtime::store::query(
       db,
@@ -862,8 +1012,7 @@ fn mutes_of(db: &Path) -> Option<(BTreeSet<u64>, BTreeSet<u64>)> {
       &[],
    )
    .ok()?;
-   let mut servers = BTreeSet::new();
-   let mut channels = BTreeSet::new();
+   let mut servers = BTreeMap::new();
    for row in &rows.rows {
       let Some(settings) = row
          .first()
@@ -872,24 +1021,32 @@ fn mutes_of(db: &Path) -> Option<(BTreeSet<u64>, BTreeSet<u64>)> {
       else {
          continue;
       };
+      let Some(guild) = settings.guild_id.as_deref().and_then(|id| id.parse().ok()) else {
+         continue;
+      };
       let now = row.get(1).and_then(Cell::text).unwrap_or_default();
       let lasts = |muted: bool, config: Option<&MuteConfig>| {
          muted && config.and_then(|config| config.end_time.as_deref()).is_none_or(|end| end > now)
       };
-      if lasts(settings.muted, settings.mute_config.as_ref())
-         && let Some(guild) = settings.guild_id.and_then(|id| id.parse().ok())
-      {
-         servers.insert(guild);
-      }
-      channels.extend(
-         settings
-            .channel_overrides
-            .iter()
-            .filter(|channel| lasts(channel.muted, channel.mute_config.as_ref()))
-            .filter_map(|channel| channel.channel_id.parse::<u64>().ok()),
-      );
+      let channels = settings
+         .channel_overrides
+         .iter()
+         .filter_map(|channel| {
+            Some((channel.channel_id.parse::<u64>().ok()?, ChannelNotify {
+               muted: lasts(channel.muted, channel.mute_config.as_ref()),
+               flags: channel.flags,
+               level: channel.message_notifications,
+            }))
+         })
+         .collect();
+      servers.insert(guild, Notify {
+         muted: lasts(settings.muted, settings.mute_config.as_ref()),
+         flags: settings.flags,
+         level: settings.message_notifications,
+         channels,
+      });
    }
-   Some((servers, channels))
+   Some(servers)
 }
 
 struct Folder {

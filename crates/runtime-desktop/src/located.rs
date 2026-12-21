@@ -481,6 +481,8 @@ pub static APP_SWITCH: Locator<accounts::AppSwitch> =
    Locator::new("accounts::app_switch", |ix| accounts::app_switch(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
 pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
+pub static UNREAD_PILLS: Locator<rail::UnreadPills> =
+   Locator::new("rail::unread_pills", |ix| rail::unread_pills(ix));
 pub static RAIL_FOLDERS: Locator<rail::Folders> =
    Locator::new("rail::folders", |ix| rail::folders(ix));
 pub static FOLDER_TRANSITION: Locator<usize> =
@@ -662,6 +664,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SELECTION_COPY,
       &RAIL_ITEM,
       &RAIL_FOLDERS,
+      &UNREAD_PILLS,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,

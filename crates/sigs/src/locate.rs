@@ -2289,6 +2289,21 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "server list unread pills",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = rail::unread_pills(ix)?;
+         Ok(format!(
+            "targets {}, bounds {:#x}, scroll top {:#x}, item top {:#x}",
+            hookable(ix, found.targets)?,
+            found.bounds,
+            found.scroll_top,
+            found.item_top
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "server list tooltips",
       families: DESKTOP,
       run:      |ix| {

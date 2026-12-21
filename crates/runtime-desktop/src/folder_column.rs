@@ -624,6 +624,19 @@ pub unsafe fn after_tiles(rail: *const u8) -> Option<(usize, bool, usize)> {
    Some(if last + 1 < count { (last + 1, true, count) } else { (last, false, count) })
 }
 
+/// How many entries the server list has, 0 before its layout is known.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail`.
+pub unsafe fn entries(rail: *const u8) -> usize {
+   let Some(folders) = FOLDERS.get() else {
+      return 0;
+   };
+   // SAFETY: as the caller promises.
+   unsafe { vec_of(rail, folders.entries) }.map_or(0, |(_, count)| count)
+}
+
 /// The entries that are open folders, in the list's order.
 fn open_entries(rail: *mut u8) -> Vec<usize> {
    let Some(folders) = FOLDERS.get() else {

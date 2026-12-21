@@ -45,6 +45,8 @@ pub const HOME: &[u8] = b"rail-home";
 pub const FOLDER: &[u8] = b"rail-folder";
 /// The list's element id, which the server list's render names it with.
 pub const LIST: &[u8] = b"rail-list";
+/// The top unread pill's element id, which the bottom one's follows.
+const UNREAD_TOP: &[u8] = b"rail-unread-top";
 /// The list state's source, whose `RefCell` borrow panics `remeasure` names.
 const LIST_SOURCE: &str = "virtual_list/state.rs";
 /// The places that draw an entry, all in the server list's own code with its
@@ -142,6 +144,120 @@ pub struct Tooltip {
    pub entry:     usize,
    /// Which argument `placement` is, past the return slot.
    pub placement: usize,
+}
+
+/// The pills over the list's ends that scroll to a ping out of view, and the
+/// list's methods that say where its entries are.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct UnreadPills {
+   /// `fn(out: &mut [Option<Pill>; 2], &Rail) -> out`, the entries the top
+   /// and bottom pills scroll to.
+   pub targets:    usize,
+   /// `fn(out: &mut Bounds<f32>, &list)`, the part of the list on screen.
+   pub bounds:     usize,
+   /// `fn(&list) -> f64`, how far the list is scrolled.
+   pub scroll_top: usize,
+   /// `fn(&list, index) -> f64`, where entry `index` starts in the list.
+   pub item_top:   usize,
+}
+
+/// [`UnreadPills`], from the one function drawing both pills.
+///
+/// The list's render asks for the pills' entries with its `Rail` just before
+/// drawing them. That asks the list field, through a slot holding a clone of
+/// it, for its bounds first, then how far it is scrolled, which entry that is,
+/// and where each pinged entry starts.
+pub fn unread_pills(ix: &Index<'_>) -> Found<UnreadPills> {
+   let pill = loader(ix, UNREAD_TOP)?;
+   let field = list(ix)?.field;
+   let sites = ix.call_sites(pill);
+   let mut drawers = sites
+      .iter()
+      .filter_map(|&site| ix.function(site).map(|func| func.start))
+      .collect::<Vec<_>>();
+   drawers.sort_unstable();
+   drawers.dedup();
+   let drawer = ix.func(one("the unread pills' drawer", &drawers)?)?;
+   let steps = drawer.flat_steps();
+   let first = steps
+      .iter()
+      .position(|step| drawer.callee(step).is_some_and(|to| through_thunk(ix, to) == pill))
+      .ok_or("the unread pills are never drawn")?;
+   let targets = steps[..first]
+      .iter()
+      .rev()
+      .find_map(|step| match step.op {
+         Op::Call(to) => Some(through_thunk(ix, to)),
+         _ => None,
+      })
+      .ok_or("nothing picks the unread pills' entries")?;
+   let (bounds, methods) = list_methods(ix, targets, field)?;
+   let [scroll_top, _, item_top] = methods[..] else {
+      return Err(format!(
+         "the unread pills' entries come from {} list methods, not 3",
+         methods.len()
+      ));
+   };
+   crate::locate::entry_hookable(ix, targets)?;
+   Ok(UnreadPills {
+      targets,
+      bounds,
+      scroll_top,
+      item_top,
+   })
+}
+
+/// What `targets` calls with the list field's slot: the first call with it
+/// second, then each other with it first.
+fn list_methods(ix: &Index<'_>, targets: usize, field: isize) -> Found<(usize, Vec<usize>)> {
+   let rail = ix.isa.arg(1).ok_or("no register for the rail")?;
+   let (first, second) = (ix.isa.arg(0), ix.isa.arg(1));
+   let frame = |reg: Reg| reg == ix.isa.sp() || reg == if matches!(ix.isa, Isa::Aarch64) { 29 } else { 5 };
+   let steps = ix.func(targets)?.steps();
+   match steps.iter().find_map(|step| match step.op {
+      Op::Load { base, offset, .. } if base == rail => Some(offset),
+      _ => None,
+   }) {
+      Some(read) if read == field => {},
+      read => return Err(format!("the unread pills' entries read the rail at {read:x?}, not the list")),
+   }
+   let mut slots = HashMap::<Reg, (Reg, isize)>::new();
+   let (mut bounds, mut holder, mut methods) = (None, None, Vec::new());
+   for step in &steps {
+      match step.op {
+         Op::Offset { reg, base, offset } if frame(base) => {
+            slots.insert(reg, (base, offset));
+            continue;
+         },
+         Op::Move { dst, src } => {
+            match slots.get(&src).copied() {
+               Some(slot) => slots.insert(dst, slot),
+               None => slots.remove(&dst),
+            };
+            continue;
+         },
+         Op::Call(to) => {
+            let to = through_thunk(ix, to);
+            let held = |reg: Option<Reg>| reg.and_then(|reg| slots.get(&reg).copied());
+            match holder {
+               None => {
+                  holder = held(second);
+                  bounds = Some(to);
+               },
+               Some(slot) if held(first) == Some(slot) && !methods.contains(&to) => methods.push(to),
+               Some(_) => {},
+            }
+            slots.retain(|&reg, _| ix.isa.caller_saved() & 1 << reg == 0);
+            continue;
+         },
+         _ => {},
+      }
+      slots.retain(|&reg, _| step.writes & 1 << reg == 0);
+   }
+   match (bounds, holder) {
+      (Some(bounds), Some(_)) => Ok((bounds, methods.into_iter().take(3).collect())),
+      _ => Err("the unread pills' entries never ask the list for its bounds".to_owned()),
+   }
 }
 
 /// What gives the server list's entries their tooltips.

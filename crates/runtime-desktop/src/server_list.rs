@@ -159,6 +159,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       crate::rail_row::install(image, ix);
       crate::folder_toggle::install(ix);
       crate::server_icon::install(ix);
+      crate::unread_pills::install(image, ix);
    }
 }
 
@@ -321,7 +322,7 @@ extern "C" fn item(
       }
       if home || section.is_some() {
          let app = app_of(a7 as *const usize);
-         gpui::with_app(app, || decorate(returned, home, section));
+         gpui::with_app(app, || decorate(returned, index, home, section));
       }
    }));
    returned
@@ -340,12 +341,17 @@ fn app_of(cx: *const usize) -> *mut c_void {
 /// Puts the entry `sret` holds in a column above the buttons when it is Home,
 /// and with the other accounts' servers when it carries them: before the
 /// entry when it is the first button after the servers, else after it.
-fn decorate(sret: *mut RawAnyElement, home: bool, section: Option<bool>) {
+fn decorate(sret: *mut RawAnyElement, index: usize, home: bool, section: Option<bool>) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
    let shown: &[Button] = if home { &buttons } else { &[] };
    let row = crate::rail_row::drawing();
    let others = section.is_some() && !row && crate::account_servers::any();
    let before = section == Some(true);
+   if others {
+      crate::unread_pills::drawn(index, before);
+   } else if section.is_some() {
+      crate::unread_pills::hidden();
+   }
    if shown.is_empty() && !others {
       return;
    }
