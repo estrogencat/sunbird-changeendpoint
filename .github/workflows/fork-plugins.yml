@@ -8,6 +8,7 @@ on:
       - plugins/spacebar/**
       - web/tools/bundle-plugins.ts
       - web/tools/fork-index.ts
+      - scripts/fork-release-notes.sh
       - .github/workflows/fork-plugins.yml
   workflow_dispatch:
 
@@ -49,23 +50,16 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           assets=(dist/account-switcher-pings.js dist/lift-account-limit.js dist/spacebar.js dist/external.json)
-          notes="$RUNNER_TEMP/plugins.md"
-          {
-            echo "Built from $GITHUB_SHA. Add https://estrogencat.github.io/sunbird-changeendpoint/index.json (or estrogencat/sunbird-changeendpoint) as a plugin repository in Sunbird, or paste a link to install or reinstall a plugin."
-            echo
-            for file in "${assets[@]}"; do
-              if [ "${file##*/}" = external.json ]; then continue; fi
-              echo "- [${file##*/}]($GITHUB_SERVER_URL/$GH_REPO/releases/download/latest/${file##*/})"
-            done
-          } > "$notes"
+          notes="$RUNNER_TEMP/notes.md"
           if gh release view latest >/dev/null; then
             gh release upload latest "${assets[@]}" --clobber
-            gh release edit latest --notes-file "$notes"
           else
-            # keep the launcher's latest stable release separate from the plugin tag.
+            # keep the launcher's latest stable release separate from this tag.
             gh release create latest "${assets[@]}" --target "$GITHUB_SHA" \
-              --title "Sunbird plugins" --notes-file "$notes" --latest=false
+              --title "Sunbird plugins and loaders" --notes "" --latest=false
           fi
+          bash scripts/fork-release-notes.sh "$notes"
+          gh release edit latest --title "Sunbird plugins and loaders" --notes-file "$notes"
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: dist

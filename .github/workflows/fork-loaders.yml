@@ -1,0 +1,99 @@
+name: publish fork loaders
+# Builds the Windows and Linux loaders apart from the plugins, which take a
+# minute where these take far longer, and adds them to the same release.
+on:
+  push:
+    branches: [main]
+    paths:
+      - crates/**
+      - vendor/**
+      - wit/**
+      - Cargo.toml
+      - Cargo.lock
+      - .cargo/**
+      - scripts/fork-release-notes.sh
+      - .github/workflows/fork-loaders.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-loaders
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            toolchain: stable-x86_64-pc-windows-msvc
+            built: target/release/phoenix.dll
+            asset: phoenix-windows-x86_64.dll
+          # 22.04 links against an older glibc, so the loader loads wherever
+          # Discord runs.
+          - os: ubuntu-22.04
+            toolchain: stable
+            built: target/release/libphoenix.so
+            asset: libphoenix-linux-x86_64.so
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-loader-${{ matrix.os }}
+      # sunhook builds with clang-cl, which needs the MSVC headers on its path.
+      - if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      - env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+        shell: bash
+        run: |
+          cargo +${{ matrix.toolchain }} build --locked --release -p phoenix-loader
+          mkdir -p out
+          cp "${{ matrix.built }}" "out/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: out/${{ matrix.asset }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # shares the plugins' group, so the two never rewrite the notes at once.
+    concurrency:
+      group: fork-plugins-latest
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - name: refresh the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          assets=(out/phoenix-windows-x86_64.dll out/libphoenix-linux-x86_64.so)
+          notes="$RUNNER_TEMP/notes.md"
+          if gh release view latest >/dev/null; then
+            gh release upload latest "${assets[@]}" --clobber
+          else
+            # keep the launcher's latest stable release separate from this tag.
+            gh release create latest "${assets[@]}" --target "$GITHUB_SHA" \
+              --title "Sunbird plugins and loaders" --notes "" --latest=false
+          fi
+          bash scripts/fork-release-notes.sh "$notes"
+          gh release edit latest --title "Sunbird plugins and loaders" --notes-file "$notes"
