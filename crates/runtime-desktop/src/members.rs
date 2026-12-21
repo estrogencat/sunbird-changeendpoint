@@ -120,6 +120,10 @@ impl Place {
          | Decoration::MessageHeader
          | Decoration::MessageText
          | Decoration::ServerTooltip
+         | Decoration::MessageEdits
+         | Decoration::MessageRow
+         | Decoration::MessageToolbar
+         | Decoration::MessageMedia
          | Decoration::ProfileSection => None,
       }
    }

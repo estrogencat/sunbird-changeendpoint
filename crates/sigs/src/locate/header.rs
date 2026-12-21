@@ -1319,3 +1319,73 @@ fn inlined_scale<'st>(ix: &Index<'_>, after: &'st [Step]) -> Option<(Scale, f32,
       ))
    })
 }
+
+/// `node_style(&node) -> &mut StyleRefinement`, the style Discord's node
+/// setters write.
+///
+/// It is the getter a setter calls before storing `1` at the style's
+/// `display` (GPUI's `flex()`), among the calls most often made on a new
+/// node.
+pub fn node_style(ix: &Index<'_>, text: &NodeText, display: usize) -> Found<usize> {
+   const AFTER: usize = 8;
+   const SETTER: usize = 12;
+   const SETTERS: usize = 16;
+   let isa = ix.isa;
+   let (Some(arg0), ret) = (isa.arg(0), isa.ret()) else {
+      return Err("no argument registers".to_owned());
+   };
+   let display = isize::try_from(display).map_err(|err| err.to_string())?;
+   let mut setters = Vec::new();
+   for func in ix.funcs(ix.call_sites(text.new)).iter() {
+      let steps = func.steps();
+      for (at, step) in steps.iter().enumerate() {
+         if step.op != Op::Call(text.new) {
+            continue;
+         }
+         let after = &steps[at + 1..steps.len().min(at + 1 + AFTER)];
+         let Some(call) = after.iter().position(|step| matches!(step.op, Op::Call(_))) else {
+            continue;
+         };
+         let passes = after[..call].iter().any(|step| {
+            step.op
+               == Op::Move {
+                  dst: arg0,
+                  src: ret,
+               }
+         });
+         if let (true, Op::Call(setter)) = (passes, after[call].op) {
+            setters.push(setter);
+         }
+      }
+   }
+   setters.sort_unstable();
+   let mut counted = setters
+      .chunk_by(|a, b| a == b)
+      .map(|run| (run.len(), run[0]))
+      .collect::<Vec<_>>();
+   counted.sort_unstable_by(|a, b| b.cmp(a));
+   // Linux has a second copy of it, with its own calls inlined.
+   counted
+      .into_iter()
+      .take(SETTERS)
+      .find_map(|(_, setter)| {
+         let mut steps = ix.func(setter).ok()?.steps();
+         steps.truncate(SETTER);
+         let call = steps
+            .iter()
+            .position(|step| matches!(step.op, Op::Call(_)))?;
+         let Op::Call(getter) = steps[call].op else {
+            return None;
+         };
+         let flex = Op::Store {
+            value:  Value::Imm(1),
+            base:   ret,
+            offset: display,
+            size:   1,
+         };
+         // Windows builds put a `nop` after the call.
+         let next = steps[call + 1..].iter().find(|step| step.op != Op::Other)?;
+         (next.op == flex).then_some(getter)
+      })
+      .ok_or_else(|| "no common node setter gets the style".to_owned())
+}

@@ -49,6 +49,20 @@ pub unsafe fn rendering(message: *const u8, id: u64) {
    crate::headers::rendered(id, json.as_deref());
 }
 
+/// The channel of message `id`, whose row renders or did.
+#[cfg(x86_desktop)]
+pub fn channel(id: u64) -> Option<u64> {
+   #[derive(serde::Deserialize)]
+   struct Placed {
+      channel_id: String,
+   }
+   serde_json::from_str::<Placed>(&json(id)?)
+      .ok()?
+      .channel_id
+      .parse()
+      .ok()
+}
+
 /// The JSON of message `id` as its row last rendered it.
 pub fn json(id: u64) -> Option<Arc<str>> {
    LIVE.read().ok()?.get(id)?.1.clone()

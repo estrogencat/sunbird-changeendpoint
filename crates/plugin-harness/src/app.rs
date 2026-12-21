@@ -689,9 +689,11 @@ pub struct Panel {
    pub subtitle: String,
 }
 
-/// A gateway event Discord sends about a message.
+/// A gateway event delivered by the harness.
 #[derive(Clone, Copy, Debug)]
 pub enum Event {
+   Ready,
+   ReadySupplemental,
    MessageCreate,
    MessageUpdate,
    MessageDelete,
@@ -700,6 +702,8 @@ pub enum Event {
 impl Event {
    const fn name(self) -> &'static str {
       match self {
+         Self::Ready => "READY",
+         Self::ReadySupplemental => "READY_SUPPLEMENTAL",
          Self::MessageCreate => "MESSAGE_CREATE",
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",

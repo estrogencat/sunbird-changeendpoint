@@ -105,7 +105,9 @@ pub use platform::{
    Look,
    LookError,
    MenuEntry,
+   MenuSide,
    MenuTarget,
+   MessageFold,
    MountSlot,
    Notice,
    PageEvent,
@@ -123,6 +125,8 @@ pub use platform::{
    Platform,
    ProgressSpec,
    Rendered,
+   RowAlign,
+   RowLook,
    SelectEntry,
    ShortcutSpec,
    SliderMark,
@@ -771,6 +775,12 @@ pub fn wasm_message_click(message: &str) -> bool {
 /// ended with, if it changed either.
 pub fn wasm_lens_changed(id: u64, zoom: f64, size: f64) {
    wasm::actions::lens_changed(id, zoom, size);
+}
+
+/// Tells the wasm plugins that asked about a click on the "(edited)" mark of
+/// message `message`.
+pub fn wasm_edited_click(message: u64) {
+   wasm::actions::edited_clicked(message);
 }
 
 /// Passes what the user did on wasm page `page` to the plugin that opened it.

@@ -1,7 +1,8 @@
 //! Discord's window size on Linux, measured from GPUI's mouse-move events: a
 //! native Wayland surface hands out no geometry, X cannot see it, and GPUI
 //! keeps the size in `Window` fields no locator reaches. The listener rides on
-//! the stack floating panels are drawn in, which spans the window.
+//! the stack floating panels are drawn in, which spans the window and is there
+//! without a panel while the app makes room for the server row.
 
 use std::{
    ffi::c_void,
@@ -47,7 +48,7 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
 }
 
 /// The window as the last mouse move over a tracked div measured it. A resize
-/// with no panel shown lands on the next move.
+/// lands on the next move.
 pub fn size() -> Option<(f32, f32)> {
    *WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
 }

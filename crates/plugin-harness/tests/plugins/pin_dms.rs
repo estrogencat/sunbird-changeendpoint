@@ -4,6 +4,7 @@ use plugin_harness::{
    DmSectionEvent,
    DmSectionMove,
    DmSectionOrder,
+   Event,
    Host,
    scenario,
 };
@@ -119,6 +120,69 @@ scenario!(pins_and_unpins_dms_and_group_dms, |app| {
    assert!(unpin.shown_on(gdm));
    unpin.press(gdm);
    assert_eq!(app.dm_list().unwrap().sections[1].channels, [0u64; 0]);
+});
+
+scenario!(pins_uncached_dms_from_both_session_events, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let (alice, bob) = (app.user(), app.user());
+   app.gateway_json(
+      Event::Ready,
+      &format!(
+         r#"{{"user":{{"id":"1"}},"lazy_private_channels":[{{"id":"21","type":1,"recipient_ids":["{}"]}}]}}"#,
+         alice.id()
+      ),
+   );
+   assert!(user_action(app, "Pin DMs").shown_on(alice));
+   assert!(!user_action(app, "Pin DMs").shown_on(bob));
+   let group = app.group_dm(&[alice, bob]);
+   assert!(!channel_action(app, "Pin DMs").shown_on(group));
+
+   app.gateway_json(
+      Event::ReadySupplemental,
+      &format!(
+         r#"{{"private_channels":[{{"id":"{}","type":3}}],
+              "lazy_private_channels":[{{"id":"22","type":1,"recipient_ids":["{}"]}}]}}"#,
+         group.id(),
+         bob.id()
+      ),
+   );
+   assert!(channel_action(app, "Pin DMs").shown_on(group));
+   create_cat(app, bob, "Best Friends", None);
+
+   assert_eq!(app.dm_list().unwrap().sections[0].channels, [22]);
+});
+
+scenario!(offers_only_cached_dms_beside_another_account, |app| {
+   if matches!(app.host(), Host::Android | Host::Ios) {
+      return;
+   }
+   let person = app.user();
+   let theirs = Change::DmCreated {
+      channel:   22,
+      recipient: person.id(),
+   };
+   app.change(theirs);
+   assert!(user_action(app, "Pin DMs").shown_on(person));
+   app.gateway_json(Event::Ready, r#"{"user":{"id":"2"}}"#);
+   assert!(!user_action(app, "Pin DMs").shown_on(person));
+   app.change(theirs);
+   assert!(!user_action(app, "Pin DMs").shown_on(person));
+   app.change(Change::SignedIn);
+   app.change(theirs);
+   assert!(!user_action(app, "Pin DMs").shown_on(person));
+
+   let mine = app.dm_with(person);
+   app.change(theirs);
+   create_cat(app, person, "Best Friends", None);
+
+   assert_eq!(app.dm_list().unwrap().sections[0].channels, [mine.id()]);
+
+   app.accounts(42, true);
+   assert!(!user_action(app, "Unpin DM").shown_on(person));
+   app.gateway_json(Event::Ready, r#"{"user":{"id":"42"}}"#);
+   assert!(!user_action(app, "Pin DMs").shown_on(person));
 });
 
 scenario!(

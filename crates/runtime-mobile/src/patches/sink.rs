@@ -414,7 +414,7 @@ impl Patches {
             .unwrap_or_default()
             .to_owned();
          for target in Target::ALL {
-            if skip_action_placement && target == Target::Action {
+            if skip_action_placement && matches!(target, Target::Action | Target::ActionTop) {
                continue;
             }
             if !target.matches(&aid) {
@@ -428,6 +428,18 @@ impl Patches {
                self.rust_heights.insert(id, height.clone());
             }
             if let Some(parent) = self.place(target, id, mine) {
+               touched.insert(parent);
+            }
+         }
+      }
+      for (id, (kind, _)) in created {
+         if **kind == ViewKind::Sheet {
+            self
+               .anchors
+               .entry(Target::ChannelAction)
+               .or_default()
+               .insert(*id);
+            if let Some(parent) = self.place(Target::ChannelAction, *id, mine) {
                touched.insert(parent);
             }
          }

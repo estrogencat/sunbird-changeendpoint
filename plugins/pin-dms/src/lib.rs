@@ -104,10 +104,11 @@ const SWATCHES: [(u32, &str); 21] = [
    (0x546E7A, "Dark Grey"),
 ];
 
-const CHANNELS_SQL: &str = "SELECT json_extract(CAST(v AS TEXT), '$.id'), json_extract(CAST(v AS \
-                            TEXT), '$.type'), json_extract(CAST(v AS TEXT), '$.recipient_ids'), \
-                            json_extract(CAST(v AS TEXT), '$.recipients') FROM channels WHERE \
-                            json_extract(CAST(v AS TEXT), '$.type') IN (1, 3)";
+const CHANNELS_SQL: &str =
+   "SELECT json_extract(CAST(v AS TEXT), '$.id'), json_extract(CAST(v AS TEXT), '$.type'), \
+    json_extract(CAST(v AS TEXT), '$.recipient_ids'), json_extract(CAST(v AS TEXT), \
+    '$.recipients') FROM channels WHERE json_extract(CAST(v AS TEXT), '$.type') IN (1, 3) AND \
+    (SELECT CAST(json_extract(CAST(v AS TEXT), '$.id') AS TEXT) FROM meta WHERE k = 'me') = ?";
 
 #[derive(Clone, Default, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
 struct Category {
@@ -131,6 +132,7 @@ struct SavedState {
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
    Ready,
+   ReadySupplemental,
    ChannelCreate,
    ChannelUpdate,
    ChannelDelete,
@@ -182,6 +184,8 @@ struct State {
    storage_corrupt:         bool,
    user_key:                String,
    account_gen:             u64,
+   /// After a second login, channel events no longer identify their account.
+   cache_only:              bool,
    custom_order:            bool,
    can_collapse_dm_section: bool,
    user_to_dm:              HashMap<u64, u64>,
@@ -394,6 +398,9 @@ impl State {
    }
 
    fn resolve_target(&self, target: MenuTarget, id: u64) -> Option<u64> {
+      if current_user()?.to_string() != self.user_key {
+         return None;
+      }
       match target {
          MenuTarget::User => self.user_to_dm.get(&id).copied(),
          MenuTarget::Channel => self.group_dms.contains(&id).then_some(id),
@@ -573,12 +580,12 @@ fn parse_value_id(val: &Value) -> Option<u64> {
       .or_else(|| val.text().and_then(|s| s.parse().ok()))
 }
 
-fn record_dm_recipients(state: &mut State, ch_id: u64, arr: &Value, me: Option<u64>) -> bool {
+fn record_dm_recipients(state: &mut State, ch_id: u64, arr: &Value, me: u64) -> bool {
    let mut recorded = false;
    for item in arr.items() {
       let uid = parse_value_id(&item).or_else(|| item.get("id").and_then(|v| parse_value_id(&v)));
       if let Some(uid) = uid
-         && Some(uid) != me
+         && uid != me
       {
          state.user_to_dm.insert(uid, ch_id);
          recorded = true;
@@ -588,9 +595,12 @@ fn record_dm_recipients(state: &mut State, ch_id: u64, arr: &Value, me: Option<u
 }
 
 async fn load_cached_channels() {
+   let Some(me) = current_user() else {
+      return;
+   };
    let generation = STATE.with_borrow(|s| s.account_gen);
-   let rows = sql(CHANNELS_SQL.to_owned(), Vec::new()).await;
-   let me = current_user();
+   // Phoenix can fall back to a different account's cache during startup.
+   let rows = sql(CHANNELS_SQL.to_owned(), vec![me.to_string()]).await;
    STATE.with_borrow_mut(|state| {
       let rows = match rows {
          Ok(rows) => rows,
@@ -602,7 +612,10 @@ async fn load_cached_channels() {
             return;
          },
       };
-      if state.account_gen != generation {
+      if state.account_gen != generation
+         || current_user() != Some(me)
+         || state.user_key != me.to_string()
+      {
          return;
       }
       for row in &rows.rows {
@@ -630,7 +643,7 @@ async fn load_cached_channels() {
    });
 }
 
-fn ingest_channel_json(state: &mut State, obj: &Value, me: Option<u64>) {
+fn ingest_channel_json(state: &mut State, obj: &Value, me: u64) {
    let (Some(ch_id), Some(kind)) = (
       obj.get("id").and_then(|v| parse_value_id(&v)),
       obj.get("type").and_then(|v| v.unsigned()),
@@ -934,7 +947,7 @@ struct PinDms;
    grants: [gateway],
    platform: "desktop",
    description: "Pin private channels and group DMs into collapsible colored categories",
-   version: "0.1.0",
+   version: "0.1.1",
    author: "Based on Vencord's PinDMs by Ven and Aria",
 )]
 impl Plugin for PinDms {
@@ -953,6 +966,7 @@ impl Plugin for PinDms {
       };
       for (tag, ev) in [
          (Hook::Ready, GatewayEvent::Ready),
+         (Hook::ReadySupplemental, GatewayEvent::ReadySupplemental),
          (Hook::ChannelCreate, GatewayEvent::ChannelCreate),
          (Hook::ChannelUpdate, GatewayEvent::ChannelUpdate),
          (Hook::ChannelDelete, GatewayEvent::ChannelDelete),
@@ -1026,6 +1040,7 @@ impl Plugin for PinDms {
 
    async fn account_switched(user: u64) {
       STATE.with_borrow_mut(|state| {
+         state.cache_only = true;
          state.reset_account(account_key(Some(user)));
          state.sync_layout();
       });
@@ -1033,23 +1048,40 @@ impl Plugin for PinDms {
    }
 
    async fn gateway_event(tag: Hook, payload: &Payload) {
+      let Some(me) = current_user() else {
+         return;
+      };
       let json = payload.json();
-      let me = current_user();
-      STATE.with_borrow_mut(|state| {
+      let reload = STATE.with_borrow_mut(|state| {
+         let key = me.to_string();
+         if tag == Hook::Ready {
+            let account = json.get("user").and_then(|user| user.get("id")?.unsigned());
+            let other = account != Some(me);
+            if state.user_key != key || (other && !state.cache_only) {
+               state.cache_only |= other || state.user_key != "default";
+               state.reset_account(key);
+            }
+            state.sync_layout();
+         } else if state.user_key != key {
+            return false;
+         }
+         if state.cache_only && tag != Hook::ChannelDelete {
+            return payload.guild().is_none();
+         }
          match tag {
-            Hook::Ready => {
-               let new_key = account_key(me);
-               if state.user_key != new_key {
-                  state.reset_account(new_key);
-               }
-               if let Some(list) = json.get("private_channels") {
-                  for ch in list.items() {
-                     ingest_channel_json(state, &ch, me);
+            Hook::Ready | Hook::ReadySupplemental => {
+               // Discord may send a DM here before caching it.
+               for key in ["private_channels", "lazy_private_channels"] {
+                  if let Some(list) = json.get(key) {
+                     for ch in list.items() {
+                        ingest_channel_json(state, &ch, me);
+                     }
                   }
                }
-               state.sync_layout();
             },
-            Hook::ChannelCreate | Hook::ChannelUpdate => ingest_channel_json(state, &json, me),
+            Hook::ChannelCreate | Hook::ChannelUpdate => {
+               ingest_channel_json(state, &json, me);
+            },
             Hook::ChannelDelete => {
                if let Some(ch_id) = json.get("id").and_then(|v| parse_value_id(&v)) {
                   state.user_to_dm.retain(|_, known| *known != ch_id);
@@ -1061,8 +1093,9 @@ impl Plugin for PinDms {
             },
             _ => {},
          }
+         tag == Hook::Ready
       });
-      if tag == Hook::Ready {
+      if reload {
          load_cached_channels().await;
       }
    }

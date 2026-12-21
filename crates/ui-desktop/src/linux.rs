@@ -319,6 +319,11 @@ impl DesktopHost for Host {
       crate::pointer_source()
    }
 
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      // The reader answers in the window's own points already.
+      crate::pointer_source().map(|at| (at.x, at.y))
+   }
+
    fn alert(title: &str, body: &str) {
       let shown = dialog("zenity", &[
          "--warning",

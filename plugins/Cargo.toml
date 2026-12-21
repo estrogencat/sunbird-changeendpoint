@@ -29,6 +29,7 @@ members  = [
   "global-badges",
   "hide-composer-buttons",
   "hide-media",
+  "horizontal-server-list",
   "ignore-calls",
   "image-zoom",
   "member-count",

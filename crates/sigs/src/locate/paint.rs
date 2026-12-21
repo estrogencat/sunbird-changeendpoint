@@ -48,6 +48,9 @@ pub struct Paints {
    /// them, on the stack.
    pub subject: [usize; 4],
    pub shape:   QuadShape,
+   /// Where `Window` keeps the pointer of its stack of content masks, the
+   /// bounds in pixels that clip what is painted. Its length comes after it.
+   pub clips:   Option<usize>,
 }
 
 /// Where `gpui::PaintQuad`, laid out as the compiler chose, keeps what
@@ -173,6 +176,7 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
       quad: quad.start,
       subject,
       shape,
+      clips: only(clips(ix, &quad), "window content masks").ok(),
    })
 }
 
@@ -180,6 +184,8 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
 #[cfg(x86_desktop)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Picture {
+   /// The flag that paints the picture in grayscale.
+   pub gray:   usize,
    /// The two `&Bounds` it is painted within: what shows of it, and all of it.
    pub bounds: [usize; 2],
    /// Its `Arc<RenderImage>`, which the function takes.
@@ -228,9 +234,93 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
       .filter(|&index| reads(ix, &steps, index) != (0, false))
       .collect::<Vec<_>>();
    Ok(Picture {
+      gray,
       bounds,
       image: crate::one("paint_image's picture", &pictures)?,
    })
+}
+
+/// The window's content masks. Check that the neighboring length and pointer
+/// actually address the last 16-byte bounds before trusting this stack.
+fn clips(ix: &Index<'_>, quad: &Func<'_>) -> Vec<usize> {
+   let Some(window) = ix.isa.arg(0) else {
+      return Vec::new();
+   };
+   let steps = quad.steps();
+   let mut loads = HashMap::new();
+   let mut found = Vec::new();
+   let mut next = 0;
+   flow::follow(ix.isa, &steps, window, |step, holds| {
+      next += 1;
+      let Op::Load {
+         base,
+         reg,
+         offset,
+         size: 8,
+      } = step.op
+      else {
+         return;
+      };
+      let Ok(at) = usize::try_from(offset) else {
+         return;
+      };
+      if !holds(base) {
+         return;
+      }
+      loads.insert(at, (next, reg));
+      if let Some(&(start, len)) = loads.get(&(at + 8))
+         && steps[start..next]
+            .iter()
+            .all(|s| s.writes & (1 << len) == 0 && !matches!(s.op, Op::Call(_)))
+         && reads_last_mask(ix, &steps[next..], reg, len)
+      {
+         found.push(at);
+      }
+   });
+   found.sort_unstable();
+   found.dedup();
+   found
+}
+
+fn reads_last_mask(ix: &Index<'_>, tail: &[Step], ptr: Reg, len: Reg) -> bool {
+   use iced_x86::{
+      Decoder,
+      DecoderOptions,
+      Mnemonic,
+   };
+   let [scale, read, ..] = tail else {
+      return false;
+   };
+   match scale.native {
+      Native::X86(Mnemonic::Shl) => {
+         let decode = |step: &Step| {
+            let bytes = ix.image.read(step.at, usize::from(step.len))?;
+            Some(Decoder::new(64, bytes, DecoderOptions::NONE).decode())
+         };
+         let (Some(shift), Some(load)) = (decode(scale), decode(read)) else {
+            return false;
+         };
+         shift.op0_register().number() == usize::from(len)
+            && shift.try_immediate(1).ok() == Some(4)
+            && load.mnemonic() == Mnemonic::Movsd
+            && load.memory_base().number() == usize::from(ptr)
+            && load.memory_index().number() == usize::from(len)
+            && load.memory_index_scale() == 1
+            && load.memory_displacement64().cast_signed() == -16
+      },
+      Native::Arm64(_) => {
+         // add end, ptr, len, lsl #4; ldur dN, [end, #-16]
+         let Some(add) = ix.image.read_u32(scale.at) else {
+            return false;
+         };
+         add & !31 == 0x8B00_1000 | (u32::from(len) << 16) | (u32::from(ptr) << 5)
+            && ix
+               .image
+               .read_u32(read.at)
+               .is_some_and(|load| load & !31 == 0xFC5F_0000 | ((add & 31) << 5))
+      },
+      _ => false,
+   }
 }
 
 /// The pointer a rule changes in a paint function: the one argument through

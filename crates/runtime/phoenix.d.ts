@@ -1419,6 +1419,22 @@ declare namespace Phoenix {
     message?: Message;
   }
 
+  /// Where a plugin's menu row goes: before or after Discord's own `row`, or with it at the end of
+  /// its group.
+  interface MenuPlace {
+    side: "before" | "after" | "with";
+    row:
+      | "mark-read"
+      | "mute"
+      | "privacy"
+      | "roles"
+      | "close-dm"
+      | "leave-group"
+      | "copy-text"
+      | "copy-link"
+      | "delete";
+  }
+
   /// What an `addMenuAction` row's menu was opened on. The id is under `id`
   /// and under the name its own kind carries, so a row registered for one
   /// menu can read either. Unlike `UiContext.channelId`, a channel menu's
@@ -1911,6 +1927,9 @@ declare namespace Phoenix {
       icon?: Icon;
       danger?: boolean;
       priority?: number;
+      /// Puts the row next to Discord's own `row` instead of at the end, where it also goes when
+      /// this menu lacks that row. Desktop only.
+      place?: MenuPlace;
       visible?(ctx: MessageContext): boolean | Promise<boolean>;
       /// Required unless `children` is given.
       onPress?(ctx: MessageContext): void;
@@ -1934,6 +1953,9 @@ declare namespace Phoenix {
       icon?: Icon;
       danger?: boolean;
       priority?: number;
+      /// Puts the row next to Discord's own `row` instead of at the end, where it also goes when
+      /// this menu lacks that row. Desktop only.
+      place?: MenuPlace;
       /// Asked once each time the menu opens, and never awaited: a promise
       /// counts as shown.
       visible?(ctx: MenuContext): boolean | Promise<boolean>;
@@ -2160,6 +2182,11 @@ declare namespace Phoenix {
     /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
     /// anything else. Links off Discord need `http`. Desktop only for now.
     openUrl?(url: string): void;
+    /// Discord's own text for its intl key `key` (like `ROLE_PERMISSIONS_BAN_MEMBERS_DESCRIPTION`) in
+    /// the language Discord shows, as it is stored, with any markdown and `{placeholders}`.
+    /// Discord keeps no English by key, so `english` is what Discord shows for it in English, and
+    /// the answer there and for a key Discord has no text for. Desktop only; absent elsewhere.
+    discordText?(key: string, english: string): string;
     /// A short message at the bottom of the screen, in a banner at the top on iOS, or in a banner
     /// in the bottom right corner on desktop.
     toast(text: string): void;

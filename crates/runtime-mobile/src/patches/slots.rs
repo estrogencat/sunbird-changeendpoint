@@ -118,9 +118,19 @@ impl Patches {
       {
          return None;
       }
-      let aid = self.mirror.accessibility_id(id)?.to_owned();
+      let aid = self
+         .mirror
+         .accessibility_id(id)
+         .unwrap_or_default()
+         .to_owned();
+      if !target.matches(&aid) {
+         return None;
+      }
       let placement = target.place(&self.mirror, id, &aid, &self.seen)?;
-      let before = placement.before.map_or(Before::End, Before::Node);
+      let before = match target {
+         Target::ActionTop => Before::Start,
+         _ => placement.before.map_or(Before::End, Before::Node),
+      };
       if let Some(slot) = self
          .slots
          .iter_mut()
@@ -142,6 +152,28 @@ impl Patches {
                (prop!("shrink"), Value::Bool(true)),
             ],
          });
+      }
+      if target == Target::ActionTop
+         && let Some(first) = placement.before
+      {
+         // Discord's first row is rounded like the group, which clips it.
+         self.late.push(Op::Update {
+            id:    first,
+            props: vec![
+               (Prop::RADIUS, Value::F64(0.0)),
+               (Prop::RADIUS_TOP_LEFT, Value::F64(0.0)),
+               (Prop::RADIUS_TOP_RIGHT, Value::F64(0.0)),
+            ],
+         });
+      }
+      if target.menu() {
+         let rows = self
+            .contributions
+            .iter()
+            .filter(|contribution| contribution.target == target)
+            .map(|contribution| contribution.id)
+            .collect::<Vec<_>>();
+         self.results.retain(|(row, _), _| !rows.contains(row));
       }
       self.slots.push(Slot {
          kind: SlotKind::Target(target),

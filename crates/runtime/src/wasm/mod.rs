@@ -15,6 +15,7 @@
 pub mod actions;
 pub mod appearance;
 pub mod completions;
+pub mod folds;
 mod bindings;
 pub mod commands;
 pub mod decorations;
@@ -269,6 +270,7 @@ pub struct Exports {
    menu:          Option<handlers::menu_handler::Guest>,
    click:         Option<handlers::click_handler::Guest>,
    lens:          Option<handlers::lens_handler::Guest>,
+   edited:        Option<handlers::edited_handler::Guest>,
    gateway:       Option<handlers::gateway_handler::Guest>,
    rewrite:       Option<handlers::rewrite_handler::Guest>,
    discord:       Option<handlers::discord_handler::Guest>,
@@ -309,6 +311,7 @@ impl Exports {
          menu:          optional!(menu_handler),
          click:         optional!(click_handler),
          lens:          optional!(lens_handler),
+         edited:        optional!(edited_handler),
          gateway:       optional!(gateway_handler),
          rewrite:       optional!(rewrite_handler),
          discord:       optional!(discord_handler),

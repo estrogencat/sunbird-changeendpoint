@@ -1273,6 +1273,10 @@ impl DesktopHost for Host {
       })
    }
 
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      crate::webview::pointer()
+   }
+
    fn window_size() -> Option<(f32, f32)> {
       crate::webview::window_metrics().map(|(size, _)| size)
    }

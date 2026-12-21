@@ -218,6 +218,11 @@ trait DesktopHost {
       None
    }
 
+   /// The pointer from the top left corner of Discord's window, in points.
+   fn pointer_in_window() -> Option<(f32, f32)> {
+      None
+   }
+
    /// Discord's own window in points, which is what a floating element is
    /// placed inside. `None` where this OS cannot find it.
    fn window_size() -> Option<(f32, f32)> {
@@ -427,6 +432,13 @@ pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
 #[must_use]
 pub fn pointer() -> Option<Pointer> {
    Os::pointer()
+}
+
+/// The pointer from the top left corner of Discord's window, or `None` where
+/// this OS has no reader.
+#[must_use]
+pub fn pointer_in_window() -> Option<(f32, f32)> {
+   Os::pointer_in_window()
 }
 
 /// Whether this OS can answer [`pointer`] at all: Linux only once the

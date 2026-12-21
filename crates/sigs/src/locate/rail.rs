@@ -7,6 +7,7 @@ use phoenix_hook::arm64::Insn;
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Isa,
       Native,
@@ -20,7 +21,9 @@ use crate::{
       },
    },
    locate::{
+      framed_steps,
       selectable,
+      stack_arg,
       x86_frame,
    },
    one,
@@ -39,6 +42,8 @@ const LIST_SOURCE: &str = "virtual_list/state.rs";
 /// which macOS builds fold into one. Build 101557 draws through five closures,
 /// one per kind of entry.
 const ENTRY_CALLERS: std::ops::RangeInclusive<usize> = 2..=5;
+/// `Placement::Right`, where the list has its entries' tooltips open.
+const RIGHT: u64 = 3;
 /// What a hashbrown table's control bytes span past its bucket mask: one, and
 /// a group, 16 bytes with SSE2 on x86-64 and 8 on arm64.
 const fn ctrl_tail(isa: Isa) -> isize {
@@ -118,6 +123,74 @@ pub fn item(ix: &Index<'_>) -> Found<usize> {
    }
    crate::locate::entry_hookable(ix, home)?;
    Ok(home)
+}
+
+/// `fn(out: &mut Stateful<Div>, div, name, .., placement: u8, ..) -> out`,
+/// which gives an entry the tooltip with its name.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Tooltip {
+   pub entry:     usize,
+   /// Which argument `placement` is, past the return slot.
+   pub placement: usize,
+}
+
+/// What gives the server list's entries their tooltips.
+///
+/// A server's takes its name as a `&str`, which is two arguments, the others'
+/// a `&SharedString`. The entry drawer calls each with `RIGHT`, as its other
+/// callers do.
+pub fn tooltips(ix: &Index<'_>) -> Found<Vec<Tooltip>> {
+   let item = ix.func(item(ix)?)?;
+   let mut found = Vec::new();
+   for placement in [3, 4] {
+      for entry in placed_right(ix, &item, placement) {
+         let callers = ix.func(entry)?.callers();
+         if callers
+            .iter()
+            .all(|caller| placed_right(ix, caller, placement).contains(&entry))
+         {
+            crate::locate::entry_hookable(ix, entry)?;
+            found.push(Tooltip { entry, placement });
+         }
+      }
+   }
+   if found.is_empty() {
+      return Err("nothing gives the server list's entries tooltips".to_owned());
+   }
+   Ok(found)
+}
+
+/// What `func` calls with `RIGHT` as the argument `placement`, counted past
+/// the return slot.
+fn placed_right(ix: &Index<'_>, func: &Func<'_>, placement: usize) -> Vec<usize> {
+   let register = ix.isa.slot_arg(placement);
+   let mut stored = false;
+   let mut found = Vec::new();
+   flow::walk(ix.isa, &framed_steps(func), |_, step, regs| {
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size: 1,
+         } if base == ix.isa.sp() && register.is_none() => {
+            // A callee finds its stack arguments past its return address.
+            if stack_arg(ix, offset + 8) == Some(placement + 1) {
+               stored = flow::imm_of(value, regs) == Some(RIGHT);
+            }
+         },
+         Op::Call(target) => {
+            if register.map_or(stored, |arg| regs[usize::from(arg)] == Val::Imm(RIGHT)) {
+               found.push(target);
+            }
+            stored = false;
+         },
+         _ => {},
+      }
+   });
+   found.sort_unstable();
+   found.dedup();
+   found
 }
 
 /// The server list's render, the field its `ListState` sits in and the

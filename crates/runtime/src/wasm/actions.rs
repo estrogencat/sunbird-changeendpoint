@@ -28,6 +28,7 @@ use crate::{
    Gesture,
    IconSpec,
    ImageLens,
+   MenuSide,
    MenuTarget,
    PickedGif,
    TapModifiers,
@@ -80,6 +81,24 @@ impl Drop for Action {
 }
 
 impl ui::HostAction for Guest {
+   fn place(
+      &mut self,
+      action: Resource<Action>,
+      side: ui::MenuSide,
+      row: String,
+   ) -> Result<(), ui::UiError> {
+      let action = self.table.get(&action).map_err(|_| ui::UiError::Failed)?;
+      let side = match side {
+         ui::MenuSide::Before => MenuSide::Before,
+         ui::MenuSide::After => MenuSide::After,
+         ui::MenuSide::With => MenuSide::With,
+      };
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .place_action(action.0.id, side, &row)
+         .map_err(refusal)
+   }
+
    fn drop(&mut self, action: Resource<Action>) -> wasmtime::Result<()> {
       self.table.delete(action)?;
       Ok(())
@@ -162,6 +181,16 @@ impl Guest {
       action: ui::MessageAction,
    ) -> Result<Resource<Action>, ui::UiError> {
       self.register_action(tag, MenuTarget::Message, action)
+   }
+
+   /// A button in the toolbar over a message, which is asked and pressed like
+   /// a message row.
+   pub(crate) fn add_message_button(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      self.register_action(tag, MenuTarget::MessageToolbar, action)
    }
 
    /// A row in one of the menus about a single thing, which only Desktop
@@ -423,6 +452,48 @@ pub(crate) fn remove_click(id: u64) {
    }
 }
 
+static EDITED: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
+
+/// Holds the list while it turns the platform's "(edited)" clicks on, like
+/// [`add_click`].
+pub(crate) fn add_edited(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
+   let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+   let mut edited = lock(&EDITED);
+   if edited.is_empty() {
+      platform.edited_clicks(true).map_err(refusal)?;
+   }
+   edited.push((id, session, tag));
+   drop(edited);
+   Ok(())
+}
+
+pub(crate) fn remove_edited(id: u64) {
+   let mut edited = lock(&EDITED);
+   edited.retain(|(held, ..)| *held != id);
+   if edited.is_empty()
+      && let Some(platform) = crate::platform()
+   {
+      let _ = platform.edited_clicks(false);
+   }
+}
+
+pub fn edited_clicked(message: u64) {
+   let edited = lock(&EDITED).clone();
+   for (_, session, tag) in edited {
+      let Some(session) = session.upgrade() else {
+         continue;
+      };
+      session.run(Box::new(move |accessor, instance| {
+         Box::pin(async move {
+            let Some(handler) = instance.edited.as_ref() else {
+               return Ok(());
+            };
+            handler.call_edited_clicked(accessor, tag, message).await
+         })
+      }));
+   }
+}
+
 /// Asks every plugin, so one that only watches still hears a click another
 /// takes.
 #[must_use]
@@ -541,7 +612,7 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
       MenuTarget::User => Some(ui::MenuTarget::User),
       MenuTarget::Channel => Some(ui::MenuTarget::Channel),
       MenuTarget::Guild => Some(ui::MenuTarget::Guild),
-      MenuTarget::Message => None,
+      MenuTarget::Message | MenuTarget::MessageToolbar => None,
    }
 }
 

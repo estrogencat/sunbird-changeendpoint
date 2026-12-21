@@ -2280,6 +2280,7 @@ pub enum Mounted {
    VoiceJoin(u64),
    Click(u64),
    Lens(u64),
+   Edited(u64),
    Page(u64),
    FolderIcon(u64),
 }
@@ -2309,6 +2310,7 @@ impl Drop for Mounted {
          Self::VoiceJoin(id) => actions::remove_voice_join(id),
          Self::Click(id) => actions::remove_click(id),
          Self::Lens(id) => actions::remove_lens(id),
+         Self::Edited(id) => actions::remove_edited(id),
          Self::Page(id) => pages::close(id),
          Self::FolderIcon(id) => {
             if let Some(platform) = crate::platform() {
@@ -2755,10 +2757,11 @@ fn button_of(node: &NodeData) -> Option<ButtonSpec> {
       })
       .collect();
    Some(ButtonSpec {
-      label:    button.label.clone(),
-      icon:     button.icon.clone().map(IconSpec::from),
-      style:    button.style.into(),
-      active:   button.active,
+      label: button.label.clone(),
+      icon: button.icon.clone().map(IconSpec::from),
+      style: button.style.into(),
+      active: button.active,
+      color: node.color,
       disabled: button.disabled,
       menu,
    })
@@ -2912,6 +2915,14 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Segmented(select))
    }
 
+   fn create_tabs(&mut self, tag: u32, select: ui::Select) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Tabs, Made::Tabs(select))
+   }
+
+   fn update_tabs(&mut self, node: Resource<Node>, select: ui::Select) -> Result<(), ui::UiError> {
+      self.update_made(&node, Made::Tabs(select))
+   }
+
    fn create_radio(
       &mut self,
       tag: u32,
@@ -2954,6 +2965,19 @@ impl ui::HostNode for Guest {
 
    fn create_hover_row(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
       self.create_control(tag, PageControl::HoverRow, Made::HoverRow)
+   }
+
+   fn create_panes(
+      &mut self,
+      tag: u32,
+      width: u32,
+      height: u32,
+   ) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::Panes, Made::Panes { width, height })
+   }
+
+   fn create_context_menu(&mut self, tag: u32) -> Result<Resource<Node>, ui::UiError> {
+      self.create_control(tag, PageControl::ContextMenu, Made::ContextMenu)
    }
 
    fn create_server_icon(
@@ -3007,6 +3031,22 @@ impl ui::HostNode for Guest {
    fn update_range(&mut self, node: Resource<Node>, range: ui::Range) -> Result<(), ui::UiError> {
       check_range(&range)?;
       self.update_made(&node, Made::Range(range))
+   }
+
+   fn set_active_color(
+      &mut self,
+      node: Resource<Node>,
+      color: Option<u32>,
+   ) -> Result<(), ui::UiError> {
+      let tree = self.tree(&node)?;
+      let mut data = lock(&tree);
+      if !matches!(data.component(), Some(ui::Component::Button(_))) {
+         return Err(ui::UiError::WrongKind);
+      }
+      data.color = color.map(|rgb| 0xFF00_0000 | rgb);
+      drop(data);
+      update_mounted(&tree);
+      Ok(())
    }
 
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
@@ -3228,6 +3268,15 @@ impl ui::Host for Guest {
          .map_err(|_| ui::UiError::Failed)
    }
 
+   fn add_edited_click(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      let id = next_id();
+      actions::add_edited(id, self.session.clone(), tag)?;
+      self
+         .table
+         .push(Mounted::Edited(id))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
    fn keys_held(&mut self) -> Option<ui::HeldKeys> {
       let held = crate::platform()?.keys_held()?;
       Some(ui::HeldKeys {
@@ -3327,6 +3376,14 @@ impl ui::Host for Guest {
       self.add_action(tag, action)
    }
 
+   fn add_message_button(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_message_button(tag, action)
+   }
+
    fn add_menu_action(
       &mut self,
       tag: u32,
@@ -3349,6 +3406,14 @@ impl ui::Host for Guest {
       rows: Vec<ui::Completion>,
    ) -> Result<Resource<crate::wasm::completions::Completions>, ui::UiError> {
       self.add_completions(rows)
+   }
+
+   fn add_message_fold(
+      &mut self,
+      one: String,
+      other: String,
+   ) -> Result<Resource<crate::wasm::folds::Fold>, ui::UiError> {
+      self.add_message_fold(one, other)
    }
 
    fn current_place(&mut self) -> Place {
@@ -3414,6 +3479,24 @@ impl ui::Host for Guest {
          .ok_or(ui::UiError::NotOnThisPlatform)?
          .open_url(&url)
          .map_err(refusal)
+   }
+
+   fn open_image(&mut self, url: String) -> Result<(), ui::UiError> {
+      // `image` also lets through what is not on the web.
+      if !url.starts_with("https://") || !self.plugin.permissions.image(&url) {
+         return Err(ui::UiError::Refused);
+      }
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .open_image(&url)
+         .map_err(refusal)
+   }
+
+   fn discord_texts(&mut self, asked: Vec<(String, String)>) -> Vec<String> {
+      match crate::platform() {
+         Some(platform) => platform.discord_texts(&asked),
+         None => asked.into_iter().map(|(_, english)| english).collect(),
+      }
    }
 }
 

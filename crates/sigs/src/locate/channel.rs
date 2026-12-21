@@ -72,6 +72,9 @@ pub struct ChannelSidebar {
    pub publish_site: Option<usize>,
    /// `f32 rail()`, the server rail's width.
    pub rail:         usize,
+   /// `f32 left(f32 width)`, where the render puts the resize handle:
+   /// `width - rail() - 4`. `None` on builds that inline it.
+   pub handle:       Option<usize>,
    pub gate:         HandleGate,
 }
 
@@ -157,6 +160,7 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       return Err(format!("sidebar rail width {rail:#x} is no small function"));
    }
    let (gate, publish_site) = covered(ix, &publish, width.start)?;
+   let handle = handle_left(ix, rail)?;
    Ok(ChannelSidebar {
       width: width.start,
       column: column.start,
@@ -164,8 +168,43 @@ pub fn channel_sidebar(ix: &Index<'_>) -> Found<ChannelSidebar> {
       publish: publish.start,
       publish_site,
       rail,
+      handle,
       gate,
    })
+}
+
+/// The small function calling only `rail` that nothing but the function
+/// loading the resize handle's id calls.
+fn handle_left(ix: &Index<'_>, rail: usize) -> Found<Option<usize>> {
+   let (load, _) = exact_load(ix, SIDEBAR_HANDLE_ID)?;
+   let render = ix
+      .function(load)
+      .ok_or_else(|| format!("the sidebar handle id load at {load:#x} is in no function"))?;
+   let mut found = ix
+      .func(rail)?
+      .flat_callers()
+      .filter(|func| func.size() <= SMALL)
+      .into_iter()
+      .filter(|func| {
+         let callers = func.callers();
+         matches!(flat_calls(func)[..], [(_, callee)] if callee == rail)
+            && !callers.is_empty()
+            && callers.iter().all(|caller| caller.start == render.start)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   match found[..] {
+      [] => Ok(None),
+      [handle] => Ok(Some(handle)),
+      _ => {
+         Err(format!(
+            "{} functions place the sidebar handle in {render:?}",
+            found.len()
+         ))
+      },
+   }
 }
 
 /// Whether `func` runs to its one `ret` without branching, as the width

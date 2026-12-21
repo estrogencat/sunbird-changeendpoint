@@ -683,9 +683,13 @@ fn add_contribution<'js>(
       _ => options.get::<_, Option<String>>("label")?,
    };
    let needs = match target {
-      Target::Header | Target::Composer | Target::Action | Target::GifPicker => {
-         (label.is_some(), "label and onPress")
-      },
+      Target::Header
+      | Target::Composer
+      | Target::Action
+      | Target::ActionTop
+      | Target::ChannelAction
+      | Target::ServerAction
+      | Target::GifPicker => (label.is_some(), "label and onPress"),
       Target::Content
       | Target::Timestamp
       | Target::Member

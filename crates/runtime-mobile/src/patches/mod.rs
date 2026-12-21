@@ -149,8 +149,11 @@ pub enum Place {
       offset: i32,
    },
    User(Option<String>),
-   /// A DM, whose one recipient member decorations are about.
+   /// A channel a menu is on, or a DM, whose one recipient member decorations
+   /// are about.
    Channel(String),
+   /// A server a menu is on, `None` for the open one.
+   Guild(Option<String>),
 }
 
 #[derive(Clone)]
@@ -537,7 +540,7 @@ pub fn here() -> phoenix_runtime::Here {
    let context = worker::press_context(&Place::Screen);
    phoenix_runtime::Here {
       channel: context.channel_id,
-      guild:   None,
+      guild:   worker::open_guild(),
       me:      context.current_user_id,
    }
 }
@@ -580,6 +583,24 @@ pub fn add(contribution: Contribution) {
       .sort_by_key(|contribution| std::cmp::Reverse(contribution.priority));
    drop(state);
    queue(Job::Refresh(target));
+}
+
+/// Moves contribution `id` from `from` to `target`, `false` when it is
+/// elsewhere.
+pub fn retarget(id: ContributionId, from: Target, target: Target) -> bool {
+   let mut state = patches();
+   let Some(contribution) = state
+      .contributions
+      .iter_mut()
+      .find(|contribution| contribution.id == id && contribution.target == from)
+   else {
+      return false;
+   };
+   contribution.target = target;
+   drop(state);
+   queue(Job::Refresh(from));
+   queue(Job::Refresh(target));
+   true
 }
 
 pub fn remove(id: ContributionId) {

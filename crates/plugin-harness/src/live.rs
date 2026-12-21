@@ -618,7 +618,8 @@ impl Live<'_> {
                      })
                });
                if remaining.is_zero() || drew_slots {
-                  drawn = probe::placed(shell, token, &log)?;
+                  let row = home.join("plugins/horizontal-server-list.wasm").is_file();
+                  drawn = probe::placed(shell, token, &log, row)?;
                   return Ok(log);
                }
             }

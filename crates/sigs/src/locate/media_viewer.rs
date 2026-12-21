@@ -106,6 +106,143 @@ fn cursor_tag(names: &[u8]) -> Option<u8> {
    Some(count)
 }
 
+/// The viewer's own view, which only the functions opening it name.
+const VIEW: &[u8] = b"discord_desktop_media_viewer::view::Viewer";
+
+/// What opens the viewer, and the avatar source it takes.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Opener {
+   /// `fn(source: &mut ViewerSource, layers: &mut Vec<_>, &mut Window, &mut
+   /// App) -> bool`, taking both by value through their address.
+   pub open:   usize,
+   /// `ViewerSource::Avatar`'s tag, in the source's first word.
+   pub avatar: u64,
+   /// Its `user_id`.
+   pub user:   usize,
+   /// The tag of its `guild_id: Option<u64>`.
+   pub guild:  usize,
+}
+
+/// The `avatar_viewer` op's one caller turns a source into a `ViewerStart`,
+/// and the function showing that names the view. The opener hands it no
+/// message to scroll from, a zero third argument.
+pub fn opener(ix: &Index<'_>, viewer: &AvatarViewer) -> Found<Opener> {
+   let op = ix.func(viewer.build)?.callers().one("avatar_viewer op")?;
+   let views = ix.funcs(
+      ix.text(VIEW)
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit..hit + 1))
+         .map(|(site, _)| site),
+   );
+   let resolve = op
+      .callers()
+      .filter(|func| func.callers().and(&views).iter().next().is_some())
+      .one("viewer source resolver")?;
+   let show = resolve
+      .callers()
+      .and(&views)
+      .one("function showing the viewer")?;
+   let flag = ix.isa.arg(2).ok_or("no argument registers")?;
+   let open = show
+      .callers()
+      .filter(|func| {
+         const THUNK: usize = 16;
+         let steps = func.steps();
+         let mut passes = false;
+         if steps.len() <= THUNK {
+            flow::walk(ix.isa, &steps, |_, step, regs| {
+               passes |= matches!(step.op, Op::Call(to) | Op::Jump(to) if to == show.start)
+                  && regs[usize::from(flag)] == Val::Imm(0);
+            });
+         }
+         passes
+      })
+      .one("viewer opener")?;
+   let (avatar, user, guild) = avatar_source(ix, &resolve, op.start)?;
+   Ok(Opener {
+      open: open.start,
+      avatar,
+      user,
+      guild,
+   })
+}
+
+/// The avatar source's tag and its user and guild fields, from the case of
+/// `resolve`'s jump table that calls `op` with them.
+fn avatar_source(ix: &Index<'_>, resolve: &Func<'_>, op: usize) -> Found<(u64, usize, usize)> {
+   const CASES: usize = 16;
+   let steps = resolve.steps();
+   let call = steps
+      .iter()
+      .position(|step| step.op == Op::Call(op))
+      .ok_or("the resolver does not call the op directly")?;
+   let (jump, table) = steps
+      .iter()
+      .enumerate()
+      .find_map(|(at, step)| {
+         let Op::Addr { reg, target } = step.op else {
+            return None;
+         };
+         steps[at + 1..]
+            .iter()
+            .take(3)
+            .any(|step| {
+               matches!(step.op, Op::LoadIndexed { base, scale: 4, size: 4, .. } if base == reg)
+            })
+            .then_some((at, target))
+      })
+      .ok_or("the resolver has no jump table")?;
+   // A niche enum: each tag is its case with the top bit set.
+   let flips = |step: &Step| matches!(step.native, Native::X86(iced_x86::Mnemonic::Btc));
+   let source = steps[..jump]
+      .iter()
+      .rev()
+      .find_map(|step| {
+         match step.op {
+            Op::Load {
+               base, offset: 0, ..
+            } => Some(base),
+            _ => None,
+         }
+      })
+      .filter(|_| steps[..jump].iter().any(flips))
+      .ok_or("the source's tag is not read as a niche")?;
+   let (case, start) = (0..CASES)
+      .map_while(|case| {
+         let offset = ix.image.read(table + 4 * case, 4)?.try_into().ok()?;
+         let target =
+            table.checked_add_signed(isize::try_from(i32::from_le_bytes(offset)).ok()?)?;
+         (resolve.start..resolve.end)
+            .contains(&target)
+            .then_some((case, target))
+      })
+      .filter(|&(_, target)| target <= steps[call].at)
+      .max_by_key(|&(_, target)| target)
+      .ok_or("no case of the resolver reaches the op")?;
+   let mut held = [None; 32];
+   let mut source = Some(source);
+   for step in steps[..call].iter().filter(|step| step.at >= start) {
+      let loaded = match step.op {
+         Op::Load {
+            base, offset, size, ..
+         } if Some(base) == source && size == 8 => usize::try_from(offset).ok(),
+         Op::Move { src, .. } => held[usize::from(src)],
+         _ => None,
+      };
+      for (reg, slot) in held.iter_mut().enumerate() {
+         if step.writes & 1 << reg != 0 {
+            *slot = loaded;
+         }
+      }
+      source = source.filter(|reg| step.writes & 1 << reg == 0);
+   }
+   let field = |index| ix.isa.arg(index).and_then(|reg| held[usize::from(reg)]);
+   let (Some(user), Some(guild)) = (field(2), field(3)) else {
+      return Err("the avatar source's fields do not reach the op".to_owned());
+   };
+   Ok(((1 << 63) | case as u64, user, guild))
+}
+
 /// The file of the viewer's own view.
 const VIEW_FILE: &str = "src/viewer/view.rs";
 

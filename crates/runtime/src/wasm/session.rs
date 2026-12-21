@@ -294,6 +294,7 @@ impl Session {
       let dead = (failed.is_some() || refused.is_some())
          .then(|| live.take())
          .flatten();
+      super::pages::flush(self);
       drop(live);
       drop(dead);
       if let Some(err) = failed {

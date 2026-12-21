@@ -7,6 +7,8 @@
 //! top of the active window — no Win32 popup windows and no `WebView2`
 //! overlays.
 
+mod panes;
+
 use std::{
    cell::Cell,
    collections::{
@@ -535,7 +537,7 @@ type RawScaleFade = Scratch<{ layout::SCALE_FADE_CAP }>;
 
 #[repr(C, align(8))]
 #[derive(Clone, Copy)]
-struct RawEntity {
+pub struct RawEntity {
    id_lo: u32,
    id_hi: u32,
    rest:  [u64; 3],
@@ -1023,6 +1025,15 @@ const OUTSIDE_MODAL: u64 = 1 << 61;
 pub const fn page_outside_modal(id: u64) -> u64 {
    id | OUTSIDE_MODAL
 }
+
+/// Whether what draws right now is outside a modal. A wasm panel's body keeps
+/// its page's own id, so the tree cannot tell.
+fn draws_outside_modal() -> bool {
+   ACTION_PAGE
+      .with(Cell::get)
+      .is_some_and(|page| page & OUTSIDE_MODAL != 0)
+}
+
 static ACTIVE_MODAL: LazyLock<Mutex<ModalState>> = LazyLock::new(|| Mutex::new(ModalState::empty()));
 
 struct ActiveGuard(MutexGuard<'static, ModalState>);
@@ -1215,7 +1226,7 @@ pub fn follow_page_fields(sections: &[ModalSection]) {
 
 /// Whether `value` from the plugin is new text for its box, rather than the
 /// value it gave last time or one of the box's own reports coming back.
-fn follows(given: &mut String, reported: &mut VecDeque<String>, value: &str) -> bool {
+pub fn follows(given: &mut String, reported: &mut VecDeque<String>, value: &str) -> bool {
    if value == given {
       return false;
    }
@@ -1473,9 +1484,11 @@ static PAGE_SLIDERS: LazyLock<Mutex<PageSliders>> = LazyLock::new(|| {
    })
 });
 
-/// Hands page `page`'s slider states to the sliders drawn next.
+/// Hands page `page`'s slider states and scroll handles to the sliders and
+/// scrolling boxes drawn next.
 pub fn recycle_sliders(page: u64) {
    let prefix = format!("sunbird-tree-{page}-");
+   crate::scrolling::recycle(&prefix);
    let mut sliders = PAGE_SLIDERS.lock().unwrap_or_else(PoisonError::into_inner);
    let PageSliders { live, free } = &mut *sliders;
    live.retain(|id, slider| {
@@ -1976,7 +1989,11 @@ pub const PHASE_CAPTURE: u8 = 1;
 /// Rust ABI like [`scrim_press`]: `call(self, window, cx)`.
 unsafe fn dismiss_modal(_data: *const u8, _window: *mut c_void, _app: *mut c_void) {
    // A stale entry lives until the next frame, so this may find none open.
-   let _ = std::panic::catch_unwind(close_active);
+   let _ = std::panic::catch_unwind(|| {
+      if !panes::close_menu() {
+         close_active();
+      }
+   });
 }
 
 /// Registers the open modal in mana's dismiss stack for this frame, under
@@ -2015,6 +2032,14 @@ fn register_dismiss(name: &'static str, window: *mut c_void, app: *mut c_void) {
    // SAFETY: from a view's render, with the live window and `&mut App`;
    // `register` moves the config in.
    unsafe { (stack.register)(config.as_mut_ptr(), window, app) };
+}
+
+/// The menu open over a page outside the modal, which Escape closes, once the
+/// pages were drawn. Runs only from a view's render.
+pub fn take_panel_menu(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
+   let menu = panes::take_menu(true)?;
+   register_dismiss("sunbird-panel-menu", window, app);
+   Some(menu)
 }
 
 /// Locates mana's dismiss stack registration for [`register_dismiss`].
@@ -2121,7 +2146,7 @@ static SELECT_UNPRESSABLE: AtomicBool = AtomicBool::new(false);
 /// [`MODAL_PRESS_VTBL`].
 unsafe fn modal_press(
    data: *const u8,
-   _event: *const c_void,
+   event: *const c_void,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
@@ -2129,6 +2154,7 @@ unsafe fn modal_press(
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase != PHASE_BUBBLE
+         || !crate::double_click::primary_press(event)
          || !hovered(hitbox, window)
          || (active_modal().active.is_none() && !crate::floating_panels::any())
       {
@@ -2215,12 +2241,21 @@ pub fn has_interactivity() -> bool {
 
 /// `div`'s `Box<Interactivity>`, once the dismiss locators found where it is.
 pub fn interactivity(div: &mut RawDiv) -> Option<*mut u8> {
+   // SAFETY: a `RawDiv` is a live `Div`.
+   unsafe { interactivity_at(div.as_mut_ptr().cast()) }
+}
+
+/// [`interactivity`] of the `Div` at `div`.
+///
+/// # Safety
+///
+/// `div` is a live `Div`.
+pub unsafe fn interactivity_at(div: *mut u8) -> Option<*mut u8> {
    let sym = DISMISS_SYM.get()?;
-   // SAFETY: `RawDiv` holds its `Box<Interactivity>` at `interactivity`
-   // (decoded by `sigs`).
+   // SAFETY: the caller's `Div` holds its `Box<Interactivity>` at
+   // `interactivity` (decoded by `sigs`).
    let boxed = unsafe {
-      div.as_mut_ptr()
-         .add(sym.interactivity)
+      div.add(sym.interactivity)
          .cast::<*mut u8>()
          .read_unaligned()
    };
@@ -3763,7 +3798,9 @@ unsafe extern "C" fn overlay_render_detour(
    // SAFETY: the main window's live Window and App in its overlay render.
    unsafe {
       crate::gpui_actions::deliver(window, app);
+      crate::avatar_viewer::deliver(window, app);
    }
+   crate::discord_text::deliver();
    if !holds_vec(sret) {
       if !NOT_A_VEC.swap(true, Ordering::AcqRel) {
          log::warn!(
@@ -3918,7 +3955,9 @@ unsafe extern "C" fn settings_layer_detour(
    // SAFETY: the Settings layer's live Window and App, on GPUI's UI thread.
    unsafe {
       crate::gpui_actions::deliver(window, app);
+      crate::avatar_viewer::deliver(window, app);
    }
+   crate::discord_text::deliver();
    let modal = MODAL_OPEN.load(Ordering::Acquire);
    if !modal {
       IN_SETTINGS.store(false, Ordering::Release);
@@ -4011,7 +4050,6 @@ fn div_with_id(msym: &ModalSymbols, mut div: RawDiv, id: &str) -> RawDiv {
 }
 
 /// Whether [`set_div_id`] can name a `Div`.
-#[cfg(x86_desktop)]
 pub fn supports_div_id() -> bool {
    MODAL_SYM.get().is_some()
 }
@@ -4417,6 +4455,7 @@ pub unsafe fn draw_page_nodes(
       window,
       app,
       compact: true,
+      listing: Listing::Off,
    }
    .build(root)
 }
@@ -4731,6 +4770,7 @@ fn build_page_body(
                window,
                app,
                compact: false,
+               listing: Listing::Off,
             };
             if let Some(div) = tree.build(root) {
                body = push_section(body, div, frame);
@@ -5034,6 +5074,7 @@ fn select_open(at: (u64, u32)) -> bool {
 }
 
 /// What drawing a wasm page's tree needs at every node.
+#[derive(Clone, Copy)]
 struct Tree<'a> {
    msym:     &'a ModalSymbols,
    page:     u64,
@@ -5049,6 +5090,17 @@ struct Tree<'a> {
    /// button is half again as tall as the line the collapse and close
    /// controls sit on: a button is drawn like those instead.
    compact:  bool,
+   /// Which part of a dialog the node is in, when that is laid out as one of
+   /// Vencord's.
+   listing:  Listing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listing {
+   Off,
+   /// The sides of the permission viewer's panes.
+   List,
+   Details,
 }
 
 /// A button of ours, since Discord's own `Button` has no icon field: a row
@@ -5147,6 +5199,21 @@ fn icon_button(
    let action = register_modal_action(ModalAction::PageButton(on_press));
    gpui::pointing(&mut row);
    listen_mouse_down(&mut row, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(row)
+}
+
+/// The text's color at `alpha`, which shades a dialog's background in every
+/// theme, where a border's or a code block's color can match it.
+/// Discord's theme color `name`, or the text color at `alpha` when the
+/// theme can't be read.
+fn theme_color(name: &str, alpha: f32) -> [f32; 4] {
+   crate::mana_theme::read_token(name).map_or_else(
+      || over_dialog(alpha),
+      |color| crate::mana_theme::color_to_hsla(color, None),
+   )
+}
+
+fn over_dialog(alpha: f32) -> [f32; 4] {
+   crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().text, Some(alpha))
 }
 
 impl Tree<'_> {
@@ -5306,6 +5373,12 @@ impl Tree<'_> {
             if *style == ButtonStyle::Ghost && icon.is_none() && !self.compact {
                return self.list_row(node, label, *active, *disabled);
             }
+            if *style == ButtonStyle::Icon
+               && self.listing == Listing::Details
+               && let Some(icon) = icon
+            {
+               return self.bare_icon(node, icon, label, *disabled);
+            }
             let drawn = (self.compact || icon.is_some() || *style == ButtonStyle::Pill)
                .then(|| {
                   let on_event = Arc::clone(self.on_event);
@@ -5353,29 +5426,42 @@ impl Tree<'_> {
             )
          },
          PageKind::Icon(icon @ (IconSpec::Svg(_) | IconSpec::Mana(_))) => {
-            let color = match icon {
-               IconSpec::Svg(svg) => crate::icons::fill(svg),
-               _ => None,
+            let draw = |icon: &IconSpec, color: Option<u32>| {
+               let path = crate::icons::path(icon)?;
+               let tint = argb_to_hsla(color.unwrap_or_else(col_muted));
+               let mut icon = gpui::svg_any(path, gpui_px(self.icon_px(icon)), tint)?;
+               let mut wrap = gpui::raw_div()?;
+               gpui::push_any(&mut wrap, &mut icon).then_some(wrap)
             };
-            let path = crate::icons::path(icon)?;
-            let tint = argb_to_hsla(color.unwrap_or_else(col_muted));
-            let mut icon = gpui::svg_any(path, gpui_px(20.0), tint)?;
-            let mut wrap = gpui::raw_div()?;
-            gpui::push_any(&mut wrap, &mut icon).then_some(wrap)
+            let IconSpec::Svg(svg) = icon else {
+               return draw(icon, None);
+            };
+            let Some([(lines, stroke), (shapes, fill)]) = crate::icons::layers(svg) else {
+               return draw(icon, crate::icons::fill(svg));
+            };
+            let mut over = draw(&shapes, Some(fill))?;
+            gpui::style_div(&mut over, |s| {
+               s.set(s.at.position, POSITION_ABSOLUTE);
+               s.lengths(&s.at.inset, gpui_px(0.0));
+            });
+            Some(gpui::push_div(draw(&lines, Some(stroke))?, over))
          },
          PageKind::Divider => {
             let mut line = gpui::raw_div()?;
-            let pal = crate::mana_theme::sunbird_palette();
             gpui::style_div(&mut line, |s| {
                s.length(s.at.size[0], W_FULL);
                s.length(s.at.size[1], gpui_px(1.0));
-               s.solid_background(crate::mana_theme::color_to_hsla(pal.bg_code, Some(1.0)));
+               s.float(s.at.flex_shrink, 0.0);
+               s.solid_background(over_dialog(0.1));
             });
             Some(line)
          },
          PageKind::Icon(IconSpec::Url(url)) => image_div(url, 20, 20),
          PageKind::Image { url, width, height } => image_div(url, *width, *height),
          PageKind::Select { entries, selected } => self.select(node, entries, selected.as_deref()),
+         PageKind::Tabs { entries, selected } => self.tabs(node, entries, selected.as_deref()),
+         PageKind::Panes { width, height } => self.panes(node, *width, *height),
+         PageKind::ContextMenu => self.with_menu(node),
          // Segmented controls, progress bars, radios, checkboxes and badges.
          _ => self.discords(node),
       }
@@ -5678,19 +5764,131 @@ impl Tree<'_> {
       Some(select.push(block, false))
    }
 
+   /// Text tabs 16px apart, wrapping, as Vencord's brand `TabBar` draws them:
+   /// the picked one in the brand color over a 2px line of it, the others
+   /// muted until the pointer is over them.
+   fn tabs(
+      &self,
+      node: &PageNode,
+      entries: &[SelectEntry],
+      selected: Option<&str>,
+   ) -> Option<RawDiv> {
+      let pal = crate::mana_theme::sunbird_palette();
+      let brand = theme_color("text-brand", 1.0);
+      let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+      let mut row = gpui::h_row(16.0, false)?;
+      gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
+      for (at, (entry, press)) in entries.iter().zip(self.picks(node, entries)).enumerate() {
+         let picked = selected == Some(entry.value.as_str());
+         let mut tab = gpui::raw_div()?;
+         gpui::style_div(&mut tab, |s| {
+            s.length(s.at.padding[2], gpui_px(4.0));
+            s.length(s.at.border_widths[2], gpui_px(2.0));
+            s.hsla(s.at.border_color, if picked { brand } else { [0.0; 4] });
+         });
+         #[cfg_attr(not(x86_desktop), expect(unused_mut, reason = "for the hover style"))]
+         let mut line = gpui::text_line(
+            &entry.label,
+            if picked { brand } else { muted },
+            16.0,
+            Some(500.0),
+         )?;
+         #[cfg(not(x86_desktop))]
+         let _ = at;
+         #[cfg(x86_desktop)]
+         if !picked && gpui::supports_hover_style() {
+            let hover = crate::mana_theme::color_to_hsla(pal.text, None);
+            gpui::hover_style(&mut line, &format!("{}-{at}", self.id(node)), |s| {
+               s.hsla(s.at.text_color, hover);
+            });
+         }
+         tab = gpui::push_div(tab, line);
+         if !picked {
+            let action = register_modal_action(ModalAction::PageButton(press));
+            gpui::pointing(&mut tab);
+            listen_mouse_down(&mut tab, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+         }
+         row = gpui::push_div(row, tab);
+      }
+      Some(row)
+   }
+
    /// A ghost button as a row of a list like Discord's settings sidebar:
    /// full width, flat, and filled while `active`.
+   /// How big an icon is drawn: 20px, or in panes an SVG's own `width`, as
+   /// Vencord sizes its role dots and permission marks.
+   fn icon_px(&self, icon: &IconSpec) -> f32 {
+      let own = match icon {
+         IconSpec::Svg(svg) if self.listing != Listing::Off => {
+            svg.split_once(" width=\"")
+               .and_then(|(_, rest)| rest.split_once('"'))
+               .and_then(|(width, _)| width.parse::<u8>().ok())
+         },
+         _ => None,
+      };
+      own.map_or(20.0, f32::from)
+   }
+
+   /// An icon button drawn bare, as Vencord's info icons are: 24px in
+   /// Discord's `interactive-muted`, and `interactive-icon-active` under the
+   /// pointer, with `label` on hover.
+   fn bare_icon(
+      &self,
+      node: &PageNode,
+      icon: &IconSpec,
+      label: &str,
+      disabled: bool,
+   ) -> Option<RawDiv> {
+      let path = crate::icons::path(icon)?;
+      let glyph = |name: &str, alpha: f32| {
+         let mut svg = gpui::svg_any(path, gpui_px(24.0), theme_color(name, alpha))?;
+         let mut wrap = gpui::raw_div()?;
+         gpui::push_any(&mut wrap, &mut svg).then_some(wrap)
+      };
+      let mut lit = glyph("interactive-icon-active", 1.0)?;
+      gpui::style_div(&mut lit, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&s.at.inset, gpui_px(0.0));
+         s.float(s.at.opacity, 0.0);
+      });
+      #[cfg(x86_desktop)]
+      if gpui::supports_hover_style() {
+         gpui::hover_style(&mut lit, &format!("{}-lit", self.id(node)), |s| {
+            s.float(s.at.opacity, 1.0);
+         });
+      }
+      let mut cell = gpui::push_div(glyph("interactive-muted", 0.5)?, lit);
+      gpui::style_div(&mut cell, |s| s.float(s.at.flex_shrink, 0.0));
+      if !disabled {
+         cell = self.pressed(cell, node);
+      }
+      let mut tip = crate::composer::buttons::with_tooltip(cell, &self.id(node), label)?;
+      let mut wrap = gpui::raw_div()?;
+      gpui::push_any(&mut wrap, &mut tip).then_some(wrap)
+   }
+
    fn list_row(&self, node: &PageNode, label: &str, active: bool, disabled: bool) -> Option<RawDiv> {
       let pal = crate::mana_theme::sunbird_palette();
       let color = |color, alpha| crate::mana_theme::color_to_hsla(color, alpha);
       let text = if active { color(pal.text, None) } else { color(pal.text_muted, None) };
       let mut row = gpui::h_row(8.0, false)?;
+      let listed = self.listing == Listing::List;
       gpui::style_div(&mut row, |s| {
          s.length(s.at.size[0], W_FULL);
-         s.pad_xy(10.0, 6.0);
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
+         if listed {
+            s.lengths(&s.at.padding, gpui_px(8.0));
+            s.lengths(&s.at.corner_radii, gpui_px(5.0));
+            s.length(s.at.margin[2], gpui_px(2.0));
+         } else {
+            s.pad_xy(10.0, 6.0);
+            s.lengths(&s.at.corner_radii, gpui_px(4.0));
+         }
          if active {
-            s.solid_background(color(pal.border, Some(0.6)));
+            s.solid_background(if listed {
+               theme_color("background-mod-strong", 0.15)
+            } else {
+               over_dialog(0.15)
+            });
          }
          if disabled {
             s.float(s.at.opacity, 0.5);
@@ -5698,9 +5896,12 @@ impl Tree<'_> {
       });
       #[cfg(x86_desktop)]
       if !active && gpui::supports_hover_style() {
-         gpui::hover_style(&mut row, &self.id(node), |s| {
-            s.solid_background(color(pal.border, Some(0.3)));
-         });
+         let hover = if listed {
+            theme_color("background-mod-subtle", 0.08)
+         } else {
+            over_dialog(0.08)
+         };
+         gpui::hover_style(&mut row, &self.id(node), |s| s.solid_background(hover));
       }
       if !node.children.is_empty() {
          row = self.children(row, node);
@@ -5711,13 +5912,19 @@ impl Tree<'_> {
       if disabled {
          return Some(row);
       }
+      Some(self.pressed(row, node))
+   }
+
+   /// `div` reporting a press on `node`.
+   fn pressed(&self, mut div: RawDiv, node: &PageNode) -> RawDiv {
       let on_event = Arc::clone(self.on_event);
       let key = node.key;
       let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
          on_event(PageEvent::Pressed(key));
       })));
-      gpui::pointing(&mut row);
-      listen_mouse_down(&mut row, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(row)
+      gpui::pointing(&mut div);
+      listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL);
+      div
    }
 
    fn button(
@@ -5797,6 +6004,7 @@ impl Tree<'_> {
          TextStyle::Heading => (17.0, argb),
          TextStyle::Label => (12.0, argb.or_else(|| Some(col_muted()))),
          TextStyle::Muted => (13.5, argb.or_else(|| Some(col_muted()))),
+         TextStyle::Body if self.listing != Listing::Off => (16.0, argb),
          TextStyle::Body => (13.5, argb),
       };
       let mut block = gpui::v_stack(2.0)?;
@@ -6298,6 +6506,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if animating {
       schedule_next_frame(window, app);
    }
+   panes::start_frame();
 
    let append = |div: &mut RawDiv, child: RawDiv| {
       *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), child);
@@ -6666,7 +6875,11 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       on_mouse_down(&mut card, &CARD_PRESS_VTBL);
    }
 
-   Some(gpui::push_div(scrim, card))
+   scrim = gpui::push_div(scrim, card);
+   if let Some(menu) = panes::take_menu(false) {
+      scrim = gpui::push_div(scrim, menu);
+   }
+   Some(scrim)
 }
 
 #[cfg(test)]

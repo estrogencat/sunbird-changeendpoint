@@ -56,6 +56,7 @@ use phoenix_runtime::{
    Holding,
    Look,
    LookError,
+   MenuSide,
    MountSlot,
    Notice,
    PageControl,
@@ -564,6 +565,11 @@ impl Platform for Mobile {
 
    fn action_removed(&self, action: &WasmAction) {
       patches::wasm::action_removed(action);
+   }
+
+   fn place_action(&self, id: u64, side: MenuSide, row: &str) -> Result<(), UiRefusal> {
+      side.on_mobile(row)?;
+      patches::wasm::action_to_top(id)
    }
 
    fn decorator_added(&self, decorator: &WasmDecorator) {

@@ -460,6 +460,26 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "edited-handler",
+         grant:   None,
+         methods: &["edited_clicked"],
+         items:   quote! {
+            /// A left click on the "(edited)" mark of message `message`,
+            /// after `add_edited_click`.
+            async fn edited_clicked(_tag: Tag, _message: u64) {}
+         },
+         forward: quote! {
+            impl #handlers::edited_handler::Guest for SunbirdExports {
+               async fn edited_clicked(tag: u32, message: u64) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::edited_clicked(tag, message).await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "menu-handler",
          grant:   None,
          methods: &["menu_action_visible", "menu_children", "menu_action"],
