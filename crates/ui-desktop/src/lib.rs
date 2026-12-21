@@ -7,6 +7,7 @@
 //!
 //! Each OS implements `DesktopHost`; everything above it is shared here.
 
+#[cfg(windows)] pub mod global_keys;
 #[cfg(target_os = "linux")] mod linux;
 #[cfg(target_os = "macos")] mod macos;
 #[cfg(windows)] mod webview;

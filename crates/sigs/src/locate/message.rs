@@ -277,7 +277,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
    };
    let head = &message_steps[..message_steps.len().min(HEAD)];
 
-   let mut message_id = None;
+   let mut fields = Vec::new();
    flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
       if let Op::Load {
          base,
@@ -285,14 +285,13 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          size: 8,
          ..
       } = step.op
-         && message_id.is_none()
          && holds(base)
          && (0x100..0x800).contains(&offset)
       {
-         message_id = usize::try_from(offset).ok();
+         fields.push(offset);
       }
    });
-   let message_id = message_id.ok_or("message body id load not found")?;
+   let message_id = body_id(ix, &flat, &fields)?;
 
    let mut row_colors = None;
    // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
@@ -329,6 +328,34 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       message_id,
       row_colors: row_colors.ok_or("message body colors not found")?,
    })
+}
+
+/// Newer builders read an optional attachment before the id. Prefer the
+/// field also addressed when formatting the edited marker, either as a
+/// displacement or an immediate added to the saved message pointer.
+fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize]) -> Found<usize> {
+   let templates = ix.text(b"\x0fmessage-edited-");
+   let mut named = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      if matches!(step.op, Op::Addr {target, ..} if templates.contains(&target)) {
+         for arg in &steps[at.saturating_sub(ARG_REACH)..at] {
+            let offset = match arg.op {
+               Op::Offset { offset, .. } => offset,
+               Op::Imm { value, .. } => isize::try_from(value).unwrap_or_default(),
+               _ => continue,
+            };
+            if fields.contains(&offset) {
+               named.push(offset);
+            }
+         }
+      }
+   }
+   let offset = match fields {
+      [] => return Err("message body id load not found".to_owned()),
+      [first, ..] if named.is_empty() => *first,
+      _ => crate::only(named, "message body id field")?,
+   };
+   usize::try_from(offset).map_err(|err| err.to_string())
 }
 
 /// The loader of the `message-edited-` template that `render_row` calls.

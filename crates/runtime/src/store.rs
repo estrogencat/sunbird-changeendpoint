@@ -4,7 +4,7 @@
 //! (`WITHOUT ROWID` on `meta`, `guilds`, and `channels`; rowid on `messages` in
 //! Desktop `2.0.101321`), and the platform runs the query.
 
-#[cfg(feature = "sqlite")] use std::time::Duration;
+#[cfg(all(feature = "sqlite", unix))] mod snapshot;
 use std::{
    env,
    fs,
@@ -21,7 +21,6 @@ use std::{
 #[cfg(feature = "sqlite")]
 use rusqlite::{
    Connection,
-   config::DbConfig,
    OpenFlags,
    params_from_iter,
    types::ValueRef,
@@ -364,42 +363,22 @@ pub fn query(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreE
       .query(database, sql, args)
 }
 
-/// Opens Phoenix's database read-only beside Phoenix's own connection.
-///
-/// On Linux and iOS, file locks belong to the process, so this second SQLite
-/// inside Phoenix's process would take Phoenix's WAL locks as free, reset the
-/// shared `-shm` index Phoenix has mapped (a `SIGBUS` in Phoenix's database
-/// thread on Linux), and drop Phoenix's locks on close. The `unix-none` VFS
-/// takes no locks, and in exclusive mode SQLite indexes the WAL in its own
-/// memory and never opens `-shm`. `immutable` would skip the WAL too, which
-/// holds every table of a new account until Phoenix's first checkpoint.
-#[cfg(feature = "sqlite")]
-fn open(database: &Path) -> rusqlite::Result<Connection> {
-   let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-   if cfg!(windows) {
-      return Connection::open_with_flags(database, flags);
-   }
-   let path = database
-      .to_string_lossy()
-      .replace('%', "%25")
-      .replace('?', "%3f")
-      .replace('#', "%23");
-   let conn = Connection::open_with_flags(
-      format!("file:{path}?vfs=unix-none"),
-      flags | OpenFlags::SQLITE_OPEN_URI,
-   )?;
-
-   conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
-   conn.query_row("PRAGMA locking_mode = EXCLUSIVE", [], |_| Ok(()))?;
-   Ok(conn)
-}
-
-/// [`query`] over a bundled SQLite, for platforms that have no SQLite of their
-/// own to reach.
+/// Runs a single statement against a read-only view of Phoenix's cache.
 #[cfg(feature = "sqlite")]
 pub fn sqlite(database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
-   let conn = open(database)?;
-   let _ = conn.busy_timeout(Duration::from_secs(3));
+   let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+   #[cfg(unix)]
+   return snapshot::query(database, flags, |conn| execute(conn, sql, args));
+   #[cfg(not(unix))]
+   {
+      let conn = Connection::open_with_flags(database, flags)?;
+      let _ = conn.busy_timeout(std::time::Duration::from_secs(3));
+      execute(&conn, sql, args)
+   }
+}
+
+#[cfg(feature = "sqlite")]
+fn execute(conn: &Connection, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
    let mut stmt = conn.prepare(sql)?;
    let columns = stmt.column_names().map(str::to_owned).collect::<Vec<_>>();
    let col_count = columns.len();

@@ -38,7 +38,10 @@ use crate::{
       Guest,
       bindings::{
          exports::sunbird::plugin::voice_join_handler::Verdict as VoiceVerdict,
-         sunbird::plugin::ui,
+         sunbird::plugin::{
+            global_shortcuts,
+            ui,
+         },
       },
       entities::{
          Doc,
@@ -47,10 +50,14 @@ use crate::{
       imports::{
          icon_uri,
          next_id,
+         owner,
          refusal,
       },
       lock,
-      session::Session,
+      session::{
+         Session,
+         off_thread,
+      },
    },
 };
 
@@ -235,6 +242,31 @@ impl Guest {
          .into_iter()
          .map(|option| self.choice(option))
          .collect()
+   }
+}
+
+impl<T: Send> global_shortcuts::HostWithStore<T> for HasSelf<Guest> {
+   async fn record_shortcut(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<Option<ui::Shortcut>, ui::UiError> {
+      const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let plugin = owner(accessor);
+      // Armed before the first await, while the executor holds the plugin's
+      // store, so `Session::close` (which takes the store first) either comes
+      // after and cancels it, or came before and left no store to run this.
+      let wait = platform
+         .record_shortcut(&plugin.name, WAIT)
+         .map_err(refusal)?;
+      let recorded = off_thread(&plugin, wait).await.ok_or(ui::UiError::Failed)?;
+      Ok(recorded.map(|shortcut| {
+         ui::Shortcut {
+            key:   shortcut.key.to_string(),
+            ctrl:  shortcut.ctrl,
+            shift: shortcut.shift,
+            alt:   shortcut.alt,
+         }
+      }))
    }
 }
 

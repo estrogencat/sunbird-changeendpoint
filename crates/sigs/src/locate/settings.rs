@@ -1612,19 +1612,18 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
    optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
 }
 
-/// Discord's generic user-setting setter, `fn(sret, client, key, key_len, value)` in
-/// `ops/settings.rs`.
+/// Discord's settings setter, `fn(sret, client, key, key_len, value)`.
 ///
-/// It is the `ops/settings.rs` function with several callers that calls one helper
-/// dozens of times: each dotted-key branch validates its value and calls the same
-/// apply helper. The result is an 0x80-byte `Result` whose error enum leaves
-/// `0xFFFFFFFF` as the niche encoding of `Ok(())`.
+/// Phoenix split edits out of `ops/settings.rs`. In either file, the setter has
+/// several callers and calls one helper dozens of times: each dotted-key branch
+/// validates its value and calls the same apply helper.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
    const REPEATS: usize = 50;
 
    let mut found = Vec::new();
-   for func in ix.source("ops/settings.rs") {
+   let sources = ["ops/settings.rs", "ops/settings/edits.rs"];
+   for func in sources.into_iter().flat_map(|path| ix.source(path)) {
       if func.callers().len() < CALLERS {
          continue;
       }
@@ -1636,7 +1635,7 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
          found.push(func.start);
       }
    }
-   let setter = one("user settings setter", &found)?;
+   let setter = only(found, "user settings setter")?;
    Abi::sret(&[Arg::Ptr, Arg::Ptr, Arg::Scalar, Arg::Ptr])
       .check(ix, "user settings setter", setter)?;
    Ok(setter)

@@ -466,7 +466,7 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
    for ctor in ix
       .function(front)
       .into_iter()
-      .flat_map(|func| func.callers())
+      .flat_map(|func| func.flat_callers())
    {
       let near = callees(&ctor)
          .iter()

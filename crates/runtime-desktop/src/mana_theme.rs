@@ -45,6 +45,7 @@ use phoenix_sigs::locate::mana_theme::{
 };
 use phoenix_themes::{
    Color,
+   Param,
    Picked,
    ResolvedPalette,
    ThemeConfig,
@@ -59,6 +60,7 @@ use phoenix_themes::{
    valid_theme_file,
 };
 use serde::Serialize;
+use serde_json::Value;
 
 /// Number of rotating owned `SemanticColors` buffers kept alive for tag-0
 /// publication. Consecutive `set_global` calls always receive distinct
@@ -995,6 +997,57 @@ pub fn set_theme_settings(file: &str, picked: Picked) -> Result<(), String> {
    };
    persist()?;
    shown
+}
+
+/// One of a theme's `@param`s with what is picked for it, as
+/// `phoenix.themes.params` gives it.
+#[derive(Serialize)]
+pub struct ThemeParam {
+   #[serde(flatten)]
+   param: Param,
+   value: Value,
+}
+
+/// `file`'s `@param`s, read from the file now, each with what `themes.json`
+/// keeps picked for it or its default.
+pub fn theme_params(themes_dir: &Path, file: &str) -> Result<Vec<ThemeParam>, String> {
+   let (spec, _) = read_theme_file_stamped(themes_dir, file)?;
+   let picked = theme_settings(file);
+   Ok(spec
+      .meta
+      .params
+      .into_iter()
+      .map(|param| {
+         ThemeParam {
+            value: param.value(&picked),
+            param,
+         }
+      })
+      .collect())
+}
+
+/// Picks `value` for `file`'s `@param` `name` and saves it as
+/// [`set_theme_settings`] does, keeping what is picked for its others.
+/// Fails when the theme has no such `@param` or it doesn't take `value`.
+pub fn pick_theme_param(
+   themes_dir: &Path,
+   file: &str,
+   name: &str,
+   value: &Value,
+) -> Result<(), String> {
+   let (spec, _) = read_theme_file_stamped(themes_dir, file)?;
+   let param = spec
+      .meta
+      .params
+      .iter()
+      .find(|param| param.name == name)
+      .ok_or_else(|| format!("theme {file} has no @param {name}"))?;
+   let value = param
+      .accept(value)
+      .ok_or_else(|| format!("@param {name} of {file} doesn't take {value}"))?;
+   let mut picked = theme_settings(file);
+   picked.insert(name.to_owned(), value);
+   set_theme_settings(file, picked)
 }
 
 /// Resolves the active theme again with the settings and quick CSS `STATE`
@@ -2047,6 +2100,7 @@ pub(crate) mod tests {
       layout_within_bounds,
       load_persisted,
       patch_window_theme,
+      pick_theme_param,
       poll_watched_once,
       publish_watch,
       quick_css,
@@ -2058,6 +2112,7 @@ pub(crate) mod tests {
       set_theme_settings,
       show_saved,
       sync_radius_scale,
+      theme_params,
    };
 
    pub static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -2420,6 +2475,58 @@ pub(crate) mod tests {
          load_config(&tmp.join("themes.json")).active.as_deref(),
          Some("base.theme.css")
       );
+
+      reset_for_test();
+      let _ = std::fs::remove_dir_all(&tmp);
+   }
+
+   #[test]
+   fn a_picked_param_shows_and_stays_in_themes_json() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+      reset_for_test();
+      let tmp = std::env::temp_dir().join(format!("sunbird-param-test-{}", std::process::id()));
+      let themes_dir = tmp.join("themes");
+      let _ = std::fs::remove_dir_all(&tmp);
+      std::fs::create_dir_all(&themes_dir).expect("create temp themes dir");
+      std::fs::write(
+         themes_dir.join("base.theme.css"),
+         "/*\n * @param round number 1.2 0..2 Corners\n * @param glow switch off\n */\n:root { \
+          --radius-scale: var(--param-round); }",
+      )
+      .expect("write base css");
+      load_persisted(&tmp);
+      assert!(apply_file(&themes_dir, "base.theme.css").expect("apply"));
+      assert_eq!(radius_scale(), Some(1.2));
+
+      let glow = serde_json::json!(true);
+      pick_theme_param(&themes_dir, "base.theme.css", "glow", &glow).expect("pick glow");
+      // A number stays in its range, and the other pick stays with it.
+      let round = serde_json::json!(5);
+      pick_theme_param(&themes_dir, "base.theme.css", "round", &round).expect("pick round");
+      assert_eq!(radius_scale(), Some(2.0));
+      assert_eq!(
+         load_config(&tmp.join("themes.json")).picked("base.theme.css"),
+         Picked::from([
+            ("glow".to_owned(), glow),
+            ("round".to_owned(), serde_json::json!(2.0)),
+         ])
+      );
+      assert_eq!(
+         serde_json::to_value(theme_params(&themes_dir, "base.theme.css").expect("params"))
+            .expect("json"),
+         serde_json::json!([
+            {
+               "name": "round", "label": "Corners", "kind": "number",
+               "default": 1.2, "min": 0.0, "max": 2.0, "value": 2.0,
+            },
+            { "name": "glow", "label": "glow", "kind": "switch", "default": false, "value": true },
+         ])
+      );
+
+      for (name, value) in [("speed", &round), ("glow", &round)] {
+         assert!(pick_theme_param(&themes_dir, "base.theme.css", name, value).is_err());
+      }
+      assert_eq!(radius_scale(), Some(2.0));
 
       reset_for_test();
       let _ = std::fs::remove_dir_all(&tmp);

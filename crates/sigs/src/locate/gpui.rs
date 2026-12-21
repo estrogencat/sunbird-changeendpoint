@@ -1133,57 +1133,112 @@ fn macos_keystroke_dispatch(ix: &Index<'_>) -> Found<(usize, usize)> {
    let mut found = Vec::new();
    for text in ix.text(arena) {
       for caller in ix.loaders(text..text + 1).iter() {
-         let Some(code) = ix.image.read(caller.start, caller.size()) else {
-            continue;
-         };
-         for (site, dispatch) in caller.calls_at() {
-            let Some(offset) = site.checked_sub(caller.start) else { continue };
-            let constructs_key = if arm64 {
-               macos_arm64_key_input(code, offset)
-            } else {
-               macos_x64_key_input(code, offset)
-            };
-            if !constructs_key {
+         let calls = if arm64 {
+            macos_arm64_key_calls(ix, caller)
+         } else {
+            let Some(code) = ix.image.read(caller.start, caller.size()) else {
                continue;
-            }
+            };
+            caller
+               .calls_at()
+               .into_iter()
+               .filter_map(|(site, target)| {
+                  macos_x64_key_input(code, site.checked_sub(caller.start)?).then_some(target)
+               })
+               .collect()
+         };
+         for dispatch in calls {
             let Ok(dispatch) = ix.func(dispatch) else { continue };
             for drop_event in dispatch.calls() {
-               let signature: &[u8] = if arm64 {
-                  // ldr w8,[x0]; sub w9,w8,#7; mov w10,#13; cmp w8,#6
-                  &[0x08, 0x00, 0x40, 0xB9, 0x09, 0x1D, 0x00, 0x51, 0xAA, 0x01, 0x80, 0x52,
-                    0x1F, 0x19, 0x00, 0x71]
+               let drops_input = if arm64 {
+                  macos_arm64_drop(ix, drop_event)
                } else {
                   // push rbp; mov rbp,rsp; mov eax,[rdi]; mov edx,eax; sub edx,7
-                  &[0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7]
+                  let head = [0x55, 0x48, 0x89, 0xE5, 0x8B, 0x07, 0x89, 0xC2, 0x83, 0xEA, 7];
+                  ix.image.read(drop_event, head.len()) == Some(&head)
                };
-               if ix.image.read(drop_event, signature.len()) == Some(signature) {
+               if drops_input {
                   found.push((dispatch.start, drop_event));
                }
             }
          }
       }
    }
-   found.sort_unstable();
-   found.dedup();
-   match found.as_slice() {
-      [found] => Ok(*found),
-      _ => Err(format!("macOS key dispatch matched {} times", found.len())),
-   }
+   crate::only(found, "macOS key dispatch")
 }
 
-fn macos_arm64_key_input(code: &[u8], call: usize) -> bool {
-   // The event starts at fp-0xf0. The two string stores land at +8 and +32,
-   // modifiers at +56, and the repeat and IME flags at +64.
-   const WORDS: [u32; 15] = [
-      0xB814_83A9, 0x3940_F3E9, 0x3814_C3A9, 0x3DC0_2EE0, 0x3C80_82C0,
-      0xF940_93E9, 0x3DC0_1BE0, 0x3C82_82C0, 0xA932_A3A9, 0x7815_03BF,
-      0x5280_00E8, 0xB811_03A8, 0xD103_C3A1, 0xAA14_03E0, 0xAA15_03E2,
-   ];
-   call.checked_sub(WORDS.len() * 4)
-      .and_then(|start| code.get(start..call))
-      .is_some_and(|bytes| {
-         bytes.as_chunks::<4>().0.iter().zip(WORDS).all(|(bytes, word)| *bytes == word.to_le_bytes())
-      })
+/// The synthetic key-down forwards Window and App and constructs the input on
+/// its stack. Follow the event pointer in x1 as the compiler moves the frame
+/// and chooses different registers for the strings.
+fn macos_arm64_key_calls(ix: &Index<'_>, caller: &Func<'_>) -> Vec<usize> {
+   let steps = seeded_steps(ix, caller.steps(), &[(0, 0), (2, 1)]);
+   let regs = regs_of(ix, &steps);
+   let mut calls = Vec::new();
+   for (at, step) in steps.iter().enumerate() {
+      let Op::Call(target) = step.op else { continue };
+      let [Val::Stack(ARG), Val::Stack(event), Val::Stack(app), ..] = regs[at] else {
+         continue;
+      };
+      if app != ARG + 1 || !matches!(regs[at][31], Val::Stack(sp) if (sp..=-66).contains(&event)) {
+         continue;
+      }
+      let mut stores = steps[..at]
+         .iter()
+         .zip(&regs)
+         .rev()
+         .take_while(|(step, _)| {
+            !flow::calls(step) && !matches!(step.op, Op::Branch(_) | Op::Jump(_) | Op::Ret)
+         })
+         .filter_map(|(step, regs)| {
+            let (base, offset, size, value) = match step.op {
+               Op::Store { base, offset, size, value } => {
+                  let imm = if ix.isa.is_zero(value) { Some(0) } else { flow::imm_of(value, regs) };
+                  (base, offset, size, imm)
+               },
+               Op::StorePair { base, offset, size: 8, .. }
+               | Op::VecStore { base, offset, size: 16, .. } => (base, offset, 16, None),
+               _ => return None,
+            };
+            let Val::Stack(slot) = regs[usize::from(base)] else {
+               return None;
+            };
+            let field = slot + offset - event;
+            (0..66).contains(&field).then_some((field, size, value))
+         })
+         .collect::<Vec<_>>();
+      stores.sort_unstable();
+      // Tag, two strings, modifiers and cleared repeat and IME flags.
+      if matches!(stores.as_slice(), [
+         (0, 4, Some(7)),
+         (8, 16, _), (24, 16, _), (40, 16, _),
+         (56, 4, _), (60, 1, _),
+         (64, 2, Some(0))
+      ]) {
+         calls.push(target);
+      }
+   }
+   calls
+}
+
+/// The input destructor branches on the key-down/up pair. Some builds save
+/// their registers before reading the tag. Keep the entry as the callable.
+fn macos_arm64_drop(ix: &Index<'_>, entry: usize) -> bool {
+   let Ok(func) = ix.func(entry) else {
+      return false;
+   };
+   let head = func.head(8);
+   let mut body = head.iter().map(|step| step.op).skip_while(|op| {
+      matches!(op, Op::StorePair { base: 31, .. } | Op::Offset { reg: 29, base: 31, .. })
+   });
+   matches!(std::array::from_fn(|_| body.next().unwrap_or(Op::Other)), [
+      Op::Load { base: 0, offset: 0, size: 4, reg },
+      Op::Offset { reg: delta, base, offset: -7 },
+      Op::Imm { reg: other, value: 13 },
+      Op::Cmp { reg: tested, value: 6 },
+      Op::Select {
+         cond: crate::index::op::Cond::Hi, if_true, if_false, increment: false, size: 4, ..
+      },
+   ] if reg == base && reg == tested && if_true == delta && if_false == other)
 }
 
 fn macos_x64_key_input(code: &[u8], call: usize) -> bool {
@@ -2445,4 +2500,42 @@ fn passes_first(ix: &Index<'_>, func: &Func<'_>, callee: usize, arg: Reg) -> boo
       matched |= step.op == Op::Call(callee) && holds(arg);
    });
    matched
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::index::test_image::{BASE, arm64};
+
+   #[test]
+   fn key_input_is_relative_to_the_dispatched_event() {
+      let calls = |code: &[u32]| {
+         arm64(code, |ix| {
+            macos_arm64_key_calls(ix, &ix.func(BASE).unwrap())
+         })
+      };
+      // Reserve 80 bytes, then write modifiers, strings, flags and the tag at x1.
+      let mut code = [
+         0xD101_43FF, 0x9100_03E1, // reserve stack and pass event
+         0xB900_3829, 0x3900_F029, // modifiers
+         0x3C80_8020, 0x3C82_8020, 0xA901_A029, // two strings
+         0x7900_803F, 0x5280_00E8, 0xB900_0028, // flags and key-down tag
+         0x9400_0010, 0xD65F_03C0, // dispatch, ret
+      ];
+      assert_eq!(calls(&code), [BASE + 10 * 4 + 0x40]);
+      code[8] = 0x5280_0108; // Key up instead of key down.
+      assert_eq!(calls(&code), []);
+   }
+
+   #[test]
+   fn input_drop_may_save_its_frame_before_reading_the_tag() {
+      let code = [
+         0xA9BE_4FF4, 0xA901_7BFD, 0x9100_43FD, // save frame
+         0xB940_0008, 0x5100_1D09, 0x5280_01AA, // load tag and prepare cases
+         0x7100_191F, 0x1A8A_8129, 0xD65F_03C0, // compare, select, ret
+      ];
+      for entry in [&code[..], &code[3..]] {
+         assert!(arm64(entry, |ix| macos_arm64_drop(ix, BASE)));
+      }
+   }
 }

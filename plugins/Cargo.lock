@@ -118,6 +118,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "custom-idle"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "custom-sounds"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "dearrow"
 version = "0.3.1"
 dependencies = [
@@ -161,6 +175,13 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "example"
 version = "0.2.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "fake-profile-themes"
+version = "1.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -493,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "quick-delete"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -619,6 +640,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shortcut-screenshare"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "show-me-your-name"
 version = "0.2.0"
 dependencies = [
@@ -669,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -678,7 +706,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.8.5"
+version = "0.8.6"
 dependencies = [
  "proc-macro2",
  "quote",

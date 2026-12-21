@@ -309,56 +309,41 @@ pub struct PublishedColumn {
    pub edges: Vec<usize>,
 }
 
-/// [`PublishedColumn`]: the one small function besides `column` calling a
-/// small reader and then `rail()`, and its calls that follow a `rail()` call.
+/// Finds the published column by its use in computing the sidebar's right edge.
 ///
-/// arm64 builds end it in a jump to an outlined epilogue, which calls nothing.
+/// Both the column and a padded variant subtract the rail from a width read.
+/// Only the column itself has callers adding the rail back. The reader may
+/// inline a state copy on Intel Macs.
 pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<PublishedColumn> {
-   let small = |func: usize| ix.func(func).is_ok_and(|func| func.size() <= SMALL);
-   let mut found = ix
-      .func(sidebar.rail)?
-      .flat_callers()
-      .filter(|func| func.size() <= SMALL && func.start != sidebar.column)
-      .into_iter()
-      .filter(|func| {
-         matches!(
-            flat_calls(func)[..],
-            [(_, read), (_, rail)]
-               if rail == sidebar.rail && ![sidebar.width, rail].contains(&read) && small(read)
-         )
-      })
-      .collect::<Vec<_>>();
-   found.sort_unstable_by_key(|func| func.start);
-   found.dedup_by_key(|func| func.start);
-   let func = one("published channel column width", &found)?;
-   let mut edges = Vec::new();
-   for site in func.flat_call_sites() {
-      let caller = ix
-         .function(site)
-         .ok_or_else(|| format!("the published column call {site:#x} is in no function"))?;
-      let calls = caller.calls_at();
-      let Some(at) = calls.iter().position(|&(at, _)| at == site) else {
+   let mut found = None;
+   for func in ix.func(sidebar.rail)?.flat_callers() {
+      if func.size() > SMALL || func.start == sidebar.column {
          continue;
-      };
-      let direct = caller
-         .steps()
-         .iter()
-         .any(|step| step.at == site && matches!(step.op, Op::Call(_)));
-      if direct && at > 0 && calls[at - 1].1 == sidebar.rail {
-         edges.push(site);
+      }
+      let [(_, read), (_, rail)] = flat_calls(&func)[..] else { continue };
+      if rail != sidebar.rail || [sidebar.width, rail].contains(&read) || ix.func(read).is_err() {
+         continue;
+      }
+      let mut edges = Vec::new();
+      for caller in func.flat_callers() {
+         let mut previous = None;
+         for step in caller.steps() {
+            if let Some(target) = caller.callee(&step) {
+               if target == func.start && previous == Some(rail) && matches!(step.op, Op::Call(_)) {
+                  edges.push(step.at);
+               }
+               previous = Some(target);
+            }
+         }
+      }
+      if !edges.is_empty() {
+         if found.is_some() {
+            return Err("ambiguous published channel width".to_owned());
+         }
+         found = Some(PublishedColumn { func: func.start, edges });
       }
    }
-   edges.sort_unstable();
-   edges.dedup();
-   if edges.is_empty() {
-      return Err(format!(
-         "no call to the published column {func:?} adds the rail back"
-      ));
-   }
-   Ok(PublishedColumn {
-      func: func.start,
-      edges,
-   })
+   found.ok_or_else(|| "no published column adds the rail back".to_owned())
 }
 
 /// Whether `func` branches on its third argument past the return slot before
@@ -1541,4 +1526,44 @@ fn item_field(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    fields.sort_unstable();
    fields.dedup();
    one("list item label field", &fields).ok()
+}
+
+#[test]
+fn only_the_published_column_has_a_caller_adding_the_rail_back() {
+   use crate::index::test_image::{BASE, macho};
+
+   let find = |second_edge: u32| {
+      // Two column functions make identical calls. Only one is used to
+      // compute the right edge unless the second caller also reads the rail.
+      const RET: u32 = 0xD65F_03C0;
+      let code = [
+         0x9100_03FD, RET, // rail
+         0x9100_03FD, RET, // reader
+         0x97FF_FFFE, 0x97FF_FFFB, RET, // reader, rail
+         0x97FF_FFFB, 0x97FF_FFF8, RET, // reader, rail
+         0x97FF_FFF6, 0x97FF_FFF9, RET, // rail, column
+         second_edge, 0x97FF_FFF9, RET, // optional rail, padded column
+      ];
+      let bytes = code.into_iter().flat_map(u32::to_le_bytes).collect();
+      let image = macho(bytes, &[1, 8, 8, 12, 12, 12]);
+      let ix = Index::new(&image, Isa::Aarch64);
+      let sidebar = ChannelSidebar {
+         rail:         BASE,
+         width:        0,
+         column:       0,
+         column_site:  0,
+         publish:      0,
+         publish_site: None,
+         handle:       None,
+         gate:         HandleGate::Call {
+            covered: 0,
+            site:    0,
+         },
+      };
+      published_column(&ix, &sidebar)
+   };
+   let column = find(0xD503_201F).unwrap(); // nop
+   assert_eq!(column.func, BASE + 16);
+   assert_eq!(column.edges, [BASE + 44]);
+   assert!(find(0x97FF_FFF3).is_err()); // bl rail
 }

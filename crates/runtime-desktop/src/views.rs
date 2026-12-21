@@ -295,7 +295,7 @@ fn row(pieces: &[Piece]) -> Option<Vec<RawAnyElement>> {
       return Some(Vec::new());
    }
    let mut row = gpui::h_row(4.0, false)?;
-   if !gpui::append_pieces((&raw mut row).cast(), pieces, 0.0) {
+   if !gpui::append_pieces((&raw mut row).cast(), pieces, None) {
       return None;
    }
    Some(vec![gpui::div_any(row)?])

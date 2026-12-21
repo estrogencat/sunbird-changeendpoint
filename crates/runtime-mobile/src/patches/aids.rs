@@ -5,6 +5,10 @@ pub const SEARCH_ENTRY: &str = "search.entry";
 pub const COMPOSER_EXPRESSIONS: &str = "composer.expressions";
 pub const MESSAGE_ACTIONS: &str = "message.actions.root";
 pub const MESSAGE_DELETE: &str = "message.actions.delete";
+/// The scroll in the question Delete asks, before the message's id.
+pub const DELETE_QUESTION_PREFIX: &str = "alert-scroll:delete-message-";
+/// An alert's buttons, the one that does it first.
+pub const ALERT_ACTION_PREFIX: &str = "alert-action:";
 /// The server's name over its channels, which opens the server's menu.
 pub const SERVER_HEADER: &str = "guild.menu";
 /// A row in the small menu a held server opens, whose last row opens the

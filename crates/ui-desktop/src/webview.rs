@@ -23,7 +23,9 @@ use std::{
 
 const WM_NULL: u32 = 0x0000;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
 const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
 const WH_GETMESSAGE: i32 = 3;
 const HC_ACTION: i32 = 0;
 /// The message is leaving the queue, so each key press is seen once.
@@ -62,6 +64,7 @@ struct Msg {
    message: u32,
    wparam:  usize,
    lparam:  isize,
+   time:    u32,
 }
 
 type HookProc = unsafe extern "system" fn(i32, usize, isize) -> isize;
@@ -93,7 +96,13 @@ unsafe extern "system" fn key_hook(code: i32, wparam: usize, lparam: isize) -> i
       // SAFETY: for `WH_GETMESSAGE`, `lparam` is the `MSG` being retrieved,
       // which the hook may rewrite before the thread dispatches it.
       let msg = unsafe { &mut *(lparam as *mut Msg) };
-      if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam) {
+      let global = matches!(
+         msg.message,
+         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP
+      ) && crate::global_keys::window_key(msg.message, msg.wparam, msg.time);
+      if global
+         || (matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && take_key(msg.wparam, msg.lparam))
+      {
          // Taken: Discord gets nothing to dispatch.
          msg.message = WM_NULL;
       }

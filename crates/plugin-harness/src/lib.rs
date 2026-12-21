@@ -9,10 +9,10 @@
 mod app;
 mod cache;
 mod discord;
+mod go_live;
 mod live;
 mod probe;
 mod recorder;
-mod server;
 mod session;
 
 pub use app::{
@@ -26,6 +26,7 @@ pub use app::{
    ChannelAction,
    Draft,
    Event,
+   Keys,
    Message,
    Method,
    Panel,
@@ -41,7 +42,11 @@ pub use app::{
    run_with_storage,
 };
 pub use discord::Device;
-pub use live::Live;
+pub use go_live::Stream;
+pub use live::{
+   Live,
+   Microcord,
+};
 pub use phoenix_runtime::HeldKeys;
 pub use probe::{
    Report,
@@ -58,10 +63,6 @@ pub use phoenix_runtime::{
    DmSectionSpec,
 };
 pub use recorder::Host;
-pub use server::{
-   serve,
-   sign_in,
-};
 pub use session::{
    Error,
    Paths,

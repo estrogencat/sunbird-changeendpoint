@@ -59,9 +59,11 @@ pub struct MessageToolbar {
    /// The button's call of `record(node, message, kind) -> node`, which tells
    /// Discord where the button is.
    pub record:  usize,
-   /// `receive(&handler, &Rc<dyn Any>, _, _)`, which takes every click in the
+   /// The dispatchers of the type-checked clicks in the
    /// message list.
-   pub receive: usize,
+   pub receive: Vec<usize>,
+   /// The compact builder takes the context directly and two extra flags.
+   pub inlined: bool,
 }
 
 pub fn message_toolbar(ix: &Index<'_>, child_node: usize) -> Found<MessageToolbar> {
@@ -91,22 +93,44 @@ pub fn message_toolbar(ix: &Index<'_>, child_node: usize) -> Found<MessageToolba
       ));
    }
 
-   let body = ix.func(button)?.call(0)?;
-   let steps = body.steps();
-   let (message, sent) = message_slot(ix, &steps)?;
+   // The builder either forwards to the body or inlines it.
+   let builder = ix.func(button)?;
+   let mut steps = builder.steps();
+   let direct = message_slot(ix, &steps);
+   let inlined = direct.is_ok();
+   let (message, sent) = direct.or_else(|_| {
+      steps = builder.call(0)?.steps();
+      message_slot(ix, &steps)
+   })?;
    let attach = sent
       + steps[sent..]
          .iter()
          .position(|step| matches!(step.op, Op::Call(_)))
          .filter(|at| hookable(ix, &steps[sent + at]))
          .ok_or("the message button attaches no command")?;
-   let record = steps[attach + 1..]
-      .iter()
-      .take_while(|step| !matches!(step.op, Op::Jump(_)))
-      .filter(|step| matches!(step.op, Op::Call(_)))
-      .last()
-      .filter(|step| hookable(ix, step))
-      .ok_or("the message button records no bounds")?;
+   // The inlined builder also calls the rest of the rendering pipeline.
+   // Find the call where the message is passed in the second register.
+   let record = if inlined {
+      let arg = ix.isa.arg(1).ok_or("missing message register")?;
+      steps[attach + 1..].windows(6).find_map(|window| {
+         if !matches!(window[0].op, Op::Load {reg, offset: 0, size: 8, ..} if reg == arg) {
+            return None;
+         }
+         window
+            .iter()
+            .skip(1)
+            .take_while(|step| matches!(step.op, Op::Call(_)) || step.writes & (1 << arg) == 0)
+            .find(|step| matches!(step.op, Op::Call(_)))
+      })
+   } else {
+      steps[attach + 1..]
+         .iter()
+         .take_while(|step| !matches!(step.op, Op::Jump(_)))
+         .filter(|step| matches!(step.op, Op::Call(_)))
+         .last()
+   }
+   .filter(|step| hookable(ix, step))
+   .ok_or("the message button records no bounds")?;
    let site = only(ix.call_sites(toolbar.start), "message toolbar's call")?;
    let caller = ix
       .function(site)
@@ -121,6 +145,7 @@ pub fn message_toolbar(ix: &Index<'_>, child_node: usize) -> Found<MessageToolba
       ));
    }
    let (id, shown) = props(ix, &without_exit(&toolbar, &drawn[..last]), message)?;
+   let receive = receivers(ix, inlined)?;
    Ok(MessageToolbar {
       toolbar: site,
       id,
@@ -130,13 +155,40 @@ pub fn message_toolbar(ix: &Index<'_>, child_node: usize) -> Found<MessageToolba
       message,
       attach: steps[attach].at,
       record: record.at,
-      receive: ix
-         .literal(CLICK)
-         .one("message list click check")?
-         .callers()
-         .one("message list click")?
-         .start,
+      receive,
+      inlined,
    })
+}
+
+/// The newer dispatchers take the window and app before the handler and
+/// click. Follow that fourth argument to the type check. Inner adapters
+/// take the checked value or unpack a task frame instead.
+fn receivers(ix: &Index<'_>, inlined: bool) -> Found<Vec<usize>> {
+   let check = ix.literal(CLICK).one("message list click check")?;
+   let receive = if inlined {
+      let first = ix.isa.arg(0).ok_or("no argument registers")?;
+      let click = ix.isa.arg(3).ok_or("no click register")?;
+      let receivers = check
+         .callers()
+         .iter()
+         .filter_map(|func| {
+            let steps = func.steps();
+            let held = holders(ix.isa, &steps, click);
+            let at = steps.iter().position(|s| s.op == Op::Call(check.start))?;
+            (held[at] & (1 << first) != 0)
+               .then_some(func.start)
+         })
+         .collect::<Vec<_>>();
+      if receivers.len() != 2 {
+         return Err(format!(
+            "expected both message click receivers, got {receivers:x?}"
+         ));
+      }
+      receivers
+   } else {
+      vec![check.callers().one("message list click")?.start]
+   };
+   Ok(receive)
 }
 
 /// `steps` without the early exit to the toolbar of a message that failed to
@@ -182,6 +234,11 @@ fn props(ix: &Index<'_>, steps: &[Step], message: usize) -> Found<(usize, Vec<(u
       let offset = usize::try_from(offset).map_err(|err| err.to_string())?;
       match size {
          1 if ix.isa.arg(1) == Some(reg)
+            || steps[at + 1..].iter().take(3).any(|next| {
+               matches!(next.op, Op::Store {
+                  value: Value::Reg(value), offset: 0, size: 1, ..
+               } if value == reg)
+            })
             || steps[at + 1..]
                .iter()
                .take(TEST_REACH)

@@ -64,7 +64,6 @@ pub enum ClickFlag {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FavoriteMedia {
    pub build:               usize,
-   pub string_from_slice:   usize,
    pub accessory:           usize,
    pub gif_format:          u8,
    pub animated_call:       usize,
@@ -321,8 +320,7 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
       gif,
    } = media_layout(ix)?;
 
-   let (build, attachment, animated_test) = media_builder(ix, &gif)?;
-   let string_from_slice = string_constructor(ix, attachment)?;
+   let (build, animated_test) = media_builder(ix, &gif)?;
    let (animated_call, embed_animated_call) = match animated_test {
       Ok(test) => (animated_check(build, test)?, embed_animated_check(ix, build, test)?),
       Err(()) => extension_checks(ix, abi, build)?,
@@ -345,7 +343,6 @@ pub fn favorite_media(ix: &Index<'_>) -> Found<FavoriteMedia> {
    ])?;
    Ok(FavoriteMedia {
       build: build.start,
-      string_from_slice,
       accessory,
       gif_format,
       animated_call,
@@ -918,8 +915,8 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
       .any(|at| ix.image.read(at, prefix.len()) == Some(prefix))
 }
 
-/// The media list builder, its callee building an attachment's favorite and
-/// its animated format test. The last two check the URL's extension: up to
+/// The media list builder and its animated format test. The test and the
+/// attachment favorite builder both check the URL's extension: up to
 /// build 2383 each loads `gif`, `webp` and `avif` itself (Windows merges them
 /// into one literal, Linux keeps them apart), while 2498 checks only `gif`, in
 /// one `(url, animated)` helper the favorite builder calls and the test jumps
@@ -929,7 +926,7 @@ fn loads_prefix(ix: &Index<'_>, func: &Func<'_>, prefix: &[u8]) -> bool {
 fn media_builder<'a>(
    ix: &'a Index<'a>,
    gif: &GifLayout,
-) -> Found<(Func<'a>, Func<'a>, Result<usize, ()>)> {
+) -> Found<(Func<'a>, Result<usize, ()>)> {
    let checks = ix
       .literal(b"gif")
       .filter(|func| loads_prefix(ix, func, b"gif"));
@@ -974,14 +971,14 @@ fn media_builder<'a>(
       let build = builders()
          .filter(|func| !extension_calls(ix, abi, func.start).is_empty())
          .one("media list builder")?;
-      return Ok((build, attachment, Err(())));
+      return Ok((build, Err(())));
    };
    let calls = build.calls();
    let test = tests
       .into_iter()
       .filter(|test| calls.contains(test))
       .collect();
-   Ok((build, attachment, Ok(only(test, "animated format check")?)))
+   Ok((build, Ok(only(test, "animated format check")?)))
 }
 
 /// The sites in `func` that call a helper with `("gif", 3)` as its third
@@ -1785,69 +1782,6 @@ fn element_size(ix: &Index<'_>, abi: Abi, push: usize) -> Found<usize> {
       })
       .filter(|&size| fits(size))
       .ok_or_else(|| "component element size is unknown".to_owned())
-}
-
-/// The one callee of `attachment` called exactly twice by it and its callees,
-/// making the favorite's two Strings: both from `attachment` up to build
-/// 2383, the source through a media proxy helper that falls back to the
-/// constructor on 2498. Linux and macOS builds put unwind cleanup after the
-/// return, so only calls before it count. 101557 inlines the constructor, so
-/// the two twice-called callees are its allocation and copy.
-fn string_constructor(ix: &Index<'_>, attachment: Func<'_>) -> Found<usize> {
-   let direct = returning_calls(attachment);
-   let calls = direct
-      .iter()
-      .filter_map(|&callee| ix.function(callee))
-      .flat_map(returning_calls)
-      .chain(direct.iter().copied())
-      .collect::<Vec<_>>();
-   let twice = direct
-      .iter()
-      .copied()
-      .filter(|callee| calls.iter().filter(|other| *other == callee).count() == 2)
-      .collect::<Vec<_>>();
-   let abi = Abi::of(ix.isa)?;
-   if let [constructor] = twice[..]
-      && copies_slice(ix, abi, constructor)
-   {
-      return Ok(constructor);
-   }
-   twice
-      .iter()
-      .find_map(|&alloc| inlined_string_constructor(ix, abi, alloc))
-      .ok_or_else(|| format!("twice-called String constructor matched {} times", twice.len()))
-}
-
-/// Whether `func`, taking `(out, ptr, len)`, copies `len` bytes from `ptr`.
-fn copies_slice(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
-   Body::at(ix, abi, func).is_some_and(|body| {
-      body.flow(ix).calls.iter().any(|call| {
-         call.int(1) == Some(Val::Arg(1)) && call.int(2) == Some(Val::Arg(2))
-      })
-   })
-}
-
-/// The lowest of the small `(out, ptr, len) -> out` functions that allocate
-/// `len` bytes with `alloc` and copy `ptr` into them, the constructor most
-/// callers inline.
-fn inlined_string_constructor(ix: &Index<'_>, abi: Abi, alloc: usize) -> Option<usize> {
-   let mut found = ix
-      .call_sites(alloc)
-      .into_iter()
-      .filter_map(|site| ix.function(site))
-      .filter(|func| func.size() <= 256)
-      .map(|func| func.start)
-      .collect::<Vec<_>>();
-   found.sort_unstable();
-   found.dedup();
-   found.into_iter().find(|&start| {
-      copies_slice(ix, abi, start)
-         && Body::at(ix, abi, start).is_some_and(|body| {
-            body.flow(ix).calls.iter().any(|call| {
-               call.target == Some(alloc) && call.int(1) == Some(Val::Arg(2))
-            })
-         })
-   })
 }
 
 /// The media `Vec`'s stride: an `imul reg, reg, size` in a small callee of the

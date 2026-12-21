@@ -49,8 +49,9 @@ use crate::{
       aids::message_id,
       banners,
       banners::BannerSpec,
-      double_tap,
       commands,
+      delete_confirm,
+      double_tap,
       emoji,
       menu::{
          Answer,
@@ -76,6 +77,7 @@ use crate::{
 
 pub enum Job {
    Refresh(Target),
+   ConfirmDelete(i32, Place),
    Evaluate(ContributionId, Place),
    Evaluated(ContributionId, Place, Outcome),
    Press(ContributionId, Place),
@@ -263,9 +265,16 @@ pub fn take_jobs() -> Option<Receiver<Job>> {
 }
 
 pub fn queue(job: Job) {
-   if WORKER.sender.send(job).is_err() {
+   let _ = try_queue(job);
+}
+
+/// [`queue`], returning whether the worker took the job.
+pub fn try_queue(job: Job) -> bool {
+   let sent = WORKER.sender.send(job).is_ok();
+   if !sent {
       log::warn!("patches: the worker is gone");
    }
+   sent
 }
 
 /// Runs `job`'s plugin calls, then returns the ops it leaves for the screen.
@@ -273,6 +282,7 @@ pub fn queue(job: Job) {
 pub fn run(job: Job) -> Vec<Op> {
    match job {
       Job::Refresh(target) => patches().redraw(target),
+      Job::ConfirmDelete(id, on) => delete_confirm::answer(id, on),
       Job::Select {
          pager,
          contribution,

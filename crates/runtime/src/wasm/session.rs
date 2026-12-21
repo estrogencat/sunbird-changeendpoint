@@ -137,6 +137,10 @@ impl Session {
       lock(&self.jobs).clear();
       let dead = lock(&self.live).take();
       drop(dead);
+      // A recording the plugin started still takes the next key otherwise.
+      if let Some(platform) = crate::platform() {
+         platform.cancel_shortcut_recording(&self.shared.name);
+      }
    }
 
    /// Queues async work, run by the executor.

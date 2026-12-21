@@ -336,6 +336,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    // SAFETY: runs from `prepare` before Discord UI threads start.
    if unsafe { install_hooks(image, found) }.is_some() {
+      // Only x86 builds have a mouse-move locator for dragging rows.
+      #[cfg(x86_desktop)]
       if let Ok(moves) = crate::located::get("scroll::mouse_move", || {
          phoenix_sigs::locate::scroll::mouse_move(ix)
       }) && moves.left.is_some()

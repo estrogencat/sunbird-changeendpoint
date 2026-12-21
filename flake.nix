@@ -8,6 +8,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     crane.url = "github:ipetkov/crane";
+    microcord = {
+      url = "github:microcord/server";
+      flake = false;
+    };
     plugins = {
       url = "github:sunbird-tools/plugins";
       flake = false;
@@ -20,6 +24,7 @@
       nixpkgs,
       fenix,
       crane,
+      microcord,
       plugins,
       ...
     }:
@@ -128,7 +133,7 @@
             android_sdk.accept_license = true;
           };
         };
-        crane = crane;
+        inherit crane microcord;
         fenix = fenix.packages.x86_64-linux;
         pluginsRepo = plugins;
       };
@@ -137,7 +142,7 @@
         inherit
           (import ./nix/checks.nix {
             pkgs = nixpkgs.legacyPackages.aarch64-linux;
-            inherit crane;
+            inherit crane microcord;
             fenix = fenix.packages.aarch64-linux;
             pluginsRepo = plugins;
           })
@@ -152,7 +157,7 @@
           config.allowUnfreePredicate = pkg: nixpkgs.lib.getName pkg == "Xcode.app";
         };
         fenix = fenix.packages.aarch64-darwin;
-        inherit crane;
+        inherit crane microcord;
         inherit
           (import ./nix/packages.nix {
             pkgs = nixpkgs.legacyPackages.x86_64-linux;

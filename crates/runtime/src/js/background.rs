@@ -113,21 +113,32 @@ pub enum Settlement {
    Json(Result<Option<String>, store::StoreError>),
 }
 
-/// Runs `work` on its own thread and returns a promise it settles. The
-/// resolvers stay in the registry, since JS values cannot leave the thread
-/// that holds the engine, under `owner` so unloading it drops them.
+/// Runs `work` on its own thread and returns a promise it settles.
+///
+/// The resolvers stay in the registry, since JS values cannot leave the
+/// thread that holds the engine, under `owner` so unloading it drops them.
+/// When no thread starts, `work` is dropped unrun and this throws.
 pub fn in_background<'js>(
    ctx: &Ctx<'js>,
    owner: &str,
    work: impl FnOnce() -> Settlement + Send + 'static,
 ) -> rquickjs::Result<rquickjs::Promise<'js>> {
    let (promise, id) = pending(ctx, owner)?;
-   std::thread::spawn(move || {
+   let spawned = std::thread::Builder::new().spawn(move || {
       let settlement = work();
       if let Some(engine) = crate::engine() {
          engine.settle(id, settlement);
       }
    });
+   if let Err(err) = spawned {
+      if let Some(registry) = ctx.userdata::<Registry<'js>>() {
+         registry.pending.borrow_mut().remove(&id);
+      }
+      return Err(Exception::throw_message(
+         ctx,
+         &format!("no thread for the work: {err}"),
+      ));
+   }
    Ok(promise)
 }
 

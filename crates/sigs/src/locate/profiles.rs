@@ -10,11 +10,6 @@
 //! argument after the two the DM row takes, so [`ProfileName::window`] and
 //! [`FriendRow::window`] are found the way [`rows::dm_row`] finds its own.
 
-use iced_x86::{
-   Mnemonic,
-   OpKind,
-};
-
 use crate::{
    Found,
    index::{
@@ -212,10 +207,10 @@ fn items_center(ix: &Index<'_>, new: usize, align_items: usize) -> Option<usize>
 
 /// Locates [`FriendRow`] in the render loading `"fw-name-{}"`.
 ///
-/// It formats the id from `[props + user_offset]` (`mov reg, user_offset; add
-/// reg, [frame + props_slot]`), then adds the name with a `Div::child` ending
-/// in the push the DM row's `Div::child` makes. Linux builds keep the two
-/// `Div::child` copies apart where Windows folds them into one.
+/// The render spills the props argument and immediately reads the numeric
+/// user id it uses for `fw-request-` and `fw-game-`. The `fw-name-{}` key
+/// itself can use a hash of a string instead.
+/// The name goes through a `Div::child` ending in the same push as the DM row.
 pub fn friend_row(ix: &Index<'_>, dm: &rows::DmRow, layout: &GpuiLayout) -> Found<FriendRow> {
    let Isa::X86_64 { win64 } = ix.isa else {
       return Err("friend_row only supports x86-64".to_owned());
@@ -243,12 +238,20 @@ pub fn friend_row(ix: &Index<'_>, dm: &rows::DmRow, layout: &GpuiLayout) -> Foun
          })
       })
       .ok_or("fw-name-{} load not found")?;
-   let (props_slot, user_offset) = steps[anchor.saturating_sub(8)..anchor]
+   let props = ix.isa.slot_arg(1).ok_or("no friend row props argument")?;
+   let (props_slot, user_offset) = steps[..anchor]
       .windows(2)
-      .rev()
-      .find_map(|pair| props_user(ix, pair, base))
+      .take(32)
+      .find_map(|pair| {
+         let (arg, to, slot) = rows::store(&pair[0])?;
+         let (_, from, field) = rows::load(&pair[1])?;
+         if arg != props || to != base || from != props {
+            return None;
+         }
+         Some((usize::try_from(slot).ok()?, usize::try_from(field).ok()?))
+      })
       .ok_or("friend_row props not found")?;
-   let call = (anchor..steps.len().min(anchor + 100))
+   let call = (anchor..steps.len().min(anchor + 128))
       .find(|&at| {
          rows::callee(&steps[at])
             .is_some_and(|child| div_push(ix, child, layout.div.size) == Some(push))
@@ -273,28 +276,6 @@ fn div_push(ix: &Index<'_>, child: usize, div_size: usize) -> Option<usize> {
       |step| matches!(step.op, Op::Imm { value, .. } if usize::try_from(value) == Ok(div_size)),
    )?;
    steps[..copy].iter().rev().find_map(rows::callee)
-}
-
-/// `(props_slot, user_offset)` from `mov reg, user_offset; add reg, [frame +
-/// props_slot]`.
-fn props_user(ix: &Index<'_>, pair: &[Step], frame: Reg) -> Option<(usize, usize)> {
-   let Op::Imm { reg, value } = pair[0].op else {
-      return None;
-   };
-   let add = rows::decode(ix, &pair[1])?;
-   let gpr = |register: iced_x86::Register| Reg::try_from(register.full_register().number()).ok();
-   if add.mnemonic() != Mnemonic::Add
-      || add.op1_kind() != OpKind::Memory
-      || gpr(add.op0_register()) != Some(reg)
-      || gpr(add.memory_base()) != Some(frame)
-      || add.memory_index() != iced_x86::Register::None
-   {
-      return None;
-   }
-   Some((
-      usize::try_from(add.memory_displacement64()).ok()?,
-      usize::try_from(value).ok()?,
-   ))
 }
 
 /// `addr` past the `jmp` thunks Windows builds call through.

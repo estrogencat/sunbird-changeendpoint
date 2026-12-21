@@ -790,7 +790,7 @@ const unsafe fn write_word(base: *mut u8, at: usize, value: usize) {
 }
 
 /// `text` as a `String` on Discord's heap, as `(cap, ptr, len)`.
-fn host_string(text: &str) -> Option<[usize; 3]> {
+pub fn host_string(text: &str) -> Option<[usize; 3]> {
    let (Some(alloc), _) = crate::discord::host_allocator() else {
       return None;
    };

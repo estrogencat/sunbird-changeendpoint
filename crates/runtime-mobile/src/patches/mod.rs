@@ -11,10 +11,11 @@
 //!   on a worker, and their results reach the screen as follow-up batches.
 
 mod aids;
-pub mod double_tap;
 pub mod banners;
 pub mod colors;
 pub mod commands;
+pub mod delete_confirm;
+pub mod double_tap;
 mod emoji;
 pub mod events;
 pub mod held;
@@ -24,6 +25,8 @@ pub mod mentions;
 pub mod mount;
 pub mod nodes;
 pub mod pages;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod pending_delete;
 mod profile;
 pub mod props;
 mod sink;
@@ -32,6 +35,7 @@ mod tabs;
 pub mod targets;
 pub mod tree;
 mod tints;
+pub mod tweak;
 pub mod wasm;
 mod worker;
 
@@ -445,6 +449,9 @@ struct Patches {
    handlers:       HashMap<i32, Handler>,
    results:        HashMap<(ContributionId, Place), Outcome>,
    pending:        HashSet<(ContributionId, Place)>,
+   /// Delete as pressed in a message's menu, until its question comes.
+   delete_pressed: Option<delete_confirm::Pressed>,
+   confirmations:  HashMap<i32, delete_confirm::Question>,
    /// How often each pending answer found its plugin busy.
    busy:           HashMap<(ContributionId, Place), u8>,
    next_id:        i32,
@@ -552,6 +559,8 @@ pub fn start() {
       return;
    };
    emoji::install();
+   #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+   pending_delete::install();
    bridge::install(Box::new(PatchSink));
    // The chat header and message box are built once, before the first
    // gateway event would attach the bridge.

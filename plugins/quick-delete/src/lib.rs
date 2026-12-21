@@ -21,13 +21,8 @@ use sunbird::plugin::{
       Level,
       write,
    },
-   types::Icon,
    ui::{
-      Action,
-      Choice,
-      MessageAction,
       Mounted,
-      add_message_action,
       add_message_click,
       keys_held,
       toast,
@@ -39,7 +34,7 @@ struct Options {
    #[setting(
       key = "showSuccessToast",
       title = "Show success notification",
-      description = "Show a notification after a message is deleted",
+      description = "Show a notification after a Backspace click deletes a message",
       default = false
    )]
    show_success_toast: bool,
@@ -50,19 +45,22 @@ struct Options {
       default = true
    )]
    backspace_click:    bool,
+   // Keeps the key of the menu row this replaced, so whoever hid that row is
+   // still asked.
    #[setting(
       key = "menuAction",
-      title = "Show in message menu",
-      description = "Add Quick Delete to the message menu",
-      default = true
+      title = "Delete without asking",
+      description = "Skip the confirmation when you press Discord's own Delete",
+      default = true,
+      tweak = NoDeleteConfirm
    )]
-   menu_action:        bool,
+   #[expect(dead_code, reason = "the host reads this switch itself")]
+   skip_confirm:       bool,
 }
 
 const CLICK: u32 = 1;
 
 thread_local! {
-   static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
    static CLICKS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    static IN_FLIGHT: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
    static CLICKED: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
@@ -95,24 +93,13 @@ struct QuickDelete;
 #[sunbird_sdk::plugin(
    settings: Options,
    grants: [discord_write],
-   description: "Adds a message action that deletes your message without asking to confirm",
-   version: "1.1.0",
+   description: "Deletes messages without asking to confirm",
+   version: "2.0.0",
+   min_sunbird: "2026.12.20.2205",
    author: "UX-ZERO, amaanq",
 )]
 impl Plugin for QuickDelete {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(0, &MessageAction {
-         row:         Choice {
-            label:  "Quick Delete".to_owned(),
-            icon:   Some(Icon::Mana("Trash".to_owned())),
-            danger: true,
-         },
-         priority:    0,
-         conditional: true,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
-      ACTION.set(Some(action));
       sync_clicks(&Options::load());
       Ok(())
    }
@@ -135,18 +122,6 @@ impl Plugin for QuickDelete {
 
    async fn deferred(_tag: u32, id: u64) {
       let Some(channel) = CLICKED.with_borrow_mut(|clicked| clicked.remove(&id)) else {
-         return;
-      };
-      remove(channel, id).await;
-   }
-
-   fn action_visible(_tag: u32, message: &Message) -> bool {
-      Options::load().menu_action && own(message)
-   }
-
-   async fn message_action(_tag: u32, _child: Option<u32>, message: &Message) {
-      let (Some(channel), Some(id)) = (message.channel(), message.id()) else {
-         toast("Unable to identify message");
          return;
       };
       remove(channel, id).await;

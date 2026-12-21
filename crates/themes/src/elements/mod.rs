@@ -400,7 +400,10 @@ mod tests {
    use crate::{
       ThemeSpec,
       color::Color,
-      elements::props::Len,
+      elements::{
+         props::Len,
+         selector::Level,
+      },
    };
 
    fn read(css: &str) -> Elements {
@@ -455,6 +458,24 @@ mod tests {
       let scoped = read("* { gap: 1px; }\nbody { --x: 1px; #a { gap: 1px; } }");
       assert_eq!(scoped.problems.len(), 1, "{:?}", scoped.problems);
       ends(&scoped.dark, &["#a"]);
+   }
+
+   #[test]
+   fn an_escaped_brace_is_part_of_an_id() {
+      let found = read("#a #\\{\\} { gap: 1px; }\n#b { gap: 1px; }\n#\\7B { gap: 1px; }");
+      assert_eq!(found.problems.len(), 1, "the hex escape: {:?}", found.problems);
+      ends(&found.dark, &["#a #\\{\\}", "#b"]);
+      let level = |name: &'static [u8]| Level { name, ..Level::EMPTY };
+      assert!(found.dark.rules[0].selector.matches(&[level(b"a"), level(b"{}")]));
+   }
+
+   #[test]
+   fn a_selector_ending_in_a_backslash_is_a_problem() {
+      for css in ["#a\\ { gap: 1px; }", "#a\\\n{ gap: 1px; }", "#\\* { gap: 1px; }"] {
+         let found = read(css);
+         assert!(found.dark.rules.is_empty(), "{css:?}");
+         assert_eq!(found.problems.len(), 1, "{css:?}: {:?}", found.problems);
+      }
    }
 
    /// `var()` is read as the token reader reads it, within its bounds.

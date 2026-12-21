@@ -213,16 +213,18 @@ fn kept(ix: &Index<'_>, group: usize) -> Found<(Vec<usize>, usize)> {
          });
       }
    }
-   // One of them stores a count of something else too, so the right one is
-   // the one they share.
-   found.retain({
-      let all = found.clone();
-      move |(callee, offset, site)| {
-         all.iter()
-            .any(|other| (other.0, other.1) == (*callee, *offset) && other.2 != *site)
-      }
+   // Count independent reads. Newer builds read the revision twice from
+   // the same result, older builds read it at two separate call sites.
+   let all = found.clone();
+   found.retain(|(callee, offset, _)| {
+      all.iter()
+         .filter(|other| (other.0, other.1) == (*callee, *offset))
+         .nth(1)
+         .is_some()
    });
-   let sites = found.iter().map(|&(.., site)| site).collect::<Vec<_>>();
+   let mut sites = found.iter().map(|&(.., site)| site).collect::<Vec<_>>();
+   sites.sort_unstable();
+   sites.dedup();
    let mut revisions = found
       .iter()
       .map(|&(callee, offset, _)| (callee, offset))
@@ -267,7 +269,7 @@ fn first(ix: &Index<'_>, steps: &[Step], label: usize) -> Found<usize> {
    let (length, number) = length.zip(number).ok_or("no argument registers")?;
    let held = holders(ix.isa, steps, gate);
    let regs = regs_of(ix, steps);
-   let found = steps[..label]
+   let found: Vec<_> = steps[..label]
       .iter()
       .enumerate()
       .filter_map(|(at, step)| {
@@ -294,5 +296,38 @@ fn first(ix: &Index<'_>, steps: &[Step], label: usize) -> Found<usize> {
          named.then_some(offset)
       })
       .collect();
+   if found.is_empty() {
+      // In the newer row the element id is built after the label. The
+      // authors slice is followed by the id, count, kind and expanded flag.
+      let mut fields = Vec::new();
+      for (step, mask) in steps[..label].iter().zip(held) {
+         if let Op::Load {
+            base, offset, size, ..
+         } = step.op
+            && mask & (1 << base) != 0
+         {
+            fields.push((offset, size));
+         }
+      }
+      fields.sort_unstable();
+      fields.dedup();
+      if let [
+         (a, 8),
+         (b, 8),
+         (id, 8),
+         (count, 8),
+         (kind, 1),
+         (expanded, 1),
+      ] = fields[..]
+         && a == 0
+         && b == a + 8
+         && id == b + 8
+         && count == id + 8
+         && kind == count + 8
+         && expanded == kind + 1
+      {
+         return usize::try_from(id).map_err(|err| err.to_string());
+      }
+   }
    usize::try_from(only(found, "folded row's first message")?).map_err(|err| err.to_string())
 }

@@ -154,7 +154,6 @@ pub mod buttons {
       gpui::{
          BtnSize,
          BtnVariant,
-         ElementIdBuf,
          RawAnyElement,
          RawDiv,
          RcFnVtbl,
@@ -814,18 +813,6 @@ pub mod buttons {
          .and_then(callable)
          .and_then(|found| {
             let div = gpui::layout().map(|layout| layout.div.size);
-            let id_fits = match found.id {
-               IdArg::Str => true,
-               IdArg::Element(id) => {
-                  id.name + size_of::<gpui::SharedString>() <= size_of::<ElementIdBuf>()
-               },
-            };
-            if !id_fits {
-               return Err(format!(
-                  "Clickable takes an ElementId laid out as {:x?}",
-                  found.id
-               ));
-            }
             if found.size > CLICKABLE_CAP
                || found.inner + found.inner_size > found.size
                || div != Some(found.inner_size)
@@ -872,8 +859,14 @@ pub mod buttons {
    ) -> RawAnyElement {
       type NewFn =
          unsafe extern "C" fn(*mut u8, *const u8, usize, *mut gpui::SharedString) -> *mut u8;
+      #[repr(C)]
+      struct NamedInteger {
+         name: *const u8,
+         len:  usize,
+         key:  u64,
+      }
       type NewByIdFn =
-         unsafe extern "C" fn(*mut u8, *mut ElementIdBuf, *mut gpui::SharedString) -> *mut u8;
+         unsafe extern "C" fn(*mut u8, *const NamedInteger, *mut gpui::SharedString) -> *mut u8;
       type IntoAnyFn = unsafe extern "C" fn(*mut RawAnyElement, *mut u8) -> *mut RawAnyElement;
       let mut inner = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       write_any(cell, inner.as_mut_ptr());
@@ -883,7 +876,7 @@ pub mod buttons {
       let mut out = std::mem::MaybeUninit::<RawAnyElement>::uninit();
       // SAFETY: `found` was located and checked at install: `new` builds a
       // `found.size`-byte `Clickable`, which `built` holds, taking the label
-      // and an id of the kind `found.id` names, which fits `ElementIdBuf`;
+      // and the string or string/key pair `found.id` describes; the name is interned;
       // its `Div`, as large as ours, sits in it at `found.inner`, the
       // placement byte at `found.tooltip`; and `into_any` consumes it.
       unsafe {
@@ -894,13 +887,10 @@ pub mod buttons {
                let new = std::mem::transmute::<usize, NewFn>(found.new);
                new(built.as_mut_ptr(), id.as_ptr(), id.len(), &raw mut label);
             },
-            IdArg::Element(layout) => {
+            IdArg::NamedInteger => {
                let new = std::mem::transmute::<usize, NewByIdFn>(found.new);
-               let mut element = ElementIdBuf::zeroed();
-               element.put(layout.tag_at, layout.tag);
-               element.put(layout.key, 0u64);
-               element.put(layout.name, gpui::SharedString::from_static(id));
-               new(built.as_mut_ptr(), &raw mut element, &raw mut label);
+               let element = NamedInteger { name: id.as_ptr(), len: id.len(), key: 0 };
+               new(built.as_mut_ptr(), &raw const element, &raw mut label);
             },
          }
          // The inner `Div` need not sit aligned, so it moves out and back.

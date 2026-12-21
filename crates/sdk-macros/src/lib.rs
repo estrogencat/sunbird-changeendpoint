@@ -53,6 +53,7 @@ enum Grant {
    Messages,
    Native,
    GatewaySend,
+   GlobalShortcuts,
 }
 
 impl Grant {
@@ -66,11 +67,12 @@ impl Grant {
          "messages" => Ok(Self::Messages),
          "native" => Ok(Self::Native),
          "gateway_send" => Ok(Self::GatewaySend),
+         "global_shortcuts" => Ok(Self::GlobalShortcuts),
          _ => {
             Err(syn::Error::new(
                ident.span(),
                "not a grant: gateway, rewrite, discord_read, discord_write, http, messages, \
-                native, gateway_send",
+                native, gateway_send, global_shortcuts",
             ))
          },
       }
@@ -86,6 +88,7 @@ impl Grant {
          Self::Messages => "with-messages",
          Self::Native => "with-native",
          Self::GatewaySend => "with-gateway-send",
+         Self::GlobalShortcuts => "with-global-shortcuts",
       }
    }
 }

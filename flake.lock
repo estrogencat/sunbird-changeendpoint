@@ -36,6 +36,22 @@
         "type": "github"
       }
     },
+    "microcord": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797524459,
+        "narHash": "sha256-IAxfHDBdg9GPWT9k2igReQfZetxzC78IRuoukmWTXO0=",
+        "owner": "microcord",
+        "repo": "server",
+        "rev": "54b3e04911da5e87f202f033e71b0af2daaca2a7",
+        "type": "github"
+      },
+      "original": {
+        "owner": "microcord",
+        "repo": "server",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1797493581,
@@ -69,6 +85,7 @@
       "inputs": {
         "crane": "crane",
         "fenix": "fenix",
+        "microcord": "microcord",
         "nixpkgs": "nixpkgs",
         "plugins": "plugins"
       }

@@ -705,37 +705,21 @@ pub const OK_TAG: u64 = u64::MAX - 1;
 
 /// [`crate::locate::stack_arity`] skipping code only reached past a return,
 /// where the popped frame's reads look like arguments.
-fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
-   let mut highest = None::<usize>;
+pub(super) fn reached_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
    let mut targets = std::collections::HashSet::new();
-   let mut stale = false;
-   let mut ended = false;
-   crate::index::flow::walk(
-      ix.isa,
-      &crate::locate::framed_steps(func),
-      |_, step, vals| {
-         if targets.contains(&step.at) {
-            stale = false;
-         } else if ended {
-            stale = true;
-         }
-         ended = matches!(step.op, Op::Ret | Op::Jump(_)) || crate::index::flow::jumps_away(step);
-         match step.op {
-            // A branch from code already past the frame passes the same doubt
-            // on.
-            Op::Branch(target) | Op::Jump(target) if !stale => {
-               targets.insert(target);
-            },
-            Op::Load { base, offset, .. } if !stale => {
-               if let crate::index::flow::Val::Stack(at) = vals[usize::from(base)] {
-                  highest = highest.max(crate::locate::stack_arg(ix, at + offset));
-               }
-            },
-            _ => {},
-         }
-      },
-   );
-   highest.map(|arg| arg + 1)
+   let mut reachable = true;
+   super::stack_arity_where(ix, func, |step| {
+      reachable |= targets.contains(&step.at);
+      if !reachable {
+         return false;
+      }
+      if let Op::Branch(target) | Op::Jump(target) = step.op {
+         targets.insert(target);
+      }
+      reachable =
+         !matches!(step.op, Op::Ret | Op::Jump(_)) && !crate::index::flow::jumps_away(step);
+      true
+   })
 }
 
 /// Fails when `func` reads more arguments than `most`, the words a detour

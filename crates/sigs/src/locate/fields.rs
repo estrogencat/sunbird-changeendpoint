@@ -687,8 +687,14 @@ fn pick_set_value(
    let tail = |func: usize, flat: bool| -> Option<(Vec<Step>, usize)> {
       // An `Arc` decrement through an outline-atomics helper needs a frame,
       // 0x44 bytes.
-      let most = if flat { 0x60 } else { 0x20 };
-      let func = ix.func(func).ok().filter(|func| func.size() <= most)?;
+      let func = ix.func(func).ok().filter(|func| func.size() <= 0x60)?;
+      // Mach-O includes zero padding after the first helper's return.
+      if !flat && func.size() > 0x20 {
+         let code = ix.image.read(func.start, func.size())?;
+         if ix.image.format != Format::MachO || code[0x20..].iter().any(|&byte| byte != 0) {
+            return None;
+         }
+      }
       let steps = if flat { func.flat_steps() } else { func.steps() };
       let target = steps.iter().find_map(|step| {
          match step.op {

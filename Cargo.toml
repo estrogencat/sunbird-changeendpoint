@@ -31,7 +31,7 @@ dimpl = { path = "vendor/dimpl" }
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.8.5"
+version = "0.8.6"
 
 [workspace.dependencies]
 aes-gcm                 = { features = [ "getrandom" ], version = "0.10" }

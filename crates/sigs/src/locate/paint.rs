@@ -111,7 +111,18 @@ const ATLAS: &[u8] = b"the atlas built no tile";
 pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    const HEAD: usize = 24;
    let window = ix.source("src/window.rs");
-   let image = ix.literal(ATLAS).and(&window).one("paint_image")?;
+   // Discord's surface painter can also mention both the atlas and window.rs.
+   // Only the image painter takes the corners through a separate pointer.
+   let images = ix
+      .literal(ATLAS)
+      .and(&window)
+      .into_iter()
+      .filter_map(|image| {
+         let corners = subject(ix, &image.steps(), "paint_image's corners").ok()?;
+         Some((image, corners))
+      })
+      .collect::<Vec<_>>();
+   let (image, corners) = crate::one("paint_image", &images)?;
    let mut calls = image.calls();
    calls.sort_unstable();
    calls.dedup();
@@ -165,7 +176,7 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    }
    let subject = [
       subject(ix, &glyph.steps(), "paint_glyph's color")?,
-      subject(ix, &image.steps(), "paint_image's corners")?,
+      corners,
       subject(ix, &svg.steps(), "paint_svg's color")?,
       quad_arg,
    ];

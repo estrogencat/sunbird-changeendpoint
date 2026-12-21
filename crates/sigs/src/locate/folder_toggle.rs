@@ -263,13 +263,21 @@ fn compared(ix: &Index<'_>, steps: &[Step], at: usize) -> Option<(Reg, isize)> {
       Native::Arm64(_) => {
          let Op::Load {
             reg: loaded,
+            base,
             offset: offset @ 1..,
             size: 8,
-            ..
          } = step.op
          else {
             return None;
          };
+         // The server is itself a pointer read from the servers vector.
+         // A different branch reuses the id register to compare stack slots.
+         if !matches!(steps.get(at.checked_sub(1)?)?.op,
+            Op::Load { reg, offset: 0, size: 8, .. }
+            | Op::LoadIndexed { reg, offset: 0, size: 8, .. } if reg == base)
+         {
+            return None;
+         }
          let Native::Arm64(Insn::CmpReg { rn, rm, wide: true }) = steps.get(at + 1)?.native else {
             return None;
          };

@@ -785,6 +785,16 @@ fn check(
                      )
                   })
             });
+            checks.report("node style", || {
+               let header = header
+                  .as_ref()
+                  .map_err(|_| "needs the message header".to_owned())?;
+               let layout = layouts
+                  .as_ref()
+                  .map_err(|_| "needs the layouts".to_owned())?;
+               let text = locate::header::node_text(ix, header)?;
+               locate::header::node_style(ix, &text, layout.style.text_color).map(at)
+            });
          },
          // Desktop Phoenix built for arm64, on macOS or Linux.
          Machine::Aarch64 if !image.find_data(DESKTOP_GATE).is_empty() => {
@@ -1398,11 +1408,11 @@ impl Tools<'_> {
 
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
-      "overlay {:#x} ({} args, scope {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
+      "overlay {:#x} ({} args, hook {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
        footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
       found.overlay_render,
       found.overlay_args,
-      found.overlay_scope,
+      found.overlay_hook,
       found.vec_push_any,
       found.modal_new,
       found.modal_into_any,

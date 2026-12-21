@@ -886,7 +886,7 @@ pub fn decorate(row: *mut c_void, user_id: u64, lead: f32) {
       return;
    }
    if let Some(lines) = lines_for(user_id) {
-      let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, lead));
+      let _ = std::panic::catch_unwind(|| gpui::append_pieces(row, &lines, Some(lead)));
    }
 }
 

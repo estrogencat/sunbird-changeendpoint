@@ -152,6 +152,9 @@ names! {
       ExpandProfileRoles = "expand-profile-roles",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",
+      /// Discord's own Delete on a message deletes it without asking, as it does on Desktop
+      /// with Shift held. Requires the `discord_write` grant.
+      NoDeleteConfirm = "no-delete-confirm",
       /// Stops F1 from opening Discord's help page.
       NoF1 = "no-f1",
       /// A clicked mention of someone Discord has not loaded fetches their
@@ -252,6 +255,16 @@ pub fn sound_volume(percent: u8) -> String {
 #[must_use]
 pub fn stream_codecs(video: &str, fallback: &str, audio: &str, force: bool) -> String {
    format!("stream-codecs:{video}:{fallback}:{audio}:{force}")
+}
+
+/// The `tweaks.take` name that sets Discord's go-idle timeout on Windows.
+///
+/// Discord goes idle after `minutes` without input, or never for 0. It goes
+/// idle after 10 minutes on its own and this only puts that off, so 1 to 9 are
+/// refused. The longest any plugin holds wins, with 0 longest.
+#[must_use]
+pub fn idle_timeout(minutes: u16) -> String {
+   format!("idle-timeout-{minutes}")
 }
 
 names! {
@@ -447,11 +460,22 @@ impl<'a> UserSettings<'a> {
    /// `status.show_current_game`, which Discord takes as on when unset.
    #[must_use]
    pub fn shows_current_game(&self) -> Option<bool> {
-      let value = message(self.0, 11).and_then(|status| message(status, 3))?;
+      self.wrapped_bool(11, 3)
+   }
+
+   fn wrapped_bool(&self, section: u64, key: u64) -> Option<bool> {
+      let value = message(message(self.0, section)?, key)?;
       Some(
          fields(value)
             .any(|(number, field)| number == 1 && matches!(field, Field::Varint(on) if on != 0)),
       )
+   }
+
+   /// `voice_and_video.disable_stream_previews`, which Discord takes as off
+   /// when unset.
+   #[must_use]
+   pub fn disables_stream_previews(&self) -> bool {
+      self.wrapped_bool(5, 10).unwrap_or(false)
    }
 }
 

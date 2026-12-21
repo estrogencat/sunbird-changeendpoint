@@ -37,13 +37,28 @@ type Node = *mut c_void;
 /// `cx`, whose fields the locator decodes.
 type Context = *const *const *const u8;
 type ToolbarFn = unsafe extern "C" fn(*mut u8, *mut c_void, u32) -> Node;
-type ReactFn = unsafe extern "C" fn(Node, u8, Context) -> Node;
+type ReactFn = unsafe extern "C" fn(Node, usize, Context) -> Node;
 type ButtonFn = unsafe extern "C" fn(Context, *const u8, usize, u16, *mut SharedString, u8) -> Node;
+type DirectFn = unsafe extern "C" fn(
+   *const *const u8,
+   *const u8,
+   usize,
+   u16,
+   *mut SharedString,
+   u8,
+   u8,
+   u8,
+) -> Node;
+
+enum Button {
+   Wrapped(ButtonFn),
+   Direct(DirectFn),
+}
 type AttachFn = unsafe extern "C" fn(*mut u8, *const u8, *mut u8) -> *mut u8;
 type RecordFn = unsafe extern "C" fn(Node, u64, u8) -> Node;
-/// The second argument is a `&Rc<dyn Any>`.
+/// The click is the second argument on older builds and fourth on newer ones.
 type ReceiveFn =
-   unsafe extern "C" fn(*const c_void, *const (*const u8, *const usize), *mut c_void, *mut c_void);
+   unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void, *mut c_void);
 type ChildNodeFn = unsafe extern "C" fn(Node, Node) -> Node;
 
 /// Discord's number for Reply. The builder only compares it with the button
@@ -56,7 +71,7 @@ const PLUGIN: u64 = 1 << 63;
 
 struct Calls {
    found:      MessageToolbar,
-   button:     ButtonFn,
+   button:     Button,
    child_node: ChildNodeFn,
 }
 
@@ -66,7 +81,7 @@ static TOOLBAR: OnceLock<ToolbarFn> = OnceLock::new();
 static REACT: OnceLock<ReactFn> = OnceLock::new();
 static ATTACH: OnceLock<AttachFn> = OnceLock::new();
 static RECORD: OnceLock<RecordFn> = OnceLock::new();
-static RECEIVE: OnceLock<ReceiveFn> = OnceLock::new();
+static RECEIVE: [OnceLock<ReceiveFn>; 2] = [const { OnceLock::new() }; 2];
 /// The tags of the command the buttons send, read off the first one.
 static COMMAND: OnceLock<[u64; 2]> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
@@ -95,7 +110,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    // SAFETY: decoded from Discord's own calls of these shapes.
    let calls = CALLS.get_or_init(|| unsafe {
       Calls {
-         button: std::mem::transmute::<usize, ButtonFn>(found.button),
+         button: if found.inlined {
+            Button::Direct(std::mem::transmute::<usize, DirectFn>(found.button))
+         } else {
+            Button::Wrapped(std::mem::transmute::<usize, ButtonFn>(found.button))
+         },
          child_node: std::mem::transmute::<usize, ChildNodeFn>(header.child_node),
          found,
       }
@@ -103,44 +122,44 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = &calls.found;
    // Those that set a plugin's button apart go in before the one that adds
    // them, which stays off without them.
-   // SAFETY: runs from `prepare` before Discord's threads; the detour has the
-   // function's ABI and waits for `RECEIVE` before forwarding.
-   let receive = unsafe {
-      crate::hook::<ReceiveFn>(
-         image,
-         found.receive,
-         receive_detour as *const () as usize,
-         "message list clicks",
-      )
-   };
-   if let Some(receive) = receive {
-      let _ = RECEIVE.set(receive);
+   let detours = [
+      receive_detour::<0> as ReceiveFn,
+      receive_detour::<1> as ReceiveFn,
+   ];
+   if found.receive.is_empty() || found.receive.len() > detours.len() {
+      return;
    }
-   let hooked = RECEIVE.get().is_some()
-      && hook(
-         image,
-         &ATTACH,
-         found.attach,
-         attach_detour as *const () as usize,
-      )
-      && hook(
-         image,
-         &RECORD,
-         found.record,
-         record_detour as *const () as usize,
-      )
-      && hook(
-         image,
-         &TOOLBAR,
-         found.toolbar,
-         toolbar_detour as *const () as usize,
-      )
-      && hook(
-         image,
-         &REACT,
-         found.react,
-         react_detour as *const () as usize,
-      );
+   for ((&site, detour), slot) in found.receive.iter().zip(detours).zip(&RECEIVE) {
+      // SAFETY: the receiver forwards its second argument to Discord's
+      // message click check. Each detour forwards through its own slot.
+      let Some(original) =
+         (unsafe { crate::hook::<ReceiveFn>(image, site, detour as usize, "message list clicks") })
+      else {
+         return;
+      };
+      let _ = slot.set(original);
+   }
+   let hooked = hook(
+      image,
+      &ATTACH,
+      found.attach,
+      attach_detour as *const () as usize,
+   ) && hook(
+      image,
+      &RECORD,
+      found.record,
+      record_detour as *const () as usize,
+   ) && hook(
+      image,
+      &TOOLBAR,
+      found.toolbar,
+      toolbar_detour as *const () as usize,
+   ) && hook(
+      image,
+      &REACT,
+      found.react,
+      react_detour as *const () as usize,
+   );
    READY.store(hooked, Ordering::Release);
 }
 
@@ -173,7 +192,7 @@ unsafe extern "C" fn toolbar_detour(props: *mut u8, cx: *mut c_void, color: u32)
    }
 }
 
-unsafe extern "C" fn react_detour(node: Node, shown: u8, cx: Context) -> Node {
+unsafe extern "C" fn react_detour(node: Node, shown: usize, cx: Context) -> Node {
    let calls = CALLS.wait();
    // SAFETY: `cx` is the toolbar's live context, which holds the address of
    // the message's id.
@@ -194,14 +213,30 @@ unsafe extern "C" fn react_detour(node: Node, shown: u8, cx: Context) -> Node {
       // SAFETY: Discord's builder with its own buttons' argument shapes, which
       // moves `label` into the button, then `child_node` with two live nodes.
       unsafe {
-         let built = (calls.button)(
-            cx,
-            id.as_ptr(),
-            id.len(),
-            button.icon,
-            &raw mut label,
-            REPLY,
-         );
+         let built = match calls.button {
+            Button::Wrapped(build) => {
+               build(
+                  cx,
+                  id.as_ptr(),
+                  id.len(),
+                  button.icon,
+                  &raw mut label,
+                  REPLY,
+               )
+            },
+            Button::Direct(build) => {
+               build(
+                  *cx,
+                  id.as_ptr(),
+                  id.len(),
+                  button.icon,
+                  &raw mut label,
+                  REPLY,
+                  0,
+                  1,
+               )
+            },
+         };
          row = (calls.child_node)(row, built);
       }
       BUILDING.set(None);
@@ -227,19 +262,21 @@ unsafe extern "C" fn attach_detour(out: *mut u8, button: *const u8, command: *mu
 }
 
 /// Takes the presses of plugins' buttons out of the message list's clicks.
-unsafe extern "C" fn receive_detour(
-   handler: *const c_void,
-   click: *const (*const u8, *const usize),
-   window: *mut c_void,
-   app: *mut c_void,
+unsafe extern "C" fn receive_detour<const I: usize>(
+   a0: *const c_void,
+   a1: *const c_void,
+   a2: *mut c_void,
+   a3: *mut c_void,
 ) {
-   // SAFETY: `click` is a live `Rc<dyn Any>`.
-   if let Some(token) = unsafe { plugin_press(*click) } {
+   let click = if CALLS.wait().found.inlined { a3.cast_const() } else { a1 };
+   // SAFETY: the locator followed this argument to Discord's type check,
+   // which reads it as a live `&Rc<dyn Any>`.
+   if let Some(token) = unsafe { plugin_press(*click.cast()) } {
       context_menu::press(token);
       return;
    }
    // SAFETY: forwards the call's own arguments.
-   unsafe { (RECEIVE.wait())(handler, click, window, app) }
+   unsafe { (RECEIVE[I].wait())(a0, a1, a2, a3) }
 }
 
 /// The token of the plugin button whose command `click` is.

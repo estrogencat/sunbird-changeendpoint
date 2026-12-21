@@ -111,6 +111,12 @@ impl Patches {
             continue;
          };
          if *event == Prop::PRESS.key() {
+            if let Some(question) = self.confirmations.remove(node) {
+               question.confirm(self, &mut frames);
+               changed = true;
+               continue;
+            }
+            self.delete_pressed(*node);
             self.press_before_menu(*node);
          }
          changed |= self.take_view(*node, *event, payload, raw, &mut frames);
@@ -137,7 +143,7 @@ impl Patches {
          self.record_view(node, event, payload);
       }
       if event == mentions::LINK_PRESS
-         && mentions::on()
+         && mentions::HOLDS.any()
          && let Some(press) = self.mention_press(node, payload)
       {
          // The lookup waits on Discord, which the worker must not.

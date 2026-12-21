@@ -100,6 +100,13 @@ fn page_id(name: &str) -> Option<(u64, u64)> {
       .map(|page| (page.id, page.tree))
 }
 
+#[cfg(windows)]
+pub fn visible_page(name: &str) -> Option<u64> {
+   page_id(name)
+      .map(|(id, _)| id)
+      .filter(|&id| crate::modal::page_open(id))
+}
+
 /// Shows `name`'s page again with what changed, and the cards under it.
 pub(super) fn refresh(name: &str) {
    if let Some((id, tree)) = page_id(name)
@@ -314,6 +321,10 @@ fn setting_section(
             label:       label.to_owned(),
             description: description.map(str::to_owned),
             button:      page_button(action, false, move || {
+               #[cfg(windows)]
+               if let Some(page) = visible_page(&plugin) {
+                  crate::shortcuts::global::allow_recording(page);
+               }
                phoenix_runtime::press(&plugin, &key);
             }),
          }

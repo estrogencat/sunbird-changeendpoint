@@ -663,6 +663,23 @@ interface ui {
    discord-texts: func(asked: list<tuple<string, string>>) -> list<string>;
 }
 
+/// Keys pressed in any app, not only while Discord is focused. Needs the `global-shortcuts` grant.
+/// Windows only.
+interface global-shortcuts {
+   use ui.{shortcut, mounted, ui-error};
+
+   /// Sends `ui-handler.press` to `tag` when `shortcut` is pressed in any app, also in a fullscreen
+   /// game, with or without modifiers. The focused app still gets the key. Key names are letters,
+   /// digits, `f1` to `f24`, `numpad0` to `numpad9`, `numpad+` and the like, `space`, `enter`,
+   /// arrows and other named keys, or the character the user's layout types, and any other name is
+   /// `not-found-in-this-build`.
+   add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
+   /// Waits for the next key the user presses in any app, with its modifiers, which no app sees,
+   /// for a setting that records a global shortcut. None for Escape or after 30 seconds. Requires
+   /// a fresh button press on the plugin's visible settings page. Otherwise returns `failed`.
+   record-shortcut: async func() -> result<option<shortcut>, ui-error>;
+}
+
 interface gif-handler {
    use ui.{picked-gif};
 

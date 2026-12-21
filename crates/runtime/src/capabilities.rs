@@ -72,6 +72,7 @@ pub enum MobileTweak {
    StreamCodecs(Preferences),
    NoHaptics,
    OpenUnloadedUsers,
+   NoDeleteConfirm,
    FavoriteMedia,
 }
 
@@ -83,6 +84,7 @@ impl TryFrom<Tweak> for MobileTweak {
          Tweak::StreamCodecs(options) => Ok(Self::StreamCodecs(options)),
          Tweak::NoHaptics => Ok(Self::NoHaptics),
          Tweak::OpenUnloadedUsers => Ok(Self::OpenUnloadedUsers),
+         Tweak::NoDeleteConfirm => Ok(Self::NoDeleteConfirm),
          Tweak::FavoriteMedia => Ok(Self::FavoriteMedia),
          Tweak::HideFriendRequestCount
          | Tweak::HideMessageRequestCount
@@ -97,6 +99,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::NativeTitlebar
          | Tweak::QuickReactions(_)
          | Tweak::SoundVolume(_)
+         | Tweak::IdleTimeout(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
          | Tweak::SpotifyFreeListenAlong
@@ -118,6 +121,10 @@ impl Tweak {
    /// before the take.
    pub const MAX_QUICK_REACTIONS: u8 = 20;
 
+   /// Discord goes idle after this many minutes on its own, and a plugin can
+   /// only put that off.
+   pub const DISCORD_IDLE_MINUTES: u16 = 10;
+
    pub fn check_desktop(self, (os, arch): (&str, &str)) -> Result<(), UiRefusal> {
       match self {
          Self::WheelLineHeight if os != "linux" || arch != "x86_64" => {
@@ -133,7 +140,44 @@ impl Tweak {
             Err(UiRefusal::Failed)
          },
          Self::SoundVolume(percent) if percent > 100 => Err(UiRefusal::Failed),
+         Self::IdleTimeout(_) if os != "windows" => Err(UiRefusal::NotOnThisPlatform),
+         Self::IdleTimeout(minutes) if (1..Self::DISCORD_IDLE_MINUTES).contains(&minutes) => {
+            Err(UiRefusal::Failed)
+         },
          _ => Ok(()),
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      MobileTweak,
+      Tweak,
+      UiRefusal,
+   };
+
+   #[test]
+   fn idle_timeout_is_windows_only_and_cannot_shorten_the_default() {
+      let windows = ("windows", "x86_64");
+      for minutes in [0, 10, u16::MAX] {
+         assert!(Tweak::IdleTimeout(minutes).check_desktop(windows).is_ok());
+      }
+      for minutes in [1, 9] {
+         assert!(matches!(
+            Tweak::IdleTimeout(minutes).check_desktop(windows),
+            Err(UiRefusal::Failed)
+         ));
+      }
+      for os in ["linux", "macos"] {
+         assert!(matches!(
+            Tweak::IdleTimeout(30).check_desktop((os, "x86_64")),
+            Err(UiRefusal::NotOnThisPlatform)
+         ));
+      }
+      assert!(matches!(
+         MobileTweak::try_from(Tweak::IdleTimeout(30)),
+         Err(UiRefusal::NotOnThisPlatform)
+      ));
    }
 }

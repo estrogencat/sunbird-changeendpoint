@@ -82,6 +82,42 @@ pub enum DiscordError {
    NoWindow,
    #[error("{path}: Discord did not send it")]
    NotSent { path: &'static str },
+   #[error("{id:?} is not a screen-handle:, window: or camera: id")]
+   UnknownSource { id: String },
+   #[error("{key:?} is not a guild:<guild>:<channel>:<user> or call:<channel>:<user> stream key")]
+   UnknownStream { key: String },
+}
+
+/// Validate before sending an identifier to Discord's stream operations.
+pub fn check_share_source(id: &str) -> Result<(), DiscordError> {
+   match id.split_once(':') {
+      Some(("screen-handle" | "window", n)) if n.parse::<usize>().is_ok_and(|n| n != 0) => Ok(()),
+      Some(("camera", path)) if !path.is_empty() && !path.contains('\0') => Ok(()),
+      _ => Err(DiscordError::UnknownSource { id: id.to_owned() }),
+   }
+}
+
+pub fn check_stream_key(key: &str) -> Result<(), DiscordError> {
+   let mut parts = key.split(':');
+   let count = match parts.next() {
+      Some("guild") => 3,
+      Some("call") => 2,
+      _ => 0,
+   };
+   if count > 0
+      && (0..count).all(|_| {
+         parts
+            .next()
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+      })
+      && parts.next().is_none()
+   {
+      Ok(())
+   } else {
+      Err(DiscordError::UnknownStream {
+         key: key.to_owned(),
+      })
+   }
 }
 
 /// Rust-side filter for `phoenix.discord.onRequest` and `onResponse` so
@@ -1262,5 +1298,24 @@ mod tests {
       assert!(matching_response_hooks("GET", "/users/@me").contains(&id));
       remove_request_hook(id);
       remove_response_hook(id);
+   }
+}
+
+#[cfg(test)]
+mod stream_tests {
+   #[test]
+   fn takes_only_stream_keys() {
+      assert!(super::check_stream_key("guild:1:2:3").is_ok());
+      assert!(super::check_stream_key("call:2:3").is_ok());
+      for key in [
+         "guild:1:2:",
+         "guild:1:2",
+         "call:2:3:4",
+         "guild:1:2:x",
+         "screen-handle:1",
+         "",
+      ] {
+         assert!(super::check_stream_key(key).is_err(), "{key}");
+      }
    }
 }

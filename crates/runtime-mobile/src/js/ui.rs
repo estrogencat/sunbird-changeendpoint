@@ -382,10 +382,21 @@ fn add_settings_entry<'js>(ctx: &Ctx<'js>, plugin: &str, ui: &Object<'js>) -> rq
    Ok(())
 }
 
-/// `phoenix.ui`, the UI patch targets.
+fn shortcut_fallbacks<'js>(ctx: &Ctx<'js>, ui: &Object<'js>) -> rquickjs::Result<()> {
+   ui.set("addGlobalShortcut", Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+      Function::new(ctx, || ())
+   })?)?;
+   ui.set("recordShortcut", Function::new(ctx.clone(), |ctx: Ctx<'js>| {
+      let (promise, resolve, _) = ctx.promise()?;
+      resolve.call::<_, ()>((rquickjs::Null,))?;
+      Ok::<_, rquickjs::Error>(promise)
+   })?)
+}
+
 /// `phoenix.ui`, with the raw view tree only when `tree` grants it.
 pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Result<Object<'js>> {
    let ui = Object::new(ctx.clone())?;
+   shortcut_fallbacks(ctx, &ui)?;
    for (method, target) in [
       ("addHeaderButton", Target::Header),
       ("addComposerButton", Target::Composer),

@@ -69,6 +69,7 @@ use phoenix_sigs::{
       },
       chat::{
          self,
+         DeleteCommand,
          PaneCommands,
       },
       commands::{
@@ -392,6 +393,9 @@ pub static VOICE_CONTROLS: Locator<locate::voice_controls::VoiceControls> =
    Locator::new("voice_controls::voice_controls", |ix| {
       locate::voice_controls::voice_controls(ix)
    });
+#[cfg(all(windows, x86_desktop))]
+pub static GO_LIVE_CONTROLS: Locator<locate::stream_source::StreamControls> =
+   Locator::new("stream_source::controls", |ix| locate::stream_source::controls(ix));
 pub static USER_SETTINGS_SET: Locator<usize> =
    Locator::new("settings::user_settings_set", |ix| {
       phoenix_sigs::locate::settings::user_settings_set(ix)
@@ -432,6 +436,8 @@ pub static BUILTIN_SECTIONS: Locator<BuiltinSections> =
 pub static GUILD_AFK: Locator<GuildAfk> =
    Locator::new("call_idle::guild_afk", |ix| call_idle::guild_afk(ix));
 pub static VIEWS: Locator<Views> = Locator::new("views::views", |ix| views::views(ix));
+pub static DELETE_COMMAND: Locator<DeleteCommand> =
+   Locator::new("chat::delete_command", |ix| chat::delete_command(ix));
 pub static PANE_COMMANDS: Locator<PaneCommands> =
    Locator::new("chat::pane_commands", |ix| chat::pane_commands(ix));
 pub static AVATAR_VIEWER: Locator<AvatarViewer> =
@@ -477,7 +483,7 @@ pub static RAIL_FOLDERS: Locator<rail::Folders> =
    Locator::new("rail::folders", |ix| rail::folders(ix));
 pub static FOLDER_TRANSITION: Locator<usize> =
    Locator::new("rail::folder_transition", |ix| rail::folder_transition(ix));
-pub static FOLDER_AREA: Locator<usize> =
+pub static FOLDER_AREA: Locator<rail::FolderArea> =
    Locator::new("rail::folder_area", |ix| rail::folder_area(ix));
 pub static RAIL_TOOLTIPS: Locator<Vec<rail::Tooltip>> =
    Locator::new("rail::tooltips", |ix| rail::tooltips(ix));
@@ -515,7 +521,7 @@ pub static NODE_STYLE: Locator<usize> = Locator::new("header::node_style", |ix| 
    locate::header::node_style(
       ix,
       &HEADER_TEXT.get(ix)?,
-      GPUI_LAYOUTS.get(ix)?.style.display,
+      GPUI_LAYOUTS.get(ix)?.style.text_color,
    )
 });
 pub static HEADER_TEXT: Locator<locate::header::NodeText> =
@@ -618,6 +624,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &MANA_THEME,
       &MARK_READ,
       &VOICE_CONTROLS,
+      #[cfg(all(windows, x86_desktop))]
+      &GO_LIVE_CONTROLS,
       &BUILTIN_TABLE,
       &BUILTIN_CODE,
       &SUBMIT,
@@ -629,6 +637,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &BUILTIN_SECTIONS,
       &GUILD_AFK,
       &VIEWS,
+      &DELETE_COMMAND,
       &PANE_COMMANDS,
       &SCENE_DRAW,
       #[cfg(all(windows, x86_desktop))]

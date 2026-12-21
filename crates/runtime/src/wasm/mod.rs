@@ -164,7 +164,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 23] = [
+const GRANTED: [(&str, Option<Permission>); 25] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -174,6 +174,7 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("ui", None),
    ("tweaks", None),
    ("appearance", None),
+   ("sounds", None),
    ("commands", None),
    ("regex", None),
    ("json", None),
@@ -186,6 +187,7 @@ const GRANTED: [(&str, Option<Permission>); 23] = [
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),
+   ("global-shortcuts", Some(Permission::GlobalShortcuts)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];

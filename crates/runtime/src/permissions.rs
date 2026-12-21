@@ -31,7 +31,7 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, messages, hooks, native"
+       discord-write, http, messages, global-shortcuts, hooks, native"
    )]
    Unknown(String),
 }
@@ -55,6 +55,9 @@ pub enum Permission {
    Http,
    /// Reading and rewriting message and composer text.
    Messages,
+   /// Shortcuts pressed in any app, and recording one, which takes the next key
+   /// pressed anywhere.
+   GlobalShortcuts,
    /// Host modules and the raw view tree. Implies the rest but `Native`.
    Hooks,
    /// `phoenix.native` and the plugin's own native library, which reaches
@@ -73,6 +76,7 @@ impl Permission {
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
          Self::Messages => "Messages",
+         Self::GlobalShortcuts => "Global shortcuts",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
       }
@@ -88,6 +92,7 @@ impl Permission {
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
          Self::Messages => "read and rewrite",
+         Self::GlobalShortcuts => "keys pressed in any app",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
       }
@@ -104,6 +109,7 @@ impl fmt::Display for Permission {
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
          Self::Messages => "messages",
+         Self::GlobalShortcuts => "global-shortcuts",
          Self::Hooks => "hooks",
          Self::Native => "native",
       })
@@ -122,6 +128,7 @@ impl FromStr for Permission {
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
          "messages" => Ok(Self::Messages),
+         "global-shortcuts" => Ok(Self::GlobalShortcuts),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
@@ -461,7 +468,8 @@ impl Permissions {
          Self::Console => true,
          Self::Declared(declared) => {
             declared.contains(&permission)
-               || (permission != Permission::Native && declared.contains(&Permission::Hooks))
+               || (!matches!(permission, Permission::Native | Permission::GlobalShortcuts)
+                  && declared.contains(&Permission::Hooks))
          },
       }
    }
@@ -620,9 +628,14 @@ mod tests {
    }
 
    #[test]
-   fn hooks_do_not_imply_native_code() {
+   fn hooks_do_not_imply_native_code_or_global_shortcuts() {
       let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
       assert!(hooks.allows(Permission::Http));
+      assert!(!hooks.allows(Permission::GlobalShortcuts));
+      assert_eq!(
+         hooks.widened(&"// @permissions hooks global-shortcuts".parse().unwrap()),
+         [Permission::GlobalShortcuts]
+      );
       assert!(!hooks.allows(Permission::Native));
       assert_eq!(
          hooks.widened(&"// @permissions hooks native".parse().unwrap()),

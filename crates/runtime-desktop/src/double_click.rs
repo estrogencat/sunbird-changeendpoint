@@ -4,6 +4,7 @@
 //! click that opens the row's menu, and the menu presses that item for it.
 
 use std::{
+   cell::Cell,
    ffi::c_void,
    ptr,
    sync::{
@@ -84,6 +85,11 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLICKS: AtomicBool = AtomicBool::new(false);
 static WASM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WASM_CLICKS: AtomicBool = AtomicBool::new(false);
+thread_local! {
+   // A child such as the edit box can keep a press from bubbling to the row.
+   static PRESSED_ROW: Cell<Option<(usize, u64)>> = const { Cell::new(None) };
+}
+
 /// The message whose menu a double click pressed, and when: Discord builds a
 /// menu again on each frame it draws, so it stays empty for a moment after.
 static PRESSED: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
@@ -135,7 +141,7 @@ pub fn set_wasm_clicks(active: bool) {
    WASM_CLICKS.store(active, Ordering::Release);
 }
 
-fn active() -> bool {
+pub fn active() -> bool {
    [&ACTIVE, &CLICKS, &WASM_ACTIVE, &WASM_CLICKS]
       .iter()
       .any(|flag| flag.load(Ordering::Acquire))
@@ -363,9 +369,6 @@ unsafe fn row_press(
    app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_CAPTURE || !modal::hovered(hitbox, window) {
-         return;
-      }
       // SAFETY: GPUI passes the live `MouseDownEvent`.
       let (count, button) = unsafe {
          (
@@ -376,18 +379,28 @@ unsafe fn row_press(
       if button != LEFT {
          return;
       }
+      if count == 1 && phase == modal::PHASE_CAPTURE {
+         // Capture reaches every row, including when the user clicked outside.
+         PRESSED_ROW.set(None);
+         return;
+      }
+      if !modal::hovered(hitbox, window) {
+         return;
+      }
       let message = data as u64;
-      let held = Os::keys_held();
-      if count == 1 {
-         if clicked(message, held) {
-            // SAFETY: `app` is the live `&mut App` GPUI handed this listener.
+      let row = (window as usize, message);
+      if count == 1 && phase == modal::PHASE_BUBBLE {
+         PRESSED_ROW.set(Some(row));
+         if clicked(message, Os::keys_held()) {
+            // SAFETY: GPUI lends the live App to the listener.
             unsafe { modal::stop_propagation(app) };
          }
          return;
       }
-      if count != 2 {
+      if count != 2 || phase != modal::PHASE_CAPTURE || PRESSED_ROW.take() != Some(row) {
          return;
       }
+      let held = Os::keys_held();
       let modifiers = Os::tap_modifiers();
       let Some(item) = phoenix_runtime::engine()
          .and_then(|engine| crate::js::ui::double_tap(&engine, message, held))
