@@ -51,11 +51,14 @@ jobs:
       # sunhook builds with clang-cl, which needs the MSVC headers on its path.
       - if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
+      # git's bash puts its own link.exe ahead of the MSVC linker, so cargo
+      # runs from pwsh.
       - env:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
-        shell: bash
+        shell: pwsh
+        run: cargo +${{ matrix.toolchain }} build --locked --release -p phoenix-loader
+      - shell: bash
         run: |
-          cargo +${{ matrix.toolchain }} build --locked --release -p phoenix-loader
           mkdir -p out
           cp "${{ matrix.built }}" "out/${{ matrix.asset }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
