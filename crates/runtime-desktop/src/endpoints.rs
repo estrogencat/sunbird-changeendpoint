@@ -7,6 +7,43 @@ use crate::servers;
 
 type ForStackFn = unsafe extern "C" fn(*mut u8, u8) -> *mut u8;
 type StringFromFn = unsafe extern "C" fn(*mut [usize; 3], *const u8, usize) -> *mut [usize; 3];
+type AllocFn = unsafe extern "C" fn(*mut [usize; 3], usize, usize, usize, usize);
+
+/// How Discord makes a `String` on its own heap.
+#[derive(Clone, Copy)]
+enum Strings {
+   From(StringFromFn),
+   Alloc(AllocFn),
+}
+
+impl Strings {
+   /// `value` as a `String` Discord can free, `[cap, ptr, len]`.
+   fn make(self, value: &str) -> Option<[usize; 3]> {
+      let mut fresh = [0usize; 3];
+      match self {
+         // SAFETY: Discord's `String::from`, copying `value`.
+         Self::From(from) => {
+            // SAFETY: as above.
+            unsafe { from(&raw mut fresh, value.as_ptr(), value.len()) };
+         },
+         Self::Alloc(alloc) => {
+            // SAFETY: a byte buffer of `value.len()`, uninitialized, which
+            // answers `[tag, cap, ptr]`.
+            unsafe { alloc(&raw mut fresh, value.len(), 0, 1, 1) };
+            let [tag, cap, data] = fresh;
+            if tag != 0 || data == 0 || cap < value.len() {
+               return None;
+            }
+            // SAFETY: the buffer just allocated holds `cap` bytes.
+            unsafe {
+               ptr::copy_nonoverlapping(value.as_ptr(), ptr::with_exposed_provenance_mut(data), value.len());
+            }
+            fresh = [cap, data, value.len()];
+         },
+      }
+      Some(fresh)
+   }
+}
 
 const SLOTS: usize = 5;
 const SLOT_SIZE: usize = size_of::<[usize; 3]>();
@@ -22,7 +59,7 @@ struct Target {
 }
 
 struct Installed {
-   string_from: StringFromFn,
+   strings: Strings,
    target: Target,
 }
 
@@ -111,13 +148,18 @@ pub fn media_url(url: &str) -> Option<String> {
 }
 
 /// The signed-in account a user image belongs to. The account switcher shows
-/// every account's avatar while another one is on screen.
+/// every account's avatar while another one is on screen, and the server list
+/// every account's servers.
 fn signed_in_owner(url: &str) -> Option<servers::Identity> {
    let path = url.strip_prefix("https://cdn.discordapp.com/")?;
    let mut parts = path.split('/');
    let user = match parts.next()? {
       "avatars" | "banners" => parts.next()?,
       "guilds" => parts.nth(2)?,
+      "icons" => {
+         let guild = parts.next()?.parse().ok()?;
+         return servers::identity_of_user(crate::account_servers::owner(guild)?);
+      },
       _ => return None,
    };
    servers::identity_of_user(user.parse().ok()?)
@@ -250,7 +292,7 @@ fn relayed() -> Target {
 pub fn install(image: &Image<'static>) {
    let target = relayed();
    let found = match sunbird::endpoints(image) {
-      Ok(found) if sunbird::endpoints_prologue(image).at(image, found.func) => found,
+      Ok(found) if sunbird::endpoints_hookable(image, found.func) => found,
       Ok(found) => {
          log::warn!(
             "endpoints: prologue changed @ {:#x}, staying on Discord",
@@ -264,9 +306,16 @@ pub fn install(image: &Image<'static>) {
       },
    };
    let api = target.api.clone();
-   let string_from = unsafe { std::mem::transmute::<usize, StringFromFn>(found.string_from) };
+   // SAFETY: the located function, of the kind `alloc` says.
+   let strings = unsafe {
+      if found.alloc {
+         Strings::Alloc(std::mem::transmute::<usize, AllocFn>(found.string_from))
+      } else {
+         Strings::From(std::mem::transmute::<usize, StringFromFn>(found.string_from))
+      }
+   };
    let _ = INSTALLED.set(Installed {
-      string_from,
+      strings,
       target,
    });
    let trampoline = match unsafe {
@@ -438,8 +487,10 @@ fn rewrite(out: *mut u8, installed: &Installed) {
       let Some(slot) = slot else {
          continue;
       };
-      let mut fresh = [0usize; 3];
-      unsafe { (installed.string_from)(&raw mut fresh, value.as_ptr(), value.len()) };
+      let Some(fresh) = installed.strings.make(value) else {
+         log::error!("endpoints: Discord could not make room for {value}");
+         continue;
+      };
       unsafe { ptr::write_unaligned(out.add(slot * SLOT_SIZE).cast::<[usize; 3]>(), fresh) };
    }
    log::info!("endpoints: API {}, gateway {}", target.api, target.gateway);

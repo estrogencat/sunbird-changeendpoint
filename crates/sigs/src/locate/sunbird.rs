@@ -274,14 +274,30 @@ pub const ENDPOINTS_PROLOGUE_SYSV: Prologue = Prologue {
    len:     13,
 };
 
-/// The prologue `Endpoints::for_stack` opens with on this image's ABI.
+/// Win64 `Endpoints::for_stack` prologue on 2.0.101652: 7 pushes and
+/// `sub rsp, imm32`.
+pub const ENDPOINTS_PROLOGUE_WIDE: Prologue = Prologue {
+   pattern: Pattern::new("55 41 57 41 56 41 54 56 57 53 48 81 EC ?? ?? ?? ??"),
+   len:     17,
+};
+
+/// `SysV` `Endpoints::for_stack` prologue on 2.0.101652: 6 pushes and
+/// `sub rsp, imm32`.
+pub const ENDPOINTS_PROLOGUE_SYSV_WIDE: Prologue = Prologue {
+   pattern: FRAME_PROLOGUE_SYSV,
+   len:     17,
+};
+
+/// Whether `func` opens with a prologue `Endpoints::for_stack` has had on this
+/// image's ABI.
 #[must_use]
-pub fn endpoints_prologue(image: &Image<'_>) -> Prologue {
-   if Abi::of(image) == Abi::Win64 {
-      ENDPOINTS_PROLOGUE
+pub fn endpoints_hookable(image: &Image<'_>, func: usize) -> bool {
+   let known: &[Prologue] = if Abi::of(image) == Abi::Win64 {
+      &[ENDPOINTS_PROLOGUE, ENDPOINTS_PROLOGUE_WIDE]
    } else {
-      ENDPOINTS_PROLOGUE_SYSV
-   }
+      &[ENDPOINTS_PROLOGUE_SYSV, ENDPOINTS_PROLOGUE_SYSV_WIDE]
+   };
+   known.iter().any(|prologue| prologue.at(image, func))
 }
 
 /// `libdiscord`'s endpoint table builder, `fn(out, stack: u8) -> out`.
@@ -289,32 +305,91 @@ pub fn endpoints_prologue(image: &Image<'_>) -> Prologue {
 pub struct Endpoints {
    pub func:        usize,
    /// Discord's `String::from(out, ptr, len)`, which allocates through its own
-   /// global allocator.
+   /// global allocator, or with `alloc` its `RawVec` allocation,
+   /// `fn(out: &mut (tag, cap, ptr), cap, zeroed: bool, align, size)`.
    pub string_from: usize,
+   pub alloc:       bool,
 }
+
+const REMOTE_AUTH_URL: &[u8] = b"wss://remote-auth-gateway.discord.gg/?v=2";
 
 /// The one function that loads the remote auth gateway URL.
 ///
 /// It copies the API origin for the stack, `{origin}/api/v9`, and the gateway,
-/// remote auth and RTC latency URLs into its output, each literal through
-/// `String::from`, whose call follows the load. Rust packs these literals
-/// without a NUL.
+/// remote auth and RTC latency URLs into its output. Older builds copy each
+/// literal through `String::from`, whose call follows the load. 2.0.101652
+/// allocates each string first, the URL's length in the size argument, and
+/// copies the literal in with `movups`. Rust packs these literals without a
+/// NUL.
 pub fn endpoints(image: &Image<'_>) -> Found<Endpoints> {
+   let literals = image.find_bytes(REMOTE_AUTH_URL);
    let leas = lea_index(image);
-   let sites: Vec<usize> = image
-      .find_bytes(b"wss://remote-auth-gateway.discord.gg/?v=2")
-      .into_iter()
-      .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+   let sites: Vec<usize> = literals
+      .iter()
+      .flat_map(|&target| leas.sites(target).collect::<Vec<_>>())
+      .collect();
+   if !sites.is_empty() {
+      let site = one("remote auth URL load", &sites)?;
+      let func = image
+         .function_containing(site)
+         .ok_or("remote auth URL load has no unwind entry")?;
+      let (_, string_from) = calls_in(image, site, 0x20)
+         .into_iter()
+         .next()
+         .ok_or("remote auth URL is never copied")?;
+      return Ok(Endpoints { func, string_from, alloc: false });
+   }
+   let sites: Vec<usize> = literals
+      .iter()
+      .flat_map(|&target| movups_loads(image, target))
       .collect();
    let site = one("remote auth URL load", &sites)?;
    let func = image
       .function_containing(site)
       .ok_or("remote auth URL load has no unwind entry")?;
-   let (_, string_from) = calls_in(image, site, 0x20)
+   let (_, alloc) = calls_in(image, func, site - func)
       .into_iter()
-      .next()
-      .ok_or("remote auth URL is never copied")?;
-   Ok(Endpoints { func, string_from })
+      .rev()
+      .find(|&(call, _)| sized_before(image, call, REMOTE_AUTH_URL.len()))
+      .ok_or("remote auth URL's string is never allocated")?;
+   Ok(Endpoints { func, string_from: alloc, alloc: true })
+}
+
+/// The `movups xmm, [rip + disp32]` instructions that load from `target`.
+fn movups_loads(image: &Image<'_>, target: usize) -> Vec<usize> {
+   let mut found = Vec::new();
+   for segment in image.segments.iter().filter(|segment| segment.executable) {
+      let bytes = &segment.bytes;
+      for pos in memchr::memmem::find_iter(bytes, &[0x0F, 0x10]) {
+         let (Some(&modrm), Some(disp)) = (bytes.get(pos + 2), bytes.get(pos + 3..pos + 7)) else {
+            continue;
+         };
+         if modrm & 0xC7 != 0x05 {
+            continue;
+         }
+         let disp = i32::from_le_bytes([disp[0], disp[1], disp[2], disp[3]]);
+         if (segment.addr + pos + 7).checked_add_signed(disp as isize) == Some(target) {
+            found.push(segment.addr + pos);
+         }
+      }
+   }
+   found
+}
+
+/// Whether `mov edx, len` or `mov esi, len`, the size argument on Win64 or
+/// `SysV`, comes in the 0x20 bytes before `call`.
+fn sized_before(image: &Image<'_>, call: usize, len: usize) -> bool {
+   let (Some(start), Ok(len)) = (call.checked_sub(0x20), u32::try_from(len)) else {
+      return false;
+   };
+   let Some(head) = image.read(start, 0x20) else {
+      return false;
+   };
+   let imm = len.to_le_bytes();
+   [0xBA, 0xBE].iter().any(|&op| {
+      let want = [op, imm[0], imm[1], imm[2], imm[3]];
+      head.windows(want.len()).any(|window| window == want)
+   })
 }
 
 /// The `je` that leaves `preferred_regions` out of the voice state update
@@ -971,6 +1046,9 @@ pub fn network_watch(image: &Image<'_>) -> Found<NetworkWatch> {
    /// call [import]`. The context sits in rdi on 2498 and r15 on 100825.
    const REGISTER: Pattern = Pattern::new("48 8D 15 ?? ?? ?? ?? 31 C9 ?? 89 ?? 45 31 C9 FF 15");
    const ADAPTERS: Pattern = Pattern::new("6A 2E 5B 4C 8B 3D");
+   /// 2.0.101652 calls it through a register: `mov edx, 0x2E; xor r8d, r8d;
+   /// call r64; mov r8b, 1; cmp eax, ERROR_BUFFER_OVERFLOW`.
+   const ADAPTERS_CALL: Pattern = Pattern::new("BA 2E 00 00 00 45 31 C0 41 FF ?? ?? ?? ?? 83 F8 6F");
    let sites = image.scan(REGISTER);
    let mut pairs = sites.iter().filter_map(|&site| {
       let bounds = image.function_bounds(site)?;
@@ -997,7 +1075,10 @@ pub fn network_watch(image: &Image<'_>) -> Found<NetworkWatch> {
    if register != rel32_target(image, first + 17).unwrap_or_default() {
       return Err("network watch registers through another slot".to_owned());
    }
-   let adapters = image.scan(ADAPTERS);
+   let mut adapters = image.scan(ADAPTERS);
+   if adapters.is_empty() {
+      adapters = image.scan(ADAPTERS_CALL);
+   }
    let [adapters] = adapters[..] else {
       return Err(format!("network adapter check matched {} times", adapters.len()));
    };
@@ -1027,20 +1108,23 @@ pub struct ChannelRowPicture {
 pub fn channel_row_picture(image: &Image<'_>, ix: &Index<'_>) -> Found<ChannelRowPicture> {
    /// `cmp r8w, 1; je ...; movzx eax, r8w; cmp eax, 3; jne ...`
    const WIN_KINDS: Pattern = Pattern::new("66 41 83 F8 01 74 ?? 41 0F B7 C0 83 F8 03 0F 85");
+   /// 2.0.101652 moves a register between the two: `mov rdx, rax`.
+   const WIN_KINDS_MOVED: Pattern =
+      Pattern::new("66 41 83 F8 01 74 ?? 48 89 C2 41 0F B7 C0 83 F8 03 0F 85");
    /// sysv passes the kind through `dx`.
    const SYSV_KINDS: Pattern = Pattern::new("66 83 FA 01 74 ?? 0F B7 C2 83 F8 03 0F 85");
    /// `or ecx, 2; cmp ecx, 3; jne ...`
    const CHECK: Pattern = Pattern::new("83 C9 02 83 F9 03 0F 85");
-   let (kinds, sysv) = match (Abi::of(image), image.format) {
-      (Abi::Win64, _) => (WIN_KINDS, false),
-      (Abi::SysV, Format::Elf) => (SYSV_KINDS, true),
+   let (kinds, sysv): (&[Pattern], bool) = match (Abi::of(image), image.format) {
+      (Abi::Win64, _) => (&[WIN_KINDS, WIN_KINDS_MOVED], false),
+      (Abi::SysV, Format::Elf) => (&[SYSV_KINDS], true),
       (Abi::SysV, _) => {
          return Err("channel row pictures are not decoded for this format".to_owned());
       },
    };
-   let sites: Vec<usize> = image
-      .scan(kinds)
-      .into_iter()
+   let sites: Vec<usize> = kinds
+      .iter()
+      .flat_map(|&kinds| image.scan(kinds))
       .filter_map(|site| Some(image.function_bounds(site)?.0))
       .collect();
    let lookup = one("channel row picture lookup", &sites)?;

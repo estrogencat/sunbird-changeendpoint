@@ -636,9 +636,11 @@ fn check(
             checks.report(
                "endpoints",
                || sunbird::endpoints(image).and_then(|found| {
-                  sunbird::endpoints_prologue(image)
-                     .at(image, found.func)
-                     .then(|| format!("{} (string_from {})", at(found.func), at(found.string_from)))
+                  sunbird::endpoints_hookable(image, found.func)
+                     .then(|| {
+                        let what = if found.alloc { "alloc" } else { "string_from" };
+                        format!("{} ({what} {})", at(found.func), at(found.string_from))
+                     })
                      .ok_or_else(|| format!("prologue changed @ {}", at(found.func)))
                }),
             );
