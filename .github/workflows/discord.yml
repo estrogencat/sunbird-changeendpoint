@@ -11,8 +11,6 @@ name: discord
 # The bot is the sunbird-bot Gerrit account, and its SSH key is the
 # GERRIT_SSH_KEY secret.
 on:
-  schedule:
-    - cron: '41 */6 * * *'
   workflow_dispatch:
 permissions:
   contents: read
