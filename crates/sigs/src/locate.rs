@@ -2294,10 +2294,12 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let found = rail::unread_pills(ix)?;
          Ok(format!(
-            "targets {}, bounds {:#x}, scroll top {:#x}, item top {:#x}",
+            "targets {}, bounds {:#x}, scroll top {:#x} (state+{:#x}), index at {:#x}, item top {:#x}",
             hookable(ix, found.targets)?,
             found.bounds,
             found.scroll_top,
+            found.scrolled,
+            found.index_at,
             found.item_top
          ))
       },

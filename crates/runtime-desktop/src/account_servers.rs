@@ -17,7 +17,9 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
    },
@@ -154,6 +156,11 @@ static KNOWN: Mutex<Known> = Mutex::new(Known {
 });
 /// The account last switched to, 0 before any switch.
 static FRONT: AtomicU64 = AtomicU64::new(0);
+/// The tile a press landed on, by the index its listeners carry, which opens
+/// when the button comes up over it as Discord's own do, or 0.
+static ARMED: AtomicUsize = AtomicUsize::new(0);
+/// Whether the tiles hear the button come up, else they open on the press.
+static RELEASES: AtomicBool = AtomicBool::new(false);
 /// The folders opened in place, by key.
 static OPEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// What each tile drawn last opens and its tooltip, by the index its press
@@ -420,6 +427,10 @@ fn slot(
    // the index is never usize::MAX, so the data pointer is never null.
    let data = ptr::without_provenance_mut(tiles.len());
    modal::listen_mouse_down(&mut slot, data, &PRESS_VTBL);
+   let releases = MOVES
+      .get()
+      .is_some_and(|moves| modal::listen_mouse_up(&mut slot, moves.listeners, data, &RELEASE_VTBL));
+   RELEASES.store(releases, Ordering::Release);
    listen_moves(&mut slot, data);
    Some(slot)
 }
@@ -733,7 +744,8 @@ fn name_of(db: &Path) -> Option<String> {
 fn entries_of(db: &Path, user: u64) -> Option<Vec<Entry>> {
    let mut servers = servers_of(db, user)?;
    let notify = notify_of(db).unwrap_or_default();
-   let unread = unread_of(db, &notify).unwrap_or_default();
+   let access = access_of(db, user).unwrap_or_default();
+   let unread = unread_of(db, &notify, &access, separates_unreads(db)).unwrap_or_default();
    for (_, server) in servers.values_mut() {
       server.muted = notify.get(&server.id).is_some_and(|server| server.muted);
       if let Some(&(unread, mentions)) = unread.get(&server.id) {
@@ -851,11 +863,14 @@ fn badge_of(features: &[String], boosted: bool) -> Option<Badge> {
 /// Each channel past its read state or with a ping in it, with its server,
 /// its category and its server's default notifications, as read-all counts
 /// them: a channel's row can lag its read state's `last_message_id`, and one
-/// never opened counts from when the account joined its server. Threads count
+/// never opened counts from when the account joined its server. A voice or
+/// stage channel's chat counts only once opened, as Discord's does, and threads
 /// only once joined, which the cache does not say, so they are left out.
-const UNREAD: &str = "SELECT guild, channel, unread, mentions, parent, fallback FROM (SELECT \
-                      json_extract(CAST(c.v AS TEXT), '$.guild_id') AS guild, substr(c.k, -20) \
-                      AS channel, json_extract(CAST(c.v AS TEXT), '$.parent_id') AS parent, \
+const UNREAD: &str = "SELECT guild, channel, unread, mentions, parent, fallback, overwrites FROM \
+                      (SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') AS guild, \
+                      substr(c.k, -20) AS channel, json_extract(CAST(c.v AS TEXT), '$.parent_id') \
+                      AS parent, json_extract(CAST(c.v AS TEXT), '$.permission_overwrites') AS \
+                      overwrites, \
                       json_extract(CAST(g.v AS TEXT), \
                       '$.properties.default_message_notifications') AS fallback, \
                       max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
@@ -867,13 +882,21 @@ const UNREAD: &str = "SELECT guild, channel, unread, mentions, parent, fallback 
                       coalesce(json_extract(CAST(r.v AS TEXT), '$.mention_count'), 0) AS \
                       mentions FROM channels c LEFT JOIN read_states r ON r.k = substr(c.k, \
                       -20) LEFT JOIN guilds g ON g.k = substr(c.k, 1, 20) WHERE \
-                      json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (10, 11, 12)) WHERE \
+                      json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (10, 11, 12) AND \
+                      (r.k IS NOT NULL OR json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (2, \
+                      13))) WHERE \
                       guild IS NOT NULL AND (unread OR mentions > 0)";
 
 /// Each server's unread state and pings. A channel counts as unread the way
-/// Discord's list shows it: not muted, shown in the server's channel list,
-/// and marked unread on every message rather than only on pings.
-fn unread_of(db: &Path, notify: &BTreeMap<u64, Notify>) -> Option<BTreeMap<u64, (bool, u32)>> {
+/// Discord's list shows it: one the account can see, not muted, shown in the
+/// server's channel list, and marked unread on every message rather than only
+/// on pings.
+fn unread_of(
+   db: &Path,
+   notify: &BTreeMap<u64, Notify>,
+   access: &BTreeMap<u64, Access>,
+   levels: bool,
+) -> Option<BTreeMap<u64, (bool, u32)>> {
    let rows = phoenix_runtime::store::query(db, UNREAD, &[])
       .inspect_err(|err| log::warn!("account servers: an account's unread channels: {err}"))
       .ok()?;
@@ -889,13 +912,144 @@ fn unread_of(db: &Path, notify: &BTreeMap<u64, Notify>) -> Option<BTreeMap<u64, 
          continue;
       };
       let server = notify.get(&guild).unwrap_or(&none);
+      let sees = || {
+         let overwrites = row
+            .get(6)
+            .and_then(Cell::text)
+            .and_then(|text| serde_json::from_str::<Vec<Overwrite>>(text).ok())
+            .unwrap_or_default();
+         access.get(&guild).is_none_or(|access| access.sees(guild, &overwrites))
+      };
       let unread = int(row.get(2)).is_some_and(|unread| unread != 0)
-         && server.unread(id(row.get(1)), id(row.get(4)), int(row.get(5)).unwrap_or(0));
+         && sees()
+         && server.unread(id(row.get(1)), id(row.get(4)), levels.then(|| int(row.get(5)).unwrap_or(0)));
       let entry = found.entry(guild).or_default();
       entry.0 |= unread;
       entry.1 += int(row.get(3)).unwrap_or(0);
    }
    Some(found)
+}
+
+const VIEW_CHANNEL: u64 = 1 << 10;
+const ADMINISTRATOR: u64 = 1 << 3;
+
+/// What the account may do in a server before a channel's overwrites: its
+/// roles' permissions together, all of them for the owner or an
+/// administrator.
+struct Access {
+   user:  u64,
+   roles: BTreeSet<u64>,
+   base:  u64,
+}
+
+/// A channel's permission overwrite, for a role or a member.
+#[derive(serde::Deserialize)]
+struct Overwrite {
+   id:    String,
+   #[serde(default)]
+   allow: String,
+   #[serde(default)]
+   deny:  String,
+}
+
+impl Access {
+   /// Whether the account can see a channel of `guild` with `overwrites`,
+   /// applied as Discord does: the server's own role first, then every role
+   /// the account has together, then the account itself.
+   fn sees(&self, guild: u64, overwrites: &[Overwrite]) -> bool {
+      if self.base & ADMINISTRATOR != 0 {
+         return true;
+      }
+      let bits = |text: &str| text.parse::<u64>().unwrap_or(0);
+      let of = |id: u64| {
+         overwrites
+            .iter()
+            .filter(move |overwrite| overwrite.id.parse::<u64>().ok() == Some(id))
+            .map(|overwrite| (bits(&overwrite.allow), bits(&overwrite.deny)))
+      };
+      let mut can = self.base;
+      for (allow, deny) in of(guild) {
+         can = can & !deny | allow;
+      }
+      let (allow, deny) = self
+         .roles
+         .iter()
+         .flat_map(|&role| of(role))
+         .fold((0, 0), |(allow, deny), (a, d)| (allow | a, deny | d));
+      can = can & !deny | allow;
+      for (allow, deny) in of(self.user) {
+         can = can & !deny | allow;
+      }
+      can & VIEW_CHANNEL != 0
+   }
+}
+
+/// What `user` may do in each server it is a member of, from the roles the
+/// cache keeps.
+fn access_of(db: &Path, user: u64) -> Option<BTreeMap<u64, Access>> {
+   #[derive(serde::Deserialize)]
+   struct Guild {
+      #[serde(default)]
+      roles:      Vec<Role>,
+      properties: Owner,
+   }
+   #[derive(serde::Deserialize)]
+   struct Owner {
+      owner_id: Option<String>,
+   }
+   #[derive(serde::Deserialize)]
+   struct Role {
+      id:          String,
+      #[serde(default)]
+      permissions: String,
+   }
+   #[derive(serde::Deserialize)]
+   struct Member {
+      #[serde(default)]
+      roles: Vec<String>,
+   }
+   let members = phoenix_runtime::store::query(db, "SELECT v FROM meta WHERE k = 'my_members'", &[])
+      .ok()?
+      .first("v")?
+      .text()
+      .and_then(|text| serde_json::from_str::<BTreeMap<String, Member>>(text).ok())?;
+   let rows = phoenix_runtime::store::query(db, "SELECT k, v FROM guilds", &[]).ok()?;
+   let mut found = BTreeMap::new();
+   for row in &rows.rows {
+      let Some(id) = row.first().and_then(Cell::text).and_then(|id| id.parse::<u64>().ok()) else {
+         continue;
+      };
+      let Some(member) = members.get(&id.to_string()) else {
+         continue;
+      };
+      let Some(guild) = row.get(1).and_then(Cell::text).and_then(|text| serde_json::from_str::<Guild>(text).ok())
+      else {
+         continue;
+      };
+      let roles: BTreeSet<u64> = member.roles.iter().filter_map(|role| role.parse().ok()).collect();
+      let owns = guild.properties.owner_id.and_then(|owner| owner.parse().ok()) == Some(user);
+      let base = if owns {
+         u64::MAX
+      } else {
+         guild
+            .roles
+            .iter()
+            .filter(|role| role.id.parse::<u64>().is_ok_and(|role| role == id || roles.contains(&role)))
+            .fold(0, |base, role| base | role.permissions.parse::<u64>().unwrap_or(0))
+      };
+      found.insert(id, Access { user, roles, base });
+   }
+   Some(found)
+}
+
+/// Whether the account marks channels unread by their notification level,
+/// Discord's newer notifications, rather than on every message.
+fn separates_unreads(db: &Path) -> bool {
+   const SEPARATE_UNREADS: u64 = 1 << 4;
+   phoenix_runtime::store::query(db, "SELECT v FROM meta WHERE k = 'account_notification_flags'", &[])
+      .ok()
+      .and_then(|rows| rows.first("v")?.text()?.trim().parse::<u64>().ok())
+      .is_some_and(|flags| flags & SEPARATE_UNREADS != 0)
 }
 
 /// `message_notifications` that defers to the level above.
@@ -945,8 +1099,9 @@ impl ChannelNotify {
 
 impl Notify {
    /// Whether a new message in `channel`, in `parent`, marks the server
-   /// unread, with `fallback` the server's own default notifications.
-   fn unread(&self, channel: Option<u64>, parent: Option<u64>, fallback: u32) -> bool {
+   /// unread, with `fallback` the server's own default notifications when
+   /// the account marks unreads by notification level.
+   fn unread(&self, channel: Option<u64>, parent: Option<u64>, fallback: Option<u32>) -> bool {
       let none = ChannelNotify {
          level: INHERIT,
          ..ChannelNotify::default()
@@ -959,6 +1114,9 @@ impl Notify {
       if self.flags & OPT_IN_CHANNELS != 0 && (own.flags | category.flags) & OPTED_IN == 0 {
          return false;
       }
+      let Some(fallback) = fallback else {
+         return true;
+      };
       own.all().or_else(|| category.all()).unwrap_or_else(|| {
          if self.flags & SERVER_UNREADS_ALL != 0 {
             true
@@ -1190,6 +1348,7 @@ mod proto {
 /// A press on a tile. It is zero-sized, so the tile's index in [`TILES`] plus
 /// one rides in its data pointer, which GPUI never reads or frees.
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
+static RELEASE_VTBL: RcFnVtbl = RcFnVtbl::zst(release as *const c_void);
 /// A press on a menu row, which carries the row's index plus one.
 static ROW_VTBL: RcFnVtbl = RcFnVtbl::zst(row_press as *const c_void);
 /// The pointer moving anywhere, which shows or hides a tile's tooltip.
@@ -1221,13 +1380,49 @@ unsafe fn press(
          open_menu(target, event);
          return;
       }
-      act(match target {
-         Target::Server { user, guild } => Action::Open {
-            user: Some(user),
-            guild,
-         },
-         Target::Folder(key) => Action::Folder(key),
-      });
+      if RELEASES.load(Ordering::Acquire) {
+         ARMED.store(data.addr(), Ordering::Release);
+      } else {
+         open(target);
+      }
+   });
+}
+
+/// The button coming up anywhere: a tile pressed and still under the pointer
+/// opens, and one the pointer left lets go.
+unsafe fn release(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != modal::PHASE_BUBBLE || ARMED.load(Ordering::Acquire) != data.addr() {
+         return;
+      }
+      ARMED.store(0, Ordering::Release);
+      if !modal::hovered(hitbox, window) {
+         return;
+      }
+      let target = data
+         .addr()
+         .checked_sub(1)
+         .and_then(|at| TILES.lock().unwrap_or_else(PoisonError::into_inner).get(at).map(|tile| tile.0));
+      if let Some(target) = target {
+         open(target);
+      }
+   });
+}
+
+fn open(target: Target) {
+   act(match target {
+      Target::Server { user, guild } => Action::Open {
+         user: Some(user),
+         guild,
+      },
+      Target::Folder(key) => Action::Folder(key),
    });
 }
 

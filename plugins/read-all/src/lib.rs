@@ -81,18 +81,58 @@ fn plural(count: usize, word: &str) -> String {
 /// read state or a mention in it. A channel's cached row can lag its read
 /// state's `last_message_id`, and a channel never opened has no read state, so
 /// it counts from when the account joined its server (a snowflake from
-/// `joined_at_ms`).
+/// `joined_at_ms`). Channels Discord hides are left out, as Mark As Read
+/// passes them over: ones the account can't see by its roles and the
+/// channel's overwrites, and ones it hasn't opted into where the server shows
+/// only those (`OPT_IN_CHANNELS_ON` and `OPT_IN_ENABLED`). A voice or stage
+/// channel's chat counts only once opened, and threads only once joined, which
+/// the cache does not say, so they are left out too.
 const UNREAD: &str = "SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') FROM channels c LEFT \
                       JOIN read_states r ON r.k = substr(c.k, -20) LEFT JOIN guilds g ON g.k = \
-                      substr(c.k, 1, 20) WHERE max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
+                      substr(c.k, 1, 20) LEFT JOIN user_guild_settings s ON s.k = substr(c.k, 1, \
+                      20) LEFT JOIN meta m ON m.k = 'my_members' LEFT JOIN meta me ON me.k = \
+                      'me' WHERE json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (10, 11, 12) \
+                      AND (r.k IS NOT NULL OR json_extract(CAST(c.v AS TEXT), '$.type') NOT IN \
+                      (2, 13)) AND (max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), \
                       '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(r.v AS TEXT), \
                       '$.last_message_id') AS INTEGER)), coalesce(CAST(json_extract(CAST(r.v AS \
                       TEXT), '$.last_message_id') AS INTEGER), CAST(json_extract(CAST(c.v AS \
                       TEXT), '$.last_message_id') AS INTEGER))) > \
                       coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS \
-                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - \
-                      1420070400000) * 4194304) OR json_extract(CAST(r.v AS TEXT), \
-                      '$.mention_count') > 0";
+                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) \
+                      - 1420070400000) * 4194304) OR json_extract(CAST(r.v AS TEXT), \
+                      '$.mention_count') > 0) AND (g.k IS NULL OR (CASE WHEN \
+                      coalesce(json_extract(CAST(s.v AS TEXT), '$.flags'), 0) & 16384 THEN \
+                      EXISTS (SELECT 1 FROM json_each(CAST(s.v AS TEXT), '$.channel_overrides') \
+                      o WHERE json_extract(o.value, '$.channel_id') IN (json_extract(CAST(c.v AS \
+                      TEXT), '$.id'), json_extract(CAST(c.v AS TEXT), '$.parent_id')) AND \
+                      json_extract(o.value, '$.flags') & 4096) ELSE 1 END) AND \
+                      (json_extract(CAST(g.v AS TEXT), '$.properties.owner_id') = \
+                      json_extract(CAST(me.v AS TEXT), '$.id') OR EXISTS (SELECT 1 FROM \
+                      json_each(CAST(g.v AS TEXT), '$.roles') p WHERE CAST(json_extract(p.value, \
+                      '$.permissions') AS INTEGER) & 8 AND json_extract(p.value, '$.id') IN \
+                      (SELECT json_extract(CAST(c.v AS TEXT), '$.guild_id') UNION SELECT value \
+                      FROM json_each(CAST(m.v AS TEXT), '$.\"' || json_extract(CAST(c.v AS \
+                      TEXT), '$.guild_id') || '\".roles'))) OR coalesce((SELECT max(CASE WHEN \
+                      CAST(json_extract(o.value, '$.allow') AS INTEGER) & 1024 THEN 1 WHEN \
+                      CAST(json_extract(o.value, '$.deny') AS INTEGER) & 1024 THEN 0 END) FROM \
+                      json_each(CAST(c.v AS TEXT), '$.permission_overwrites') o WHERE \
+                      json_extract(o.value, '$.id') = json_extract(CAST(me.v AS TEXT), '$.id')), \
+                      (SELECT CASE WHEN max(CAST(json_extract(o.value, '$.allow') AS INTEGER) & \
+                      1024) THEN 1 WHEN max(CAST(json_extract(o.value, '$.deny') AS INTEGER) & \
+                      1024) THEN 0 END FROM json_each(CAST(c.v AS TEXT), \
+                      '$.permission_overwrites') o WHERE json_extract(o.value, '$.id') IN \
+                      (SELECT value FROM json_each(CAST(m.v AS TEXT), '$.\"' || \
+                      json_extract(CAST(c.v AS TEXT), '$.guild_id') || '\".roles'))), (SELECT \
+                      max(CASE WHEN CAST(json_extract(o.value, '$.allow') AS INTEGER) & 1024 \
+                      THEN 1 WHEN CAST(json_extract(o.value, '$.deny') AS INTEGER) & 1024 THEN 0 \
+                      END) FROM json_each(CAST(c.v AS TEXT), '$.permission_overwrites') o WHERE \
+                      json_extract(o.value, '$.id') = json_extract(CAST(c.v AS TEXT), \
+                      '$.guild_id')), (SELECT max(CAST(json_extract(p.value, '$.permissions') AS \
+                      INTEGER) & 1024 != 0) FROM json_each(CAST(g.v AS TEXT), '$.roles') p WHERE \
+                      json_extract(p.value, '$.id') IN (SELECT json_extract(CAST(c.v AS TEXT), \
+                      '$.guild_id') UNION SELECT value FROM json_each(CAST(m.v AS TEXT), '$.\"' \
+                      || json_extract(CAST(c.v AS TEXT), '$.guild_id') || '\".roles'))), 1)))";
 
 /// Servers muted until a time still to come, or for good.
 const MUTED: &str = "SELECT k FROM user_guild_settings WHERE json_extract(CAST(v AS TEXT), \
@@ -184,7 +224,7 @@ struct ReadAll;
    grants: [discord_write, gateway],
    settings: Options,
    description: "Adds a button under Home in the server list that marks every server as read (Desktop)",
-   version: "1.3.0",
+   version: "1.3.1",
    author: "acasamit, toxin.zero",
 )]
 impl Plugin for ReadAll {

@@ -2,6 +2,12 @@
 
 use std::collections::HashMap;
 
+use iced_x86::{
+   Decoder,
+   Mnemonic,
+   OpKind,
+   Register,
+};
 use phoenix_hook::arm64::Insn;
 
 use crate::{
@@ -157,6 +163,10 @@ pub struct UnreadPills {
    pub bounds:     usize,
    /// `fn(&list) -> f64`, how far the list is scrolled.
    pub scroll_top: usize,
+   /// `fn(&list, scrolled: f64) -> usize`, the entry at that offset.
+   pub index_at:   usize,
+   /// Where the list's state keeps `scroll_top`'s `f64`.
+   pub scrolled:   isize,
    /// `fn(&list, index) -> f64`, where entry `index` starts in the list.
    pub item_top:   usize,
 }
@@ -192,7 +202,7 @@ pub fn unread_pills(ix: &Index<'_>) -> Found<UnreadPills> {
       })
       .ok_or("nothing picks the unread pills' entries")?;
    let (bounds, methods) = list_methods(ix, targets, field)?;
-   let [scroll_top, _, item_top] = methods[..] else {
+   let [scroll_top, index_at, item_top] = methods[..] else {
       return Err(format!(
          "the unread pills' entries come from {} list methods, not 3",
          methods.len()
@@ -203,8 +213,36 @@ pub fn unread_pills(ix: &Index<'_>) -> Found<UnreadPills> {
       targets,
       bounds,
       scroll_top,
+      index_at,
+      scrolled: scrolled(ix, scroll_top)?,
       item_top,
    })
+}
+
+/// The field `scroll_top` returns: it loads the state its argument points at
+/// and returns an `f64` from it, `movsd xmm0, [state + field]`.
+fn scrolled(ix: &Index<'_>, scroll_top: usize) -> Found<isize> {
+   let this = ix.isa.arg(0).ok_or("no register for self")?;
+   let mut state = None;
+   for step in ix.func(scroll_top)?.steps() {
+      match step.op {
+         Op::Load { reg, base, offset: 0, size: 8 } if base == this => state = Some(reg),
+         _ if matches!(step.native, Native::X86(Mnemonic::Movsd)) => {
+            let code = ix.image.read(step.at, usize::from(step.len)).ok_or("unreadable movsd")?;
+            let insn = Decoder::with_ip(64, code, step.at as u64, 0).decode();
+            if insn.op0_register() == Register::XMM0
+               && insn.op1_kind() == OpKind::Memory
+               && insn.memory_index() == Register::None
+               && state.is_some_and(|state| usize::from(state) == insn.memory_base().number())
+            {
+               return isize::try_from(insn.memory_displacement64().cast_signed())
+                  .map_err(|err| err.to_string());
+            }
+         },
+         _ => {},
+      }
+   }
+   Err(format!("the list's scroll top {scroll_top:#x} reads no f64 from its state"))
 }
 
 /// What `targets` calls with the list field's slot: the first call with it

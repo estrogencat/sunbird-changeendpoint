@@ -229,7 +229,12 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
                .read_unaligned()
                == 0
          {
+            let count = crate::folder_column::entries(rail);
+            let anchor = crate::unread_pills::anchor(field).filter(|&(index, _)| index < count);
             (heights.remeasure)(field);
+            if let Some(anchor) = anchor {
+               crate::unread_pills::restore(field, anchor);
+            }
          } else {
             REMEASURE.store(true, Ordering::Release);
          }

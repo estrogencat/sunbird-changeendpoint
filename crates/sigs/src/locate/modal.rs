@@ -112,6 +112,16 @@ pub struct Dismiss {
    pub propagate_event:      usize,
 }
 
+/// The mouse-up listener `Vec`, from the mouse-down and mouse-move ones.
+///
+/// GPUI declares mouse down, up, pressure and move listeners in a row, all
+/// `Vec`s, and keeps them in that order when the two found are three apart.
+#[must_use]
+pub const fn mouse_up_listeners(down: usize, moves: usize) -> Option<usize> {
+   const VEC: usize = 0x18;
+   if moves == down + 3 * VEC { Some(down + VEC) } else { None }
+}
+
 /// How `on_mouse_down` appends its boxed listener to the `Vec<Box<dyn ..>>`.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum ListenerPush {

@@ -2284,6 +2284,20 @@ pub fn listen_mouse_down(div: &mut RawDiv, data: *mut u8, vtbl: &'static RcFnVtb
    interactivity(div).is_some_and(|at| unsafe { listen_mouse_down_at(at, data, vtbl) })
 }
 
+/// [`listen_mouse_down`] for mouse-up events, with `moves` the mouse-move
+/// listeners' offset, or `false` when the two don't place them.
+pub fn listen_mouse_up(div: &mut RawDiv, moves: usize, data: *mut u8, vtbl: &'static RcFnVtbl) -> bool {
+   let Some(up) = DISMISS_SYM
+      .get()
+      .and_then(|sym| phoenix_sigs::locate::modal::mouse_up_listeners(sym.mouse_down_listeners, moves))
+   else {
+      return false;
+   };
+   // SAFETY: the live div owns this interactivity, and `up` is a listener
+   // `Vec` of the same type as the mouse-down one.
+   interactivity(div).is_some_and(|at| unsafe { push_listener_at(at, up, data, vtbl) })
+}
+
 /// [`listen_mouse_down`] on a live `Div`'s boxed `Interactivity`.
 ///
 /// # Safety
@@ -2296,11 +2310,28 @@ pub unsafe fn listen_mouse_down_at(
    let Some(sym) = DISMISS_SYM.get() else {
       return false;
    };
-   // SAFETY: `interactivity` is the div's live `Interactivity`, and `push`
-   // appends to its mouse-down listeners' `Vec<Box<dyn ..>>` the way Discord
-   // does.
+   // SAFETY: as the caller promises, with the mouse-down listeners' offset.
+   unsafe { push_listener_at(interactivity, sym.mouse_down_listeners, data, vtbl) }
+}
+
+/// Appends a listener to the `Vec<Box<dyn ..>>` at `field` of a live
+/// `Interactivity`.
+///
+/// # Safety
+/// `interactivity` must belong to a live div on the UI thread, and `field`
+/// hold a listener `Vec` of the mouse-down listeners' type.
+unsafe fn push_listener_at(
+   interactivity: *mut u8,
+   field: usize,
+   data: *mut u8,
+   vtbl: &'static RcFnVtbl,
+) -> bool {
+   let Some(sym) = DISMISS_SYM.get() else {
+      return false;
+   };
+   // SAFETY: `push` appends to the `Vec` the way Discord does.
    unsafe {
-      let listeners = interactivity.add(sym.mouse_down_listeners).cast::<c_void>();
+      let listeners = interactivity.add(field).cast::<c_void>();
       match sym.push {
          ListenerPusher::Call(push) => push(listeners, data, vtbl),
          ListenerPusher::Inline(pusher) => {

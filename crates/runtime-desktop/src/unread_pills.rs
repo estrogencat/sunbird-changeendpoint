@@ -28,14 +28,17 @@ use phoenix_sigs::locate::rail::UnreadPills;
 type TargetsFn = unsafe extern "C" fn(*mut u8, *mut u8) -> *mut u8;
 type BoundsFn = unsafe extern "C" fn(*mut [f32; 8], *const u8) -> *mut c_void;
 type ScrollFn = unsafe extern "C" fn(*const u8) -> f64;
+type IndexAtFn = unsafe extern "C" fn(*const u8, f64) -> usize;
 type ItemTopFn = unsafe extern "C" fn(*const u8, usize) -> f64;
 
 struct Found {
    targets:  TargetsFn,
    bounds:   BoundsFn,
    scroll:   ScrollFn,
+   index_at: IndexAtFn,
    item_top: ItemTopFn,
    field:    isize,
+   scrolled: isize,
 }
 
 static FOUND: OnceLock<Found> = OnceLock::new();
@@ -79,10 +82,49 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          targets: original,
          bounds: std::mem::transmute::<usize, BoundsFn>(pills.bounds),
          scroll: std::mem::transmute::<usize, ScrollFn>(pills.scroll_top),
+         index_at: std::mem::transmute::<usize, IndexAtFn>(pills.index_at),
+         scrolled: pills.scrolled,
          item_top: std::mem::transmute::<usize, ItemTopFn>(pills.item_top),
          field,
       }
    });
+}
+
+/// The entry at the top of the list and how far into it the list is
+/// scrolled, to keep it in place when the list measures its entries again.
+///
+/// # Safety
+///
+/// `list` is the live `Rail`'s list field, not borrowed, on the UI thread.
+pub unsafe fn anchor(list: *const u8) -> Option<(usize, f64)> {
+   let found = FOUND.get()?;
+   // SAFETY: as the caller promises.
+   unsafe {
+      let scrolled = (found.scroll)(list);
+      let index = (found.index_at)(list, scrolled);
+      Some((index, scrolled - (found.item_top)(list, index)))
+   }
+}
+
+/// Scrolls the list back to `anchor` from [`anchor`], after it measured its
+/// entries again and moved them.
+///
+/// # Safety
+///
+/// As [`anchor`], with the list's entries still counting past the index.
+pub unsafe fn restore(list: *const u8, (index, offset): (usize, f64)) {
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   // SAFETY: as the caller promises. The field holds the state's `Rc` box,
+   // whose scroll offset `scrolled` is the `f64` `scroll_top` reads.
+   unsafe {
+      let to = ((found.item_top)(list, index) + offset).max(0.0);
+      let state = list.cast::<*mut u8>().read_unaligned();
+      if !state.is_null() {
+         state.offset(found.scrolled).cast::<f64>().write_unaligned(to);
+      }
+   }
 }
 
 /// Notes the entry the other accounts' servers were just drawn with.
