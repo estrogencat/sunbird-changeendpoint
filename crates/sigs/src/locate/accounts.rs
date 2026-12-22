@@ -410,7 +410,8 @@ fn clone_size(ix: &Index<'_>, clone: usize) -> Option<usize> {
 
 /// How many instructions the account limit check spans.
 const LIMIT_HEAD: usize = 24;
-/// The most accounts Discord lets you sign in to at once.
+/// The most accounts Discord lets you sign in to at once, where saving them
+/// doesn't say.
 const MOST_SIGNED_IN: u64 = 5;
 
 /// The account limit check, `bool fn(notice: &mut Notice, accounts: usize)`.
@@ -434,7 +435,8 @@ pub fn account_limit(ix: &Index<'_>) -> Found<usize> {
    let (Some(notice), Some(accounts)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
       return Err("no argument registers".to_owned());
    };
-   let found = ix.heads(LIMIT_HEAD, |head| limit_check(head, notice, accounts));
+   let most = overflow(ix).map_or(MOST_SIGNED_IN, |(_, most)| most);
+   let found = ix.heads(LIMIT_HEAD, |head| limit_check(head, notice, accounts, most));
    let checks = found.iter().map(|func| func.start).collect::<Vec<_>>();
    match checks.as_slice() {
       &[check] => Ok(check),
@@ -443,9 +445,9 @@ pub fn account_limit(ix: &Index<'_>) -> Found<usize> {
    }
 }
 
-fn limit_check(head: &[Step], notice: Reg, accounts: Reg) -> bool {
+fn limit_check(head: &[Step], notice: Reg, accounts: Reg, most: u64) -> bool {
    let Some(at) = head.iter().position(|step| {
-      matches!(step.op, Op::Cmp { reg, value: MOST_SIGNED_IN } if reg == accounts)
+      matches!(step.op, Op::Cmp { reg, value } if reg == accounts && value == most)
    }) else {
       return false;
    };
@@ -461,7 +463,7 @@ fn limit_check(head: &[Step], notice: Reg, accounts: Reg) -> bool {
    });
    let answers = rest
       .iter()
-      .any(|step| matches!(step.op, Op::Cmp { value: MOST_SIGNED_IN, .. }));
+      .any(|step| matches!(step.op, Op::Cmp { value, .. } if value == most));
    matches!(rest.first().map(|step| step.op), Some(Op::Branch(_)))
       && flags
       && replaces
@@ -471,8 +473,9 @@ fn limit_check(head: &[Step], notice: Reg, accounts: Reg) -> bool {
 
 /// How many instructions the overflow split spans before its truncate.
 const OVERFLOW_HEAD: usize = 24;
-/// The size of a saved account in the list written to `accounts.json`.
-const SAVED_ACCOUNT: u64 = 0x68;
+/// What Discord logs as it saves an account it signed in to, but can't read
+/// the ones it saved before.
+const REMEMBER_LOG: &[u8] = b"saved accounts unreadable, not remembering";
 
 /// The overflow split, `Vec<Saved> fn(out: &mut Vec<Saved>, saved: &mut
 /// Vec<Saved>)`.
@@ -483,47 +486,61 @@ const SAVED_ACCOUNT: u64 = 0x68;
 /// ```text
 /// mov rbx, [rdx + 0x10]; cmp rbx, 5; jbe empty
 /// sub rbx, 5
-/// (allocate rbx accounts of 0x68 bytes)
+/// (allocate rbx accounts)
 /// mov qword [rdx + 0x10], 5
 /// (copy the tail into out)
 /// ```
+///
+/// It is the one split the function that saves them calls, whatever the most
+/// accounts are and however large each is.
 pub fn account_overflow(ix: &Index<'_>) -> Found<usize> {
+   overflow(ix).map(|(split, _)| split)
+}
+
+/// [`account_overflow`] and the most accounts it leaves.
+fn overflow(ix: &Index<'_>) -> Found<(usize, u64)> {
    if !x86_desktop(ix) {
       return Err("the account overflow is only decoded on Windows and Linux x86-64".to_owned());
    }
-   let Some(saved) = ix.isa.arg(1) else {
-      return Err("no argument registers".to_owned());
-   };
-   let found = ix.heads(OVERFLOW_HEAD, |head| overflow_split(head, saved, ix.isa.arg(4)));
-   let splits = found.iter().map(|func| func.start).collect::<Vec<_>>();
-   match splits.as_slice() {
+   let saved = ix.isa.arg(1).ok_or("no argument registers")?;
+   let save = ix.literal(REMEMBER_LOG).one("what saves the signed-in accounts")?;
+   let mut callees = ix.func(save.start)?.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let found = callees
+      .into_iter()
+      .filter_map(|callee| {
+         let steps = ix.func(callee).ok()?.steps();
+         Some((callee, split_at(&steps[..steps.len().min(OVERFLOW_HEAD)], saved)?))
+      })
+      .collect::<Vec<_>>();
+   match found.as_slice() {
       &[split] => Ok(split),
       [] => Err("no account overflow split".to_owned()),
-      _ => Err(format!("account overflow splits {splits:x?}")),
+      _ => Err(format!("account overflow splits {found:x?}")),
    }
 }
 
-fn overflow_split(head: &[Step], saved: Reg, size_arg: Option<Reg>) -> bool {
-   let Some(at) = head.windows(3).position(|steps| {
-      matches!(
-         (steps[0].op, steps[1].op, steps[2].op),
-         (Op::Load { reg, base, offset: 16, size: 8 }, Op::Cmp { reg: cmp, value: MOST_SIGNED_IN }, Op::Branch(_))
-            if base == saved && cmp == reg
-      )
-   }) else {
-      return false;
-   };
-   let rest = &head[at + 3..];
-   // the allocator's fifth argument is on the stack on Windows and in r8 on Linux.
-   let sized = rest.iter().any(|step| match (size_arg, step.op) {
-      (None, Op::Store { value: Value::Imm(SAVED_ACCOUNT), .. }) => true,
-      (Some(arg), Op::Imm { reg, value: SAVED_ACCOUNT }) => reg == arg,
-      _ => false,
-   });
-   let truncates = rest.iter().any(|step| {
-      matches!(step.op, Op::Store { value: Value::Imm(MOST_SIGNED_IN), offset: 16, size: 8, .. })
-   });
-   sized && truncates
+/// How many of a `Vec`'s entries a split leaves in it: the number its length is
+/// compared with, and set to.
+fn split_at(head: &[Step], vec: Reg) -> Option<u64> {
+   let (at, most) = head.windows(3).enumerate().find_map(|(at, steps)| {
+      match (steps[0].op, steps[1].op, steps[2].op) {
+         (
+            Op::Load { reg, base, offset: 16, size: 8 },
+            Op::Cmp { reg: compared, value },
+            Op::Branch(_),
+         ) if base == vec && compared == reg => Some((at, value)),
+         _ => None,
+      }
+   })?;
+   head[at + 3..]
+      .iter()
+      .any(|step| {
+         matches!(step.op, Op::Store { value: Value::Imm(left), offset: 16, size: 8, .. }
+            if left == most && most > 0)
+      })
+      .then_some(most)
 }
 
 /// The discriminator helper and the account's discriminator field: `cmp qword

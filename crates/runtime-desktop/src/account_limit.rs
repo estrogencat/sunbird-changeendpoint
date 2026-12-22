@@ -5,9 +5,11 @@
 //! limit" while the limit is lifted, so the check never shows its notice, and
 //! otherwise jumps to the check with every register as Discord passed it.
 //!
-//! Saving the accounts then splits off every one past the fifth and deletes
-//! their saved sign-ins, so the split goes through a shim too, which hands back
-//! nothing to delete while the limit is lifted.
+//! Saving the accounts splits off every one past the fifth and deletes their
+//! saved sign-ins, so the split hands back nothing to delete. It does so with
+//! the limit in place too: Discord saves them each time one connects, which at
+//! a start comes before any plugin lifts the limit, and in safe mode none
+//! does. Only a lifted limit ever lets more than five in.
 
 use std::sync::{
    Mutex,
@@ -27,31 +29,38 @@ use phoenix_sigs::{
 
 static LIFTED: AtomicBool = AtomicBool::new(false);
 static CHECK: AtomicUsize = AtomicUsize::new(0);
-static SPLIT: AtomicUsize = AtomicUsize::new(0);
 static HOLDERS: Mutex<usize> = Mutex::new(0);
 
-/// Hooks the limit check and the overflow split from [`crate::prepare`],
-/// before Discord's threads run. Neither is hooked unless both are found, so
-/// a lifted limit never adds accounts that saving then drops.
+/// Hooks the overflow split and the limit check from [`crate::prepare`],
+/// before Discord's threads run. The split goes first and is kept without the
+/// check, so accounts already signed in stay. The check is left alone without
+/// the split, so a lifted limit never adds accounts that saving then drops.
 pub fn install(image: &Image<'static>, ix: &Index<'_>) {
-   let found = accounts::account_limit(ix).and_then(|check| Ok((check, overflow(ix)?)));
-   let (check, split) = match found {
-      Ok(found) => found,
+   match overflow(ix) {
+      Ok(Some(split)) => {
+         // SAFETY: runs before Discord's threads, and the shim keeps the
+         // split's ABI.
+         let hooked = unsafe {
+            crate::hook::<usize>(image, split, split_shim as *const () as usize, "account overflow")
+         };
+         if hooked.is_none() {
+            return;
+         }
+         log::info!("account limit: accounts past the fifth stay signed in");
+      },
+      Ok(None) => {},
       Err(err) => {
          log::warn!("account limit: {err}, it stays at five");
          return;
       },
-   };
-   if let Some(split) = split {
-      // SAFETY: runs before Discord's threads, and the shim keeps the split's
-      // ABI.
-      let Some(trampoline) =
-         (unsafe { crate::hook::<usize>(image, split, split_shim as *const () as usize, "account overflow") })
-      else {
-         return;
-      };
-      SPLIT.store(trampoline, Ordering::Release);
    }
+   let check = match accounts::account_limit(ix) {
+      Ok(check) => check,
+      Err(err) => {
+         log::warn!("account limit: {err}, no more accounts can be added past five");
+         return;
+      },
+   };
    // SAFETY: runs before Discord's threads, and the shim keeps the check's ABI.
    if let Some(trampoline) =
       unsafe { crate::hook::<usize>(image, check, shim as *const () as usize, "account limit") }
@@ -106,15 +115,13 @@ extern "C" fn shim() {
    );
 }
 
-/// Hands back an empty `Vec` in `out` while the limit is lifted, as the
-/// split does with five or fewer accounts.
+/// Hands back an empty `Vec` in `out`, as the split does with five or fewer
+/// accounts.
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn split_shim(out: *mut [usize; 3], saved: *mut [usize; 3]) -> *mut [usize; 3] {
    core::arch::naked_asm!(
-      "cmp byte ptr [rip + {lifted}], 0",
-      "je 2f",
-      // the output pointer arrives in rdi on System V. leave the fallback untouched.
+      // the output pointer arrives in rdi on System V.
       ".if {sysv}",
       "mov rcx, rdi",
       ".endif",
@@ -123,11 +130,7 @@ unsafe extern "C" fn split_shim(out: *mut [usize; 3], saved: *mut [usize; 3]) ->
       "mov qword ptr [rcx + 16], 0",
       "mov rax, rcx",
       "ret",
-      "2:",
-      "jmp qword ptr [rip + {split}]",
-      lifted = sym LIFTED,
       sysv = const cfg!(not(target_os = "windows")) as u8,
-      split = sym SPLIT,
    );
 }
 
@@ -157,13 +160,12 @@ mod tests {
    use super::*;
 
    #[test]
-   fn lifted_split_returns_empty_without_changing_saved_accounts() {
+   fn the_split_drops_no_account_with_the_limit_in_place() {
       let mut saved = [6, 8, 6];
       let mut out = [usize::MAX; 3];
-      LIFTED.store(true, Ordering::Release);
-      // SAFETY: both headers are writable and the lifted path never reads account data.
+      assert!(!LIFTED.load(Ordering::Acquire));
+      // SAFETY: both headers are writable and the shim never reads account data.
       let result = unsafe { split_shim(&raw mut out, &raw mut saved) };
-      LIFTED.store(false, Ordering::Release);
       assert_eq!(result, &raw mut out);
       assert_eq!(out, [0, 8, 0]);
       assert_eq!(saved, [6, 8, 6]);
