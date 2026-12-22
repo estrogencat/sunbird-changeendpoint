@@ -614,8 +614,8 @@ pub fn set_viewer(viewer: Identity) {
    }
 }
 
-/// Only the account on screen loads message history, so its token names
-/// the account whose server the images come from.
+/// The account on screen loads message history, so its token names the
+/// account whose server the images come from before any switch does.
 fn loads_history(method: &str, rest: &str) -> bool {
    method.eq_ignore_ascii_case("GET")
       && rest
@@ -639,7 +639,10 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
       && loads_history(method, rest)
    {
       crate::account_switch::history_loaded(viewer);
-      set_viewer(viewer);
+      // the account switched from may still load some after the switch.
+      if crate::account_servers::front_identity().is_none_or(|front| front == viewer) {
+         set_viewer(viewer);
+      }
    }
    let base = match who {
       None if routes.login_discord => DISCORD_API,
@@ -711,7 +714,15 @@ pub fn media_server_of(identity: Identity) -> Option<Server> {
    }
 }
 
+/// The server images of no account in particular come from, the one of the
+/// account on screen.
 pub fn media_server() -> Option<Server> {
+   if let Some(front) = crate::account_servers::front_identity()
+      && viewer() != Some(front)
+   {
+      log::info!("servers: images came from another account's server than the one on screen");
+      set_viewer(front);
+   }
    let routes = routes();
    match viewer() {
       Some(identity @ (Identity::Jwt(_) | Identity::Discord)) => return media_server_of(identity),

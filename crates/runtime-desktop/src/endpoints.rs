@@ -158,7 +158,9 @@ fn signed_in_owner(url: &str) -> Option<servers::Identity> {
       "guilds" => parts.nth(2)?,
       "icons" => {
          let guild = parts.next()?.parse().ok()?;
-         return servers::identity_of_user(crate::account_servers::owner(guild)?);
+         let user = crate::account_servers::owner(guild)?;
+         // every account of another server is linked to it.
+         return Some(servers::identity_of_user(user).unwrap_or(servers::Identity::Discord));
       },
       _ => return None,
    };
