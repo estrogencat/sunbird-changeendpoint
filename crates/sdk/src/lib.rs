@@ -175,6 +175,10 @@ names! {
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
+      /// A middle click scrolls the box under it toward the pointer, faster the further the
+      /// pointer goes, until the next click, or until the button is let go after a drag.
+      /// x86-64 and macOS.
+      MiddleClickAutoscroll = "middle-click-autoscroll",
       /// The compositor draws the window's titlebar and frame, and Discord drops its own window
       /// buttons. Applies to windows opened after it is taken, so from the next start. Linux only.
       NativeTitlebar = "native-titlebar",

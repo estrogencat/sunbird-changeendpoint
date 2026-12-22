@@ -158,6 +158,7 @@ The bundled filename must stay `spacebar.js` so Sunbird recognizes it as the `sp
 | [`horizontal-server-list`](plugins/horizontal-server-list) | Shows the server list in a row across the top or bottom of the window (Desktop) |
 | [`ignore-calls`](plugins/ignore-calls) | Silences incoming calls from people or DMs you pick, or every call (in a group call, one ignored person silences the ring for the whole call) |
 | [`image-zoom`](plugins/image-zoom) | Magnifies the picture under the pointer while you hold the left button on it in the media viewer, with the wheel changing zoom and Shift plus the wheel the lens size (Windows and Linux x86-64) |
+| [`middle-click-autoscroll`](plugins/middle-click-autoscroll) | Middle click to scroll toward the pointer, as in browsers (Desktop) |
 | [`no-accidental-calls`](plugins/no-accidental-calls) | Hides the call buttons at the top of a DM, so a stray tap can't ring someone |
 | [`no-ads`](plugins/no-ads) | Hides Nitro, Shop and Quests in the DM list and the Gift button in the message box |
 | [`no-animations`](plugins/no-animations) | Turns off various Discord animations (Desktop) |

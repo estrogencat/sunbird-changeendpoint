@@ -36,6 +36,8 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_USER: u32 = 0x0400;
 const WM_TRAY: u32 = WM_USER + 1;
+/// Asks the tray thread to add or remove the icon to match the wanted state.
+const WM_TRAY_SYNC: u32 = WM_USER + 2;
 const WM_LBUTTONUP: usize = 0x0202;
 const WM_LBUTTONDBLCLK: usize = 0x0203;
 const WM_RBUTTONUP: usize = 0x0205;
@@ -71,12 +73,14 @@ const DIB_RGB_COLORS: u32 = 0;
 static TRAY: Mutex<Tray> = Mutex::new(Tray::Idle(Vec::new()));
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
-/// Balloons wait in `Idle` and `Starting` until the icon is up. The handles
-/// are kept as addresses so the state is `Send`.
+/// Balloons wait in `Idle` and `Starting` until the window is up. The handles
+/// are kept as addresses so the state is `Send`. `shown` is whether the icon
+/// is added, which only the tray thread changes; balloons need it, so while
+/// it is hidden notices go out as toasts.
 enum Tray {
    Idle(Vec<(String, String)>),
    Starting(Vec<(String, String)>),
-   Ready { hwnd: usize, icon: usize },
+   Ready { hwnd: usize, icon: usize, shown: bool },
    Gone,
 }
 
@@ -531,25 +535,20 @@ fn run_tray_loop() {
          DestroyWindow(hwnd);
          return;
       }
-      if !add_tray_icon(hwnd, icon) {
-         log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed");
-         *tray() = Tray::Gone;
-         DestroyWindow(hwnd);
-         DestroyIcon(icon);
-         return;
-      }
-
-      // Flush any startup notifications queued before the tray HWND was ready.
       let before = std::mem::replace(&mut *tray(), Tray::Ready {
-         hwnd: hwnd as usize,
-         icon: icon as usize,
+         hwnd:  hwnd as usize,
+         icon:  icon as usize,
+         shown: false,
       });
+      // After `Ready` is stored, so a change made while starting either
+      // reads here or posts `WM_TRAY_SYNC`.
+      sync_icon(hwnd);
       let pending = match before {
          Tray::Idle(pending) | Tray::Starting(pending) => pending,
          Tray::Ready { .. } | Tray::Gone => Vec::new(),
       };
-      for (t, b) in pending {
-         send_balloon(hwnd, icon, &t, &b);
+      for (title, body) in pending {
+         balloon(&title, &body);
       }
 
       let mut msg = Msg {
@@ -565,10 +564,49 @@ fn run_tray_loop() {
          DispatchMessageW(&raw const msg);
       }
 
-      *tray() = Tray::Gone;
-      let mut del = empty_nid(hwnd);
-      Shell_NotifyIconW(NIM_DELETE, &raw mut del);
+      let before = std::mem::replace(&mut *tray(), Tray::Gone);
+      if matches!(before, Tray::Ready { shown: true, .. }) {
+         let mut del = empty_nid(hwnd);
+         Shell_NotifyIconW(NIM_DELETE, &raw mut del);
+      }
       DestroyIcon(icon);
+   }
+}
+
+/// Adds or removes the icon to match [`crate::tray_icon_shown`]. Runs on the
+/// tray thread, the only one that changes `shown`, so the lock is free while
+/// the shell is called.
+fn sync_icon(hwnd: *mut c_void) {
+   let (icon, shown) = match *tray() {
+      Tray::Ready { icon, shown, .. } => (icon as *mut c_void, shown),
+      Tray::Idle(_) | Tray::Starting(_) | Tray::Gone => return,
+   };
+   let wanted = crate::tray_icon_shown();
+   if wanted == shown {
+      return;
+   }
+   let now = if wanted {
+      // SAFETY: `hwnd` and `icon` are the tray thread's live handles.
+      let added = unsafe { add_tray_icon(hwnd, icon) };
+      if !added {
+         log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed, notices go out as toasts");
+      }
+      added
+   } else {
+      let mut del = empty_nid(hwnd);
+      // SAFETY: deletes the icon this window added; `del` is a live local.
+      unsafe { Shell_NotifyIconW(NIM_DELETE, &raw mut del) };
+      false
+   };
+   if let Tray::Ready { shown, .. } = &mut *tray() {
+      *shown = now;
+   }
+}
+
+fn sync_tray_icon() {
+   if let Tray::Ready { hwnd, .. } = *tray() {
+      // SAFETY: posting to a window handle that died is refused, not unsafe.
+      unsafe { PostMessageW(hwnd as *mut c_void, WM_TRAY_SYNC, 0, 0) };
    }
 }
 
@@ -594,8 +632,16 @@ fn balloon(title: &str, body: &str) {
          }
          return;
       },
-      Tray::Ready { hwnd, icon } => (*hwnd, *icon),
-      Tray::Gone => return,
+      Tray::Ready {
+         hwnd,
+         icon,
+         shown: true,
+      } => (*hwnd, *icon),
+      Tray::Ready { shown: false, .. } | Tray::Gone => {
+         drop(state);
+         toast::notify(title, body);
+         return;
+      },
    };
    drop(state);
    send_balloon(hwnd as *mut c_void, icon as *mut c_void, title, body);
@@ -622,16 +668,20 @@ unsafe extern "system" fn tray_wnd_proc(
 ) -> isize {
    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
    if taskbar_msg != 0 && msg == taskbar_msg {
-      let icon = match *tray() {
-         Tray::Ready { icon, .. } => icon as *mut c_void,
-         Tray::Idle(_) | Tray::Starting(_) | Tray::Gone => return 0,
-      };
-      // SAFETY: re-registering tray icon after explorer.exe restart.
-      unsafe { add_tray_icon(hwnd, icon) };
+      // A restarted Explorer has lost the icon, so it is added again if
+      // wanted.
+      if let Tray::Ready { shown, .. } = &mut *tray() {
+         *shown = false;
+      }
+      sync_icon(hwnd);
       return 0;
    }
 
    match msg {
+      WM_TRAY_SYNC => {
+         sync_icon(hwnd);
+         0
+      },
       WM_TRAY => {
          #[expect(
             clippy::cast_sign_loss,
@@ -1356,6 +1406,10 @@ impl DesktopHost for Host {
    fn start_tray() {
       start_tray();
    }
+
+   fn sync_tray_icon() {
+      sync_tray_icon();
+   }
 }
 
 /// Toast notifications through the Windows Runtime, for what tray balloons
@@ -1839,6 +1893,30 @@ mod toast {
          log::info!("toast: {caps:?}");
          caps
       })
+   }
+
+   /// Shows a plain notice in place of a tray balloon while the icon is
+   /// hidden. One tag, so each replaces the last, as balloons do, and
+   /// [`SHOWN`] holds one. Shown from a thread of its own, since callers may
+   /// be on Discord's UI thread.
+   pub fn notify(title: &str, body: &str) {
+      let xml = format!(
+         r#"<toast launch=""><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+         escape(title),
+         escape(body)
+      );
+      let spawned = thread::Builder::new()
+         .name("sunbird-toast".to_owned())
+         .spawn(move || {
+            // SAFETY: initializes this new thread, which nothing else uses.
+            let init = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
+            if init < 0 || show("notice", &xml, None, false).is_none() {
+               log::info!("toast: the notice could not be shown");
+            }
+         });
+      if let Err(err) = spawned {
+         log::info!("toast: {err}");
+      }
    }
 
    pub fn ask(ask: &Ask<'_>) -> bool {

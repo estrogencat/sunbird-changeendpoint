@@ -14,6 +14,7 @@ use std::{
    path::PathBuf,
    process::{
       Child,
+      ChildStdin,
       Command,
       Stdio,
    },
@@ -24,6 +25,10 @@ use std::{
       Once,
       OnceLock,
       PoisonError,
+      atomic::{
+         AtomicU64,
+         Ordering,
+      },
    },
    thread,
 };
@@ -223,7 +228,7 @@ fn progress(progress: &Progress<'_>) -> bool {
 /// Python's GTK bindings so Discord's process loads no GTK. Takes the icon,
 /// then one label per [`TrayAction::MENU`] entry, empty for a separator.
 /// Prints the index of each clicked entry and exits when its stdin closes,
-/// which is when Discord exits.
+/// which is when Discord exits or the icon is turned off.
 const TRAY_PY: &str = r#"
 import sys, gi
 gi.require_version("Gtk", "3.0")
@@ -476,12 +481,40 @@ impl DesktopHost for Host {
    }
 
    fn start_tray() {
-      static STARTED: Once = Once::new();
-      STARTED.call_once(|| {
-         if let Err(err) = start_indicator() {
-            log::info!("tray: {err}, press Ctrl+Shift+X in Discord for Sunbird DevTools");
-         }
-      });
+      TRAY_STARTED.call_once(sync_indicator);
+   }
+
+   /// Spawning the helper waits on `exec`, so it runs off the caller's
+   /// thread.
+   fn sync_tray_icon() {
+      if TRAY_STARTED.is_completed() {
+         let _ = thread::Builder::new()
+            .name("sunbird-tray-sync".to_owned())
+            .spawn(sync_indicator);
+      }
+   }
+}
+
+static TRAY_STARTED: Once = Once::new();
+
+/// The running indicator's start number and stdin. Closing the stdin quits
+/// it, which takes the icon away; the `Passive` status only lets a host hide
+/// it, so some keep it among their hidden icons.
+static INDICATOR: Mutex<Option<(u64, ChildStdin)>> = Mutex::new(None);
+
+/// Starts or quits the indicator to match [`crate::tray_icon_shown`].
+fn sync_indicator() {
+   let mut running = INDICATOR.lock().unwrap_or_else(PoisonError::into_inner);
+   if !crate::tray_icon_shown() {
+      *running = None;
+      return;
+   }
+   if running.is_some() {
+      return;
+   }
+   match start_indicator() {
+      Ok(started) => *running = Some(started),
+      Err(err) => log::info!("tray: {err}, press Ctrl+Shift+X in Discord for Sunbird DevTools"),
    }
 }
 
@@ -529,7 +562,10 @@ fn icon() -> String {
       )
 }
 
-fn start_indicator() -> Result<(), Error> {
+/// Spawns the indicator and returns its start number and stdin. Call it with
+/// [`INDICATOR`] held, which its reader takes to forget a helper that quit.
+fn start_indicator() -> Result<(u64, ChildStdin), Error> {
+   static STARTS: AtomicU64 = AtomicU64::new(0);
    let mut python = Command::new("python3");
    python
       .args(["-I", "-c", TRAY_PY])
@@ -548,6 +584,7 @@ fn start_indicator() -> Result<(), Error> {
          message: "tray pipes missing".to_owned(),
       });
    };
+   let start = STARTS.fetch_add(1, Ordering::Relaxed);
    thread::Builder::new()
       .name("sunbird-tray".to_owned())
       .spawn(move || {
@@ -561,7 +598,11 @@ fn start_indicator() -> Result<(), Error> {
                action.run();
             }
          }
-         drop(stdin);
+         let mut running = INDICATOR.lock().unwrap_or_else(PoisonError::into_inner);
+         if running.as_ref().is_some_and(|&(at, _)| at == start) {
+            *running = None;
+         }
+         drop(running);
          if child.wait().is_ok_and(|status| !status.success()) {
             log::info!(
                "tray: needs python3 with GTK 3 and AppIndicator bindings; press Ctrl+Shift+X in \
@@ -569,7 +610,7 @@ fn start_indicator() -> Result<(), Error> {
             );
          }
       })
-      .map(drop)
+      .map(|_| (start, stdin))
       .map_err(|err| {
          Error::Platform {
             message: format!("tray thread: {err}"),

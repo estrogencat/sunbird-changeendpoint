@@ -286,6 +286,9 @@ pub static MODAL: Locator<Modal> = Locator::new("modal::modal", |ix| {
 pub static VIEW_NOTIFY: Locator<gpui::ViewNotify> =
    Locator::new("gpui::view_notify", |ix| gpui::view_notify(ix));
 #[cfg(any(x86_desktop, target_os = "macos"))]
+pub static NEXT_FRAME: Locator<gpui::NextFrame> =
+   Locator::new("gpui::next_frame", |ix| gpui::next_frame(ix));
+#[cfg(any(x86_desktop, target_os = "macos"))]
 pub static APP_BORROW: Locator<gpui::AppBorrow> =
    Locator::new("gpui::app_borrow", |ix| gpui::app_borrow(ix));
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -596,6 +599,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ANIMATION_FRAME,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &VIEW_NOTIFY,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &NEXT_FRAME,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       &APP_BORROW,
       #[cfg(any(x86_desktop, target_os = "macos"))]

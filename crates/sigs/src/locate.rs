@@ -1469,7 +1469,8 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          if ix.image.format == phoenix_hook::image::Format::Pe {
-            gpui::window_validation(ix).map(|offset| format!("+{offset:#x}"))
+            gpui::force_update(ix)
+               .map(|found| format!("+{:#x}, message {:#x}", found.validation, found.message))
          } else {
             Ok("not a Windows build".to_owned())
          }
@@ -1483,6 +1484,18 @@ pub const LOCATORS: &[Locator] = &[
          message::message_row(ix)
             .and_then(|row| message::message_body(ix, row.func))
             .map(|body| format!("{body:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "message times",
+      families: DESKTOP,
+      run:      |ix| {
+         let row = message::message_row(ix)?;
+         let body = message::message_body(ix, row.func)?;
+         let times = message::message_times(ix, &row, &body)?;
+         hookable(ix, times.func)?;
+         Ok(format!("{times:x?}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -1638,6 +1651,18 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          if redraw_desktop(ix) {
             gpui::view_notify(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "GPUI next frame",
+      families: DESKTOP,
+      run:      |ix| {
+         if redraw_desktop(ix) {
+            gpui::next_frame(ix).map(|found| format!("{found:x?}"))
          } else {
             Ok("unsupported desktop target".to_owned())
          }

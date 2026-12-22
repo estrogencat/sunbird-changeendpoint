@@ -214,6 +214,10 @@ pub enum Tweak {
    /// Wheel scrolling in the message and DM lists goes GPUI's line height per
    /// line, as Settings does, in place of a fixed 53/3 px. Linux only.
    WheelLineHeight,
+   /// A middle press scrolls the box under it toward the pointer until the
+   /// next press, or until the button is let go after a drag. x86-64 and
+   /// macOS.
+   MiddleClickAutoscroll,
    /// New and deleted messages appear and disappear without fading.
    NoAnimationMessageFade,
    /// In a message box Enter starts a new line and Ctrl+Enter sends.
@@ -327,6 +331,7 @@ impl FromStr for Tweak {
          "spotify-free-listen-along" => Self::SpotifyFreeListenAlong,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
          "wheel-line-height" => Self::WheelLineHeight,
+         "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
@@ -1089,12 +1094,14 @@ pub struct ThemeInfo {
    pub author:      Option<String>,
 }
 
-/// Colors or fonts a wasm plugin sets, taken back by the id it set them with.
+/// Colors, fonts or message timestamps a wasm plugin sets, taken back by the
+/// id it set them with.
 #[derive(Clone, Debug)]
 pub enum Look {
    ThemeFile(String),
    ThemeCss(String),
    Fonts { main: String, mono: String },
+   Timestamps(crate::timestamps::Timestamps),
 }
 
 /// A picker under the message box whose presses plugins take.

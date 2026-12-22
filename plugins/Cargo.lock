@@ -132,6 +132,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "custom-timestamps"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "dearrow"
 version = "0.3.1"
 dependencies = [
@@ -154,6 +161,13 @@ dependencies = [
 
 [[package]]
 name = "double-click-voice-channel"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "edit-users"
 version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
@@ -382,6 +396,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "middle-click-autoscroll"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "more-quick-reactions"
 version = "0.1.0"
 dependencies = [
@@ -552,6 +573,13 @@ dependencies = [
 [[package]]
 name = "reverse-image-search"
 version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "role-color-everywhere"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]

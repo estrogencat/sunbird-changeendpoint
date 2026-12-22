@@ -767,7 +767,7 @@ static SCALE_FADE: OnceLock<ScaleFadeSymbols> = OnceLock::new();
 static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Set while one mouse press is dispatched if it landed on the modal card.
 static PRESS_IN_CARD: AtomicBool = AtomicBool::new(false);
-static WINDOW_VAL_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static FORCE_UPDATE: OnceLock<phoenix_sigs::locate::gpui::ForceUpdate> = OnceLock::new();
 
 // Discord's `modal-layer-card` spring parameters (open underdamped, close overdamped).
 const MODAL_SCALE_FROM: f32 = 0.90;
@@ -3269,19 +3269,23 @@ pub fn refresh_overlays() {
 /// Forces every visible GPUI window in this process to re-render, from any
 /// thread.
 pub fn force_redraw() {
-   Os::force_redraw(WINDOW_VAL_OFFSET.load(Ordering::Acquire));
+   Os::force_redraw(FORCE_UPDATE.get().copied());
 }
 
-/// Locates the field GPUI's window procedure checks a forced redraw's
-/// `wParam` against, which [`force_redraw`] posts.
+/// Locates the message GPUI's window procedure redraws for and the field it
+/// checks that message's `wParam` against, which [`force_redraw`] posts.
 #[cfg(windows)]
 pub fn install_redraw(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::get("gpui::window_validation", || {
-      phoenix_sigs::locate::gpui::window_validation(ix)
+   match crate::located::get("gpui::force_update", || {
+      phoenix_sigs::locate::gpui::force_update(ix)
    }) {
-      Ok(offset) => {
-         WINDOW_VAL_OFFSET.store(offset, Ordering::Release);
-         log::info!("desktop redraw: window validation +{offset:#x}");
+      Ok(found) => {
+         let _ = FORCE_UPDATE.set(found);
+         log::info!(
+            "desktop redraw: message {:#x}, window validation +{:#x}",
+            found.message,
+            found.validation
+         );
       },
       Err(err) => log::warn!("desktop redraw: {err}, forced redraws do nothing"),
    }

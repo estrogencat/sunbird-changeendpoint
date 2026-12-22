@@ -56,13 +56,21 @@ struct Server {
    muted:    bool,
    channels: Vec<u64>,
    members:  Vec<(u64, Member)>,
+   roles:    Vec<Role>,
    /// How many members it has, and how many of them are online.
    counts:   (u64, u64),
+}
+
+struct Role {
+   id:       u64,
+   position: i64,
+   color:    u32,
 }
 
 #[derive(Default)]
 struct Member {
    nick:      Option<String>,
+   roles:     Vec<u64>,
    /// When their timeout ends, as Discord stamps it.
    timed_out: Option<String>,
 }
@@ -371,6 +379,7 @@ impl Discord {
          muted:    false,
          channels: Vec::new(),
          members:  Vec::new(),
+         roles:    Vec::new(),
          counts:   (0, 0),
       }));
       id
@@ -409,6 +418,24 @@ impl Discord {
       }
    }
 
+   pub fn add_role(&mut self, server: u64, position: i64, color: u32) -> u64 {
+      let id = self.next();
+      if let Some(server) = self.server(server) {
+         server.roles.push(Role {
+            id,
+            position,
+            color,
+         });
+      }
+      id
+   }
+
+   pub fn give_role(&mut self, server: u64, user: u64, role: u64) {
+      if let Some(member) = self.member(server, user) {
+         member.roles.push(role);
+      }
+   }
+
    pub fn time_out(&mut self, server: u64, user: u64, until: &str) {
       if let Some(member) = self.member(server, user) {
          member.timed_out = Some(until.to_owned());
@@ -443,6 +470,17 @@ impl Discord {
       for (id, server) in &self.servers {
          rows.push(Row::new(Table::Guilds, cache::key(*id), &cache::Guild {
             properties:   cache::Properties {},
+            roles:        server
+               .roles
+               .iter()
+               .map(|role| {
+                  cache::Role {
+                     id:       role.id.to_string(),
+                     position: role.position,
+                     color:    role.color,
+                  }
+               })
+               .collect(),
             member_count: u32::try_from(server.members.len()).unwrap_or(u32::MAX),
             joined_at_ms: 0,
          })?);
@@ -451,11 +489,11 @@ impl Discord {
                user_id: user.to_string(),
                nick: member.nick.clone(),
                communication_disabled_until: member.timed_out.clone(),
-               roles: Vec::new(),
-               deaf: false,
-               mute: false,
-               pending: false,
-               flags: 0,
+               roles:                        member.roles.iter().map(u64::to_string).collect(),
+               deaf:                         false,
+               mute:                         false,
+               pending:                      false,
+               flags:                        0,
             };
             rows.push(Row::new(Table::Members, cache::key_in(*id, *user), &row)?);
          }

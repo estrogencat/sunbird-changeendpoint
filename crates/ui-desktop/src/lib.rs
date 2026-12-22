@@ -54,6 +54,9 @@ pub struct TrayConfig {
    pub on_check_updates: Option<Arc<dyn Fn() + Send + Sync>>,
    /// Restarts Discord with every plugin off for one start.
    pub on_safe_restart:  Option<Arc<dyn Fn() + Send + Sync>>,
+   /// Whether the icon shows at start; [`set_tray_icon`] changes it later.
+   /// The hotkeys work either way.
+   pub show_icon:        bool,
 }
 
 /// What the tray menu offers, the same on every OS.
@@ -260,6 +263,10 @@ trait DesktopHost {
    /// Starts the tray and hotkeys after [`config`] is set.
    fn start_tray() {}
 
+   /// Adds or removes the tray icon to match [`tray_icon_shown`], from any
+   /// thread without waiting.
+   fn sync_tray_icon() {}
+
    /// Shows a native warning box and waits until it is dismissed.
    fn alert(_title: &str, _body: &str) {}
 
@@ -303,10 +310,30 @@ fn config() -> Option<&'static TrayConfig> {
    CONFIG.get()
 }
 
+/// Whether the user wants the tray icon. Backends read it each time they
+/// add or remove the icon, so racing changes end on the last one.
+static TRAY_ICON: AtomicBool = AtomicBool::new(true);
+
+#[cfg_attr(
+   not(any(windows, target_os = "linux", target_os = "macos")),
+   allow(dead_code, reason = "no tray backend on this target")
+)]
+fn tray_icon_shown() -> bool {
+   TRAY_ICON.load(Ordering::Acquire)
+}
+
 /// Starts the desktop system tray icon, which opens `DevTools`.
 pub fn start_tray(config: TrayConfig) {
+   TRAY_ICON.store(config.show_icon, Ordering::Release);
    let _ = CONFIG.set(config);
    Os::start_tray();
+}
+
+/// Shows or hides the tray icon (the menu bar icon on macOS) without a
+/// restart. Never waits, so Discord's UI thread may call it.
+pub fn set_tray_icon(shown: bool) {
+   TRAY_ICON.store(shown, Ordering::Release);
+   Os::sync_tray_icon();
 }
 
 /// The `DevTools` shortcut as Sunbird's pages name it: Command on macOS, where

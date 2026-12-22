@@ -237,13 +237,20 @@ impl DesktopHost for Host {
    }
 
    fn start_tray() {
-      static STARTED: Once = Once::new();
-      STARTED.call_once(|| {
-         on_main(start_status_item);
+      TRAY_STARTED.call_once(|| {
+         on_main(sync_status_item);
          on_main(start_shortcuts);
       });
    }
+
+   fn sync_tray_icon() {
+      if TRAY_STARTED.is_completed() {
+         on_main(sync_status_item);
+      }
+   }
 }
+
+static TRAY_STARTED: Once = Once::new();
 
 /// Re-renders every visible window, from any thread. A dirty layer alone only
 /// presents GPUI's last frame, while a key status change makes GPUI refresh
@@ -435,6 +442,7 @@ macro_rules! msg_send {
 }
 
 msg_send!(send() -> Id);
+msg_send!(send_unit() -> ());
 msg_send!(send_id(arg: Id) -> Id);
 msg_send!(send_id_unit(arg: Id) -> ());
 msg_send!(send_id2_bool(a: Id, b: Id) -> bool);
@@ -537,23 +545,56 @@ unsafe fn target_object(name: &CStr, methods: &[(&CStr, *const c_void, &CStr)]) 
    unsafe { send(send(target, sel(c"alloc")), sel(c"init")) }
 }
 
-fn start_status_item() {
+/// The retained status item while it shows, else 0. Only the main thread
+/// touches it.
+static STATUS_ITEM: AtomicUsize = AtomicUsize::new(0);
+/// The menu, built once and kept for the life of the process.
+static TRAY_MENU: AtomicUsize = AtomicUsize::new(0);
+
+/// Creates or removes the status item to match [`crate::tray_icon_shown`].
+/// Hiding removes it rather than calling `setVisible:`, whose state `AppKit`
+/// may save in Discord's defaults under an autosave name that another status
+/// item could get at the next launch.
+fn sync_status_item() {
+   let item = STATUS_ITEM.load(Ordering::Relaxed) as Id;
+   match (crate::tray_icon_shown(), item.is_null()) {
+      (true, true) => {
+         // SAFETY: on the main thread, through `on_main`.
+         let item = unsafe { start_status_item() };
+         STATUS_ITEM.store(item as usize, Ordering::Relaxed);
+      },
+      (false, false) => {
+         STATUS_ITEM.store(0, Ordering::Relaxed);
+         // SAFETY: on the main thread; `item` is the status item this
+         // retained, released once here.
+         unsafe {
+            let bar = send(class(c"NSStatusBar"), sel(c"systemStatusBar"));
+            send_id_unit(bar, sel(c"removeStatusItem:"), item);
+            send_unit(item, sel(c"release"));
+         }
+      },
+      _ => {},
+   }
+}
+
+/// The retained status item with its menu, nil when `AppKit` is missing.
+///
+/// # Safety
+///
+/// On the main thread.
+unsafe fn start_status_item() -> Id {
    /// `NSVariableStatusItemLength`.
    const VARIABLE_LENGTH: f64 = -1.0;
 
    // SAFETY: on the main thread; every object is checked for nil before
-   // anything depends on it, and the item, menu and target are kept for the
-   // life of the process.
+   // anything depends on it, and the menu and target are kept for the life
+   // of the process.
    unsafe {
       let bar = send(class(c"NSStatusBar"), sel(c"systemStatusBar"));
-      let target = target_object(c"SunbirdTrayTarget", &[(
-         c"sunbirdTray:",
-         tray_clicked as *const c_void,
-         c"v@:@",
-      )]);
-      if bar.is_null() || target.is_null() {
+      let menu = tray_menu();
+      if bar.is_null() || menu.is_null() {
          log::info!("tray: AppKit is not available");
-         return;
+         return ptr::null_mut();
       }
       let item = send(
          send_f64(bar, sel(c"statusItemWithLength:"), VARIABLE_LENGTH),
@@ -572,7 +613,32 @@ fn start_status_item() {
          send_id(button, sel(c"setImage:"), image);
       }
       send_id(button, sel(c"setToolTip:"), ns_string("Sunbird"));
+      send_id(item, sel(c"setMenu:"), menu);
+      item
+   }
+}
 
+/// The status item's menu, built on first use.
+///
+/// # Safety
+///
+/// On the main thread.
+unsafe fn tray_menu() -> Id {
+   let built = TRAY_MENU.load(Ordering::Relaxed) as Id;
+   if !built.is_null() {
+      return built;
+   }
+   // SAFETY: on the main thread; the menu and target are kept for the life
+   // of the process.
+   unsafe {
+      let target = target_object(c"SunbirdTrayTarget", &[(
+         c"sunbirdTray:",
+         tray_clicked as *const c_void,
+         c"v@:@",
+      )]);
+      if target.is_null() {
+         return ptr::null_mut();
+      }
       let menu = send_id(
          send(class(c"NSMenu"), sel(c"alloc")),
          sel(c"initWithTitle:"),
@@ -602,7 +668,8 @@ fn start_status_item() {
          );
          send_id(menu, sel(c"addItem:"), menu_item);
       }
-      send_id(item, sel(c"setMenu:"), menu);
+      TRAY_MENU.store(menu as usize, Ordering::Relaxed);
+      menu
    }
 }
 
