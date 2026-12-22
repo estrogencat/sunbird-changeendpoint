@@ -5,9 +5,15 @@ use std::{
 };
 
 use phoenix_hook::{image::Image, x86};
-use phoenix_sigs::locate::sunbird;
+use phoenix_sigs::locate::{
+   accounts::RECORD_CLIENT,
+   sunbird,
+};
 
-use crate::servers;
+use crate::{
+   clients,
+   servers,
+};
 
 type SwitchFn = unsafe extern "C" fn(
    app: *mut c_void,
@@ -20,9 +26,6 @@ type SwitchFn = unsafe extern "C" fn(
 ) -> usize;
 
 static ORIGINAL: OnceLock<SwitchFn> = OnceLock::new();
-
-const ACCOUNT_SIZE: usize = 48;
-const USER_WORD: usize = 3;
 
 /// User IDs and whose servers they are on, learned this session.
 static KNOWN: Mutex<Option<HashMap<u64, servers::Identity>>> = Mutex::new(None);
@@ -77,11 +80,17 @@ pub fn history_loaded(identity: servers::Identity) {
    }
 }
 
-/// The record's fourth word is the account's user ID.
+/// The user the record's client is signed in as. The record's own user ID is
+/// optional and left unset for some accounts.
 fn account_user(account: *const u8) -> Option<u64> {
-   let bytes = x86::read_memory(account as usize, ACCOUNT_SIZE)?;
-   let word = bytes.as_chunks::<8>().0.get(USER_WORD)?;
-   Some(u64::from_le_bytes(*word)).filter(|&id| id != 0)
+   let client = x86::read_memory(account as usize + RECORD_CLIENT, 8)?;
+   let client = usize::from_le_bytes(client.try_into().ok()?);
+   let files = phoenix_runtime::state()?.files_dir();
+   phoenix_runtime::store::caches(&files)
+      .ok()?
+      .iter()
+      .filter_map(|cache| cache.parent()?.file_name()?.to_str()?.parse().ok())
+      .find(|&user| clients::signed_in_as(client, user))
 }
 
 unsafe extern "C" fn detour(
@@ -96,8 +105,8 @@ unsafe extern "C" fn detour(
    // 2498 replaced the record's trailing account number with a pointer, so
    // accounts are told apart by user ID.
    let user = if account.is_null() { None } else { account_user(account) };
+   crate::account_servers::switched(user);
    if let Some(user) = user {
-      crate::account_servers::switched(user);
       let known = servers::identity_of_user(user).or_else(|| {
          KNOWN
             .lock()

@@ -150,6 +150,11 @@ pub fn runs(user: u64) -> bool {
       .any(|arc| !credentials_in(arc, user).is_empty())
 }
 
+/// Whether the client `arc` is signed in as `user`.
+pub fn signed_in_as(arc: usize, user: u64) -> bool {
+   !credentials_in(arc, user).is_empty()
+}
+
 /// The `Arc<String>` beside `user` in the client `arc`, which [`keep`] holds
 /// alive. Reads go through `read_memory`, so a field Discord swaps meanwhile
 /// fails the comparison instead of faulting.

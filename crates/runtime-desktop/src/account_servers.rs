@@ -229,9 +229,11 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
-/// Notes the account switched to, so its servers leave the list.
-pub fn switched(user: u64) {
-   if FRONT.swap(user, Ordering::AcqRel) != user {
+/// Notes the account switched to, so its servers leave the list. An unknown
+/// one is read from Discord's own record of the switch.
+pub fn switched(user: Option<u64>) {
+   let user = user.unwrap_or(0);
+   if FRONT.swap(user, Ordering::AcqRel) != user || user == 0 {
       KNOWN.lock().unwrap_or_else(PoisonError::into_inner).at = None;
       crate::server_list::invalidate();
    }
