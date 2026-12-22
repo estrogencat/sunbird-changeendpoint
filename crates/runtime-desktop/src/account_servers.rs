@@ -1832,15 +1832,14 @@ fn entries_of(db: &Path, user: u64) -> Option<Vec<Entry>> {
    }
    let folders = folders_of(db).unwrap_or_default();
    let placed: BTreeSet<u64> = folders.iter().flat_map(|folder| folder.guilds.iter().copied()).collect();
-   let mut loose: Vec<(u64, u64)> = servers
+   let loose = servers
       .iter()
       .filter(|(id, _)| !placed.contains(id))
-      .map(|(&id, &(joined, _))| (joined, id))
+      .map(|(&id, &(joined, _))| (id, joined))
       .collect();
-   loose.sort_unstable_by_key(|&(joined, _)| std::cmp::Reverse(joined));
-   let mut entries: Vec<Entry> = loose
+   let mut entries: Vec<Entry> = newest_first(loose, &order_of(db))
       .into_iter()
-      .filter_map(|(_, id)| Some(Entry::Server(servers.remove(&id)?.1)))
+      .filter_map(|id| Some(Entry::Server(servers.remove(&id)?.1)))
       .collect();
    for folder in folders {
       let mut inside: Vec<Server> = folder
@@ -1865,23 +1864,42 @@ fn entries_of(db: &Path, user: u64) -> Option<Vec<Entry>> {
    Some(entries)
 }
 
+/// The order Discord got the account's servers in.
+fn order_of(db: &Path) -> Vec<u64> {
+   phoenix_runtime::store::query(db, "SELECT v FROM meta WHERE k = 'guild_order'", &[])
+      .ok()
+      .and_then(|rows| serde_json::from_str::<Vec<String>>(rows.first("v")?.text()?).ok())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|id| id.parse().ok())
+      .collect()
+}
+
+/// `servers`, each with when it was joined, the way Discord lists the ones
+/// outside its saved order: the last it got on top. Ones not in `order` yet
+/// are the newest.
+fn newest_first(mut servers: Vec<(u64, u64)>, order: &[u64]) -> Vec<u64> {
+   servers.sort_by_key(|&(id, joined)| {
+      let at = order.iter().position(|&known| known == id).unwrap_or(usize::MAX);
+      std::cmp::Reverse((at, joined))
+   });
+   servers.into_iter().map(|(id, _)| id).collect()
+}
+
 /// `user`'s servers by id, with when each was joined.
 fn servers_of(db: &Path, user: u64) -> Option<BTreeMap<u64, (u64, Server)>> {
    #[derive(serde::Deserialize)]
    struct Guild {
       properties:   Properties,
-      #[serde(default)]
-      joined_at_ms: u64,
+      joined_at_ms: Option<u64>,
    }
    #[derive(serde::Deserialize)]
    struct Properties {
       #[serde(default)]
       name:         String,
       icon:         Option<String>,
-      #[serde(default)]
-      features:     Vec<String>,
-      #[serde(default)]
-      premium_tier: u8,
+      features:     Option<Vec<String>>,
+      premium_tier: Option<u8>,
    }
    let rows = phoenix_runtime::store::query(db, "SELECT k, v FROM guilds", &[])
       .inspect_err(|err| log::warn!("account servers: an account's servers: {err}"))
@@ -1902,8 +1920,11 @@ fn servers_of(db: &Path, user: u64) -> Option<BTreeMap<u64, (u64, Server)>> {
                .icon
                .filter(|hash| !hash.is_empty())
                .map(|hash| format!("{cdn}/icons/{id}/{hash}.png"));
-            let badge = badge_of(&guild.properties.features, guild.properties.premium_tier > 0);
-            Some((id, (guild.joined_at_ms, Server {
+            let badge = badge_of(
+               &guild.properties.features.unwrap_or_default(),
+               guild.properties.premium_tier.is_some_and(|tier| tier > 0),
+            );
+            Some((id, (guild.joined_at_ms.unwrap_or_default(), Server {
                id,
                name: guild.properties.name,
                icon,
@@ -1989,16 +2010,16 @@ fn unread_of(
          continue;
       };
       let server = notify.get(&guild).unwrap_or(&none);
-      let sees = || {
-         let overwrites = row
-            .get(6)
-            .and_then(Cell::text)
-            .and_then(|text| serde_json::from_str::<Vec<Overwrite>>(text).ok())
-            .unwrap_or_default();
-         access.get(&guild).is_none_or(|access| access.sees(guild, &overwrites))
-      };
+      let overwrites = row
+         .get(6)
+         .and_then(Cell::text)
+         .and_then(|text| serde_json::from_str::<Vec<Overwrite>>(text).ok())
+         .unwrap_or_default();
+      // Harmony also reports pings in channels the account can't open.
+      if access.get(&guild).is_some_and(|access| !access.sees(guild, &overwrites)) {
+         continue;
+      }
       let unread = int(row.get(2)).is_some_and(|unread| unread != 0)
-         && sees()
          && server.unread(id(row.get(1)), id(row.get(4)), levels.then(|| int(row.get(5)).unwrap_or(0)));
       let entry = found.entry(guild).or_default();
       entry.0 |= unread;
@@ -2960,6 +2981,14 @@ mod tests {
       initials,
       moved_past,
    };
+
+   #[test]
+   fn lists_the_newest_server_first() {
+      let servers = vec![(1, 90), (2, 10), (3, 30), (4, 0)];
+      assert_eq!(super::newest_first(servers.clone(), &[1, 2, 3, 4]), [4, 3, 2, 1]);
+      assert_eq!(super::newest_first(servers.clone(), &[2, 1]), [3, 4, 1, 2]);
+      assert_eq!(super::newest_first(servers, &[]), [1, 3, 2, 4]);
+   }
 
    #[test]
    fn a_server_has_the_letters_discord_gives_it() {
