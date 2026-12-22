@@ -1975,6 +1975,16 @@ pub fn send(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
+   // This goes past the hook that sends each account's requests to its server.
+   let authorization = merged
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .map(|(_, value)| value.as_str());
+   let url = match crate::servers::route(method, &url, authorization) {
+      crate::servers::Route::Keep => url,
+      crate::servers::Route::Rewrite(routed) => routed,
+      crate::servers::Route::Block => return Err(DiscordError::NoSession),
+   };
    outgoing::send(method, &url, merged, body)
 }
 
