@@ -1,17 +1,21 @@
 //! Switches to another signed-in account from Sunbird, through the switch the
-//! account switcher's event reaches, and opens one of its servers.
+//! account switcher's event reaches, and opens one of its servers or DMs.
 //!
 //! The switch needs the app's own context, so a request waits for the app's
 //! next render and runs there. Each account keeps its own workspace, and right
 //! after a switch Discord restores where the new one was, a place and then its
-//! channel. Sunbird opens the server in that restore's place, with the
-//! workspace's own select, so the first frame on the account already shows it.
+//! channel. Sunbird opens its own place instead, with the workspace's own
+//! selects, so the first frame on the account already shows it. An account last
+//! on the friends list restores nothing, so there the place opens once its
+//! workspace is drawn.
 
 use std::{
    ffi::c_void,
    ptr,
    sync::{
+      Mutex,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicBool,
          AtomicU64,
@@ -42,7 +46,9 @@ type OpenFn = unsafe extern "C" fn(*mut u8, u64, u64, usize, *mut c_void) -> usi
 const SWITCH_TAG: u64 = 1;
 /// The source byte the account switcher sends, which only analytics read.
 const SOURCE: u64 = 0;
-/// How long a server waits for the restore before opening by link.
+/// Discord's kind of place for Home, which DMs are in.
+const HOME_KIND: u64 = 0;
+/// How long a place waits for the account before opening by link.
 const FALL_BACK: Duration = Duration::from_millis(500);
 
 static RENDER: OnceLock<RenderFn> = OnceLock::new();
@@ -52,14 +58,48 @@ static SELECT_CHANNEL: OnceLock<SelectFn> = OnceLock::new();
 static OPEN: OnceLock<OpenFn> = OnceLock::new();
 /// The user to switch to at the next render, or 0.
 static PENDING: AtomicU64 = AtomicU64::new(0);
-/// The server to open once switched, or 0.
-static GUILD: AtomicU64 = AtomicU64::new(0);
-/// The server to open in the restore's place, or 0.
-static RESTORING: AtomicU64 = AtomicU64::new(0);
+/// What to open once switched.
+static WANTED: Mutex<Option<Place>> = Mutex::new(None);
+/// The switch whose place has not been settled yet.
+static ARRIVING: Mutex<Option<Arriving>> = Mutex::new(None);
+/// The workspace a select ran on last and its entity, and whether the drawn
+/// one's address was right for it, so it can be told from its first frame.
+static SELECTED: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+static DRAWN_RIGHT: AtomicBool = AtomicBool::new(false);
 /// The workspace whose restored channel is skipped, or 0.
 static SKIP_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 /// Set while the select runs, so its own opens go through.
 static SELECTING: AtomicBool = AtomicBool::new(false);
+
+/// A place on another account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+   Guild(u64),
+   Dm(u64),
+}
+
+impl Place {
+   /// Opens it the slow way, by its link.
+   fn follow(self) {
+      match self {
+         Self::Guild(guild) => crate::open_guild(guild),
+         Self::Dm(channel) => crate::open_dm(channel),
+      }
+   }
+}
+
+#[derive(Clone, Copy)]
+struct Arriving {
+   place:  Place,
+   /// The entity of the workspace on screen before the switch.
+   from:   usize,
+   /// Whether it was opened without waiting for a restore any longer.
+   opened: bool,
+}
+
+fn arriving() -> std::sync::MutexGuard<'static, Option<Arriving>> {
+   ARRIVING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = match crate::located::APP_SWITCH.get(ix) {
@@ -112,12 +152,12 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 }
 
 /// Switches to `user` at the app's next render, which a redraw brings, then
-/// opens `guild` when it isn't 0.
-pub fn request(user: u64, guild: u64) -> bool {
+/// opens `place`.
+pub fn request(user: u64, place: Place) -> bool {
    if user == 0 || SWITCH.get().is_none() {
       return false;
    }
-   GUILD.store(guild, Ordering::Release);
+   *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(place);
    PENDING.store(user, Ordering::Release);
    crate::accessories::invalidate_discord_windows();
    true
@@ -129,12 +169,14 @@ extern "C" fn render(out: *mut u8, app: *mut u8, window: *mut c_void, cx: *mut c
       && let Some(&switch) = SWITCH.get()
    {
       log::info!("app switch: switching to {user}");
-      let guild = GUILD.swap(0, Ordering::AcqRel);
-      if guild != 0 {
-         if SELECT_GUILD.get().is_some() {
-            RESTORING.store(guild, Ordering::Release);
-         }
-         fall_back(guild);
+      let place = WANTED.lock().unwrap_or_else(PoisonError::into_inner).take();
+      if let Some(place) = place {
+         *arriving() = Some(Arriving {
+            place,
+            from: crate::read_state::workspace_entity(),
+            opened: false,
+         });
+         fall_back(place);
       }
       let event = [SWITCH_TAG | SOURCE << 8, user];
       // SAFETY: the render hands its live app, window and context, which the
@@ -153,23 +195,124 @@ extern "C" fn render(out: *mut u8, app: *mut u8, window: *mut c_void, cx: *mut c
    unsafe { RENDER.wait()(out, app, window, cx) }
 }
 
-/// Opens `guild` the slow way when no restore took it in time, and stops
-/// skipping a restored channel that never came.
-fn fall_back(guild: u64) {
+/// Opens `place` the slow way when nothing did in time, and stops skipping a
+/// restored channel that never came.
+fn fall_back(place: Place) {
    std::thread::spawn(move || {
       std::thread::sleep(FALL_BACK);
       SKIP_CHANNEL.store(0, Ordering::Release);
-      let missed = SELECT_GUILD.get().is_none()
-         || RESTORING.compare_exchange(guild, 0, Ordering::AcqRel, Ordering::Acquire).is_ok();
+      let missed = arriving()
+         .take_if(|held| held.place == place)
+         .is_some_and(|held| !held.opened);
       if missed {
-         log::info!("app switch: no restore after the switch");
-         crate::open_guild(guild);
+         log::info!("app switch: the account didn't take its place in time");
+         place.follow();
       }
    });
 }
 
-/// The restore's place: the server opens there instead, through the
-/// workspace's own select.
+/// Opens `place` through the workspace's own selects, and whether they were
+/// found.
+///
+/// # Safety
+///
+/// `workspace` and `cx` are a live `Workspace` and its context, as a press in
+/// it hands them.
+unsafe fn go(workspace: *mut u8, place: Place, flag: usize, cx: *mut c_void) -> bool {
+   let (Some(&open), Some(&channel), Some(&guild)) =
+      (OPEN.get(), SELECT_CHANNEL.get(), SELECT_GUILD.get())
+   else {
+      return false;
+   };
+   log::info!("app switch: opening {place:?}");
+   SELECTING.store(true, Ordering::Release);
+   // SAFETY: as the caller promises. A DM opens the way Discord restores one:
+   // Home, which has no id, then its channel.
+   unsafe {
+      match place {
+         Place::Guild(id) => {
+            guild(workspace, id, cx);
+         },
+         Place::Dm(id) => {
+            open(workspace, HOME_KIND, 0, flag, cx);
+            channel(workspace, id, cx);
+         },
+      }
+   }
+   SELECTING.store(false, Ordering::Release);
+   true
+}
+
+/// The entity `cx`, a workspace's context, is of.
+///
+/// # Safety
+///
+/// `cx` is null or a live `Context<Workspace>`: the app, then the entity's id.
+const unsafe fn entity_of(cx: *const c_void) -> usize {
+   // SAFETY: as the caller promises.
+   if cx.is_null() { 0 } else { unsafe { cx.cast::<usize>().add(1).read_unaligned() } }
+}
+
+/// Notes a workspace being drawn, and opens the place of a switch to it that
+/// restored nothing, once this frame is through.
+///
+/// # Safety
+///
+/// `cx` is the live `Context<Workspace>` of the render, and `workspace` what it
+/// was given for its workspace, which is only used once a select had the same.
+pub unsafe fn drawn(workspace: usize, cx: *const c_void) {
+   // SAFETY: as the caller promises.
+   let entity = unsafe { entity_of(cx) };
+   let selected = *SELECTED.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some((held, address)) = selected
+      && held == entity
+   {
+      let right = address == workspace;
+      if DRAWN_RIGHT.swap(right, Ordering::AcqRel) != right {
+         log::info!("app switch: a drawn workspace is known by its address: {right}");
+      }
+   }
+   let waits = arriving().is_some_and(|held| !held.opened && held.from != entity);
+   if !waits || !DRAWN_RIGHT.load(Ordering::Acquire) {
+      return;
+   }
+   crate::redraw::with_app(Box::new(move |app| {
+      // SAFETY: the live App of an update on the UI thread.
+      let Some(mut context) = (unsafe { crate::read_state::workspace(app) }) else {
+         return;
+      };
+      if context[1] != entity {
+         return;
+      }
+      let place = arriving().as_mut().filter(|held| !held.opened).map(|held| {
+         held.opened = true;
+         held.place
+      });
+      if let Some(place) = place {
+         // SAFETY: the workspace lives, as its context was just made for it,
+         // at the address its own render had, and nothing else updates it here.
+         unsafe {
+            go(ptr::with_exposed_provenance_mut(workspace), place, 0, (&raw mut context).cast());
+         }
+         crate::accessories::invalidate_discord_windows();
+      }
+   }));
+}
+
+/// Notes where the workspace of `cx` is.
+///
+/// # Safety
+///
+/// As [`entity_of`].
+unsafe fn selected(workspace: *mut u8, cx: *const c_void) -> usize {
+   // SAFETY: as the caller promises.
+   let entity = unsafe { entity_of(cx) };
+   *SELECTED.lock().unwrap_or_else(PoisonError::into_inner) =
+      Some((entity, workspace.expose_provenance()));
+   entity
+}
+
+/// The restore's place: the wanted one opens there instead.
 unsafe extern "C" fn open(
    workspace: *mut u8,
    kind: u64,
@@ -179,26 +322,24 @@ unsafe extern "C" fn open(
 ) -> usize {
    // The jump is written just before `OPEN` is set, all before Discord runs.
    let original = *OPEN.wait();
-   if !SELECTING.load(Ordering::Acquire)
-      && let Some(select) = SELECT_GUILD.get()
-   {
-      let guild = RESTORING.swap(0, Ordering::AcqRel);
-      if guild != 0 {
-         log::info!("app switch: opening {guild}");
-         SELECTING.store(true, Ordering::Release);
-         // SAFETY: the open hands its live workspace and context, which the
-         // select takes as a press on a server hands them.
-         let opened = unsafe { select(workspace, guild, cx) };
-         SELECTING.store(false, Ordering::Release);
+   // SAFETY: the open hands its live context.
+   unsafe { selected(workspace, cx) };
+   if !SELECTING.load(Ordering::Acquire) {
+      let arrived = arriving().take();
+      // SAFETY: the open hands its live workspace and context.
+      if let Some(held) = arrived
+         && unsafe { go(workspace, held.place, flag, cx) }
+      {
          SKIP_CHANNEL.store(workspace.addr(), Ordering::Release);
-         return opened;
+         return 0;
       }
    }
    // SAFETY: the trampoline runs the original open with its arguments.
    unsafe { original(workspace, kind, id, flag, cx) }
 }
 
-/// Skips the restore's channel on the workspace the server opened on.
+/// Skips the restore's channel on the workspace the wanted place opened on, or
+/// opens it there when the channel is all there is to restore, as in a DM.
 unsafe extern "C" fn select_channel(workspace: *mut u8, channel: u64, cx: *mut c_void) -> usize {
    // The jump is written just before `SELECT_CHANNEL` is set, all before
    // Discord runs.
@@ -208,6 +349,17 @@ unsafe extern "C" fn select_channel(workspace: *mut u8, channel: u64, cx: *mut c
       .is_ok()
    {
       return 0;
+   }
+   // SAFETY: the select hands its live context.
+   let entity = unsafe { selected(workspace, cx) };
+   if !SELECTING.load(Ordering::Acquire) {
+      let arrived = arriving().take_if(|held| !held.opened && held.from != entity);
+      // SAFETY: the select hands its live workspace and context.
+      if let Some(held) = arrived
+         && unsafe { go(workspace, held.place, 0, cx) }
+      {
+         return 0;
+      }
    }
    // SAFETY: the trampoline runs the original select with its arguments.
    unsafe { original(workspace, channel, cx) }

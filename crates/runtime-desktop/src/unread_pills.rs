@@ -64,7 +64,7 @@ static FOUND: OnceLock<Found> = OnceLock::new();
 static HEIGHTS: OnceLock<HeightTable> = OnceLock::new();
 /// The entry each part of the other accounts' servers is drawn with, and
 /// whether before it, as `index << 1 | before`, or `usize::MAX`.
-static SECTION: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
+static SECTION: [AtomicUsize; 3] = [const { AtomicUsize::new(usize::MAX) }; 3];
 
 /// A pill: the entry it scrolls to, how far into it, its height and whether
 /// it is shown, which reads 2 for no pill.
@@ -247,6 +247,30 @@ pub unsafe fn grow(list: *const u8, count: usize, part: Part, by: f32) -> bool {
    true
 }
 
+/// Scrolls the list along with what is on screen after [`grow`], when `part`
+/// is above it.
+///
+/// # Safety
+///
+/// As [`shown`].
+pub unsafe fn follow(rail: *const u8, part: Part, by: f32) {
+   if by == 0.0 {
+      return;
+   }
+   // SAFETY: as the caller promises, `grow` having checked the entry.
+   unsafe {
+      let Some((carrier, _)) = carrier(part) else {
+         return;
+      };
+      let (Some(top), Some(now)) = (top_of(rail, carrier), scrolled(rail)) else {
+         return;
+      };
+      if now > top {
+         scroll_to(rail, (now + f64::from(by)).max(0.0));
+      }
+   }
+}
+
 /// How far the list is scrolled, read without borrowing its state.
 ///
 /// # Safety
@@ -327,18 +351,51 @@ pub unsafe fn place(rail: *const u8, part: Part, height: f64) -> Option<(f64, f6
       let list = rail.offset(found.field);
       let top = (found.item_top)(list, carrier);
       let end = (found.item_top)(list, carrier + 1);
-      if end - top < own_height(part).mul_add(zoom, height + gap) {
+      let (over, under) = shared(part);
+      if end - top < (own_height(part) + over + under).mul_add(zoom, height + gap) {
          return None;
       }
-      Some((if before { top + gap } else { end - height }, shown(rail)?))
+      let start = if before { over.mul_add(zoom, top + gap) } else { under.mul_add(-zoom, end - height) };
+      Some((start, shown(rail)?))
    }
+}
+
+/// How much of the entry `part` is drawn with goes to the other parts drawn
+/// with it on the same side, over and under it, and to those on its other side
+/// as if they were on the far end.
+fn shared(part: Part) -> (f64, f64) {
+   // from the top, as `server_list` puts them.
+   const ORDER: [Part; 3] = [Part::Dms, Part::Above, Part::Below];
+   let place = |part: Part| ORDER.iter().position(|&held| held == part);
+   let Some((carrier, before)) = carrier(part) else {
+      return (0.0, 0.0);
+   };
+   let (mut over, mut under) = (0.0, 0.0);
+   for other in ORDER {
+      let height = f64::from(account_servers::tall(other));
+      let Some((at, first)) = self::carrier(other) else {
+         continue;
+      };
+      if other == part || at != carrier || height <= 0.0 {
+         continue;
+      }
+      let room = height + f64::from(account_servers::gap());
+      // a part on the entry's other side takes room, but moves nothing here.
+      let is_over = if first == before { place(other) < place(part) } else { !before };
+      if is_over {
+         over += room;
+      } else {
+         under += room;
+      }
+   }
+   (over, under)
 }
 
 /// The least the entry `part` is drawn with takes by itself: Home's divider,
 /// or a button.
 const fn own_height(part: Part) -> f64 {
    match part {
-      Part::Above => 0.0,
+      Part::Above | Part::Dms => 0.0,
       Part::Below => 30.0,
    }
 }
@@ -354,6 +411,7 @@ pub unsafe fn squeezed(rail: *const u8, part: Part, height: f64) -> bool {
    let Some((carrier, _)) = carrier(part) else {
       return false;
    };
+   let (over, under) = shared(part);
    // SAFETY: as the caller promises, with the entry after it inside the list.
    unsafe {
       if carrier + 1 >= crate::folder_column::entries(rail) {
@@ -369,7 +427,7 @@ pub unsafe fn squeezed(rail: *const u8, part: Part, height: f64) -> bool {
       };
       top < scrolled + shown
          && end > scrolled
-         && end - top < (own_height(part) - 2.0).mul_add(zoom, height)
+         && end - top < (own_height(part) + over + under - 2.0).mul_add(zoom, height)
    }
 }
 
@@ -406,7 +464,7 @@ unsafe fn point(out: *mut u8, rail: *mut u8) {
    }
    let zoom = f64::from(account_servers::zoom());
    let tile_px = TILE_PX * zoom;
-   for part in [Part::Below, Part::Above] {
+   for part in [Part::Below, Part::Above, Part::Dms] {
       let section = SECTION[part as usize].load(Ordering::Acquire);
       let Some((height, pinged)) = account_servers::pinged(part) else {
          continue;
@@ -433,7 +491,8 @@ unsafe fn point(out: *mut u8, rail: *mut u8) {
          unsafe {
             let pill = out.add(slot * PILL_SIZE);
             // what is below the view is nearest in the part above Discord's
-            // own servers, and what is above it in the part below them.
+            // own servers, and what is above it in the part below them. the
+            // DMs are over them all.
             let farther = (slot == 1) == (part == Part::Below);
             if farther && pill.add(SHOWN_AT).read() != NO_PILL {
                continue;

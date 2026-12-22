@@ -1,11 +1,11 @@
 //! Plugin buttons under Home in the server list, for
-//! `phoenix.ui.addServerListButton`, and the other accounts' servers after
-//! its last server.
+//! `phoenix.ui.addServerListButton`, and the other accounts' servers and
+//! unread DMs around its own.
 //!
 //! A detour on the function that draws the list's entries puts the buttons in
 //! a column under Home's, the first entry, and the other accounts' servers in
 //! one with the entry before the first server and one with the entry after the
-//! last. The list keeps the height it measured for each entry, so when the
+//! last. Their DMs go over the servers, in the first of those. The list keeps the height it measured for each entry, so when the
 //! buttons come or go, the list's render first has it measure them all again.
 
 use std::{
@@ -221,12 +221,12 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    // The jump is written just before `HEIGHTS` is set, all before Discord
    // runs.
    let heights = HEIGHTS.wait();
-   let mut placed = [None; 2];
+   let mut placed = [None; 3];
    let mut fresh = false;
    if !rail.is_null() {
       // SAFETY: Discord hands its live `Rail`.
       let begun = unsafe { account_servers::begin(rail) };
-      let grown = Part::BOTH.map(account_servers::grown);
+      let grown = Part::ALL.map(account_servers::grown);
       let mut forget = REMEASURE.swap(false, Ordering::AcqRel) || begun != Begun::Same;
       fresh = begun == Begun::Fresh;
       // SAFETY: the `Rail` is live. `remeasure` panics on a held borrow, so a
@@ -239,10 +239,13 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
                crate::rail_anchor::note(rail);
             }
             forget = forget
-               || !Part::BOTH
-                  .into_iter()
-                  .zip(grown)
-                  .all(|(part, by)| crate::unread_pills::grow(field, count, part, by))
+               || !Part::ALL.into_iter().zip(grown).all(|(part, by)| {
+                  let grew = crate::unread_pills::grow(field, count, part, by);
+                  if grew && part == Part::Dms {
+                     crate::unread_pills::follow(rail, part, by);
+                  }
+                  grew
+               })
                || cramped(rail);
             if forget {
                if fresh {
@@ -258,7 +261,7 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
             }
             crate::rail_anchor::pull(rail, forget);
             if !forget {
-               placed = Part::BOTH.map(|part| account_servers::place(rail, part));
+               placed = Part::ALL.map(|part| account_servers::place(rail, part));
             }
          } else if forget || grown.iter().any(|&by| by != 0.0) {
             REMEASURE.store(true, Ordering::Release);
@@ -281,7 +284,7 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    if !rail.is_null() && unsafe { unborrowed(rail, heights.list) } {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
          crate::rail_anchor::catch_up(rail);
-         account_servers::placed(Part::BOTH.map(|part| account_servers::place(rail, part)));
+         account_servers::placed(Part::ALL.map(|part| account_servers::place(rail, part)));
       }));
    }
    if crate::folder_column::ready() {
@@ -411,6 +414,9 @@ extern "C" fn item(
          below: crate::unread_pills::carrier(Part::Below)
             .filter(|&(at, _)| at == index)
             .map(|(_, before)| before),
+         dms:   crate::unread_pills::carrier(Part::Dms)
+            .filter(|&(at, _)| at == index && account_servers::tall(Part::Dms) > 0.0)
+            .map(|(_, before)| before),
       };
       if home || sections.any() {
          let app = app_of(a7 as *const usize);
@@ -439,15 +445,17 @@ fn app_of(cx: *const usize) -> *mut c_void {
 }
 
 /// Which of the other accounts' servers an entry is drawn with: the accounts
-/// above the one on screen after it, and those below before or after it.
+/// above the one on screen after it, and those below before or after it, as
+/// are the DMs.
 struct Sections {
    above: bool,
    below: Option<bool>,
+   dms:   Option<bool>,
 }
 
 impl Sections {
    const fn any(&self) -> bool {
-      self.above || self.below.is_some()
+      self.above || self.below.is_some() || self.dms.is_some()
    }
 }
 
@@ -509,6 +517,9 @@ fn decorate(sret: *mut RawAnyElement, home: bool, sections: &Sections, window: *
       Some(section) => push_div(column, section),
       None => column,
    };
+   if sections.dms == Some(true) {
+      column = part(column, Part::Dms);
+   }
    if sections.below == Some(true) {
       column = part(column, Part::Below);
    }
@@ -516,6 +527,9 @@ fn decorate(sret: *mut RawAnyElement, home: bool, sections: &Sections, window: *
       // SAFETY: puts back the element read above, which nothing took.
       unsafe { ptr::write(sret, entry) };
       return;
+   }
+   if sections.dms == Some(false) {
+      column = part(column, Part::Dms);
    }
    if sections.above {
       column = part(column, Part::Above);

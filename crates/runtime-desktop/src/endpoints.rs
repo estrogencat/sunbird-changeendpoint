@@ -149,12 +149,20 @@ pub fn media_url(url: &str) -> Option<String> {
 
 /// The signed-in account a user image belongs to. The account switcher shows
 /// every account's avatar while another one is on screen, and the server list
-/// every account's servers.
+/// every account's servers and unread DMs.
 fn signed_in_owner(url: &str) -> Option<servers::Identity> {
    let path = url.strip_prefix("https://cdn.discordapp.com/")?;
    let mut parts = path.split('/');
    let user = match parts.next()? {
-      "avatars" | "banners" => parts.next()?,
+      kind @ ("avatars" | "banners" | "channel-icons") => {
+         let id = parts.next()?;
+         let own = id.parse().ok().and_then(servers::identity_of_user);
+         if own.is_none() && kind != "banners" {
+            let user = crate::account_dms::picture_owner(id.parse().ok()?)?;
+            return Some(servers::identity_of_user(user).unwrap_or(servers::Identity::Discord));
+         }
+         id
+      },
       "guilds" => parts.nth(2)?,
       "icons" => {
          let guild = parts.next()?.parse().ok()?;

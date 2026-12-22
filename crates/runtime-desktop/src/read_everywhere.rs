@@ -18,7 +18,7 @@ use phoenix_runtime::{Control, fetch::Request};
 use serde_json::json;
 
 use crate::{
-   account_servers, clients, read_state, relay,
+   account_dms, account_servers, clients, read_state, relay,
    servers::{self, Identity},
 };
 
@@ -80,24 +80,38 @@ pub fn run() {
 
 /// Reads one server of an account that isn't on screen.
 pub fn read_server(user: u64, guild: u64) {
+   read_one(user, "Couldn't mark this server as read", move || {
+      let (_, accounts) = account_servers::signed_in()?;
+      let (_, db) = accounts.iter().find(|(held, _)| *held == user)?;
+      account_servers::unread_channels(db, user, true)?.remove(&guild)
+   });
+}
+
+/// Reads one DM of an account that isn't on screen.
+pub fn read_dm(user: u64, channel: u64) {
+   read_one(user, "Couldn't mark this DM as read", move || {
+      Some(vec![(channel, account_dms::newest(user, channel)?)])
+   });
+}
+
+/// Reads the channels `unread` finds as `user`, each up to a message, or says
+/// `failed`.
+fn read_one(
+   user: u64,
+   failed: &'static str,
+   unread: impl FnOnce() -> Option<Vec<(u64, u64)>> + Send + 'static,
+) {
    let spawned = thread::Builder::new()
-      .name("sunbird-read-server".to_owned())
+      .name("sunbird-read-one".to_owned())
       .spawn(move || {
-         let Some((_, accounts)) = account_servers::signed_in() else {
+         let Some(channels) = unread() else {
             return;
          };
-         let unread = accounts
-            .iter()
-            .find(|(held, _)| *held == user)
-            .and_then(|(_, db)| account_servers::unread_channels(db, user, true))
-            .and_then(|mut unread| unread.remove(&guild));
-         let Some(channels) = unread else {
-            return;
-         };
-         if let Err(err) = acknowledge(user, &BTreeMap::from([(guild, channels)])) {
-            log::warn!("read everywhere: a server of account {user}: {err}");
-            phoenix_ui_desktop::toast("Couldn't mark this server as read");
+         if let Err(err) = acknowledge(user, &BTreeMap::from([(0, channels)])) {
+            log::warn!("read everywhere: a server or DM of account {user}: {err}");
+            phoenix_ui_desktop::toast(failed);
          }
+         account_dms::reread();
       });
    if let Err(err) = spawned {
       log::warn!("read everywhere: {err}");

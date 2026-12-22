@@ -3970,6 +3970,7 @@ unsafe extern "C" fn overlay_render_detour(
       unsafe {
          crate::redraw::observe_app(app);
          crate::read_state::observe_workspace(cx);
+         crate::app_switch::drawn(a1, cx);
       }
       app
    };

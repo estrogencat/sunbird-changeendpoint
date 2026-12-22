@@ -354,6 +354,72 @@ fn decoration_sku(decoration: &Map<String, Value>) -> Option<String> {
    u64::from_str_radix(hex, 16).ok().map(|id| (id | 1 << 60).to_string())
 }
 
+/// `Channel.type` of a DM and a group.
+const DMS: [u64; 2] = [1, 3];
+
+/// Spacebar only counts the messages in a DM that mention the account, where
+/// Discord counts them all and Phoenix marks a DM by that count. One left
+/// unread gets a count of one, as READY doesn't say how many there are.
+fn unread_dms(data: &mut Value) {
+   let id = |value: &Value, key: &str| match value.get(key)? {
+      Value::String(id) => id.parse::<u64>().ok(),
+      id => id.as_u64(),
+   };
+   let list = |value: &Value| match value {
+      Value::Array(items) => items.clone(),
+      value => value.get("entries").and_then(Value::as_array).cloned().unwrap_or_default(),
+   };
+   let muted: Vec<u64> = data
+      .get("user_guild_settings")
+      .map(list)
+      .unwrap_or_default()
+      .iter()
+      .filter(|settings| settings.get("guild_id").is_none_or(Value::is_null))
+      .filter_map(|settings| settings.get("channel_overrides")?.as_array())
+      .flatten()
+      .filter(|channel| channel.get("muted").and_then(Value::as_bool) == Some(true))
+      .filter_map(|channel| id(channel, "channel_id"))
+      .collect();
+   let newest: Vec<(u64, u64)> = data
+      .get("private_channels")
+      .and_then(Value::as_array)
+      .into_iter()
+      .flatten()
+      .filter(|channel| id(channel, "type").is_some_and(|kind| DMS.contains(&kind)))
+      .filter_map(|channel| Some((id(channel, "id")?, id(channel, "last_message_id")?)))
+      .filter(|(channel, _)| !muted.contains(channel))
+      .collect();
+   let states = match data.get_mut("read_state") {
+      Some(Value::Array(states)) => states,
+      Some(Value::Object(held)) => match held.get_mut("entries") {
+         Some(Value::Array(states)) => states,
+         _ => return,
+      },
+      _ => return,
+   };
+   for (channel, newest) in newest {
+      let state = states.iter_mut().find(|state| {
+         id(state, "id") == Some(channel) && id(state, "read_state_type").unwrap_or(0) == 0
+      });
+      match state {
+         Some(Value::Object(state)) => {
+            let read = state.get("last_message_id").and_then(Value::as_str);
+            let read = read.and_then(|read| read.parse::<u64>().ok()).unwrap_or(0);
+            let counted = state.get("mention_count").and_then(Value::as_u64).unwrap_or(0);
+            if newest > read && counted == 0 {
+               state.insert("mention_count".to_owned(), Value::from(1));
+            }
+         },
+         // it was never opened, so there is nothing about it.
+         _ => states.push(serde_json::json!({
+            "id": channel.to_string(),
+            "last_message_id": "0",
+            "mention_count": 1,
+         })),
+      }
+   }
+}
+
 fn each(data: &mut Value, key: &str, fix: fn(&mut Value) -> bool) {
    if let Some(Value::Array(items)) = data.get_mut(key) {
       for item in items {
@@ -408,6 +474,7 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
             crate::tweaks::account(user, tweaks);
          }
          each(&mut payload.d, "relationships", relationship);
+         unread_dms(&mut payload.d);
          decorations(&mut payload.d);
       },
       Some("GUILD_CREATE") => {
@@ -528,6 +595,16 @@ mod tests {
       assert_eq!(recipients[1]["avatar_decoration_data"]["sku_id"], "1144058844004233369");
       let friend = br#"{"t":"RELATIONSHIP_ADD","s":2,"op":0,"d":{"id":"2","type":1,"is_spam_request":false}}"#;
       assert!(dispatch(friend, OFF).is_none());
+   }
+
+   #[test]
+   fn counts_unread_dms() {
+      let frame = br#"{"t":"READY","s":1,"op":0,"d":{"guilds":[],"private_channels":[{"id":"1","type":1,"last_message_id":"20"},{"id":"2","type":1,"last_message_id":"20"},{"id":"3","type":3,"last_message_id":"20"},{"id":"4","type":1,"last_message_id":"20"},{"id":"5","type":1,"last_message_id":"20"},{"id":"6","type":1,"last_message_id":null}],"read_state":{"entries":[{"id":"1","last_message_id":"10","mention_count":0},{"id":"2","last_message_id":"20","mention_count":0},{"id":"3","last_message_id":"10","mention_count":4},{"id":"4","last_message_id":"10","mention_count":0},{"id":"9","last_message_id":"10","mention_count":0}],"partial":false},"user_guild_settings":{"entries":[{"guild_id":null,"channel_overrides":[{"channel_id":"4","muted":true}]}]}}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      let states = out["d"]["read_state"]["entries"].as_array().unwrap();
+      let counts: Vec<_> = states.iter().map(|state| (&state["id"], &state["mention_count"])).collect();
+      let expected = serde_json::json!([["1", 1], ["2", 0], ["3", 4], ["4", 0], ["9", 0], ["5", 1]]);
+      assert_eq!(serde_json::to_value(counts).unwrap(), expected);
    }
 
    #[test]

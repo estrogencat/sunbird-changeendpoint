@@ -93,6 +93,14 @@ pub unsafe fn workspace(app: *mut c_void) -> Option<Context> {
    unsafe { crate::redraw::is_entity_live(app, (&raw const context[1]).cast()) }.then_some(context)
 }
 
+/// The entity id of the workspace drawn last, or 0.
+pub fn workspace_entity() -> usize {
+   WORKSPACE
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .map_or(0, |context| context[1])
+}
+
 /// Runs Mark As Read for each of `guilds` on Discord's UI thread, which
 /// acks them the way the menu row does, and returns once Discord's ack went
 /// through.

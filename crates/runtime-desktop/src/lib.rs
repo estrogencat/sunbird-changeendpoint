@@ -5,6 +5,7 @@
 #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
 
 mod accessories;
+mod account_dms;
 mod account_limit;
 mod account_pings;
 mod account_servers;
@@ -2716,4 +2717,8 @@ pub fn open_profile(id: u64) {
 /// Opens server `id` on the account on screen, off the UI thread as above.
 pub fn open_guild(id: u64) {
    std::thread::spawn(move || open_url(&format!("discord://-/channels/{id}")));
+}
+
+pub fn open_dm(channel: u64) {
+   std::thread::spawn(move || open_url(&format!("discord://-/channels/@me/{channel}")));
 }

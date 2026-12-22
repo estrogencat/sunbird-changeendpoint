@@ -119,6 +119,8 @@ const FOLDER_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 
                           fill=\"#ffffff\" d=\"M2 6.5A2.5 2.5 0 0 1 4.5 4h4.3a2 2 0 0 1 1.4.6L12 \
                           6.4h7.5A2.5 2.5 0 0 1 22 8.9v8.6a2.5 2.5 0 0 1-2.5 2.5h-15A2.5 2.5 0 0 \
                           1 2 17.5Z\"/></svg>";
+/// How wide a tooltip's text gets before it wraps.
+const TIP_WIDTH: f32 = 190.0;
 /// Discord's server badge in a tooltip.
 const TIP_BADGE_PX: f32 = 18.0;
 
@@ -164,15 +166,19 @@ struct Account {
    entries: Vec<Entry>,
 }
 
-/// The accounts above the one on screen, and those below it.
+/// The servers of the accounts above the one on screen, and of those below it,
+/// and the unread DMs of them all.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Part {
    Above,
    Below,
+   Dms,
 }
 
 impl Part {
+   /// The parts with servers.
    pub const BOTH: [Self; 2] = [Self::Above, Self::Below];
+   pub const ALL: [Self; 3] = [Self::Above, Self::Below, Self::Dms];
 }
 
 /// A server or folder of an account, by its place among them.
@@ -228,7 +234,7 @@ static SHOWN: Mutex<Shown> = Mutex::new(Shown {
    switched: None,
 });
 /// The entries the parts could go with, as the list was last seen.
-static AROUND: Mutex<[Carrier; 2]> = Mutex::new([None; 2]);
+static AROUND: Mutex<[Carrier; 3]> = Mutex::new([None; 3]);
 /// Since when the list has no servers, which a new one has none of at first.
 static EMPTY: Mutex<Option<Instant>> = Mutex::new(None);
 /// Whether the list drawn is in its first frame.
@@ -236,7 +242,7 @@ static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 /// The server pressed last, which opens with a switch to its account.
 static PRESSED: Mutex<Option<(Spot, Instant)>> = Mutex::new(None);
 /// How far from the list's end the entry carrying each part is.
-static CARRIERS: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
+static CARRIERS: [AtomicUsize; 3] = [const { AtomicUsize::new(usize::MAX) }; 3];
 /// Whether the account on screen has servers for the others to go around.
 static HAS_TILES: AtomicBool = AtomicBool::new(true);
 /// The account last switched to, 0 before any switch.
@@ -249,7 +255,7 @@ static RELEASES: AtomicBool = AtomicBool::new(false);
 /// The folders opened in place, by key.
 static OPEN: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// What each part's tiles drawn last open, by the index their press carries.
-static TILES: Mutex<[Vec<Target>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static TILES: Mutex<[Vec<Target>; 3]> = Mutex::new([const { Vec::new() }; 3]);
 /// The tile under the pointer, by the tiles' mouse-move listeners.
 static HOVER: Mutex<Option<Target>> = Mutex::new(None);
 /// Discord's zoom and the list's width at 100%, as `f32` bits, which the same
@@ -261,7 +267,7 @@ static ZOOM_READ: AtomicBool = AtomicBool::new(false);
 static PIXELS: AtomicU32 = AtomicU32::new(0);
 static RAIL: AtomicU32 = AtomicU32::new(0);
 /// Where the list has each part, once it measured it.
-static PLACE: Mutex<[Option<Place>; 2]> = Mutex::new([None; 2]);
+static PLACE: Mutex<[Option<Place>; 3]> = Mutex::new([None; 3]);
 static MOVES: OnceLock<MouseMove> = OnceLock::new();
 
 /// Where these servers start in the list, how much of it is on screen and how
@@ -286,7 +292,7 @@ struct Motion {
    /// When the frame being drawn began, so all of it agrees.
    frame:   Option<Instant>,
    /// How tall the list has each part.
-   heights: [Option<f32>; 2],
+   heights: [Option<f32>; 3],
    folders: BTreeMap<u64, Tween>,
    pills:   BTreeMap<Target, [Tween; 2]>,
    faces:   BTreeMap<Target, Tween>,
@@ -294,7 +300,7 @@ struct Motion {
 
 static MOTION: Mutex<Motion> = Mutex::new(Motion {
    frame:   None,
-   heights: [None; 2],
+   heights: [None; 3],
    folders: BTreeMap::new(),
    pills:   BTreeMap::new(),
    faces:   BTreeMap::new(),
@@ -303,14 +309,23 @@ static MOTION: Mutex<Motion> = Mutex::new(Motion {
 struct Tip {
    label: String,
    badge: Option<Badge>,
-   muted: bool,
+   below: Option<Note>,
 }
 
-/// A tile, on another account's server or folder.
+/// The line under a tooltip's name.
+#[derive(Clone, Copy)]
+enum Note {
+   Muted,
+   /// The account something is on.
+   Account(u64),
+}
+
+/// A tile, on another account's server, folder or DM.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Target {
    Server { user: u64, guild: u64 },
    Folder(u64),
+   Dm { user: u64, channel: u64 },
 }
 
 /// What a row of a menu does.
@@ -318,9 +333,11 @@ pub enum Target {
 pub enum Action {
    /// Opens the server with `user`, or where it is without a switch.
    Open { user: Option<u64>, guild: u64 },
+   OpenDm { user: u64, channel: u64 },
    Copy(u64),
    /// Marks an account's server read.
    Read { user: u64, guild: u64 },
+   ReadDm { user: u64, channel: u64 },
    Folder(u64),
    /// Moves an account's servers past the account above or below.
    Move { user: u64, up: bool },
@@ -382,6 +399,7 @@ pub fn switched(user: Option<u64>) {
    let user = user.unwrap_or(0);
    if FRONT.swap(user, Ordering::AcqRel) != user || user == 0 {
       KNOWN.lock().unwrap_or_else(PoisonError::into_inner).at = None;
+      crate::account_dms::reread();
       crate::server_list::invalidate();
    }
 }
@@ -424,9 +442,14 @@ pub fn drawn() -> bool {
 pub unsafe fn begin(rail: *const u8) -> Begun {
    take_read();
    refresh();
-   MOTION.lock().unwrap_or_else(PoisonError::into_inner).frame = Some(Instant::now());
+   let now = Instant::now();
+   MOTION.lock().unwrap_or_else(PoisonError::into_inner).frame = Some(now);
    let zoomed = read_zoom();
    let fresh = shows(rail.addr());
+   crate::account_dms::step(shown_account(), now, fresh);
+   if crate::account_dms::moving(now) {
+      crate::server_list::invalidate();
+   }
    FIRST_FRAME.store(fresh, Ordering::Relaxed);
    if fresh {
       *EMPTY.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -444,7 +467,7 @@ pub unsafe fn begin(rail: *const u8) -> Begun {
 
 /// Has the parts drawn with `carriers`, and whether those are others than
 /// before.
-fn carry(mut carriers: [Carrier; 2]) -> bool {
+fn carry(mut carriers: [Carrier; 3]) -> bool {
    /// How long an account may take to show its servers.
    const LOADING: Duration = Duration::from_millis(300);
    *AROUND.lock().unwrap_or_else(PoisonError::into_inner) = carriers;
@@ -453,7 +476,7 @@ fn carry(mut carriers: [Carrier; 2]) -> bool {
    if carriers[0].is_some() {
       *empty = None;
    } else if empty.get_or_insert_with(Instant::now).elapsed() < LOADING {
-      carriers[1] = None;
+      carriers = [None; 3];
       crate::server_list::invalidate();
    } else {
       tiles = false;
@@ -461,8 +484,9 @@ fn carry(mut carriers: [Carrier; 2]) -> bool {
    drop(empty);
    HAS_TILES.store(tiles, Ordering::Relaxed);
    let mut moved = false;
-   for (part, carrier) in Part::BOTH.into_iter().zip(carriers) {
-      let carrier = carrier.filter(|_| tall(part) > 0.0);
+   for (part, carrier) in Part::ALL.into_iter().zip(carriers) {
+      // a DM comes and goes without the whole list measured again.
+      let carrier = carrier.filter(|_| part == Part::Dms || tall(part) > 0.0);
       crate::unread_pills::carried(part, carrier.map(|(at, before, _)| (at, before)));
       let from_end = carrier.map_or(usize::MAX, |(.., from_end)| from_end);
       let was = CARRIERS[part as usize].swap(from_end, Ordering::AcqRel);
@@ -472,8 +496,9 @@ fn carry(mut carriers: [Carrier; 2]) -> bool {
 }
 
 /// The entry each part goes with, whether before it, and how far that is from
-/// the list's end, as a dm above them shifts every index. Without servers of
-/// its own, the others' go under Home.
+/// the list's end, as a dm above them shifts every index. The DMs go before
+/// the divider over the servers, which Discord's own are right above. Without
+/// servers of its own, the others' go under Home.
 ///
 /// Discord gives the entries of servers and folders a height of its own, so
 /// only the ones around them make room for more.
@@ -481,16 +506,17 @@ fn carry(mut carriers: [Carrier; 2]) -> bool {
 /// # Safety
 ///
 /// As [`begin`].
-unsafe fn carriers(rail: *const u8) -> [Carrier; 2] {
+unsafe fn carriers(rail: *const u8) -> [Carrier; 3] {
+   const HOME: (usize, bool, usize) = (0, false, usize::MAX - 1);
    // SAFETY: as the caller promises.
    let (first, after) = unsafe {
       (crate::folder_column::first_tile(rail), crate::folder_column::after_tiles(rail))
    };
+   let above = first.and_then(|(at, count)| Some((at.checked_sub(1)?, count - at + 1)));
    [
-      first.and_then(|(at, count)| Some((at.checked_sub(1)?, false, count - at + 1))),
-      Some(after.map_or((0, false, usize::MAX - 1), |(at, before, count)| {
-         (at, before, count - at)
-      })),
+      above.map(|(at, from_end)| (at, false, from_end)),
+      Some(after.map_or(HOME, |(at, before, count)| (at, before, count - at))),
+      Some(above.map_or(HOME, |(at, from_end)| (at, at > 0, from_end))),
    ]
 }
 
@@ -543,7 +569,7 @@ fn press_noted(user: u64, guild: u64) {
 ///
 /// As [`crate::unread_pills::place`].
 pub unsafe fn squeezed(rail: *const u8) -> bool {
-   Part::BOTH.into_iter().any(|part| {
+   Part::ALL.into_iter().any(|part| {
       let height = tall(part);
       // SAFETY: as the caller promises.
       height > 0.0
@@ -637,6 +663,9 @@ pub unsafe fn match_folders(rail: *mut u8, cx: *mut c_void, fresh: bool) {
 pub fn moving() -> bool {
    let motion = MOTION.lock().unwrap_or_else(PoisonError::into_inner);
    let now = motion.frame.unwrap_or_else(Instant::now);
+   if crate::account_dms::moving(now) {
+      return true;
+   }
    let marks = motion.pills.values().flatten().chain(motion.faces.values());
    motion.folders.values().chain(marks).any(|part| !part.settled(now))
 }
@@ -742,7 +771,7 @@ pub unsafe fn place(rail: *const u8, part: Part) -> Option<(f64, f64)> {
 
 /// Notes where the list has each part, so only the tiles near the screen are
 /// drawn.
-pub fn placed(at: [Option<(f64, f64)>; 2]) {
+pub fn placed(at: [Option<(f64, f64)>; 3]) {
    *PLACE.lock().unwrap_or_else(PoisonError::into_inner) = at.map(|at| {
       at.map(|(start, shown)| {
          Place {
@@ -884,7 +913,26 @@ fn rows(known: &Known, part: Part) -> Vec<Row<'_>> {
    rows
 }
 
+/// The DMs' layout, each with the gap over it but the first.
+fn laid_out_dms() -> Laid {
+   let gap = gap();
+   let mut height = 0.0;
+   let mut pinged = Vec::new();
+   for share in crate::account_dms::shares(frame()) {
+      height = share.mul_add(SERVER_PX + gap, height);
+      pinged.push((height - SERVER_PX - gap).max(0.0));
+   }
+   Laid {
+      height: (height - gap).max(0.0),
+      pinged,
+      starts: Vec::new(),
+   }
+}
+
 fn laid_out(part: Part) -> Laid {
+   if part == Part::Dms {
+      return laid_out_dms();
+   }
    let (gap, folder_top) = spacing();
    let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
    let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -973,9 +1021,66 @@ impl Drawing {
    }
 }
 
+/// The other accounts' unread DMs in a column, each under a gap.
+fn dm_section(window: *mut c_void) -> Option<RawDiv> {
+   let gap = gap();
+   let mut column = v_stack(0.0)?;
+   let mut drawing = Drawing {
+      part: Part::Dms,
+      window,
+      tiles: Vec::new(),
+      at: 0.0,
+      near: near(Part::Dms),
+   };
+   for (dm, share) in crate::account_dms::tiles(frame()) {
+      let target = Target::Dm {
+         user:    dm.user,
+         channel: dm.channel,
+      };
+      let tip = Tip {
+         label: dm.name.clone(),
+         badge: None,
+         below: Some(Note::Account(dm.user)),
+      };
+      let picture = Picture {
+         name: &dm.name,
+         url:  dm.picture.as_deref(),
+      };
+      let lit = if dm.picture.is_none() { lit(target) } else { 0.0 };
+      let face = Face {
+         icon:     icon(picture, SERVER_PX, lit)?,
+         px:       SERVER_PX,
+         tip:      &tip,
+         unread:   true,
+         mentions: dm.unread,
+      };
+      let mut tile = slot(face, target, &mut drawing)?;
+      let room = share * (SERVER_PX + gap);
+      // it slides out from under what is above it as its room grows.
+      style_div(&mut tile, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[0], zoomed(room - SERVER_PX));
+         s.length(s.at.inset[3], gpui_px(0.0));
+         s.float(s.at.opacity, share);
+      });
+      let mut row = raw_div()?;
+      style_div(&mut row, |s| {
+         s.length(s.at.size[0], zoomed(rail()));
+         s.length(s.at.size[1], zoomed(room));
+         s.float(s.at.flex_shrink, 0.0);
+      });
+      column = push_div(column, push_div(row, tile));
+   }
+   TILES.lock().unwrap_or_else(PoisonError::into_inner)[Part::Dms as usize] = drawing.tiles;
+   Some(column)
+}
+
 /// `part`'s servers and dividers in a column, under the gap to what is above
-/// them.
+/// them, or its DMs.
 pub fn section(part: Part, window: *mut c_void) -> Option<RawDiv> {
+   if part == Part::Dms {
+      return dm_section(window);
+   }
    let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
    let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
    let gap = gap();
@@ -1068,16 +1173,33 @@ fn square(px: f32, background: Option<[f32; 4]>) -> Option<RawDiv> {
    Some(square)
 }
 
-/// The server's icon at `px`, or its initials like Discord's own, on the
-/// accent color as far as they are `lit`.
-fn icon(server: &Server, px: f32, lit: f32) -> Option<RawDiv> {
-   icon_cornered(server, px, lit, [ICON_RADIUS; 4])
+/// What an icon shows: the picture at an address, or without one the initials
+/// of a name.
+#[derive(Clone, Copy)]
+struct Picture<'known> {
+   name: &'known str,
+   url:  Option<&'known str>,
+}
+
+impl Server {
+   fn picture(&self) -> Picture<'_> {
+      Picture {
+         name: &self.name,
+         url:  self.icon.as_deref(),
+      }
+   }
+}
+
+/// The picture at `px`, or its initials like Discord's own, on the accent color
+/// as far as they are `lit`.
+fn icon(picture: Picture<'_>, px: f32, lit: f32) -> Option<RawDiv> {
+   icon_cornered(picture, px, lit, [ICON_RADIUS; 4])
 }
 
 /// [`icon`] with a rounding for each corner, clockwise from the top left.
-fn icon_cornered(server: &Server, px: f32, lit: f32, radii: [f32; 4]) -> Option<RawDiv> {
+fn icon_cornered(picture: Picture<'_>, px: f32, lit: f32, radii: [f32; 4]) -> Option<RawDiv> {
    let radii = radii.map(zoomed);
-   if let Some(url) = &server.icon {
+   if let Some(url) = picture.url {
       let mut tile = h_row(0.0, false)?;
       let url = format!("{url}?size={}", picture_size(px));
       let mut image = gpui::image_cornered(&url, zoomed(px), zoomed(px), radii)?;
@@ -1094,7 +1216,7 @@ fn icon_cornered(server: &Server, px: f32, lit: f32, radii: [f32; 4]) -> Option<
          s.length(corner, radius);
       }
    });
-   let letters = initials(&server.name);
+   let letters = initials(picture.name);
    let sizes = if small { MINI_LETTERS_PX } else { LETTERS_PX };
    let font = sizes[letters.chars().count().clamp(1, sizes.len()) - 1];
    Some(push_div(tile, line(&letters, ink, font, font * 1.2, None)?))
@@ -1123,7 +1245,7 @@ fn mini(server: &Server, at: usize) -> Option<RawDiv> {
    let corner = [0, 1, 3, 2].get(at)?;
    let mut radii = [MINI_RADIUS; 4];
    radii[*corner] = MINI_CORNER;
-   let mut mini = icon_cornered(server, MINI_PX, 0.0, radii)?;
+   let mut mini = icon_cornered(server.picture(), MINI_PX, 0.0, radii)?;
    let (left, down) = (at % 2 == 1, at >= 2);
    let place = |past: bool| zoomed(if past { MINI_EDGE + MINI_STEP } else { MINI_EDGE });
    style_div(&mut mini, |s| {
@@ -1160,6 +1282,7 @@ fn tile_id(target: Target) -> &'static str {
    gpui::intern_str(&match target {
       Target::Server { user, guild } => format!("sunbird-rail-{user}-{guild}"),
       Target::Folder(key) => format!("sunbird-rail-folder-{key}"),
+      Target::Dm { user, channel } => format!("sunbird-rail-dm-{user}-{channel}"),
    })
 }
 
@@ -1253,7 +1376,7 @@ fn slot(face: Face<'_>, target: Target, drawing: &mut Drawing) -> Option<RawDiv>
    let tiles = &mut drawing.tiles;
    tiles.push(target);
    // counted from 1, so the data pointer is never null.
-   let data = ptr::without_provenance_mut(tiles.len() << 1 | drawing.part as usize);
+   let data = ptr::without_provenance_mut(tiles.len() << PART_BITS | drawing.part as usize);
    modal::listen_mouse_down(&mut slot, data, &PRESS_VTBL);
    let releases = MOVES
       .get()
@@ -1263,10 +1386,14 @@ fn slot(face: Face<'_>, target: Target, drawing: &mut Drawing) -> Option<RawDiv>
    Some(attach_tip(slot, target, px, tip))
 }
 
+/// How much of the index a tile's listeners carry is its part.
+const PART_BITS: usize = 2;
+
 /// The tile whose listeners carry `data`.
 fn target_of(data: *const u8) -> Option<Target> {
-   let at = (data.addr() >> 1).checked_sub(1)?;
-   TILES.lock().unwrap_or_else(PoisonError::into_inner)[data.addr() & 1].get(at).copied()
+   let at = (data.addr() >> PART_BITS).checked_sub(1)?;
+   let part = data.addr() & ((1 << PART_BITS) - 1);
+   TILES.lock().unwrap_or_else(PoisonError::into_inner).get(part)?.get(at).copied()
 }
 
 /// Has the pointer's moves over `slot` light it up.
@@ -1294,11 +1421,11 @@ fn server_tile(target: Target, server: &Server, drawing: &mut Drawing) -> Option
    let tip = Tip {
       label: server.name.clone(),
       badge: server.badge,
-      muted: server.muted,
+      below: server.muted.then_some(Note::Muted),
    };
    let lit = if server.icon.is_none() { lit(target) } else { 0.0 };
    let face = Face {
-      icon:     icon(server, SERVER_PX, lit)?,
+      icon:     icon(server.picture(), SERVER_PX, lit)?,
       px:       SERVER_PX,
       tip:      &tip,
       unread:   server.unread,
@@ -1311,7 +1438,7 @@ fn folder_tip(label: &str) -> Tip {
    Tip {
       label: label.to_owned(),
       badge: None,
-      muted: false,
+      below: None,
    }
 }
 
@@ -1791,6 +1918,17 @@ fn move_account(user: u64, up: bool) {
    crate::server_list::remeasure();
 }
 
+/// What the list calls account `user`.
+fn account_name(user: u64) -> Option<String> {
+   KNOWN
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .accounts
+      .iter()
+      .find(|account| account.user == user)
+      .map(|account| account.name.clone())
+}
+
 /// The account's display name, or its username without one.
 fn name_of(db: &Path) -> Option<String> {
    #[derive(serde::Deserialize)]
@@ -1873,6 +2011,14 @@ fn newest_first(mut servers: Vec<(u64, u64)>, order: &[u64]) -> Vec<u64> {
    servers.into_iter().map(|(id, _)| id).collect()
 }
 
+/// Where the pictures `user` sees come from.
+pub fn cdn_of(user: u64) -> String {
+   servers::identity_of_user(user)
+      .and_then(servers::media_server_of)
+      .and_then(|server| server.cdn)
+      .unwrap_or_else(|| DISCORD_CDN.to_owned())
+}
+
 /// `user`'s servers by id, with when each was joined.
 fn servers_of(db: &Path, user: u64) -> Option<BTreeMap<u64, (u64, Server)>> {
    #[derive(serde::Deserialize)]
@@ -1891,10 +2037,7 @@ fn servers_of(db: &Path, user: u64) -> Option<BTreeMap<u64, (u64, Server)>> {
    let rows = phoenix_runtime::store::query(db, "SELECT k, v FROM guilds", &[])
       .inspect_err(|err| log::warn!("account servers: an account's servers: {err}"))
       .ok()?;
-   let cdn = servers::identity_of_user(user)
-      .and_then(servers::media_server_of)
-      .and_then(|server| server.cdn)
-      .unwrap_or_else(|| DISCORD_CDN.to_owned());
+   let cdn = cdn_of(user);
    Some(
       rows
          .rows
@@ -2596,6 +2739,7 @@ fn open(target: Target) {
          guild,
       },
       Target::Folder(key) => Action::Folder(key),
+      Target::Dm { user, channel } => Action::OpenDm { user, channel },
    });
 }
 
@@ -2606,7 +2750,10 @@ pub fn act(action: Action) {
          guild,
       } => {
          press_noted(user, guild);
-         crate::app_switch::request(user, guild);
+         crate::app_switch::request(user, crate::app_switch::Place::Guild(guild));
+      },
+      Action::OpenDm { user, channel } => {
+         crate::app_switch::request(user, crate::app_switch::Place::Dm(channel));
       },
       Action::Open { user: None, guild } => crate::open_guild(guild),
       Action::Copy(guild) => {
@@ -2615,6 +2762,7 @@ pub fn act(action: Action) {
          }
       },
       Action::Read { user, guild } => crate::read_everywhere::read_server(user, guild),
+      Action::ReadDm { user, channel } => crate::read_everywhere::read_dm(user, channel),
       Action::Move { user, up } => move_account(user, up),
       Action::Folder(key) => {
          let mut folders = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2681,6 +2829,18 @@ fn rows_of(known: &Known, target: Target) -> Rows {
             vec![("Copy Server ID".to_owned(), Action::Copy(guild))],
          ]
       },
+      Target::Dm { user, channel } => vec![
+         vec![("Mark As Read".to_owned(), Action::ReadDm { user, channel })],
+         known
+            .accounts
+            .iter()
+            .filter(|account| account.user == user)
+            .map(|account| {
+               (format!("Open as {}", account.name), Action::OpenDm { user, channel })
+            })
+            .collect(),
+         vec![("Copy Channel ID".to_owned(), Action::Copy(channel))],
+      ],
    }
 }
 
@@ -2792,9 +2952,29 @@ const RIGHT: usize = 3;
 /// An unset `Option<SharedString>`'s tag.
 const NO_TEXT: u8 = 0xFF;
 /// The badge before a tooltip's name, `fn(out: &mut Option<AnyElement>,
-/// &self, cx) -> out`, and the lines under it, with the window for `cx`.
+/// &self, cx) -> out`, and what it shows in the name's place, with the window
+/// before `cx`.
 static LEADING_VTBL: RcFnVtbl = RcFnVtbl::for_u64(tip_badge as *const c_void);
-static BELOW_VTBL: RcFnVtbl = RcFnVtbl::for_u64(tip_muted as *const c_void);
+static NAME_VTBL: RcFnVtbl = RcFnVtbl::for_u64(tip_name as *const c_void);
+/// The names with a note under them, by tile, whose place here their tooltips
+/// carry.
+static NOTED: Mutex<Vec<(Target, String, Note)>> = Mutex::new(Vec::new());
+
+/// Keeps `name` and its `note` for `target`'s tooltip, and where.
+fn noted(target: Target, name: &str, note: Note) -> usize {
+   let mut noted = NOTED.lock().unwrap_or_else(PoisonError::into_inner);
+   let at = noted.iter().position(|(tile, ..)| *tile == target);
+   if let Some(at) = at {
+      let held = &mut noted[at];
+      if held.1 != name {
+         name.clone_into(&mut held.1);
+      }
+      held.2 = note;
+      return at;
+   }
+   noted.push((target, name.to_owned(), note));
+   noted.len() - 1
+}
 
 /// `slot` with Discord's own tooltip for `tip`, which follows it as the list
 /// scrolls and fades in and out as the others do.
@@ -2824,7 +3004,9 @@ fn attach_tip(mut slot: RawDiv, target: Target, px: f32, tip: &Tip) -> RawDiv {
    let badge = tip.badge.map(|badge| u64::from(badge.kind) | u64::from(badge.boosted) << 8);
    let mut slots = [
       badge.map_or([0; 2], |badge| closure(badge, &LEADING_VTBL)),
-      if tip.muted { closure(0, &BELOW_VTBL) } else { [0; 2] },
+      tip.below.map_or([0; 2], |note| {
+         closure(noted(target, &tip.label, note) as u64, &NAME_VTBL)
+      }),
       [0; 2],
    ];
    let focus = focus_handle(target, make, app);
@@ -2895,14 +3077,30 @@ unsafe extern "C" fn tip_badge(
    put(out, drawn.ok().flatten())
 }
 
-/// Rust ABI, for the line under a muted server's name.
-unsafe extern "C" fn tip_muted(
+/// Rust ABI, for a tooltip's name with its note under it, by its place in
+/// [`NOTED`].
+unsafe extern "C" fn tip_name(
    out: *mut RawAnyElement,
-   _data: *const u64,
+   data: *const u64,
    _window: *mut c_void,
 ) -> *mut RawAnyElement {
    let drawn = std::panic::catch_unwind(|| {
-      gpui::div_any(line("Muted", sunbird_palette().text_muted, 12.0, 16.0, Some(600.0))?)
+      // SAFETY: the closure's own value, made in `closure`.
+      let at = usize::try_from(unsafe { data.read() }).ok()?;
+      let (_, name, note) =
+         NOTED.lock().unwrap_or_else(PoisonError::into_inner).get(at)?.clone();
+      let note = match note {
+         Note::Muted => Some("Muted".to_owned()),
+         Note::Account(user) => account_name(user),
+      };
+      let palette = sunbird_palette();
+      let mut lines = v_stack(0.0)?;
+      style_div(&mut lines, |s| s.length(s.at.max_size[0], zoomed(TIP_WIDTH)));
+      lines = push_div(lines, line(&name, palette.text, 14.0, 18.0, Some(500.0))?);
+      if let Some(note) = note {
+         lines = push_div(lines, line(&note, palette.text_muted, 12.0, 16.0, Some(500.0))?);
+      }
+      gpui::div_any(lines)
    });
    put(out, drawn.ok().flatten())
 }

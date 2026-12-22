@@ -40,6 +40,8 @@ const SETTLED: u8 = 3;
 struct Seen {
    starts: Vec<(Spot, f64)>,
    shown:  f64,
+   /// Whether the list was at its top, where it stays by itself.
+   top:    bool,
 }
 
 /// The tile on its way back to `to`.
@@ -56,6 +58,7 @@ struct Hold {
 static SEEN: Mutex<Seen> = Mutex::new(Seen {
    starts: Vec::new(),
    shown:  0.0,
+   top:    true,
 });
 static HOLD: Mutex<Option<Hold>> = Mutex::new(None);
 
@@ -95,7 +98,11 @@ pub unsafe fn note(rail: *const u8) {
    let own = unsafe { own_starts(rail) };
    starts.extend(own.into_iter().map(|(spot, at)| (spot, at - scrolled)));
    if !starts.is_empty() {
-      *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Seen { starts, shown };
+      *SEEN.lock().unwrap_or_else(PoisonError::into_inner) = Seen {
+         starts,
+         shown,
+         top: scrolled < 1.0,
+      };
    }
 }
 
@@ -155,10 +162,13 @@ fn middle(starts: &[(Spot, f64)], shown: f64, user: Option<u64>) -> Option<(Spot
 
 /// Holds the new list of an account switched to by the tile that was pressed,
 /// or by the one in the middle of the screen, of that account if it has any
-/// there.
+/// there. A list at its top stays there when nothing was pressed in it.
 pub fn hold_switched(pressed: Option<Spot>) {
    let user = account_servers::shown_account();
    let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if seen.top && pressed.is_none() {
+      return;
+   }
    let picked = pressed
       .and_then(|spot| Some((spot, nearest(&seen.starts, spot)?)))
       .or_else(|| middle(&seen.starts, seen.shown, Some(user)))
@@ -175,6 +185,9 @@ pub fn hold() {
       return;
    }
    let seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+   if seen.top {
+      return;
+   }
    let picked = middle(&seen.starts, seen.shown, None);
    drop(seen);
    if let Some((spot, to)) = picked {
