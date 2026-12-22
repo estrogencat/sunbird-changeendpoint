@@ -2959,7 +2959,17 @@ pub fn image_any(source: &str, width: f32, height: f32, radius: f32) -> Option<R
 }
 
 /// [`image_any`] taking encoded [`gpui_px`] or [`gpui_rems`] lengths.
-fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
+pub fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<RawAnyElement> {
+   image_cornered(source, width, height, [radius; 4])
+}
+
+/// [`image_sized`] with a radius for each corner, clockwise from the top left.
+pub fn image_cornered(
+   source: &str,
+   width: u64,
+   height: u64,
+   radii: [u64; 4],
+) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -2993,7 +3003,9 @@ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<Raw
       };
       s.length(s.at.size[0], width);
       s.length(s.at.size[1], height);
-      s.lengths(&s.at.corner_radii, radius);
+      for (&corner, radius) in s.at.corner_radii.iter().zip(radii) {
+         s.length(corner, radius);
+      }
       s.float(s.at.flex_shrink, 0.0);
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();

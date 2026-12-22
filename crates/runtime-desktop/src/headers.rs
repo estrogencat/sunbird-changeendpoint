@@ -276,9 +276,14 @@ pub const fn locate_chrome_scale(_: &crate::located::LazyIndex<'_>) {}
 /// `px` at Discord's zoom as its chrome draws it, or as is where the scale was
 /// not found. Only the UI thread may call it, from a render.
 pub fn chrome_px(px: f32) -> f32 {
+   chrome_scale().map_or(px, |scale| px * scale)
+}
+
+/// Discord's zoom as its chrome draws at it, 1 at 100%. As [`chrome_px`].
+pub fn chrome_scale() -> Option<f32> {
    // SAFETY: called from a render on the UI thread, as Discord's own renders
    // call the scale.
-   CHROME.get().map_or(px, |scale| unsafe { scale.apply(px) })
+   CHROME.get().map(|scale| unsafe { scale.apply(1.0) })
 }
 
 /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then

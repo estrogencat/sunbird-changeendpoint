@@ -623,6 +623,23 @@ pub unsafe fn after_tiles(rail: *const u8) -> Option<(usize, bool, usize)> {
    Some(if last + 1 < count { (last + 1, true, count) } else { (last, false, count) })
 }
 
+/// The entry with the server list's first server or folder, and the number of
+/// entries.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail`.
+pub unsafe fn first_tile(rail: *const u8) -> Option<(usize, usize)> {
+   let folders = FOLDERS.get()?;
+   // SAFETY: as the caller promises.
+   let (entries, count) = unsafe { vec_of(rail, folders.entries) }?;
+   // SAFETY: each entry under the count opens with its kind.
+   let first = (0..count).find(|&index| unsafe {
+      entries.add(index * folders.entry_size).cast::<u32>().read_unaligned() == folders.tile_kind
+   })?;
+   Some((first, count))
+}
+
 /// How many entries the server list has, 0 before its layout is known.
 ///
 /// # Safety

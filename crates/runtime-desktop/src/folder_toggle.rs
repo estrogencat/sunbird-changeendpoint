@@ -296,6 +296,39 @@ pub fn apply(rail: *mut u8, cx: *mut c_void) {
    SEEN.set(Some(Seen { selected, open }));
 }
 
+/// The list's folders and whether each is open.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail` on Discord's UI thread.
+pub unsafe fn folders(rail: *const u8) -> Vec<(u64, bool)> {
+   let Some(toggle) = TOGGLE.get() else {
+      return Vec::new();
+   };
+   // SAFETY: as the caller promises.
+   unsafe {
+      folder_tiles(rail, toggle)
+         .into_iter()
+         .map(|tile| (tile.id, is_open(rail, toggle, tile.id)))
+         .collect()
+   }
+}
+
+/// Opens or closes each folder of `flips`.
+///
+/// # Safety
+///
+/// As [`folders`], with the list render's live `Context<Rail>`.
+pub unsafe fn set_folders(rail: *mut u8, cx: *mut c_void, flips: &[(u64, bool)]) {
+   if let Some(toggle) = TOGGLE.get()
+      && !flips.is_empty()
+      && !cx.is_null()
+   {
+      // SAFETY: as the caller promises.
+      unsafe { flip(toggle, rail, cx, flips) };
+   }
+}
+
 /// A folder's tile.
 struct Tile {
    id:     u64,

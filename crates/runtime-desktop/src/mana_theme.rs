@@ -117,7 +117,7 @@ static RADIUS_SCALE: AtomicU32 = AtomicU32::new(f32::NAN.to_bits());
 /// Lock-free cached `SunbirdPalette` RGBA words, refreshed once whenever
 /// `active_colors` changes so GPUI render passes never lock `STATE` or call
 /// `SemanticColors::get_mut`.
-static PALETTE_CACHE: [AtomicU32; 9] = {
+static PALETTE_CACHE: [AtomicU32; 13] = {
    let d = SunbirdPalette::DEFAULT.to_rgba_words();
    [
       AtomicU32::new(d[0]),
@@ -129,6 +129,10 @@ static PALETTE_CACHE: [AtomicU32; 9] = {
       AtomicU32::new(d[6]),
       AtomicU32::new(d[7]),
       AtomicU32::new(d[8]),
+      AtomicU32::new(d[9]),
+      AtomicU32::new(d[10]),
+      AtomicU32::new(d[11]),
+      AtomicU32::new(d[12]),
    ]
 };
 
@@ -1176,6 +1180,12 @@ pub struct SunbirdPalette {
    pub positive:   Color,
    /// Discord's own interactive icons, like the chat bar's.
    pub icon:       Color,
+   /// A server without an icon.
+   pub server:     Color,
+   /// A server folder without a color of its own, and over a gradient.
+   pub folder:        Color,
+   pub folder_strong: Color,
+   pub border_muted:  Color,
 }
 
 impl SunbirdPalette {
@@ -1189,9 +1199,13 @@ impl SunbirdPalette {
       danger:     Color::rgb(0xFF, 0x7B, 0x72),
       positive:   Color::rgb(0x7E, 0xE7, 0x87),
       icon:       Color::rgb(0xB5, 0xBA, 0xC1),
+      server:        Color::rgb(0x2B, 0x2D, 0x31),
+      folder:        Color::rgba(0x97, 0x97, 0x9F, 0x14),
+      folder_strong: Color::rgba(0x97, 0x97, 0x9F, 0x33),
+      border_muted:  Color::rgba(0x97, 0x97, 0x9F, 0x0A),
    };
 
-   const fn to_rgba_words(self) -> [u32; 9] {
+   const fn to_rgba_words(self) -> [u32; 13] {
       [
          self.bg_surface.to_rgba_u32(),
          self.bg_code.to_rgba_u32(),
@@ -1202,6 +1216,10 @@ impl SunbirdPalette {
          self.danger.to_rgba_u32(),
          self.positive.to_rgba_u32(),
          self.icon.to_rgba_u32(),
+         self.server.to_rgba_u32(),
+         self.folder.to_rgba_u32(),
+         self.folder_strong.to_rgba_u32(),
+         self.border_muted.to_rgba_u32(),
       ]
    }
 }
@@ -1243,7 +1261,17 @@ pub fn sunbird_palette() -> SunbirdPalette {
       danger:     Color::from_rgba_u32(PALETTE_CACHE[6].load(Ordering::Relaxed)),
       positive:   Color::from_rgba_u32(PALETTE_CACHE[7].load(Ordering::Relaxed)),
       icon:       Color::from_rgba_u32(PALETTE_CACHE[8].load(Ordering::Relaxed)),
+      server:        Color::from_rgba_u32(PALETTE_CACHE[9].load(Ordering::Relaxed)),
+      folder:        Color::from_rgba_u32(PALETTE_CACHE[10].load(Ordering::Relaxed)),
+      folder_strong: Color::from_rgba_u32(PALETTE_CACHE[11].load(Ordering::Relaxed)),
+      border_muted:  Color::from_rgba_u32(PALETTE_CACHE[12].load(Ordering::Relaxed)),
    }
+}
+
+/// Whether Discord shows a gradient of its own.
+#[must_use]
+pub fn has_gradient() -> bool {
+   GRADIENT_TINT.load(Ordering::Relaxed) != 0 && !SUNBIRD_THEMED.load(Ordering::Relaxed)
 }
 
 /// `color` with Discord's gradient mixed in the way its own surfaces show it,
@@ -1373,6 +1401,10 @@ fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
          &["interactive-icon-default", "interactive-normal"],
          fallback.icon,
       ),
+      server:        pick(&["background-base-lower"], fallback.server),
+      folder:        pick(&["background-mod-subtle"], fallback.folder),
+      folder_strong: pick(&["background-mod-strong"], fallback.folder_strong),
+      border_muted:  pick(&["border-muted"], fallback.border_muted),
    });
 }
 

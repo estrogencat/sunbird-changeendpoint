@@ -508,6 +508,20 @@ pub fn window_size() -> Option<(f32, f32)> {
    Os::window_size()
 }
 
+/// How many of the screen's pixels one point of Discord's window is, or
+/// `None` where this OS has no reader yet.
+#[cfg(windows)]
+#[must_use]
+pub fn window_scale() -> Option<f32> {
+   webview::window_metrics().map(|(_, scale)| scale)
+}
+
+#[cfg(not(windows))]
+#[must_use]
+pub const fn window_scale() -> Option<f32> {
+   None
+}
+
 /// Opens the native OS file picker for choosing a `.js` or `.wasm` plugin to
 /// install (`(file_name, bytes)`).
 #[must_use]

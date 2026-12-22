@@ -53,6 +53,12 @@ pub const FOLDER: &[u8] = b"rail-folder";
 pub const LIST: &[u8] = b"rail-list";
 /// The top unread pill's element id, which the bottom one's follows.
 const UNREAD_TOP: &[u8] = b"rail-unread-top";
+/// What Discord logs before it makes a tile the focus handle it lacks.
+const NO_FOCUS: &[u8] = b"rail item drawn without a focus handle";
+/// The format a tile names its unread pill by, after its own id.
+const PILL: &[u8] = b"{}-pill";
+/// The last word a copy of an `ElementId` reads.
+const ELEMENT_ID_TAIL: isize = 0x20;
 /// The list state's source, whose `RefCell` borrow panics `remeasure` names.
 const LIST_SOURCE: &str = "virtual_list/state.rs";
 /// The places that draw an entry, all in the server list's own code with its
@@ -150,6 +156,19 @@ pub struct Tooltip {
    pub entry:     usize,
    /// Which argument `placement` is, past the return slot.
    pub placement: usize,
+}
+
+/// Where the list's state keeps the heights it measured, for changing one
+/// entry's without [`List::remeasure`] forgetting the rest.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Heights {
+   /// Where the state sits in the box the list field points at.
+   pub state:   isize,
+   /// Where that box keeps the heights' table: its control bytes' pointer,
+   /// its bucket mask 8 bytes on.
+   pub table:   isize,
+   /// `fn(&mut state)`, which places the entries by their heights again.
+   pub rebuild: usize,
 }
 
 /// The pills over the list's ends that scroll to a ping out of view, and the
@@ -296,6 +315,121 @@ fn list_methods(ix: &Index<'_>, targets: usize, field: isize) -> Found<(usize, V
       (Some(bounds), Some(_)) => Ok((bounds, methods.into_iter().take(3).collect())),
       _ => Err("the unread pills' entries never ask the list for its bounds".to_owned()),
    }
+}
+
+/// [`Heights`], from `remeasure`, which empties the table and then has the
+/// entries placed again.
+pub fn heights(ix: &Index<'_>) -> Found<Heights> {
+   if ix.isa == Isa::Aarch64 {
+      return Err("the list's heights are only read on x86-64".to_owned());
+   }
+   let steps = ix.func(list(ix)?.remeasure)?.steps();
+   let found = steps
+      .iter()
+      .filter_map(|step| {
+         let (mask, held, at) = rows::load(step)?;
+         let spans = steps.iter().any(|step| {
+            matches!(step.op, Op::Offset { base, offset, .. }
+               if base == mask && offset == ctrl_tail(ix.isa))
+         });
+         let control = steps
+            .iter()
+            .any(|step| rows::load(step).is_some_and(|(_, base, from)| base == held && from == at - 8));
+         let emptied = steps.iter().position(|step| {
+            matches!(step.op, Op::Store { value: Value::Imm(0), base, offset, size: 8 }
+               if base == held && offset == at + 16)
+         })?;
+         let state = steps.iter().find_map(|step| match step.op {
+            Op::Offset { base, offset, .. } if base == held => Some(offset),
+            _ => None,
+         })?;
+         let rebuild = steps[emptied..].iter().find_map(|step| match step.op {
+            Op::Call(target) => Some(target),
+            _ => None,
+         })?;
+         (spans && control).then_some((state, at - 8, rebuild))
+      })
+      .collect::<Vec<_>>();
+   let (state, table, rebuild) = one("the server list's heights", &found)?;
+   Ok(Heights {
+      state,
+      table,
+      rebuild,
+   })
+}
+
+/// What gives a tile its tooltip and hands the tile back at the start of `out`.
+///
+/// `fn(out, div, text: &SharedString, &Option<SharedString>, placement: u8,
+/// &offset, &[Option<Rc<dyn Fn>>; 3], &FocusHandle) -> out`.
+/// Its twin takes the text as a `String`, whose pointer it loads 8 bytes in.
+pub fn tooltip(ix: &Index<'_>) -> Found<usize> {
+   let text = ix.isa.slot_arg(1).ok_or("no register for the tooltip's text")?;
+   let mut found = Vec::new();
+   for tip in tooltips(ix)?.into_iter().filter(|tip| tip.placement == 3) {
+      let mut owned = false;
+      flow::follow(ix.isa, &ix.func(tip.entry)?.flat_steps(), text, |step, holds| {
+         owned |= rows::load(step).is_some_and(|(_, base, at)| at == 8 && holds(base));
+      });
+      if !owned {
+         found.push(tip.entry);
+      }
+   }
+   one("the server list's tooltip", &found)
+}
+
+/// What draws a tile as wide as the list, with the unread pill beside it.
+///
+/// `fn(out: &mut Stateful<Div>, id: &ElementId, selected: bool, unread: bool,
+/// content: &mut AnyElement, ring: &Ring, size: f32, pill: bool, ringed:
+/// Option<&ElementId>, window, &App) -> out`, moving `content`. Its twins take
+/// their id as a `&str` and never read through it.
+pub fn tile(ix: &Index<'_>) -> Found<usize> {
+   let id = ix.isa.slot_arg(0).ok_or("no register for the tile's id")?;
+   // the size rides in a float register where the stack keeps no slot for it.
+   let arity = if ix.isa == (Isa::X86_64 { win64: true }) { 11 } else { 10 };
+   let drawn = ix.func(item(ix)?)?.calls();
+   let mut found = Vec::new();
+   for start in loaders(ix, PILL)?.into_iter().filter(|start| drawn.contains(start)) {
+      let func = ix.func(start)?;
+      let mut copied = false;
+      flow::follow(ix.isa, &func.flat_steps(), id, |step, holds| {
+         copied |= rows::load(step).is_some_and(|(_, base, at)| at == ELEMENT_ID_TAIL && holds(base));
+      });
+      if copied && stack_arity(ix, &func) == Some(arity) {
+         found.push(start);
+      }
+   }
+   one("the server list's tile", &found)
+}
+
+/// `App::focus_handle`, `fn(out: &mut FocusHandle, &App) -> out`.
+///
+/// It is what a tile without a focus handle calls that opens one with a zero
+/// tab index and tab stop, after its id and the map it is in.
+pub fn focus_handle(ix: &Index<'_>) -> Found<usize> {
+   let mut callees = ix.func(loader(ix, NO_FOCUS)?)?.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let found = callees
+      .into_iter()
+      .filter(|&callee| {
+         let Ok(func) = ix.func(callee) else {
+            return false;
+         };
+         let steps = func.steps();
+         steps.iter().any(|step| {
+            let Op::Store { value: Value::Imm(0), base: out, offset: 0x10, size: 8 } = step.op else {
+               return false;
+            };
+            steps.iter().any(|step| {
+               matches!(step.op, Op::Store { value: Value::Imm(0), base, offset: 0x18, size: 1 }
+                  if base == out)
+            })
+         })
+      })
+      .collect::<Vec<_>>();
+   one("what makes a focus handle", &found)
 }
 
 /// What gives the server list's entries their tooltips.

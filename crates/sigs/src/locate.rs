@@ -2388,6 +2388,26 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "server list row heights",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = rail::heights(ix)?;
+         Ok(format!(
+            "state at box+{:#x}, table at box+{:#x}, rebuild {:#x}, tooltip {:#x}, focus handle {:#x}, tile {:#x}",
+            found.state,
+            found.table,
+            found.rebuild,
+            rail::tooltip(ix)?,
+            rail::focus_handle(ix)?,
+            rail::tile(ix)?
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "server list tooltips",
       families: DESKTOP,
       run:      |ix| {

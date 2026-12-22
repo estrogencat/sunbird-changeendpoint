@@ -496,6 +496,13 @@ pub static FOLDER_AREA: Locator<rail::FolderArea> =
    Locator::new("rail::folder_area", |ix| rail::folder_area(ix));
 pub static RAIL_TOOLTIPS: Locator<Vec<rail::Tooltip>> =
    Locator::new("rail::tooltips", |ix| rail::tooltips(ix));
+pub static RAIL_TOOLTIP: Locator<usize> =
+   Locator::new("rail::tooltip", |ix| rail::tooltip(ix));
+pub static RAIL_FOCUS: Locator<usize> =
+   Locator::new("rail::focus_handle", |ix| rail::focus_handle(ix));
+pub static RAIL_TILE: Locator<usize> = Locator::new("rail::tile", |ix| rail::tile(ix));
+pub static RAIL_HEIGHTS: Locator<rail::Heights> =
+   Locator::new("rail::heights", |ix| rail::heights(ix));
 pub static RAIL_BOXES: Locator<channel::RailBoxes> = Locator::new("channel::rail_boxes", |ix| {
    channel::rail_boxes(ix, &CHANNEL_SIDEBAR.get(ix)?)
 });
@@ -676,6 +683,14 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &RAIL_ITEM,
       &RAIL_FOLDERS,
       &UNREAD_PILLS,
+      #[cfg(x86_desktop)]
+      &RAIL_TOOLTIP,
+      #[cfg(x86_desktop)]
+      &RAIL_FOCUS,
+      #[cfg(x86_desktop)]
+      &RAIL_TILE,
+      #[cfg(x86_desktop)]
+      &RAIL_HEIGHTS,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,

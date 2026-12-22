@@ -4,9 +4,9 @@
 //!
 //! A detour on the function that draws the list's entries puts the buttons in
 //! a column under Home's, the first entry, and the other accounts' servers in
-//! one under the last server or folder. The list keeps the height it
-//! measured for each entry, so when the buttons come or go, the list's render
-//! first has it measure them all again.
+//! one with the entry before the first server and one with the entry after the
+//! last. The list keeps the height it measured for each entry, so when the
+//! buttons come or go, the list's render first has it measure them all again.
 
 use std::{
    ffi::c_void,
@@ -21,7 +21,7 @@ use std::{
       PoisonError,
       atomic::{
          AtomicBool,
-         AtomicUsize,
+         AtomicU8,
          Ordering,
       },
       mpsc,
@@ -32,6 +32,11 @@ use phoenix_hook::image::Image;
 use phoenix_sigs::locate::rail;
 
 use crate::{
+   account_servers::{
+      self,
+      Begun,
+      Part,
+   },
    gpui::{
       self,
       RawAnyElement,
@@ -107,9 +112,11 @@ static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
 static HEIGHTS: OnceLock<Heights> = OnceLock::new();
 /// Set when the buttons came or went since the list last measured Home.
 static REMEASURE: AtomicBool = AtomicBool::new(false);
+/// Renders in a row that found an entry without room for what it is drawn
+/// with, and how often the list measured again for it.
+static SQUEEZED: AtomicU8 = AtomicU8::new(0);
+static RETRIED: AtomicU8 = AtomicU8::new(0);
 static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
-/// How far from the end the entry carrying the other accounts' servers was.
-static CARRIER: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Hooks the server list's entries and its render from [`crate::prepare`].
 /// Both are found before either is hooked: the entries without the render
@@ -213,38 +220,69 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    // The jump is written just before `HEIGHTS` is set, all before Discord
    // runs.
    let heights = HEIGHTS.wait();
-   if !rail.is_null() && REMEASURE.swap(false, Ordering::AcqRel) {
-      // SAFETY: Discord hands its live `Rail`, whose list field points at the
-      // box of its `RefCell`d state, an `Rc` allocation and so 8-aligned.
-      // `remeasure` panics on a held borrow, so a borrowed list waits for the
-      // next render.
+   let mut placed = [None; 2];
+   let mut fresh = false;
+   if !rail.is_null() {
+      // SAFETY: Discord hands its live `Rail`.
+      let begun = unsafe { account_servers::begin(rail) };
+      let grown = Part::BOTH.map(account_servers::grown);
+      let mut forget = REMEASURE.swap(false, Ordering::AcqRel) || begun != Begun::Same;
+      fresh = begun == Begun::Fresh;
+      // SAFETY: the `Rail` is live. `remeasure` panics on a held borrow, so a
+      // borrowed list waits for the next render.
       unsafe {
          let field = rail.offset(heights.list.field);
-         let state = field.cast::<*const u8>().read_unaligned();
-         if !state.is_null()
-            && state.addr().is_multiple_of(align_of::<usize>())
-            && state
-               .offset(heights.list.borrow)
-               .cast::<usize>()
-               .read_unaligned()
-               == 0
-         {
+         if unborrowed(rail, heights.list) {
             let count = crate::folder_column::entries(rail);
-            let anchor = crate::unread_pills::anchor(field).filter(|&(index, _)| index < count);
-            (heights.remeasure)(field);
-            if let Some(anchor) = anchor {
-               crate::unread_pills::restore(field, anchor);
+            if !forget && grown.iter().all(|&by| by == 0.0) {
+               crate::rail_anchor::note(rail);
             }
-         } else {
+            forget = forget
+               || !Part::BOTH
+                  .into_iter()
+                  .zip(grown)
+                  .all(|(part, by)| crate::unread_pills::grow(field, count, part, by))
+               || cramped(rail);
+            if forget {
+               if fresh {
+                  crate::rail_anchor::hold_switched(account_servers::pressed());
+               } else if account_servers::drawn() {
+                  crate::rail_anchor::hold();
+               }
+               let anchor = crate::unread_pills::anchor(field).filter(|&(index, _)| index < count);
+               (heights.remeasure)(field);
+               if let Some(anchor) = anchor {
+                  crate::unread_pills::restore(field, anchor);
+               }
+            }
+            crate::rail_anchor::pull(rail, forget);
+            if !forget {
+               placed = Part::BOTH.map(|part| account_servers::place(rail, part));
+            }
+         } else if forget || grown.iter().any(|&by| by != 0.0) {
             REMEASURE.store(true, Ordering::Release);
          }
       }
+   }
+   account_servers::placed(placed);
+   if !rail.is_null() {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+         // SAFETY: the render hands its live `Rail` and `Context<Rail>`.
+         unsafe { account_servers::match_folders(rail, cx, fresh) };
+      }));
    }
    let _ = panic::catch_unwind(AssertUnwindSafe(|| crate::folder_toggle::apply(rail, cx)));
    // SAFETY: the render hands its live `Context<Rail>` on the UI thread.
    unsafe { crate::server_icon::capture(cx) };
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
    let out = unsafe { (heights.render)(out, rail, window, cx) };
+   // SAFETY: the `Rail` is still live, and its list draws after this.
+   if !rail.is_null() && unsafe { unborrowed(rail, heights.list) } {
+      let _ = panic::catch_unwind(AssertUnwindSafe(|| unsafe {
+         crate::rail_anchor::catch_up(rail);
+         account_servers::placed(Part::BOTH.map(|part| account_servers::place(rail, part)));
+      }));
+   }
    if crate::folder_column::ready() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| {
          // The row stands in for the list, so it gets the buttons too.
@@ -263,6 +301,55 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
       }));
    }
    out
+}
+
+/// Whether the list of `rail` can be read and changed, which its state being
+/// borrowed forbids.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail`, whose list field points at the box of its
+/// `RefCell`d state, an `Rc` allocation and so 8-aligned.
+unsafe fn unborrowed(rail: *const u8, list: rail::List) -> bool {
+   // SAFETY: as the caller promises.
+   unsafe {
+      let state = rail.offset(list.field).cast::<*const u8>().read_unaligned();
+      !state.is_null()
+         && state.addr().is_multiple_of(align_of::<usize>())
+         && state.offset(list.borrow).cast::<usize>().read_unaligned() == 0
+   }
+}
+
+/// Whether the list has to measure again because an entry it measured already
+/// has no room for the servers it is drawn with.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail`, its list's state not borrowed.
+unsafe fn cramped(rail: *const u8) -> bool {
+   /// An entry just scrolled to is only measured in that frame.
+   const FRAMES: u8 = 3;
+   const TRIES: u8 = 3;
+   // SAFETY: as the caller promises.
+   if !unsafe { account_servers::squeezed(rail) } {
+      SQUEEZED.store(0, Ordering::Relaxed);
+      RETRIED.store(0, Ordering::Relaxed);
+      return false;
+   }
+   if RETRIED.load(Ordering::Relaxed) >= TRIES {
+      return false;
+   }
+   if SQUEEZED.fetch_add(1, Ordering::Relaxed) + 1 < FRAMES {
+      invalidate();
+      return false;
+   }
+   SQUEEZED.store(0, Ordering::Relaxed);
+   if RETRIED.fetch_add(1, Ordering::Relaxed) + 1 == TRIES {
+      log::warn!("server list: an entry stays too short for the other accounts' servers");
+   } else {
+      log::info!("server list: measuring again, an entry was too short");
+   }
+   true
 }
 
 /// Draws entry `index` into `slot` as the list does, with the render's own
@@ -315,19 +402,26 @@ extern "C" fn item(
          crate::folder_toggle::listen_home(returned);
       }
       // SAFETY: the list hands the drawer its live `Rail`.
-      let (section, from_end) = match unsafe { crate::folder_column::after_tiles(rail) } {
-         Some((at, before, count)) => ((at == index).then_some(before), count - index),
-         None => (home.then_some(false), usize::MAX),
-      };
-      // the entry carrying the section keeps its old height until the list
-      // measures again. a dm above it shifts every index, and measuring again
-      // then scrolls the list back, so it's counted from the end.
-      if section.is_some() && CARRIER.swap(from_end, Ordering::AcqRel) != from_end {
+      if unsafe { account_servers::follow(rail) } {
          remeasure();
       }
-      if home || section.is_some() {
+      let sections = Sections {
+         above: crate::unread_pills::carrier(Part::Above).is_some_and(|(at, _)| at == index),
+         below: crate::unread_pills::carrier(Part::Below)
+            .filter(|&(at, _)| at == index)
+            .map(|(_, before)| before),
+      };
+      if home || sections.any() {
          let app = app_of(a7 as *const usize);
-         gpui::with_app(app, || decorate(returned, index, home, section));
+         // SAFETY: the list hands the drawer its live `Rail`.
+         account_servers::scrolled(unsafe { crate::unread_pills::scrolled(rail) });
+         let window = a6 as *mut c_void;
+         gpui::with_app(app, || decorate(returned, home, &sections, window));
+         // an animation frame asked for here goes to the list inside the rail,
+         // which leaves the tiles as they are.
+         if sections.any() && account_servers::moving() {
+            invalidate();
+         }
       }
    }));
    returned
@@ -343,65 +437,92 @@ fn app_of(cx: *const usize) -> *mut c_void {
    ptr::with_exposed_provenance_mut(unsafe { cx.read() })
 }
 
+/// Which of the other accounts' servers an entry is drawn with: the accounts
+/// above the one on screen after it, and those below before or after it.
+struct Sections {
+   above: bool,
+   below: Option<bool>,
+}
+
+impl Sections {
+   const fn any(&self) -> bool {
+      self.above || self.below.is_some()
+   }
+}
+
 /// Puts the entry `sret` holds in a column above the buttons when it is Home,
-/// and with the other accounts' servers when it carries them: before the
-/// entry when it is the first button after the servers, else after it.
-fn decorate(sret: *mut RawAnyElement, index: usize, home: bool, section: Option<bool>) {
+/// and with the other accounts' servers it carries.
+fn decorate(sret: *mut RawAnyElement, home: bool, sections: &Sections, window: *mut c_void) {
    let buttons = BUTTONS.lock().unwrap_or_else(PoisonError::into_inner);
    let shown: &[Button] = if home { &buttons } else { &[] };
    let row = crate::rail_row::drawing();
-   let others = section.is_some() && !row && crate::account_servers::any();
-   let before = section == Some(true);
-   if others {
-      crate::unread_pills::drawn(index, before);
-   } else if section.is_some() {
-      crate::unread_pills::hidden();
-   }
+   let others = sections.any() && !row;
    if shown.is_empty() && !others {
       return;
-   }
-   let stack = if row { h_row(0.0, false) } else { v_stack(GAP_PX) };
-   let Some(mut column) = stack else {
-      return;
-   };
-   style_div(&mut column, |s| {
-      s.set(s.at.align_items, ALIGN_CENTER);
-      if row {
-         crate::rail_row::beside_home(s);
-      } else {
-         s.length(s.at.padding[if before { 0 } else { 2 }], gpui_px(GAP_PX));
-      }
-   });
-   if others && before {
-      column = crate::account_servers::push(column);
    }
    // SAFETY: moves the entry's element out of `sret`, which gets it back or
    // the column holding it.
    let mut entry = unsafe { ptr::read(sret) };
+   if !shown.is_empty() {
+      let stack = if row { h_row(0.0, false) } else { v_stack(GAP_PX) };
+      let Some(mut column) = stack else {
+         return;
+      };
+      style_div(&mut column, |s| {
+         s.set(s.at.align_items, ALIGN_CENTER);
+         if row {
+            crate::rail_row::beside_home(s);
+         } else {
+            s.length(s.at.padding[2], gpui_px(GAP_PX));
+         }
+      });
+      if !push_any(&mut column, &mut entry) {
+         // SAFETY: puts back the element read above, which nothing took.
+         unsafe { ptr::write(sret, entry) };
+         return;
+      }
+      let mut first = true;
+      for button in shown {
+         if let Some(mut pill) = pill(button) {
+            if row && first {
+               style_div(&mut pill, crate::rail_row::next_to_home);
+            }
+            first = false;
+            column = push_div(column, pill);
+         }
+      }
+      write_any(column, sret);
+      crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
+      // SAFETY: as above, now the column.
+      entry = unsafe { ptr::read(sret) };
+   }
+   drop(buttons);
+   if !others {
+      return;
+   }
+   let Some(mut column) = v_stack(0.0) else {
+      return;
+   };
+   style_div(&mut column, |s| s.set(s.at.align_items, ALIGN_CENTER));
+   let part = |column: RawDiv, part: Part| match account_servers::section(part, window) {
+      Some(section) => push_div(column, section),
+      None => column,
+   };
+   if sections.below == Some(true) {
+      column = part(column, Part::Below);
+   }
    if !push_any(&mut column, &mut entry) {
       // SAFETY: puts back the element read above, which nothing took.
       unsafe { ptr::write(sret, entry) };
       return;
    }
-   let mut first = true;
-   for button in shown {
-      if let Some(mut pill) = pill(button) {
-         if row && first {
-            style_div(&mut pill, crate::rail_row::next_to_home);
-         }
-         first = false;
-         column = push_div(column, pill);
-      }
+   if sections.above {
+      column = part(column, Part::Above);
    }
-   let drew_buttons = !shown.is_empty();
-   drop(buttons);
-   if others && !before {
-      column = crate::account_servers::push(column);
+   if sections.below == Some(false) {
+      column = part(column, Part::Below);
    }
    write_any(column, sret);
-   if drew_buttons {
-      crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
-   }
 }
 
 /// A button as wide as a server's icon, its label small and centered on the

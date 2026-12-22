@@ -107,6 +107,7 @@ mod onboarding;
 mod os;
 #[cfg(x86_desktop)]
 mod profiles;
+mod rail_anchor;
 mod rail_row;
 mod reactions;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -144,6 +145,7 @@ mod timestamps;
 mod titlebar;
 mod toolbar;
 mod tweaks;
+mod tween;
 mod upload_limit;
 mod unread_badge;
 mod unread_pills;
