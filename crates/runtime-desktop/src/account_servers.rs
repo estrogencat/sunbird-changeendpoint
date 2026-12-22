@@ -106,8 +106,6 @@ const BADGE_PX: f32 = 16.0;
 const BADGE_RING: f32 = 3.0;
 /// Discord's red for ping counts, darker than the theme's danger color.
 const PING_RED: Color = Color::rgb(0xDA, 0x37, 0x3C);
-const MENU_WIDTH: f32 = 188.0;
-const MENU_ROW_PX: f32 = 32.0;
 const DISCORD_CDN: &str = "https://cdn.discordapp.com";
 /// `AlignItems::Center`, and `JustifyContent::Center`.
 const CENTER: u8 = 4;
@@ -307,24 +305,22 @@ struct Tip {
    badge: Option<Badge>,
    muted: bool,
 }
-static MENU: Mutex<Option<Menu>> = Mutex::new(None);
 
+/// A tile, on another account's server or folder.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Target {
+pub enum Target {
    Server { user: u64, guild: u64 },
    Folder(u64),
 }
 
-struct Menu {
-   at:    (f32, f32),
-   items: Vec<(String, Action)>,
-}
-
+/// What a row of a menu does.
 #[derive(Clone, Copy)]
-enum Action {
+pub enum Action {
    /// Opens the server with `user`, or where it is without a switch.
    Open { user: Option<u64>, guild: u64 },
    Copy(u64),
+   /// Marks an account's server read.
+   Read { user: u64, guild: u64 },
    Folder(u64),
    /// Moves an account's servers past the account above or below.
    Move { user: u64, up: bool },
@@ -2534,12 +2530,8 @@ mod proto {
 /// one rides in its data pointer, which GPUI never reads or frees.
 static PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
 static RELEASE_VTBL: RcFnVtbl = RcFnVtbl::zst(release as *const c_void);
-/// A press on a menu row, which carries the row's index plus one.
-static ROW_VTBL: RcFnVtbl = RcFnVtbl::zst(row_press as *const c_void);
 /// The pointer moving anywhere, which lights a tile up or lets it go.
 static MOVE_VTBL: RcFnVtbl = RcFnVtbl::zst(on_move as *const c_void);
-/// A press anywhere outside the menu, which closes it.
-static AWAY_VTBL: RcFnVtbl = RcFnVtbl::zst(away_press as *const c_void);
 
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 unsafe fn press(
@@ -2548,7 +2540,7 @@ unsafe fn press(
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
-   _app: *mut u8,
+   app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
@@ -2558,7 +2550,11 @@ unsafe fn press(
          return;
       };
       if !crate::double_click::primary_press(event.cast()) {
-         open_menu(target, event);
+         #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+         if let Some(at) = crate::double_click::press_position(event.cast()) {
+            // SAFETY: GPUI hands mouse listeners the live window and App.
+            unsafe { crate::server_menu::open(target, at, window, app.cast()) };
+         }
          return;
       }
       if RELEASES.load(Ordering::Acquire) {
@@ -2603,7 +2599,7 @@ fn open(target: Target) {
    });
 }
 
-fn act(action: Action) {
+pub fn act(action: Action) {
    match action {
       Action::Open {
          user: Some(user),
@@ -2618,6 +2614,7 @@ fn act(action: Action) {
             log::warn!("account servers: copy: {err}");
          }
       },
+      Action::Read { user, guild } => crate::read_everywhere::read_server(user, guild),
       Action::Move { user, up } => move_account(user, up),
       Action::Folder(key) => {
          let mut folders = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2640,96 +2637,105 @@ fn act(action: Action) {
    }
 }
 
-/// Opens the menu of `target` where `event` pressed it: a row for each
-/// account the server can open with, and its id to copy.
-fn open_menu(target: Target, event: *const u8) {
-   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-   let at = crate::double_click::press_position(event.cast());
-   #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
-   let at: Option<(f32, f32)> = {
-      let _ = event;
-      None
-   };
-   let Some(at) = at else {
-      return;
-   };
-   let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-   let mut items = match target {
+/// A menu's rows, by label, in the groups its separators make.
+type Rows = Vec<Vec<(String, Action)>>;
+
+/// The menu of `target`.
+pub fn menu_of(target: Target) -> Rows {
+   rows_of(&KNOWN.lock().unwrap_or_else(PoisonError::into_inner), target)
+}
+
+fn rows_of(known: &Known, target: Target) -> Rows {
+   match target {
       Target::Folder(key) => {
          let open = OPEN.lock().unwrap_or_else(PoisonError::into_inner).contains(&key);
          let label = if open { "Close Folder" } else { "Open Folder" };
-         vec![(label.to_owned(), Action::Folder(key))]
-      },
-      Target::Server { user, guild } => {
-         let mut items = Vec::new();
-         if known.front.contains(&guild) {
-            items.push(("Open Here".to_owned(), Action::Open { user: None, guild }));
-         }
-         // the account whose section was pressed comes first.
-         let mut with: Vec<&Account> = known
-            .accounts
-            .iter()
-            .filter(|account| account.user != known.user)
-            .filter(|account| account.entries.iter().any(|entry| holds(entry, guild)))
-            .collect();
-         with.sort_by_key(|account| account.user != user);
-         items.extend(with.into_iter().map(|account| {
-            (format!("Open as {}", account.name), Action::Open {
-               user: Some(account.user),
-               guild,
-            })
-         }));
-         items.push(("Copy Server ID".to_owned(), Action::Copy(guild)));
-         items
-      },
-   };
-   let owner = match target {
-      Target::Server { user, .. } => Some(user),
-      Target::Folder(folder) => known
-         .accounts
-         .iter()
-         .find(|account| {
+         let owner = known.accounts.iter().find(|account| {
             account
                .entries
                .iter()
-               .any(|entry| matches!(entry, Entry::Folder { key, .. } if *key == folder))
-         })
-         .map(|account| account.user),
-   };
-   if let Some(user) = owner {
-      for (up, label) in [(true, "Move Account Up"), (false, "Move Account Down")] {
-         if neighbor(&known, user, up).is_some() {
-            items.push((label.to_owned(), Action::Move { user, up }));
+               .any(|entry| matches!(entry, Entry::Folder { key: held, .. } if *held == key))
+         });
+         vec![
+            vec![(label.to_owned(), Action::Folder(key))],
+            owner.map_or_else(Vec::new, |account| moves(known, account.user)),
+         ]
+      },
+      Target::Server { user, guild } => {
+         let mut open = Vec::new();
+         if known.front.contains(&guild) {
+            open.push(("Open Here".to_owned(), Action::Open { user: None, guild }));
          }
-      }
+         open.extend(open_as(known, guild, user));
+         let unread = known
+            .accounts
+            .iter()
+            .filter(|account| account.user == user)
+            .flat_map(|account| account.entries.iter().flat_map(Entry::servers))
+            .any(|server| server.id == guild && (server.unread || server.mentions > 0));
+         let read = unread.then(|| ("Mark As Read".to_owned(), Action::Read { user, guild }));
+         vec![
+            read.into_iter().collect(),
+            open,
+            moves(known, user),
+            vec![("Copy Server ID".to_owned(), Action::Copy(guild))],
+         ]
+      },
    }
-   drop(known);
-   *MENU.lock().unwrap_or_else(PoisonError::into_inner) = Some(Menu { at, items });
-   modal::refresh_overlays();
+}
+
+/// What the menu of `guild`, a server of the account on screen, gets beside
+/// Discord's own rows.
+pub fn menu_beside(guild: u64) -> Rows {
+   if !drawn() {
+      return Vec::new();
+   }
+   let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+   vec![open_as(&known, guild, 0), moves(&known, shown_account())]
+}
+
+/// Opening `guild` with each other account in it, `first` ahead of the rest.
+fn open_as(known: &Known, guild: u64, first: u64) -> Vec<(String, Action)> {
+   let shown = shown_account();
+   let mut with: Vec<&Account> = known
+      .accounts
+      .iter()
+      .filter(|account| account.user != shown)
+      .filter(|account| account.entries.iter().any(|entry| holds(entry, guild)))
+      .collect();
+   with.sort_by_key(|account| account.user != first);
+   with
+      .into_iter()
+      .map(|account| {
+         (format!("Open as {}", account.name), Action::Open {
+            user: Some(account.user),
+            guild,
+         })
+      })
+      .collect()
+}
+
+/// Moving `user`'s servers up or down, where another account's are.
+fn moves(known: &Known, user: u64) -> Vec<(String, Action)> {
+   [(true, "Move Account Up"), (false, "Move Account Down")]
+      .into_iter()
+      .filter(|&(up, _)| neighbor(known, user, up).is_some())
+      .map(|(up, label)| (label.to_owned(), Action::Move { user, up }))
+      .collect()
 }
 
 fn holds(entry: &Entry, guild: u64) -> bool {
-   match entry {
-      Entry::Server(server) => server.id == guild,
-      Entry::Folder { servers, .. } => servers.iter().any(|server| server.id == guild),
-   }
+   entry.servers().iter().any(|server| server.id == guild)
 }
 
-fn close_menu() {
-   if MENU.lock().unwrap_or_else(PoisonError::into_inner).take().is_some() {
-      modal::refresh_overlays();
+impl Entry {
+   /// The server it is, or the ones in the folder.
+   const fn servers(&self) -> &[Server] {
+      match self {
+         Self::Server(server) => std::slice::from_ref(server),
+         Self::Folder { servers, .. } => servers.as_slice(),
+      }
    }
-}
-
-/// The open menu, over the window.
-pub fn overlay() -> Option<RawDiv> {
-   let menu = MENU
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .map(|menu| (menu.at, menu.items.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>()));
-   let (at, labels) = menu?;
-   menu_card(at, &labels)
 }
 
 /// Room for what [`AttachFn`] returns, the tile and the texts read aloud.
@@ -2917,85 +2923,6 @@ fn discord_badge(badge: Badge) -> Option<RawAnyElement> {
    }
 }
 
-/// The menu at `at`, kept inside the window, with a layer under it that
-/// closes it on a press anywhere else.
-fn menu_card(at: (f32, f32), labels: &[String]) -> Option<RawDiv> {
-   let palette = sunbird_palette();
-   let mut away = raw_div()?;
-   style_div(&mut away, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.lengths(&s.at.inset, gpui_px(0.0));
-   });
-   modal::listen_mouse_down(&mut away, ptr::dangling_mut::<u8>(), &AWAY_VTBL);
-   let mut card = v_stack(2.0)?;
-   #[expect(clippy::cast_precision_loss, reason = "a handful of rows")]
-   let height = (labels.len() as f32).mul_add(MENU_ROW_PX + 2.0, 12.0);
-   let (width, tall) = phoenix_ui_desktop::window_size().unwrap_or((f32::MAX, f32::MAX));
-   let left = at.0.min(width - MENU_WIDTH - 8.0).max(0.0);
-   let top = at.1.min(tall - height - 8.0).max(0.0);
-   style_div(&mut card, |s| {
-      s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[0], gpui_px(top));
-      s.length(s.at.inset[3], gpui_px(left));
-      s.length(s.at.size[0], gpui_px(MENU_WIDTH));
-      s.lengths(&s.at.padding, gpui_px(6.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(s.at.border_color, color_to_hsla(palette.border, None));
-      s.solid_background(color_to_hsla(palette.bg_code, None));
-   });
-   modal::swallow_presses(&mut card);
-   for (at, label) in labels.iter().enumerate() {
-      let mut row = h_row(0.0, false)?;
-      style_div(&mut row, |s| {
-         s.length(s.at.size[1], gpui_px(MENU_ROW_PX));
-         s.length(s.at.padding[1], gpui_px(8.0));
-         s.length(s.at.padding[3], gpui_px(8.0));
-         s.lengths(&s.at.corner_radii, gpui_px(4.0));
-         s.set(s.at.align_items, CENTER);
-         s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
-      });
-      #[cfg(all(windows, x86_desktop))]
-      gpui::hover_background(
-         &mut row,
-         &format!("sunbird-account-menu-{at}"),
-         color_to_hsla(palette.accent, None),
-      );
-      if let Some(text) = gpui::text_line(label, color_to_hsla(palette.text, None), 14.0, None) {
-         row = push_div(row, text);
-      }
-      modal::listen_mouse_down(&mut row, ptr::without_provenance_mut(at + 1), &ROW_VTBL);
-      card = push_div(card, row);
-   }
-   Some(push_div(away, card))
-}
-
-/// Rust ABI like [`press`].
-unsafe fn row_press(
-   data: *const u8,
-   _event: *mut u8,
-   phase: u8,
-   hitbox: *const c_void,
-   window: *const c_void,
-   app: *mut u8,
-) {
-   let _ = std::panic::catch_unwind(|| {
-      if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
-         return;
-      }
-      let action = MENU.lock().unwrap_or_else(PoisonError::into_inner).take().and_then(|menu| {
-         let at = data.addr().checked_sub(1)?;
-         menu.items.into_iter().nth(at).map(|(_, action)| action)
-      });
-      // SAFETY: GPUI hands mouse listeners the live `&mut App`.
-      unsafe { modal::stop_propagation(app) };
-      modal::refresh_overlays();
-      if let Some(action) = action {
-         act(action);
-      }
-   });
-}
-
 /// Rust ABI like [`press`], for a `MouseMoveEvent`.
 unsafe fn on_move(
    data: *const u8,
@@ -3040,24 +2967,6 @@ unsafe fn on_move(
       drop(hover);
       if changed || resized {
          crate::server_list::invalidate();
-      }
-   });
-}
-
-/// Rust ABI like [`press`].
-unsafe fn away_press(
-   _data: *const u8,
-   _event: *mut u8,
-   phase: u8,
-   _hitbox: *const c_void,
-   _window: *const c_void,
-   app: *mut u8,
-) {
-   let _ = std::panic::catch_unwind(|| {
-      if phase == modal::PHASE_BUBBLE {
-         // SAFETY: GPUI hands mouse listeners the live `&mut App`.
-         unsafe { modal::stop_propagation(app) };
-         close_menu();
       }
    });
 }

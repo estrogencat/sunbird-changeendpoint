@@ -1051,6 +1051,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(x86_desktop)]
    Locator {
+      name:     "server menu opener",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            let item = menu::message_context_menu(ix)?.layout.size;
+            let build = menu::target_menus(ix, item)?.guild?.build;
+            menu::guild_menu_open(ix, build).map(|found| format!("{found:#x}"))
+         })
+      },
+   },
+   #[cfg(x86_desktop)]
+   Locator {
       name:     "server dropdown",
       families: DESKTOP,
       run:      |ix| {

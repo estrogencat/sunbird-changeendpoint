@@ -78,6 +78,32 @@ pub fn run() {
    }
 }
 
+/// Reads one server of an account that isn't on screen.
+pub fn read_server(user: u64, guild: u64) {
+   let spawned = thread::Builder::new()
+      .name("sunbird-read-server".to_owned())
+      .spawn(move || {
+         let Some((_, accounts)) = account_servers::signed_in() else {
+            return;
+         };
+         let unread = accounts
+            .iter()
+            .find(|(held, _)| *held == user)
+            .and_then(|(_, db)| account_servers::unread_channels(db, user, true))
+            .and_then(|mut unread| unread.remove(&guild));
+         let Some(channels) = unread else {
+            return;
+         };
+         if let Err(err) = acknowledge(user, &BTreeMap::from([(guild, channels)])) {
+            log::warn!("read everywhere: a server of account {user}: {err}");
+            phoenix_ui_desktop::toast("Couldn't mark this server as read");
+         }
+      });
+   if let Err(err) = spawned {
+      log::warn!("read everywhere: {err}");
+   }
+}
+
 fn read_accounts() {
    let Some((front, accounts)) = account_servers::signed_in() else {
       phoenix_ui_desktop::toast("Couldn't mark servers as read");

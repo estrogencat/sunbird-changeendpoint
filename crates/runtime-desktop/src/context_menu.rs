@@ -1312,7 +1312,14 @@ unsafe extern "C" fn target_detour<const KIND: usize>(
       4 => Target::Folder(id),
       _ => Target::Guild(id),
    };
-   let wanted = active(target.kind()) > 0;
+   #[cfg(x86_desktop)]
+   if matches!(target, Target::Guild(guild) if crate::server_menu::is_ours(guild))
+      && !sret.is_null()
+      && account_menu(sret, builder, id)
+   {
+      return sret;
+   }
+   let wanted = active(target.kind()) > 0 || cfg!(x86_desktop) && matches!(target, Target::Guild(_));
    let held = BUILDING.replace(match builder.rows {
       BuilderRows::Step(slot) if wanted => Some((slot, target)),
       _ => None,
@@ -1441,6 +1448,10 @@ unsafe extern "C" fn rows_detour<const SLOT: usize>(
       BUILDING.set(None);
       let _ = std::panic::catch_unwind(|| {
          if let Some(menu) = ROWS_ITEMS[SLOT].get() {
+            #[cfg(x86_desktop)]
+            if let Target::Guild(guild) = target {
+               add_account_rows(menu, items, guild);
+            }
             add_rows(menu, items, target);
          } else if let Some(menu) = MENU_SYMS.get() {
             add_rows(menu, items, target);
@@ -1962,23 +1973,85 @@ impl Label {
    }
 }
 
+/// An [`ItemMenu`] item with an id and a label.
+fn plain_item(layout: &ItemMenu, id: &str, label: &str) -> RawMenuItem {
+   let text = text_of(layout, label);
+   let mut item = RawMenuItem::zeroed();
+   // SAFETY: `sigs` found it as a function of this shape, which takes the text
+   // and builds a `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits.
+   unsafe {
+      let new = std::mem::transmute::<usize, ItemNewFn>(layout.new);
+      new(&raw mut item, id.as_ptr(), id.len(), &raw const text);
+   }
+   item
+}
+
+fn text_of(layout: &ItemMenu, text: &str) -> Text {
+   let mut made: Text = [0; 3];
+   // SAFETY: `sigs` found it as a function of this shape, which fills the
+   // 24-byte text from the string.
+   unsafe {
+      let new = std::mem::transmute::<usize, TextFn>(layout.text);
+      new(&raw mut made, text.as_ptr(), text.len());
+   }
+   made
+}
+
+/// `text` as Discord's own string, `None` before its server menu is hooked.
+#[cfg(x86_desktop)]
+pub fn discord_text(text: &str) -> Option<[u64; 3]> {
+   let rows = ROWS_ITEMS.iter().find_map(OnceLock::get)?;
+   Some(text_of(&rows.menu, text))
+}
+
+/// Adds [`crate::server_menu`]'s rows for `guild` to the menu `vec`, each
+/// group under a separator of its own.
+#[cfg(x86_desktop)]
+fn add_account_rows(rows: &ItemRows, vec: *mut RawMenuVec, guild: u64) {
+   let push = rows.pusher();
+   // SAFETY: `vec` is live, and `push` moves one item, which fits `row`.
+   let add = |row: &mut RawMenuItem| unsafe { push.push(vec.cast(), row.as_mut_ptr()) };
+   let mut at = 0;
+   for group in crate::server_menu::rows(guild) {
+      // SAFETY: `vec` is live.
+      if unsafe { (*vec).len } > 0
+         && let Some(tag) = rows.separator()
+      {
+         let mut separator = RawMenuItem::zeroed();
+         separator.put(0, tag);
+         add(&mut separator);
+      }
+      for label in group {
+         add(&mut plain_item(&rows.menu, &crate::server_menu::row_id(at), &label));
+         at += 1;
+      }
+   }
+}
+
+/// Builds the menu of another account's server into `out` in place of
+/// Discord's builder.
+#[cfg(x86_desktop)]
+fn account_menu(out: *mut c_void, builder: &Builder, guild: u64) -> bool {
+   let BuilderRows::Step(slot) = builder.rows else {
+      return false;
+   };
+   let (Some(rows), Some(step)) = (ROWS_ITEMS[slot].get(), ROWS_ORIG[slot].get()) else {
+      return false;
+   };
+   let mut items = RawMenuVec::EMPTY;
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| add_account_rows(rows, &raw mut items, guild)));
+   // SAFETY: the step Discord's builder ends on, which takes the items and
+   // leaves the menu in the builder's own return slot.
+   unsafe { step(out, &raw mut items, 0, 0, 0, 0, 0, 0) };
+   true
+}
+
 /// `action`'s row as an [`ItemMenu`] item. Its id carries a click token,
 /// which [`select_detour`] turns into the row's handler.
 fn menu_item(rows: &ItemRows, action: &ActionMeta) -> RawMenuItem {
    let layout = &rows.menu;
    let token = ITEM_IDS.lock().unwrap_or_else(PoisonError::into_inner).token(action.id);
-   let id = format!("{ITEM_ID}{token}");
-   let mut label: Text = [0; 3];
-   let mut item = RawMenuItem::zeroed();
-   // SAFETY: `sigs` found both as functions of these shapes. `text` fills the
-   // 24-byte `label` from the string, and `new` takes it and builds a
-   // `layout.size`-byte item in `item`, which `SCRATCH_CAP` fits.
-   unsafe {
-      let new = std::mem::transmute::<usize, ItemNewFn>(layout.new);
-      let text = std::mem::transmute::<usize, TextFn>(layout.text);
-      text(&raw mut label, action.label.as_ptr(), action.label.len());
-      new(&raw mut item, id.as_ptr(), id.len(), &raw const label);
-   }
+   let mut item = plain_item(layout, &format!("{ITEM_ID}{token}"), &action.label);
    let icon = if action.place.is_none() {
       row_icon(action)
    } else if rows.icons {
@@ -2008,21 +2081,30 @@ fn row_icon(action: &ActionMeta) -> Option<u16> {
    map_icon(action.icon.as_deref())
 }
 
-/// The click token in `id`, when it is of a row [`menu_item`] made.
+/// The text of `id`, when it is short enough to be kept inline.
 ///
 /// # Safety
 ///
 /// `id` points to a row's 24-byte id, whose first byte is its length when
-/// `smol_str` keeps it inline, as every id `menu_item` makes is.
-unsafe fn item_click(id: *const u8) -> Option<PendingClick> {
+/// `smol_str` keeps it inline, as every id of ours is.
+unsafe fn inline_id<'id>(id: *const u8) -> Option<&'id str> {
    // SAFETY: `id` is readable for 24 bytes, and the slice starts after the
    // first and is shorter than that.
    let text = unsafe {
       let len = usize::from(*id);
       (len < size_of::<Text>()).then(|| std::slice::from_raw_parts(id.add(1), len))?
    };
-   let token = std::str::from_utf8(text)
-      .ok()?
+   std::str::from_utf8(text).ok()
+}
+
+/// The click token in `id`, when it is of a row [`menu_item`] made.
+///
+/// # Safety
+///
+/// As for [`inline_id`].
+unsafe fn item_click(id: *const u8) -> Option<PendingClick> {
+   // SAFETY: forwarded from the caller.
+   let token = unsafe { inline_id(id) }?
       .strip_prefix(ITEM_ID)?
       .parse()
       .ok()?;
@@ -2089,6 +2171,21 @@ unsafe extern "C" fn select_detour<const SLOT: usize>(
    let Some(&(_, select, tag)) = SELECT_ORIG[SLOT].get() else {
       return out;
    };
+   #[cfg(x86_desktop)]
+   // SAFETY: Discord passes the clicked row's id.
+   if let Some(at) = unsafe { inline_id(id) }.and_then(crate::server_menu::row_at)
+      && let Some(rc) = gpui::alloc_rc_u64(at)
+   {
+      // SAFETY: as below, for one of the account rows.
+      unsafe {
+         out.write([
+            usize::try_from(tag).unwrap_or_default(),
+            rc as usize,
+            (&raw const crate::server_menu::PRESS_VTBL) as usize,
+         ]);
+      }
+      return out;
+   }
    // SAFETY: Discord passes the clicked row's id.
    let click = unsafe { item_click(id) };
    if let Some(click) = click

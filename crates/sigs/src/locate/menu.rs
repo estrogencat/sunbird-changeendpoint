@@ -1870,6 +1870,57 @@ fn item_handlers<'ix>(ix: &'ix Index<'_>, build: &Func<'ix>) -> Vec<Func<'ix>> {
       .collect()
 }
 
+/// What a right click on a server in the server list calls to open its menu.
+///
+/// `fn(workspace: &WeakEntity<Workspace>, window, app, target: &mut Target)`,
+/// taking what is in `target`: the menu's id as a `String`, a word it never
+/// reads, a pointer to the window position, and an `Rc` of the server's id.
+///
+/// The menu's builder is some closures and calls below it, and the opener is
+/// the first function on the way up that names `Workspace`, for the entity
+/// update it runs.
+#[cfg(desktop_locators)]
+pub fn guild_menu_open(ix: &Index<'_>, build: usize) -> Found<usize> {
+   /// Calls and closures between the opener and the builder, at most.
+   const DEPTH: usize = 8;
+   let names = ix.literal(b"discord_desktop_workspace::workspace::Workspace");
+   let mut level = vec![ix.func(build)?];
+   for _ in 0..DEPTH {
+      let mut above = Vec::new();
+      for func in &level {
+         above.extend(func.flat_callers().iter().copied());
+         above.extend(closure_makers(ix, func.start));
+      }
+      above.sort_unstable_by_key(|func| func.start);
+      above.dedup_by_key(|func| func.start);
+      let openers: Vec<usize> = above
+         .iter()
+         .map(|func| func.start)
+         .filter(|start| names.iter().any(|them| them.start == *start))
+         .collect();
+      if !openers.is_empty() {
+         return only(openers, "the server menu's opener");
+      }
+      level = above;
+   }
+   Err("nothing above the server menu's builder opens it".to_owned())
+}
+
+/// The functions loading a closure vtable that calls `func`.
+#[cfg(desktop_locators)]
+fn closure_makers<'ix>(ix: &'ix Index<'_>, func: usize) -> Vec<Func<'ix>> {
+   ix.image
+      .pointers_to(func)
+      .into_iter()
+      .flat_map(|slot| [3, 4, 5].map(|word| slot - word * 8))
+      .filter(|&vtable| {
+         let word = |at: usize| ix.image.read_usize(vtable + at * 8);
+         word(1).is_some_and(|size| size <= 0x100) && word(2).is_some_and(usize::is_power_of_two)
+      })
+      .flat_map(|vtable| ix.loaders(vtable..vtable + 1))
+      .collect()
+}
+
 /// The server list menu's Mark As Read, run on `Context<Workspace>` with
 /// neither an event nor a window.
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]

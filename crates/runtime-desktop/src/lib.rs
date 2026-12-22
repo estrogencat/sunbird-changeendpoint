@@ -129,6 +129,8 @@ mod scrolling;
 mod selectable;
 mod server_icon;
 mod server_list;
+#[cfg(x86_desktop)]
+mod server_menu;
 mod server_tooltip;
 mod settings;
 mod shortcuts;
@@ -616,6 +618,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("channel_icons", || channel_icons::install(&image, &ix));
    }
    feature("context_menu", || context_menu::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("server_menu", || server_menu::install(&ix));
    feature("gif_menu", || gif_menu::install(&image, &ix));
    feature("completions", || completions::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));

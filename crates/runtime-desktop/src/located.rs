@@ -317,6 +317,10 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
 pub static STATUS_MENU: Locator<usize> =
    Locator::new("menu::status_menu", |ix| menu::status_menu(ix));
 #[cfg(x86_desktop)]
+pub static SERVER_MENU_OPENER: Locator<usize> = Locator::new("menu::guild_menu_open", |ix| {
+   menu::guild_menu_open(ix, TARGET_MENUS.get(ix)?.guild?.build)
+});
+#[cfg(x86_desktop)]
 pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
    Locator::new("menu::server_dropdown", |ix| {
       let items = TARGET_MENUS
@@ -629,6 +633,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &PICTURE,
       &TARGET_MENUS,
       &STATUS_MENU,
+      #[cfg(x86_desktop)]
+      &SERVER_MENU_OPENER,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
       &DM_ROW,
