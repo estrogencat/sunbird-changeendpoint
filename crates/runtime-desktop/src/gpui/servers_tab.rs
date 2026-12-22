@@ -31,12 +31,14 @@ pub enum Press {
 pub enum Tweak {
    Boosts,
    Verified,
+   Claimed,
    Announce,
    UploadLimit,
 }
 
 impl Tweak {
-   const ALL: [Self; 4] = [Self::Boosts, Self::Verified, Self::Announce, Self::UploadLimit];
+   const ALL: [Self; 5] =
+      [Self::Boosts, Self::Verified, Self::Claimed, Self::Announce, Self::UploadLimit];
 
    const fn text(self) -> (&'static str, &'static str, &'static str) {
       match self {
@@ -49,6 +51,11 @@ impl Tweak {
             "verified",
             "Skip Email Verification",
             "Treats your account as verified, so servers that need a verified email let you chat. Useful on servers that can't send emails.",
+         ),
+         Self::Claimed => (
+            "claimed",
+            "Skip Claiming Bot Accounts",
+            "Lets bots chat without an email and password. Only this app sees them as claimed, nothing changes on the server. Turn it off if you want to claim a bot.",
          ),
          Self::Announce => (
             "announce",
@@ -67,6 +74,7 @@ impl Tweak {
       match self {
          Self::Boosts => tweaks.boosts,
          Self::Verified => tweaks.verified,
+         Self::Claimed => tweaks.claimed,
          Self::Announce => tweaks.announce,
          Self::UploadLimit => tweaks.upload_limit,
       }
@@ -76,6 +84,7 @@ impl Tweak {
       match self {
          Self::Boosts => tweaks.boosts = on,
          Self::Verified => tweaks.verified = on,
+         Self::Claimed => tweaks.claimed = on,
          Self::Announce => tweaks.announce = on,
          Self::UploadLimit => tweaks.upload_limit = on,
       }
@@ -156,7 +165,12 @@ fn activity_row(b: &Builder, key: &str, on: bool) -> RawDiv {
 
 pub fn press(press: Press) {
    match press {
-      Press::Login(key) => report(servers::update(|config| config.login = Some(key))),
+      Press::Login(key) => {
+         if key == "discord" {
+            crate::bot_login::set(false);
+         }
+         report(servers::update(|config| config.login = Some(key)));
+      },
       Press::Expand(key) => {
          let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
          ui.servers_open = if ui.servers_open.as_deref() == Some(key.as_str()) {

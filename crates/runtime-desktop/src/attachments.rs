@@ -24,7 +24,7 @@ pub enum Fix {
    RefreshUrls(Vec<String>),
    /// GIF picker results, whose links need to be the GIF files.
    Gifs,
-   /// The account, shown verified.
+   /// The account, shown verified, and claimed when it's a bot.
    Me,
    /// A server, shown boosted.
    Guild,
@@ -43,12 +43,12 @@ impl Fix {
       }
       if method == "GET" {
          let tweaks = crate::servers::routes().tweaks();
-         if tweaks.verified && path.ends_with("/users/@me") {
-            return Some(Self::Me);
-         }
          if tweaks.boosts && guild_id(path).is_some() {
             return Some(Self::Guild);
          }
+      }
+      if matches!(method, "GET" | "PATCH") && path.ends_with("/users/@me") {
+         return Some(Self::Me);
       }
       if method == "POST" && path.ends_with("/attachments/refresh-urls") {
          let refresh = serde_json::from_slice::<Refresh>(body).ok()?;
@@ -68,7 +68,11 @@ impl Fix {
          Self::Messages => flag_response(body),
          Self::RefreshUrls(asked) => paired_refresh(body, asked),
          Self::Gifs => crate::gifs::direct_links(body),
-         Self::Me => reshaped(body, crate::tweaks::verify),
+         Self::Me => {
+            reshaped(body, |user| {
+               crate::tweaks::account(user, crate::servers::routes().tweaks());
+            })
+         },
          Self::Guild => reshaped(body, crate::tweaks::boost),
       }
    }

@@ -4,6 +4,7 @@ use phoenix_hook::{image::Image, x86};
 use phoenix_sigs::locate::sunbird;
 
 use crate::{
+   bot_login,
    gpui::{self, RawAnyElement},
    servers,
 };
@@ -68,7 +69,13 @@ unsafe extern "C" fn detour(
    let _ = std::panic::catch_unwind(|| {
       let routes = servers::routes();
       let (choices, chosen) = routes.login_choices();
-      gpui::wrap_with_login_servers(out, "Server", &choices, &chosen);
+      gpui::wrap_with_login_servers(
+         out,
+         "Server",
+         &choices,
+         &chosen,
+         bot_login::offered().then(bot_login::on),
+      );
    });
    out
 }

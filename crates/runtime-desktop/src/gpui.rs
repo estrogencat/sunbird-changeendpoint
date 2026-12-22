@@ -716,6 +716,7 @@ enum Action {
    InstallCatalog(String),
    ServerActivity(String),
    ServerTweak(servers_tab::Tweak),
+   BotLogin,
    Servers(servers_tab::Press),
    /// A plugin a repository lists: the repository's index URL and the name.
    InstallFromRepo(String, String),
@@ -801,6 +802,10 @@ unsafe fn switch_callback(
          Action::ToggleStaff => phoenix_runtime::set_staff_enabled(on),
          Action::ServerActivity(key) => servers_tab::activity(key, on),
          Action::ServerTweak(tweak) => servers_tab::tweak(tweak, on),
+         Action::BotLogin => {
+            crate::bot_login::set(on);
+            crate::modal::force_redraw();
+         },
          Action::ToggleDeveloperMode => {
             if on {
                general::confirm_developer_mode();
@@ -2455,12 +2460,14 @@ pub fn wrap_with_accessories(
 }
 
 /// Wraps a rendered element in place under a row of buttons picking the
-/// server new logins go to, the chosen one highlighted.
+/// server new logins go to, the chosen one highlighted. `bot` adds the switch
+/// for bot logins under them, on or off.
 pub fn wrap_with_login_servers(
    sret: *mut RawAnyElement,
    label: &str,
    choices: &[(String, String)],
    chosen: &str,
+   bot: Option<bool>,
 ) -> bool {
    const LABEL: [f32; 4] = [0.0, 0.0, 0.95, 1.0];
 
@@ -2495,6 +2502,23 @@ pub fn wrap_with_login_servers(
    // `sret`; the replacement is written back before returning.
    let mut orig = unsafe { ptr::read(sret) };
    field = b.push_div(field, row);
+   if let Some(on) = bot {
+      let description = if crate::bot_login::skips_password() {
+         "Paste your bot's token in the email field below. The password can stay empty."
+      } else {
+         "Paste your bot's token in the email field below and type anything as the password."
+      };
+      field = b.push_div(
+         field,
+         b.switch_row(
+            "sunbird-login-bot",
+            "Log In as a Bot",
+            Some(description),
+            on,
+            Action::BotLogin,
+         ),
+      );
+   }
    let mut outer = b.v_stack(20.0);
    outer = b.push_div(outer, field);
    if !b.push_any(&mut outer, &mut orig) {

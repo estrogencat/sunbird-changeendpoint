@@ -742,13 +742,35 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
          let fields = unsafe { fields(req, installed.request) };
          // SAFETY: as above, and `self_ptr` is the transport sending it.
          unsafe { outgoing::observe(self_ptr, req, &fields) };
+         let authorization = fields
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str());
+         if let Some(check) =
+            crate::bot_login::asked(&fields.method, &fields.url, authorization, fields.body)
+         {
+            return Err(check);
+         }
          let stale = (fields.method == "GET")
             .then(|| crate::attachment_links::wait_for(&fields.url))
             .flatten();
-         (observe(&fields.method, &fields.url, &fields.headers, fields.body), stale)
+         Ok((observe(&fields.method, &fields.url, &fields.headers, fields.body), stale))
       }))
       .inspect_err(|_| log::error!("discord desktop: send_detour panicked"))
       .ok()
+   };
+   let observed = match observed {
+      Some(Err(check)) => {
+         // SAFETY: `req` is the live request `send` was handed to own.
+         return match unsafe { deferred::wrap(self_ptr, req, deferred::Waiting::Bot(check)) } {
+            Ok(future) => future,
+            // SAFETY: as above.
+            Err(action) => unsafe { finish(self_ptr, req, action) },
+         };
+      },
+      Some(Ok(observed)) => Some(observed),
+      None => None,
    };
    let action = match observed {
       None => RequestAction::Pass,
@@ -805,7 +827,10 @@ unsafe fn finish(
                   req_ref.url.len = 0;
                   return;
                };
-               login = routed.login;
+               // An answer Sunbird gives itself logs in nowhere.
+               login = routed
+                  .login
+                  .filter(|_| !matches!(routed.action, RequestAction::Respond { .. }));
                fix = routed.fix;
                routed.action
             },
@@ -991,6 +1016,7 @@ mod deferred {
    use std::{
       ffi::c_void,
       ptr,
+      sync::Arc,
       task::Context,
    };
 
@@ -999,6 +1025,8 @@ mod deferred {
       RequestAction,
    };
 
+   use crate::bot_login::Check;
+
    /// What a held request waits for.
    pub enum Waiting {
       /// Plugin hooks' promises, then the hooks' action on top of what
@@ -1006,6 +1034,8 @@ mod deferred {
       Hooks(Later, Option<Vec<u8>>),
       /// The server signing an expired attachment link again, then `action`.
       Link(String, RequestAction),
+      /// The server saying whose token a bot login has.
+      Bot(Arc<Check>),
    }
 
    impl Waiting {
@@ -1014,6 +1044,7 @@ mod deferred {
          match self {
             Self::Hooks(_, sent) => with_sent(RequestAction::Pass, sent),
             Self::Link(_, action) => action,
+            Self::Bot(_) => crate::bot_login::unavailable(),
          }
       }
    }
@@ -1117,10 +1148,12 @@ mod deferred {
          Waiting::Hooks(later, _) => later.poll(waker)?,
          Waiting::Link(file, _) => crate::attachment_links::ready(file, waker)
             .then_some(RequestAction::Pass)?,
+         Waiting::Bot(check) => check.poll(waker)?,
       };
       let action = match deferred.waiting.take()? {
          Waiting::Hooks(_, sent) => with_sent(verdict, sent),
          Waiting::Link(_, action) => action,
+         Waiting::Bot(_) => verdict,
       };
       let req = deferred.request.as_mut_ptr().cast();
       // SAFETY: `req` is the request `wrap` moved here, sent once.

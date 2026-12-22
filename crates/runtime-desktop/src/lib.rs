@@ -18,6 +18,7 @@ mod autoscroll;
 mod avatar_viewer;
 mod backdrop;
 mod badges;
+mod bot_login;
 mod builtins;
 mod cache;
 mod call_buttons;
@@ -584,6 +585,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("net_refresh", || net_refresh::install(&image));
    feature("staff", || staff::prepare(&ix));
    feature("login_form", || login_form::install(&image));
+   feature("bot_login", || bot_login::install(&image));
    feature("account_switch", || account_switch::install(&image));
    #[cfg(windows)]
    modal::install_redraw(&ix);

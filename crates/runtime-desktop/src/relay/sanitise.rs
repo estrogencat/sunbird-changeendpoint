@@ -208,6 +208,7 @@ pub fn sanitise(frame: &[u8], activities: bool, tweaks: Tweaks) -> Option<Vec<u8
 /// also sends `null` for some flags Phoenix reads as true or false, and `-1`
 /// for a guild's AFK timeout, which Phoenix reads as a count of seconds.
 fn guild(guild: &mut Value) {
+   nest(guild);
    if let Some(version) = guild.get_mut("version")
       && let Value::String(text) = version
    {
@@ -225,6 +226,66 @@ fn guild(guild: &mut Value) {
       for state in states {
          force_bools(state, &VOICE_FLAGS);
       }
+   }
+}
+
+/// What Phoenix reads from a guild's `properties`.
+const GUILD_PROPERTIES: [&str; 25] = [
+   "name",
+   "description",
+   "icon",
+   "splash",
+   "banner",
+   "features",
+   "preferred_locale",
+   "owner_id",
+   "application_id",
+   "afk_channel_id",
+   "afk_timeout",
+   "system_channel_id",
+   "verification_level",
+   "explicit_content_filter",
+   "default_message_notifications",
+   "mfa_level",
+   "vanity_url_code",
+   "premium_tier",
+   "premium_progress_bar_enabled",
+   "system_channel_flags",
+   "discovery_splash",
+   "rules_channel_id",
+   "public_updates_channel_id",
+   "nsfw_level",
+   "nsfw",
+];
+const LIMITS: [&str; 3] =
+   ["max_members", "max_video_channel_users", "max_stage_video_channel_users"];
+
+/// Bots get their guilds after READY and flat, the way bot libraries read
+/// them. Phoenix wants what users get, most of it under `properties`.
+fn nest(guild: &mut Value) {
+   let Value::Object(fields) = guild else {
+      return;
+   };
+   if fields.contains_key("properties") || !fields.get("name").is_some_and(Value::is_string) {
+      return;
+   }
+   let mut properties: Map<String, Value> = GUILD_PROPERTIES
+      .iter()
+      .chain(&LIMITS)
+      .filter_map(|&key| Some((key.to_owned(), fields.remove(key)?)))
+      .collect();
+   if let Some(id) = fields.get("id") {
+      properties.insert("id".to_owned(), id.clone());
+   }
+   fields.insert("properties".to_owned(), Value::Object(properties));
+   for (key, value) in [
+      ("data_mode", Value::from("full")),
+      ("lazy", Value::Bool(true)),
+      ("version", Value::from(1)),
+      ("stage_instances", Value::Array(Vec::new())),
+      ("guild_hashes", Value::Object(Map::new())),
+   ] {
+      fields.entry(key).or_insert(value);
    }
 }
 
@@ -343,10 +404,8 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
                true
             });
          }
-         if tweaks.verified
-            && let Some(user) = payload.d.get_mut("user")
-         {
-            crate::tweaks::verify(user);
+         if let Some(user) = payload.d.get_mut("user") {
+            crate::tweaks::account(user, tweaks);
          }
          each(&mut payload.d, "relationships", relationship);
          decorations(&mut payload.d);
@@ -359,7 +418,11 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
          }
       },
       Some("GUILD_UPDATE") if tweaks.boosts => crate::tweaks::boost(&mut payload.d),
-      Some("USER_UPDATE") if tweaks.verified => crate::tweaks::verify(&mut payload.d),
+      Some("USER_UPDATE") => {
+         if !crate::tweaks::account(&mut payload.d, tweaks) {
+            return None;
+         }
+      },
       Some("RELATIONSHIP_ADD") => {
          if !relationship(&mut payload.d) {
             return None;
@@ -392,6 +455,7 @@ mod tests {
    const OFF: Tweaks = Tweaks {
       boosts: false,
       verified: false,
+      claimed: false,
       announce: false,
       upload_limit: false,
    };
@@ -494,5 +558,19 @@ mod tests {
          out,
          serde_json::json!({"op":3,"d":{"status":"online","activities":[]}})
       );
+   }
+
+   #[test]
+   fn nests_a_bots_guilds() {
+      let frame = br#"{"t":"GUILD_CREATE","s":2,"op":0,"d":{"id":"9","name":"Home","owner_id":"1","afk_timeout":-1,"channels":[],"unavailable":false}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      let guild = &out["d"];
+      assert_eq!(guild["properties"]["name"], "Home");
+      assert_eq!(guild["properties"]["id"], "9");
+      assert_eq!(guild["properties"]["afk_timeout"], 300);
+      assert_eq!((&guild["id"], guild.get("name")), (&serde_json::json!("9"), None));
+      let gone = br#"{"t":"READY","s":1,"op":0,"d":{"guilds":[{"id":"9","unavailable":true}]}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(gone, OFF).unwrap()).unwrap();
+      assert_eq!(out["d"]["guilds"][0], serde_json::json!({"id":"9","unavailable":true}));
    }
 }

@@ -15,6 +15,8 @@ use std::{
 
 use serde_json::Value;
 
+use crate::servers::Tweaks;
+
 /// Boosts for level 3, where Discord unlocks every perk below.
 const BOOSTS: u64 = 14;
 
@@ -113,18 +115,70 @@ pub fn unboosted_edit(id: &str, body: &[u8]) -> Option<Vec<u8>> {
    serde_json::to_vec(&value).ok()
 }
 
-/// Marks the account as verified.
-pub fn verify(user: &mut Value) {
-   if let Value::Object(fields) = user {
+/// Shows the account verified, and a bot claimed with a made-up email, as
+/// `tweaks` say: Phoenix locks accounts without an email until they are
+/// claimed, and bots start without one. Only Phoenix sees either.
+pub fn account(user: &mut Value, tweaks: Tweaks) -> bool {
+   let Value::Object(fields) = user else {
+      return false;
+   };
+   let bot = tweaks.claimed && fields.get("bot").and_then(Value::as_bool).unwrap_or_default();
+   if bot && fields.get("email").and_then(Value::as_str).is_none_or(str::is_empty) {
+      let id = fields.get("id").and_then(Value::as_str).unwrap_or_default();
+      fields.insert("email".to_owned(), Value::String(made_up_email(id)));
+   }
+   if bot || tweaks.verified {
       fields.insert("verified".to_owned(), Value::Bool(true));
    }
+   bot || tweaks.verified
+}
+
+/// Random letters that stay the same for each account, at a domain that can
+/// never exist.
+fn made_up_email(id: &str) -> String {
+   let mut seed = id.parse::<u64>().unwrap_or_default();
+   let name: String = (0..12)
+      .map(|_| {
+         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+         char::from(b'a' + (seed >> 33).to_le_bytes()[0] % 26)
+      })
+      .collect();
+   format!("{name}@bot.invalid")
 }
 
 #[cfg(test)]
 mod tests {
    use serde_json::json;
 
-   use super::{boost, unboosted_edit};
+   use super::{account, boost, unboosted_edit};
+   use crate::servers::Tweaks;
+
+   #[test]
+   fn claims_only_bots() {
+      let tweaks = |verified, claimed| {
+         Tweaks {
+            verified,
+            claimed,
+            ..Tweaks::default()
+         }
+      };
+      let mut left = json!({"id":"1234","bot":true,"email":null,"verified":false});
+      assert!(!account(&mut left, tweaks(false, false)));
+      assert_eq!(left["email"], json!(null));
+      let mut bot = json!({"id":"1234","bot":true,"email":null,"verified":false});
+      assert!(account(&mut bot, tweaks(false, true)));
+      assert_eq!(bot["verified"], true);
+      let email = bot["email"].as_str().unwrap().to_owned();
+      assert!(email.ends_with("@bot.invalid"));
+      let mut again = json!({"id":"1234","bot":true});
+      account(&mut again, tweaks(false, true));
+      assert_eq!(again["email"], email);
+      let mut user = json!({"id":"5","bot":false,"email":null,"verified":false});
+      assert!(!account(&mut user, tweaks(false, true)));
+      assert_eq!(user["verified"], false);
+      assert!(account(&mut user, tweaks(true, true)));
+      assert_eq!((&user["email"], &user["verified"]), (&json!(null), &json!(true)));
+   }
 
    #[test]
    fn boosts_and_unboosts() {

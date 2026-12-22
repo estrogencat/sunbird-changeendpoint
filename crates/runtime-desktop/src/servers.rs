@@ -56,6 +56,7 @@ pub struct Config {
 pub struct Tweaks {
    pub boosts: bool,
    pub verified: bool,
+   pub claimed: bool,
    pub announce: bool,
    pub upload_limit: bool,
 }
@@ -65,6 +66,7 @@ impl Default for Tweaks {
       Self {
          boosts: true,
          verified: true,
+         claimed: true,
          announce: true,
          upload_limit: true,
       }
@@ -475,7 +477,7 @@ fn active_user() -> Option<u64> {
    user
 }
 
-fn bare_token(authorization: &str) -> &str {
+pub fn bare_token(authorization: &str) -> &str {
    authorization
       .strip_prefix("Bearer ")
       .or_else(|| authorization.strip_prefix("Bot "))
@@ -497,7 +499,7 @@ fn remember(authorization: &str, who: Identity) {
 }
 
 /// Discord tokens open with the user ID in base64.
-fn discord_user_id(token: &str) -> Option<u64> {
+pub fn discord_user_id(token: &str) -> Option<u64> {
    let first = token.split('.').next()?;
    std::str::from_utf8(&base64url(first.as_bytes())?).ok()?.parse().ok()
 }

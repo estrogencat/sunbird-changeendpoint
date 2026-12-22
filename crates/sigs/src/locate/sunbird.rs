@@ -498,6 +498,20 @@ pub fn login_form(image: &Image<'_>) -> Found<usize> {
    one("login form", &funcs)
 }
 
+/// The check every login form runs before it sends anything.
+///
+/// `fn(login: &str, password: &str) -> u8`: 0 when the login is empty, 1 when
+/// the password is, 2 when both are filled in.
+pub fn login_filled(image: &Image<'_>) -> Found<usize> {
+   // The whole function: `cmp password_len, 1; mov al, 2; sbb al, 0; xor ecx,
+   // ecx; test login_len, login_len; movzx eax, al; cmove eax, ecx; ret`.
+   let whole = match Abi::of(image) {
+      Abi::Win64 => Pattern::new("49 83 F9 01 B0 02 1C 00 31 C9 48 85 D2 0F B6 C0 0F 44 C1 C3"),
+      Abi::SysV => Pattern::new("48 83 F9 01 B0 02 1C 00 31 C9 48 85 F6 0F B6 C0 0F 44 C1 C3"),
+   };
+   one("login field check", &image.scan(whole))
+}
+
 /// `libdiscord`'s token to user ID parser, `fn(&&Token) -> Option<u64>`, and
 /// where the token's string data and length sit in `Token`.
 #[derive(Clone, Copy, Debug)]
