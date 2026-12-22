@@ -63,6 +63,13 @@ pub const fn primary_press(event: *const c_void) -> bool {
    button != RIGHT && button != MIDDLE
 }
 
+/// Whether the right mouse button made the press `event`, a live
+/// `MouseDownEvent`.
+pub const fn secondary_press(event: *const c_void) -> bool {
+   // SAFETY: as in [`primary_press`].
+   !event.is_null() && unsafe { event.cast::<u8>().add(BUTTON).read() } == RIGHT
+}
+
 /// Where in the window a mouse-down event happened, in GPUI's pixels:
 /// `position` comes first, ahead of `click_count`.
 pub fn press_position(event: *const c_void) -> Option<(f32, f32)> {

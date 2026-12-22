@@ -58,6 +58,7 @@ use crate::{
       sunbird_palette,
    },
    modal,
+   read_everywhere,
 };
 
 /// A plugin's button, as drawn.
@@ -597,7 +598,7 @@ const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
 unsafe fn press(
    data: *const u8,
-   _event: *mut u8,
+   event: *mut u8,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
@@ -608,14 +609,15 @@ unsafe fn press(
          && modal::hovered(hitbox, window)
          && let Some(tx) = worker()
       {
-         let _ = tx.send(data as u64);
+         let _ = tx.send((data as u64, crate::double_click::secondary_press(event.cast())));
       }
    });
 }
 
-/// The thread that runs presses, kept only once it started.
-fn worker() -> Option<&'static mpsc::Sender<u64>> {
-   static WORKER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
+/// The thread that runs presses, by button and whether the right mouse button
+/// made them, kept only once it started.
+fn worker() -> Option<&'static mpsc::Sender<(u64, bool)>> {
+   static WORKER: OnceLock<mpsc::Sender<(u64, bool)>> = OnceLock::new();
    static STARTING: Mutex<()> = Mutex::new(());
    if let Some(tx) = WORKER.get() {
       return Some(tx);
@@ -624,12 +626,14 @@ fn worker() -> Option<&'static mpsc::Sender<u64>> {
    if let Some(tx) = WORKER.get() {
       return Some(tx);
    }
-   let (tx, rx) = mpsc::channel::<u64>();
+   let (tx, rx) = mpsc::channel::<(u64, bool)>();
    let spawned = std::thread::Builder::new()
       .name("sunbird-server-list".to_owned())
       .spawn(move || {
-         while let Ok(id) = rx.recv() {
-            if id & phoenix_runtime::wasm::OWNED != 0 {
+         while let Ok((id, right)) = rx.recv() {
+            if right && phoenix_runtime::wasm_button_owner(id).as_deref() == Some(read_everywhere::PLUGIN) {
+               read_everywhere::run();
+            } else if id & phoenix_runtime::wasm::OWNED != 0 {
                phoenix_runtime::wasm_button_pressed(id);
             } else if let Some(engine) = phoenix_runtime::engine() {
                js::ui::press_server_list_button(&engine, id);

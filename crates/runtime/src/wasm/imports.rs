@@ -3853,6 +3853,13 @@ pub fn slots(plugin: &str) -> Vec<MountSlot> {
       .collect()
 }
 
+/// The plugin that placed button `id`.
+#[must_use]
+pub fn placed_by(id: u64) -> Option<String> {
+   let owner = lock(&MOUNTS).get(&id)?.placed.as_ref()?.0.clone();
+   Some(owner)
+}
+
 /// Presses the button `plugin` has in `slot`, and whether it has one.
 #[must_use]
 pub fn press_slot(plugin: &str, slot: MountSlot) -> bool {

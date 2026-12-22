@@ -112,6 +112,7 @@ mod rail_anchor;
 mod rail_row;
 mod reactions;
 #[cfg(any(x86_desktop, target_os = "macos"))]
+mod read_everywhere;
 mod read_state;
 mod ready;
 mod recovery;

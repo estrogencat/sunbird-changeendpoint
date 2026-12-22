@@ -1683,19 +1683,10 @@ fn refresh() {
 /// a running client count.
 fn read_accounts() -> Option<(Vec<Account>, u64, BTreeSet<u64>)> {
    let files = phoenix_runtime::state()?.files_dir();
-   let front = match FRONT.load(Ordering::Acquire) {
-      0 => phoenix_runtime::store::front_account(&files)?.parse().ok()?,
-      user => user,
-   };
-   let mut users: Vec<u64> = phoenix_runtime::store::caches(&files)
-      .ok()?
-      .iter()
-      .filter_map(|cache| cache.parent()?.file_name()?.to_str()?.parse().ok())
-      .filter(|&user| user == front || !crate::clients::kept() || crate::clients::runs(user))
-      .collect();
+   let (front, mut users) = signed_in_users(&files)?;
    users.sort_unstable();
    learn_order(&users, front);
-   let db = |user: u64| files.join("store").join(user.to_string()).join("cache.sqlite");
+   let db = |user: u64| store_of(&files, user);
    let mut accounts: Vec<Account> = users
       .into_iter()
       .map(|user| {
@@ -2028,6 +2019,92 @@ fn unread_of(
    Some(found)
 }
 
+/// Each channel the account sees with something unread or a ping in it, with
+/// its newest message. The same channels as [`UNREAD`], muted ones included.
+const NEWEST: &str = "SELECT guild, channel, newest, parent, overwrites FROM (SELECT \
+                      json_extract(CAST(c.v AS TEXT), '$.guild_id') AS guild, substr(c.k, -20) AS \
+                      channel, json_extract(CAST(c.v AS TEXT), '$.parent_id') AS parent, \
+                      json_extract(CAST(c.v AS TEXT), '$.permission_overwrites') AS overwrites, \
+                      max(coalesce(CAST(json_extract(CAST(c.v AS TEXT), '$.last_message_id') AS \
+                      INTEGER), 0), coalesce(CAST(json_extract(CAST(r.v AS TEXT), \
+                      '$.last_message_id') AS INTEGER), 0)) AS newest, \
+                      coalesce(CAST(json_extract(CAST(r.v AS TEXT), '$.ack_message_id') AS \
+                      INTEGER), (coalesce(json_extract(CAST(g.v AS TEXT), '$.joined_at_ms'), 0) - \
+                      1420070400000) * 4194304) AS seen, coalesce(json_extract(CAST(r.v AS TEXT), \
+                      '$.mention_count'), 0) AS mentions FROM channels c LEFT JOIN read_states r \
+                      ON r.k = substr(c.k, -20) LEFT JOIN guilds g ON g.k = substr(c.k, 1, 20) \
+                      WHERE json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (10, 11, 12) AND \
+                      (r.k IS NOT NULL OR json_extract(CAST(c.v AS TEXT), '$.type') NOT IN (2, \
+                      13))) WHERE guild IS NOT NULL AND newest > 0 AND (newest > seen OR mentions \
+                      > 0)";
+
+/// The channels to mark read in each server of the account, with their newest
+/// message. Leaves out muted servers unless `muted`.
+pub fn unread_channels(db: &Path, user: u64, muted: bool) -> Option<BTreeMap<u64, Vec<(u64, u64)>>> {
+   let rows = phoenix_runtime::store::query(db, NEWEST, &[])
+      .inspect_err(|err| log::warn!("account servers: an account's unread channels: {err}"))
+      .ok()?;
+   let access = access_of(db, user).unwrap_or_default();
+   let notify = notify_of(db).unwrap_or_default();
+   let none = Notify::default();
+   let id = |cell: Option<&Cell>| match cell {
+      Some(Cell::Integer(value)) => u64::try_from(*value).ok(),
+      cell => cell.and_then(Cell::text).and_then(|id| id.parse::<u64>().ok()),
+   };
+   let mut found: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
+   for row in &rows.rows {
+      let (Some(guild), Some(channel), Some(newest)) = (id(row.first()), id(row.get(1)), id(row.get(2)))
+      else {
+         continue;
+      };
+      let server = notify.get(&guild).unwrap_or(&none);
+      let overwrites = row
+         .get(4)
+         .and_then(Cell::text)
+         .and_then(|text| serde_json::from_str::<Vec<Overwrite>>(text).ok())
+         .unwrap_or_default();
+      if (muted || !server.muted)
+         && server.shows(Some(channel), id(row.get(3)))
+         && access.get(&guild).is_none_or(|access| access.sees(guild, &overwrites))
+      {
+         found.entry(guild).or_default().push((channel, newest));
+      }
+   }
+   Some(found)
+}
+
+/// The account on screen, and the store of every signed-in account.
+pub fn signed_in() -> Option<(u64, Vec<(u64, std::path::PathBuf)>)> {
+   let files = phoenix_runtime::state()?.files_dir();
+   let (front, users) = signed_in_users(&files)?;
+   Some((
+      front,
+      users
+         .into_iter()
+         .map(|user| (user, store_of(&files, user)))
+         .collect(),
+   ))
+}
+
+fn store_of(files: &Path, user: u64) -> std::path::PathBuf {
+   files.join("store").join(user.to_string()).join("cache.sqlite")
+}
+
+/// The account on screen and every one with a running client.
+fn signed_in_users(files: &Path) -> Option<(u64, Vec<u64>)> {
+   let front = match FRONT.load(Ordering::Acquire) {
+      0 => phoenix_runtime::store::front_account(files)?.parse().ok()?,
+      user => user,
+   };
+   let users = phoenix_runtime::store::caches(files)
+      .ok()?
+      .iter()
+      .filter_map(|cache| cache.parent()?.file_name()?.to_str()?.parse().ok())
+      .filter(|&user| user == front || !crate::clients::kept() || crate::clients::runs(user))
+      .collect();
+   Some((front, users))
+}
+
 const VIEW_CHANNEL: u64 = 1 << 10;
 const ADMINISTRATOR: u64 = 1 << 3;
 
@@ -2196,6 +2273,16 @@ impl ChannelNotify {
 }
 
 impl Notify {
+   /// Whether the server's channel list shows `channel`, in `parent`, which
+   /// takes opting in where the account picked its channels.
+   fn shows(&self, channel: Option<u64>, parent: Option<u64>) -> bool {
+      let flags = |id: Option<u64>| {
+         id.and_then(|id| self.channels.get(&id))
+            .map_or(0, |channel| channel.flags)
+      };
+      self.flags & OPT_IN_CHANNELS == 0 || (flags(channel) | flags(parent)) & OPTED_IN != 0
+   }
+
    /// Whether a new message in `channel`, in `parent`, marks the server
    /// unread, with `fallback` the server's own default notifications when
    /// the account marks unreads by notification level.
@@ -2209,7 +2296,7 @@ impl Notify {
       if self.muted || own.muted || category.muted {
          return false;
       }
-      if self.flags & OPT_IN_CHANNELS != 0 && (own.flags | category.flags) & OPTED_IN == 0 {
+      if !self.shows(channel, parent) {
          return false;
       }
       let Some(fallback) = fallback else {

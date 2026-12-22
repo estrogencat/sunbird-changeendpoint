@@ -17,9 +17,13 @@ mod voice;
 mod wire;
 
 use std::{
+   collections::BTreeMap,
    io::{self, BufRead, BufReader, Write},
    net::{Shutdown, TcpListener, TcpStream},
-   sync::{Arc, Mutex, OnceLock, PoisonError},
+   sync::{
+      Arc, Mutex, OnceLock, PoisonError,
+      atomic::{AtomicU64, Ordering},
+   },
    thread,
 };
 
@@ -29,7 +33,76 @@ use upstream_curl as upstream;
 use upstream::Socket;
 use wire::Message;
 
-use crate::servers;
+use crate::servers::{self, Identity};
+
+/// A Spacebar account's connection to Phoenix.
+struct Line {
+   writer: Writer,
+   /// The last dispatch's sequence number, which one of ours repeats.
+   seq:    AtomicU64,
+}
+
+impl Line {
+   /// Keeps the connection of the account behind `token`, if it's Spacebar's.
+   fn open(token: &str, writer: &Writer) -> Option<(u64, Arc<Self>)> {
+      let Identity::Jwt(user) = servers::identity(token) else {
+         return None;
+      };
+      let line = Arc::new(Self {
+         writer: writer.clone(),
+         seq:    AtomicU64::new(0),
+      });
+      LINES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .insert(user, line.clone());
+      Some((user, line))
+   }
+
+   /// Forgets the connection, unless the account has a newer one.
+   fn close(self: &Arc<Self>, user: u64) {
+      let mut lines = LINES.lock().unwrap_or_else(PoisonError::into_inner);
+      if lines.get(&user).is_some_and(|latest| Arc::ptr_eq(latest, self)) {
+         lines.remove(&user);
+      }
+   }
+}
+
+/// Each Spacebar account's latest connection, by user.
+static LINES: Mutex<BTreeMap<u64, Arc<Line>>> = Mutex::new(BTreeMap::new());
+
+/// Tells Phoenix that Spacebar account `user` read `channels`, each up to a
+/// message. Spacebar only announces reads made one channel at a time.
+pub fn announce_read(user: u64, channels: &[(u64, u64)]) {
+   let line = LINES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(&user)
+      .cloned();
+   let Some(line) = line else {
+      return;
+   };
+   for (channel, message) in channels {
+      let event = serde_json::json!({
+         "op": 0,
+         "t": "MESSAGE_ACK",
+         "s": line.seq.load(Ordering::Acquire),
+         "d": { "channel_id": channel.to_string(), "message_id": message.to_string(), "version": 3763 },
+      });
+      if wire::write_message(&line.writer, &Message::Text(event.to_string().into_bytes())).is_err() {
+         return;
+      }
+   }
+}
+
+/// The sequence number of a dispatch, which Spacebar writes ahead of its data.
+fn sequence(frame: &[u8]) -> Option<u64> {
+   let head = &frame[..frame.len().min(96)];
+   let head = &head[..head.windows(4).position(|part| part == b"\"d\":").unwrap_or(head.len())];
+   let at = head.windows(4).position(|part| part == b"\"s\":")? + 4;
+   let digits = head[at..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+   std::str::from_utf8(&head[at..at + digits]).ok()?.parse().ok()
+}
 
 static GATEWAY: OnceLock<Option<String>> = OnceLock::new();
 
@@ -213,10 +286,14 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
    for message in pending {
       send(message)?;
    }
+   let line = Line::open(&token, &writer);
    let down = {
       let socket = socket.clone();
       let writer = writer.clone();
-      let spacebar = leave.clone().map(|leave| (tweaks, leave));
+      let spacebar = leave
+         .clone()
+         .zip(line.as_ref().map(|(_, line)| line.clone()))
+         .map(|(leave, line)| (tweaks, leave, line));
       thread::Builder::new()
          .name("sunbird-relay-down".to_owned())
          .spawn(move || pump_down(&socket, &writer, spacebar.as_ref()))?
@@ -240,6 +317,9 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
       }
    }
    let _ = down.join();
+   if let Some((user, line)) = line {
+      line.close(user);
+   }
    Ok(())
 }
 
@@ -249,7 +329,7 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
 fn pump_down(
    socket: &Socket,
    writer: &Writer,
-   spacebar: Option<&(servers::Tweaks, Arc<leave::Leave>)>,
+   spacebar: Option<&(servers::Tweaks, Arc<leave::Leave>, Arc<Line>)>,
 ) {
    loop {
       match socket.receive() {
@@ -266,8 +346,11 @@ fn pump_down(
          Ok(message) => {
             let message = match message {
                Message::Text(bytes) => {
-                  let fixed = spacebar.and_then(|(tweaks, leave)| {
+                  let fixed = spacebar.and_then(|(tweaks, leave, line)| {
                      leave.down(&bytes);
+                     if let Some(seq) = sequence(&bytes) {
+                        line.seq.store(seq, Ordering::Release);
+                     }
                      voice_server(&bytes).or_else(|| sanitise::dispatch(&bytes, *tweaks))
                   });
                   Message::Text(fixed.unwrap_or(bytes))
@@ -333,4 +416,17 @@ fn uncompressed(query: &str) -> String {
 fn host_of(url: &str) -> &str {
    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
    rest.split(['/', '?']).next().unwrap_or(rest)
+}
+
+#[cfg(test)]
+mod tests {
+   use super::sequence;
+
+   #[test]
+   fn reads_a_dispatchs_sequence() {
+      assert_eq!(sequence(br#"{"op":0,"t":"MESSAGE_CREATE","s":42,"d":{"id":"1"}}"#), Some(42));
+      assert_eq!(sequence(br#"{"op":0,"d":{"s":7}}"#), None);
+      assert_eq!(sequence(br#"{"op":11}"#), None);
+      assert_eq!(sequence(br#"{"op":10,"s":null,"d":{}}"#), None);
+   }
 }
