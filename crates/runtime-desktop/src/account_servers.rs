@@ -63,7 +63,7 @@ const ICON_RADIUS: f32 = 16.0;
 /// A closed folder's servers, two by two.
 const MINI_PX: f32 = 18.0;
 const MINI_GAP: f32 = 4.0;
-const MINI_ROW_PX: f32 = MINI_PX * 2.0 + MINI_GAP;
+const MINI_ROW_PX: f32 = MINI_PX.mul_add(2.0, MINI_GAP);
 /// An open folder's servers, under its header.
 const FOLDER_GAP: f32 = 8.0;
 /// How far the icons sit from the rail's left edge before a move measures it.
@@ -718,14 +718,16 @@ fn read_accounts() -> Option<(Vec<Account>, BTreeSet<u64>)> {
       })
       .collect();
    let front = phoenix_runtime::store::query(&db(front), "SELECT k FROM guilds", &[])
-      .map(|rows| {
-         rows
-            .rows
-            .iter()
-            .filter_map(|row| row.first()?.text()?.parse().ok())
-            .collect()
-      })
-      .unwrap_or_default();
+      .map_or_else(
+         |_| BTreeSet::new(),
+         |rows| {
+            rows
+               .rows
+               .iter()
+               .filter_map(|row| row.first()?.text()?.parse().ok())
+               .collect()
+         },
+      );
    Some((accounts, front))
 }
 
