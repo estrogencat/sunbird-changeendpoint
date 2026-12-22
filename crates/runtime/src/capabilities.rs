@@ -31,8 +31,8 @@ impl MenuTarget {
    /// Phones open a profile where Desktop has a person's menu.
    pub const fn on_mobile(self) -> Result<(), UiRefusal> {
       match self {
-         Self::Message | Self::Channel | Self::Guild => Ok(()),
-         Self::User | Self::MessageToolbar => Err(UiRefusal::NotOnThisPlatform),
+         Self::Message | Self::Channel | Self::Guild | Self::Status => Ok(()),
+         Self::User | Self::MessageToolbar | Self::Folder => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 }
@@ -58,6 +58,8 @@ impl PageControl {
          | Self::Slider
          | Self::Range
          | Self::Badge
+         | Self::ColorPicker
+         | Self::ColorSwatches
          | Self::Markup
          | Self::HoverRow
          | Self::Panes

@@ -18,6 +18,8 @@ pub mod calls;
 #[cfg(desktop_locators)]
 pub mod channel;
 #[cfg(desktop_locators)]
+pub mod char_count;
+#[cfg(desktop_locators)]
 pub mod chat;
 #[cfg(desktop_locators)]
 pub mod clickable;
@@ -743,26 +745,39 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "dm rows",
+      families: DESKTOP,
+      run:      |ix| {
+         let found = composer::dm_rows(ix)?;
+         hookable(ix, found.retain)?;
+         Ok(format!("{found:x?}"))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "native text fields",
       families: DESKTOP,
       run:      |ix| {
-         fields::text_fields(ix).map(|found| {
-            format!(
-               "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
-               found.cx_new_single,
-               found.cx_new_multiline,
-               found.text_input_new,
-               found.text_area_new,
-               found.text_get,
-               found.set_value,
-               match found.set_value_arg {
-                  fields::ValueArg::Borrowed => "",
-                  fields::ValueArg::Windowless => " (no window)",
-                  fields::ValueArg::Promoted => " (data, len)",
-               },
-               found.layout,
-            )
-         })
+         let found = fields::text_fields(ix)?;
+         found
+            .layout
+            .editor_id
+            .ok_or("composer editor id not found")?;
+         Ok(format!(
+            "single={:#x}, multi={:#x}, ti={:#x}, ta={:#x}, get={:#x}, set={:#x}{} {:x?}",
+            found.cx_new_single,
+            found.cx_new_multiline,
+            found.text_input_new,
+            found.text_area_new,
+            found.text_get,
+            found.set_value,
+            match found.set_value_arg {
+               fields::ValueArg::Borrowed => "",
+               fields::ValueArg::Windowless => " (no window)",
+               fields::ValueArg::Promoted => " (data, len)",
+            },
+            found.layout,
+         ))
       },
    },
    #[cfg(desktop_locators)]
@@ -794,6 +809,20 @@ pub const LOCATORS: &[Locator] = &[
       name:     "slider",
       families: DESKTOP,
       run:      |ix| hosted::slider::slider(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "color picker",
+      families: DESKTOP,
+      run:      |ix| hosted::color::color_picker(ix).map(|found| hosted::shown(found.as_ref())),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "color swatches",
+      families: DESKTOP,
+      run:      |ix| {
+         hosted::swatches::color_swatches(ix).map(|found| hosted::shown(found.as_ref()))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1000,7 +1029,13 @@ pub const LOCATORS: &[Locator] = &[
    Locator {
       name:     "message context menu",
       families: DESKTOP,
-      run:      |ix| menu::message_context_menu(ix).map(|menu| format!("{menu:x?}")),
+      run:      |ix| {
+         let menu = menu::message_context_menu(ix)?;
+         menu
+            .with_color
+            .ok_or("message menu danger color setter not found")?;
+         Ok(format!("{menu:x?}"))
+      },
    },
    #[cfg(desktop_locators)]
    Locator {
@@ -1030,6 +1065,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "status menu",
+      families: DESKTOP,
+      run:      |ix| on_profiles_target(ix, || menu::status_menu(ix).map(|found| format!("{found:#x}"))),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "target context menus",
       families: DESKTOP,
       run:      |ix| {
@@ -1048,6 +1089,10 @@ pub const LOCATORS: &[Locator] = &[
          ] {
             menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
          }
+         menus
+            .folder
+            .as_ref()
+            .map_err(|err| format!("folder menu: {err}"))?;
          Ok(format!("{menus:x?}"))
       },
    },
@@ -1324,6 +1369,18 @@ pub const LOCATORS: &[Locator] = &[
             hookable(ix, found.wayland)?,
             hookable(ix, found.x11)?
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "character count",
+      families: DESKTOP,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            char_count::char_count(ix).map(|found| format!("{found:x?}"))
+         }
       },
    },
    #[cfg(desktop_locators)]
@@ -2362,6 +2419,18 @@ pub const LOCATORS: &[Locator] = &[
                .map_or_else(|| Ok("inlined".to_owned()), |at| hookable(ix, at))?,
             found.top_nav_len,
             found.top_has_req,
+         ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "dm keybinds",
+      families: DESKTOP,
+      run:      |ix| {
+         let ids = dm_list::dm_list(ix)?.private_channel_ids;
+         Ok(format!(
+            "private_channel_ids returns to {:#x}",
+            dm_list::keybind_return(ix, ids)?
          ))
       },
    },

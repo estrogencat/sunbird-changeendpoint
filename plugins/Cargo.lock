@@ -292,7 +292,7 @@ checksum = "3d3067d79b975e8844ca9eb072e16b31c3c1c36928edf9c6789548c524d0d954"
 
 [[package]]
 name = "ignore-calls"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "notification-volume"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -494,6 +494,13 @@ checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
 dependencies = [
  "proc-macro2",
  "syn",
+]
+
+[[package]]
+name = "preview-message"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
 ]
 
 [[package]]
@@ -662,7 +669,7 @@ dependencies = [
 
 [[package]]
 name = "silent-message-toggle"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -697,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -706,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.8.6"
+version = "0.8.7"
 dependencies = [
  "proc-macro2",
  "quote",

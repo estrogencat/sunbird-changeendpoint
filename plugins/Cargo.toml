@@ -53,6 +53,7 @@ members  = [
   "no-reply-mention",
   "notification-volume",
   "pin-dms",
+  "preview-message",
   "questify",
   "quick-delete",
   "quick-mention",

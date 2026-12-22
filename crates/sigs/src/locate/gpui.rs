@@ -492,8 +492,12 @@ pub fn gpui(ix: &Index<'_>) -> Found<Gpui> {
 /// Settings rows that build a Mana `Switch` and then set its label,
 /// description and `on_change` and turn it into a `Div`, in that order.
 /// 2.0.101557 moved the Developer Mode row to a new component that builds no
-/// `Switch`.
-const SWITCH_ROWS: [&[u8]; 2] = [b"set-devmode", b"system-start-minimized"];
+/// `Switch`, and 2.0.101989 builds the System rows through another one.
+const SWITCH_ROWS: [&[u8]; 3] = [
+   b"set-devmode",
+   b"system-start-minimized",
+   b"a11y-desaturate",
+];
 
 /// The first of [`SWITCH_ROWS`] that builds a `Switch`.
 fn first_switch_row(ix: &Index<'_>) -> Found<SwitchRow> {

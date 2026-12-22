@@ -416,7 +416,9 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("xdg-open").arg(target))
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+   fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      use std::os::unix::ffi::OsStrExt as _;
+
       let patterns = pick.patterns().join(" ");
       let mut zenity = Command::new("zenity");
       zenity.args([
@@ -428,20 +430,29 @@ impl DesktopHost for Host {
       }
       zenity.arg("--file-filter=All Files | *");
       let mut kdialog = Command::new("kdialog");
-      kdialog.args([
-         "--title",
-         pick.title,
-         "--getopenfilename",
-         ".",
-         &format!("{patterns}|{}", pick.label),
-      ]);
+      kdialog.args(["--title", pick.title]);
+      if let Some(name) = save {
+         zenity.arg("--save").arg(format!("--filename={name}"));
+         kdialog.arg("--getsavefilename").arg(format!("./{name}"));
+      } else {
+         kdialog.args(["--getopenfilename", "."]);
+      }
+      kdialog.arg(format!("{patterns}|{}", pick.label));
       // The first dialog that starts decides; a cancel there is final.
       let output = [zenity, kdialog]
          .into_iter()
-         .find_map(|mut dialog| dialog.stderr(Stdio::null()).output().ok())?;
-      let path = String::from_utf8(output.stdout).ok()?;
-      let path = path.trim_end_matches('\n');
-      (output.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
+         .find_map(|mut dialog| dialog.stderr(Stdio::null()).output().ok())
+         .ok_or(Error::Unsupported)?;
+      if output.status.code() == Some(1) {
+         return Ok(None);
+      }
+      let path = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+      if !output.status.success() || path.is_empty() {
+         return Err(Error::Platform {
+            message: "file dialog failed".to_owned(),
+         });
+      }
+      Ok(Some(std::ffi::OsStr::from_bytes(path).into()))
    }
 
    fn notify(title: &str, body: &str) {

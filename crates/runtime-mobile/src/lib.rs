@@ -16,6 +16,7 @@ mod favorite_media;
 #[cfg(target_os = "ios")] mod foundation;
 #[cfg(target_os = "ios")] mod objc;
 mod host;
+mod icons;
 #[cfg(target_os = "android")] mod install;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
@@ -281,6 +282,10 @@ impl Platform for Mobile {
       patches::commands::queue_insert_composer(text)
    }
 
+   fn composer_text(&self) -> Option<String> {
+      patches::commands::composer_text()
+   }
+
    fn command_added(
       &self,
       command: &phoenix_runtime::WasmCommand,
@@ -328,6 +333,11 @@ impl Platform for Mobile {
 
    fn double_taps(&self, on: bool) -> Result<(), UiRefusal> {
       patches::double_tap::set(on);
+      Ok(())
+   }
+
+   fn message_clicks(&self, on: bool) -> Result<(), UiRefusal> {
+      patches::double_tap::set_clicks(on);
       Ok(())
    }
 

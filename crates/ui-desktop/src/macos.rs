@@ -199,20 +199,21 @@ impl DesktopHost for Host {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
+   fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
       let (title, extensions) = (pick.title, pick.extensions);
       // SAFETY: only reads the calling thread's identity.
       if unsafe { pthread_main_np() } != 0 {
          // SAFETY: on the main thread inside its run loop's autorelease pool.
-         return unsafe { open_panel(title, extensions) };
+         return unsafe { file_panel(title, extensions, save) };
       }
+      let save = save.map(str::to_owned);
       let (tx, rx) = mpsc::channel();
       on_main(move || {
          // SAFETY: on the main thread inside its autorelease pool.
-         let picked = unsafe { open_panel(title, extensions) };
+         let picked = unsafe { file_panel(title, extensions, save.as_deref()) };
          let _ = tx.send(picked);
       });
-      rx.recv().ok().flatten()
+      rx.recv().map_err(|_| Error::Unsupported)?
    }
 
    fn notify(title: &str, body: &str) {
@@ -321,22 +322,30 @@ unsafe fn write_pasteboard(text: &str) -> bool {
 /// # Safety
 ///
 /// Must run on the main thread inside an autorelease pool.
-unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
+unsafe fn file_panel(
+   title: &str,
+   extensions: &[&str],
+   save: Option<&str>,
+) -> Result<Option<PathBuf>, Error> {
    const MODAL_OK: isize = 1;
    // SAFETY: on the main thread; every AppKit object is checked for nil.
    unsafe {
-      let cls = class(c"NSOpenPanel");
-      if cls.is_null() {
-         return None;
-      }
-      let panel = send(cls, sel(c"openPanel"));
+      let panel = if save.is_some() {
+         send(class(c"NSSavePanel"), sel(c"savePanel"))
+      } else {
+         send(class(c"NSOpenPanel"), sel(c"openPanel"))
+      };
       if panel.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
       send_id(panel, sel(c"setTitle:"), ns_string(title));
-      send_bool(panel, sel(c"setCanChooseFiles:"), true);
-      send_bool(panel, sel(c"setCanChooseDirectories:"), false);
-      send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
+      if let Some(name) = save {
+         send_id(panel, sel(c"setNameFieldStringValue:"), ns_string(name));
+      } else {
+         send_bool(panel, sel(c"setCanChooseFiles:"), true);
+         send_bool(panel, sel(c"setCanChooseDirectories:"), false);
+         send_bool(panel, sel(c"setAllowsMultipleSelection:"), false);
+      }
       let types = send(class(c"NSMutableArray"), sel(c"array"));
       // No extensions allow any file, which an empty list would not.
       if !types.is_null() && !extensions.is_empty() {
@@ -350,22 +359,24 @@ unsafe fn open_panel(title: &str, extensions: &[&str]) -> Option<PathBuf> {
          send_bool(app, sel(c"activateIgnoringOtherApps:"), true);
       }
       if send_tag(panel, sel(c"runModal")) != MODAL_OK {
-         return None;
+         return Ok(None);
       }
       let url = send(panel, sel(c"URL"));
       if url.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
       let path = send(url, sel(c"path"));
       if path.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
       let utf8 = send_cstr(path, sel(c"UTF8String"));
       if utf8.is_null() {
-         return None;
+         return Err(Error::Unsupported);
       }
-      let text = CStr::from_ptr(utf8).to_str().ok()?;
-      (!text.is_empty()).then(|| PathBuf::from(text))
+      let text = CStr::from_ptr(utf8)
+         .to_str()
+         .map_err(|_| Error::Unsupported)?;
+      Ok((!text.is_empty()).then(|| PathBuf::from(text)))
    }
 }
 

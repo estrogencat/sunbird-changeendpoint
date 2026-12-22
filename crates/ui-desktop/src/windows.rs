@@ -299,6 +299,8 @@ struct OpenFileNameW {
 #[link(name = "comdlg32")]
 unsafe extern "system" {
    fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
+   fn CommDlgExtendedError() -> u32;
 }
 
 const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
@@ -805,9 +807,11 @@ fn shell_execute(target: &str) -> Result<(), Error> {
    Ok(())
 }
 
-/// Opens the native Windows file picker filtered to `pick`'s extensions.
-fn pick_path(pick: &Pick) -> Option<PathBuf> {
-   let mut file_buf = vec![0u16; 32_768];
+fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+   use std::os::windows::ffi::OsStringExt as _;
+
+   let mut file_buf = wide(save.unwrap_or_default());
+   file_buf.resize(32_768.max(file_buf.len()), 0);
    let patterns = pick.patterns();
    let filter: Vec<u16> = format!(
       "{} ({})\0{}\0All Files (*.*)\0*.*\0\0",
@@ -837,7 +841,7 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       n_max_file_title:    0,
       lpstr_initial_dir:   ptr::null(),
       lpstr_title:         title.as_ptr(),
-      flags:               OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
+      flags:               OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER,
       n_file_offset:       0,
       n_file_extension:    0,
       lpstr_def_ext:       def_ext.as_ptr(),
@@ -848,16 +852,32 @@ fn pick_path(pick: &Pick) -> Option<PathBuf> {
       dw_reserved:         0,
       flags_ex:            0,
    };
-   // SAFETY: all pointers in `ofn` stay valid for the duration of the modal
-   // `GetOpenFileNameW` call.
-   if unsafe { GetOpenFileNameW(&raw mut ofn) } == 0 {
-      return None;
+   // SAFETY: all buffers in `ofn` live through the modal call. Both APIs
+   // use the same OPENFILENAMEW layout and buffer size in UTF-16 units.
+   let picked = unsafe {
+      if save.is_some() {
+         GetSaveFileNameW(&raw mut ofn)
+      } else {
+         ofn.flags |= OFN_FILEMUSTEXIST;
+         GetOpenFileNameW(&raw mut ofn)
+      }
+   };
+   if picked == 0 {
+      // SAFETY: reads the error of this thread's last common dialog.
+      let code = unsafe { CommDlgExtendedError() };
+      return if code == 0 {
+         Ok(None)
+      } else {
+         Err(Error::Platform {
+            message: format!("file dialog failed ({code})"),
+         })
+      };
    }
    let nul = file_buf
       .iter()
       .position(|&c| c == 0)
       .unwrap_or(file_buf.len());
-   Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..nul])))
+   Ok(Some(std::ffi::OsString::from_wide(&file_buf[..nul]).into()))
 }
 
 /// `MB_SETFOREGROUND | MB_TOPMOST`, so a box opened from a worker thread
@@ -1313,8 +1333,8 @@ impl DesktopHost for Host {
       open(target)
    }
 
-   fn pick_path(pick: &Pick) -> Option<PathBuf> {
-      pick_path(pick)
+   fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      pick_path(pick, save)
    }
 
    fn notify(title: &str, body: &str) {

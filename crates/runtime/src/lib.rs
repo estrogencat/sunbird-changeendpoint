@@ -688,6 +688,14 @@ pub fn wasm_on_send(text: String, channel: Option<&str>) -> Option<String> {
    wasm::imports::on_send(text, channel)
 }
 
+/// What `text` sent in `channel` would be posted as, past every plugin's send
+/// and request hooks, or `None` when one keeps it from going out. Nothing is
+/// sent. Blocks on each plugin with a hook.
+#[must_use]
+pub fn wasm_sent_as(channel: &str, text: String) -> Option<String> {
+   wasm::imports::rehearse_send(channel, text)
+}
+
 /// Whether a wasm plugin draws at `decoration`.
 #[must_use]
 pub fn wasm_decorates(decoration: Decoration) -> bool {

@@ -88,21 +88,20 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
   return map;
 };
 
-const banner = (manifest: Phoenix.Manifest): string => {
-  const { permissions = [] } = manifest;
-  return [
-    `// @description ${manifest.description}`,
-    `// @version ${manifest.version}`,
-    `// @author ${manifest.author}`,
-    manifest.platform !== undefined && `// @platform ${[manifest.platform].flat().join(',')}`,
-    manifest.enabled === false && '// @enabled false',
-    manifest.warning && `// @warning ${manifest.warning}`,
-    manifest.unlisted && '// @unlisted',
-    manifest.minSunbird && `// @min-sunbird ${manifest.minSunbird}`,
-    manifest.restart && '// @restart',
-    permissions.length > 0 && `// @permissions ${permissions.join(' ')}`,
-  ].filter((line): line is string => typeof line === 'string').join('\n');
-};
+// The runtime reads one manifest field per leading comment line.
+const banner = (m: Phoenix.Manifest) => [
+  `description ${m.description}`,
+  `version ${m.version}`,
+  `author ${m.author}`,
+  m.platform && `platform ${[m.platform].flat().join(',')}`,
+  m.enabled === false && 'enabled false',
+  m.warning && `warning ${m.warning}`,
+  m.unlisted && 'unlisted',
+  m.minSunbird && `min-sunbird ${m.minSunbird}`,
+  m.minDiscord && `min-discord ${m.minDiscord}`,
+  m.restart && 'restart',
+  m.permissions?.length && `permissions ${m.permissions.join(' ')}`,
+].flatMap((field) => field ? [`// @${field.replace(/[\r\n\u2028\u2029]+/g, ' ')}`] : []).join('\n');
 
 const index: Listed[] = [];
 const wasm: string[] = [];
@@ -119,8 +118,10 @@ for (const name of readdirSync(`${root}plugins`).sort()) {
   if (manifest.unlisted && !dev) continue;
   const r = spawnSync(esbuild, [entry, '--bundle', '--format=iife', '--target=es2023', '--log-level=warning', `--banner:js=${banner(manifest)}`, `--outfile=${out}${name}.js`],
     { stdio: 'inherit' });
+  if (r.error) throw r.error;
   if (r.status !== 0) process.exit(r.status ?? 1);
   versions[name] = manifest.version;
+  if (manifest.minDiscord) minDiscord[name] = manifest.minDiscord;
   index.push({
     name,
     description: manifest.description,
