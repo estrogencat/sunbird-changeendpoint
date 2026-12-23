@@ -14,7 +14,10 @@
 
 use std::{
    cell::RefCell,
-   collections::BTreeMap,
+   collections::{
+      BTreeMap,
+      BTreeSet,
+   },
    ffi::c_void,
    ptr,
    sync::{
@@ -22,6 +25,7 @@ use std::{
       atomic::{
          AtomicBool,
          AtomicU8,
+         AtomicUsize,
          Ordering,
       },
    },
@@ -84,8 +88,24 @@ static ACTS: AtomicU8 = AtomicU8::new(0);
 /// Set by a press on Home until the next render.
 static HOME: AtomicBool = AtomicBool::new(false);
 
+/// Where a lone server's tile keeps its `Arc<Guild>`, once one was found there.
+static LONE_AT: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 thread_local! {
    static SEEN: RefCell<Option<Seen>> = const { RefCell::new(None) };
+}
+
+/// What a window's own list last showed, see [`crate::rail_views`].
+#[derive(Default)]
+pub struct View {
+   seen: Option<Seen>,
+   home: bool,
+}
+
+/// Trades what is held here for `view`'s.
+pub fn swap(view: &mut View) {
+   view.seen = SEEN.replace(view.seen.take());
+   view.home = HOME.swap(view.home, Ordering::AcqRel);
 }
 
 /// Finds the folder setter and the selected server, from
@@ -191,6 +211,7 @@ unsafe fn home_press(
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
+      crate::rail_views::enter(window);
       if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
          HOME.store(true, Ordering::Release);
          // Home already selected draws nothing new by itself.
@@ -312,6 +333,58 @@ pub unsafe fn folders(rail: *const u8) -> Vec<(u64, bool)> {
          .map(|tile| (tile.id, is_open(rail, toggle, tile.id)))
          .collect()
    }
+}
+
+/// The servers in the list, in folders and out. `exists` tells whether an id
+/// is a server's.
+///
+/// # Safety
+///
+/// `rail` is the live `Rail` on Discord's UI thread.
+pub unsafe fn servers(rail: *const u8, exists: impl Fn(u64) -> bool) -> BTreeSet<u64> {
+   let Some(toggle) = TOGGLE.get() else {
+      return BTreeSet::new();
+   };
+   // SAFETY: as the caller promises.
+   let (folders, tiles) = unsafe { (folder_tiles(rail, toggle), vec_of(rail, toggle.folders.tiles)) };
+   let mut found: BTreeSet<u64> = folders.into_iter().flat_map(|tile| tile.guilds).collect();
+   let Some((tiles, count)) = tiles else {
+      return found;
+   };
+   let word = size_of::<usize>();
+   let id_at = |tile: *const u8, at: usize| {
+      // SAFETY: a word of a tile under the count.
+      let guild = unsafe { tile.add(at).cast::<usize>().read_unaligned() };
+      if guild == 0 || !guild.is_multiple_of(word) {
+         return None;
+      }
+      let id = phoenix_hook::x86::read_memory(
+         guild.checked_add_signed(toggle.selected.guild_id)?,
+         size_of::<u64>(),
+      )?;
+      Some(u64::from_le_bytes(id.try_into().ok()?))
+   };
+   for index in 0..count {
+      // SAFETY: `index` is under the tiles' count.
+      let tile = unsafe { tiles.add(index * toggle.folders.tile_size) };
+      // SAFETY: as above.
+      if unsafe { is_folder(tile, &toggle.folders) } {
+         continue;
+      }
+      let known = LONE_AT.load(Ordering::Relaxed);
+      if known != usize::MAX {
+         found.extend(id_at(tile, known));
+         continue;
+      }
+      let spot = (0..toggle.folders.tile_size / word)
+         .map(|at| at * word)
+         .find_map(|at| id_at(tile, at).filter(|&id| exists(id)).map(|id| (at, id)));
+      if let Some((at, id)) = spot {
+         LONE_AT.store(at, Ordering::Relaxed);
+         found.insert(id);
+      }
+   }
+   found
 }
 
 /// Opens or closes each folder of `flips`.

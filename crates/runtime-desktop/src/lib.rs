@@ -92,6 +92,7 @@ mod looks;
 pub mod mana_theme;
 mod managed;
 mod markup;
+mod media_owner;
 mod members;
 mod message;
 #[cfg(x86_desktop)] mod message_fade;
@@ -107,6 +108,7 @@ mod os;
 mod profiles;
 mod rail_anchor;
 mod rail_row;
+mod rail_views;
 mod reactions;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod read_everywhere;

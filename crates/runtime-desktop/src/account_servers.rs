@@ -208,8 +208,6 @@ struct Known {
    accounts: Vec<Account>,
    /// The account on screen, as Discord's own store has it.
    user:     u64,
-   /// The servers of the account on screen, which open there without a switch.
-   front:    BTreeSet<u64>,
    owners:   BTreeMap<u64, u64>,
 }
 
@@ -218,7 +216,6 @@ static KNOWN: Mutex<Known> = Mutex::new(Known {
    reading:  false,
    accounts: Vec::new(),
    user:     0,
-   front:    BTreeSet::new(),
    owners:   BTreeMap::new(),
 });
 /// The accounts read last and the one on screen, for the next frame to take:
@@ -227,12 +224,10 @@ static KNOWN: Mutex<Known> = Mutex::new(Known {
 static READ: Mutex<Option<(Vec<Account>, u64)>> = Mutex::new(None);
 /// The accounts' order, by user, signed out ones too. Empty before it is read.
 static ORDER: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// The accounts the other windows show, which this frame leaves out.
+static ELSEWHERE: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 /// The list drawn last and the account it is of.
-static SHOWN: Mutex<Shown> = Mutex::new(Shown {
-   rail:     0,
-   user:     0,
-   switched: None,
-});
+static SHOWN: Mutex<Shown> = Mutex::new(Shown::NONE);
 /// The entries the parts could go with, as the list was last seen.
 static AROUND: Mutex<[Carrier; 3]> = Mutex::new([None; 3]);
 /// Since when the list has no servers, which a new one has none of at first.
@@ -279,12 +274,101 @@ struct Place {
    scrolled: f64,
 }
 
+/// A window's own state of the list, see [`crate::rail_views`].
+pub struct View {
+   shown:       Shown,
+   around:      [Carrier; 3],
+   empty:       Option<Instant>,
+   first_frame: bool,
+   pressed:     Option<(Spot, Instant)>,
+   carriers:    [usize; 3],
+   has_tiles:   bool,
+   armed:       usize,
+   tiles:       [Vec<Target>; 3],
+   hover:       Option<Target>,
+   rail:        u32,
+   place:       [Option<Place>; 3],
+   motion:      Motion,
+   focus:       Vec<(Target, FocusHandle)>,
+}
+
+impl View {
+   /// The account the list is of, 0 before it drew.
+   pub const fn account(&self) -> u64 {
+      self.shown.user
+   }
+}
+
+impl Default for View {
+   fn default() -> Self {
+      Self {
+         shown:       Shown::NONE,
+         around:      [None; 3],
+         empty:       None,
+         first_frame: false,
+         pressed:     None,
+         carriers:    [usize::MAX; 3],
+         has_tiles:   true,
+         armed:       0,
+         tiles:       [const { Vec::new() }; 3],
+         hover:       None,
+         rail:        0,
+         place:       [None; 3],
+         motion:      Motion {
+            frame:   None,
+            heights: [None; 3],
+            folders: BTreeMap::new(),
+            pills:   BTreeMap::new(),
+            faces:   BTreeMap::new(),
+         },
+         focus:       Vec::new(),
+      }
+   }
+}
+
+/// Trades the state held here for `view`'s.
+pub fn swap(view: &mut View) {
+   fn trade<T>(held: &Mutex<T>, view: &mut T) {
+      std::mem::swap(&mut *held.lock().unwrap_or_else(PoisonError::into_inner), view);
+   }
+   trade(&SHOWN, &mut view.shown);
+   trade(&AROUND, &mut view.around);
+   trade(&EMPTY, &mut view.empty);
+   trade(&PRESSED, &mut view.pressed);
+   trade(&TILES, &mut view.tiles);
+   trade(&HOVER, &mut view.hover);
+   trade(&PLACE, &mut view.place);
+   trade(&MOTION, &mut view.motion);
+   trade(&FOCUS, &mut view.focus);
+   view.first_frame = FIRST_FRAME.swap(view.first_frame, Ordering::Relaxed);
+   view.has_tiles = HAS_TILES.swap(view.has_tiles, Ordering::Relaxed);
+   view.armed = ARMED.swap(view.armed, Ordering::AcqRel);
+   view.rail = RAIL.swap(view.rail, Ordering::Relaxed);
+   for (held, carrier) in CARRIERS.iter().zip(&mut view.carriers) {
+      *carrier = held.swap(*carrier, Ordering::AcqRel);
+   }
+}
+
 struct Shown {
    rail:     usize,
    user:     u64,
    /// When another account came on screen without another list yet.
    switched: Option<Instant>,
+   /// What the list was when its servers last told whose it is, and when.
+   told:     Option<(Look, Instant)>,
 }
+
+impl Shown {
+   const NONE: Self = Self {
+      rail:     0,
+      user:     0,
+      switched: None,
+      told:     None,
+   };
+}
+
+/// How many entries a list has, and the account last switched to.
+type Look = (usize, u64);
 
 /// How far each folder is open, from 0 to 1, each tile's pill, how much it
 /// shows and its height, and how far each server without an icon is lit.
@@ -445,8 +529,15 @@ pub unsafe fn begin(rail: *const u8) -> Begun {
    let now = Instant::now();
    MOTION.lock().unwrap_or_else(PoisonError::into_inner).frame = Some(now);
    let zoomed = read_zoom();
-   let fresh = shows(rail.addr());
-   crate::account_dms::step(shown_account(), now, fresh);
+   // SAFETY: as the caller promises.
+   let fresh = unsafe { shows(rail) };
+   let elsewhere = crate::rail_views::elsewhere();
+   if fresh && !elsewhere.is_empty() {
+      // the others leave out another account now.
+      crate::server_list::invalidate();
+   }
+   crate::account_dms::step(shown_account(), &elsewhere, now, fresh);
+   *ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner) = elsewhere;
    if crate::account_dms::moving(now) {
       crate::server_list::invalidate();
    }
@@ -577,21 +668,91 @@ pub unsafe fn squeezed(rail: *const u8) -> bool {
    })
 }
 
+/// The account whose list `rail` is, by the servers in it, or `None` while it
+/// has none.
+///
+/// # Safety
+///
+/// As [`begin`].
+unsafe fn account_of(rail: *const u8) -> Option<u64> {
+   let known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+   let servers: Vec<(u64, BTreeSet<u64>)> = known
+      .accounts
+      .iter()
+      .map(|account| {
+         let ids = account.entries.iter().flat_map(Entry::servers).map(|server| server.id);
+         (account.user, ids.collect())
+      })
+      .collect();
+   drop(known);
+   // SAFETY: as the caller promises.
+   let listed = unsafe {
+      crate::folder_toggle::servers(rail, |id| servers.iter().any(|(_, ids)| ids.contains(&id)))
+   };
+   let shown = shown_account();
+   let front = FRONT.load(Ordering::Acquire);
+   closest(&listed, &servers, [shown, front])
+}
+
+/// The account with the servers most like `listed`, the first of `likely` it
+/// may be when several are.
+fn closest(
+   listed: &BTreeSet<u64>,
+   accounts: &[(u64, BTreeSet<u64>)],
+   likely: [u64; 2],
+) -> Option<u64> {
+   let differs = |ids: &BTreeSet<u64>| listed.symmetric_difference(ids).count();
+   let least = accounts
+      .iter()
+      .filter(|(_, ids)| !listed.is_disjoint(ids))
+      .map(|(_, ids)| differs(ids))
+      .min()?;
+   let same = || accounts.iter().filter(|(_, ids)| differs(ids) == least).map(|&(user, _)| user);
+   likely.into_iter().find(|&user| same().any(|held| held == user)).or_else(|| same().next())
+}
+
 /// Notes the list at `rail` as the one on screen, and whether it is another
 /// one than before, or another account's.
-fn shows(rail: usize) -> bool {
+///
+/// # Safety
+///
+/// As [`begin`].
+unsafe fn shows(rail: *const u8) -> bool {
    /// How long the last account's list may still draw after a switch.
    const LINGER: Duration = Duration::from_millis(300);
-   let front = match FRONT.load(Ordering::Acquire) {
+   /// How long its servers are taken to be the same.
+   const TELL: Duration = Duration::from_secs(1);
+   // SAFETY: as the caller promises.
+   let look = (unsafe { crate::folder_column::entries(rail) }, FRONT.load(Ordering::Acquire));
+   let (last, told) = {
+      let shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+      (shown.user, shown.told.filter(|_| shown.rail == rail.addr()))
+   };
+   let mut now_told = told;
+   let user = match told {
+      Some((held, at)) if held == look && at.elapsed() < TELL => Some(last),
+      _ => {
+         // SAFETY: as the caller promises.
+         let user = unsafe { account_of(rail) };
+         if user.is_some() {
+            now_told = Some((look, Instant::now()));
+         }
+         // a list with no servers for a moment is still the same account's.
+         user.or_else(|| told.filter(|(held, _)| held.1 == look.1).map(|_| last))
+      },
+   };
+   let rail = rail.addr();
+   let front = user.unwrap_or_else(|| match FRONT.load(Ordering::Acquire) {
       0 => KNOWN.lock().unwrap_or_else(PoisonError::into_inner).user,
       user => user,
-   };
+   });
    let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
-   if shown.rail == rail {
-      if shown.user == front {
-         shown.switched = None;
-         return false;
-      }
+   if shown.rail == rail && shown.user == front {
+      shown.switched = None;
+      shown.told = now_told;
+      return false;
+   }
+   if shown.rail == rail && user.is_none() {
       let since = *shown.switched.get_or_insert_with(Instant::now);
       if shown.user != 0 && since.elapsed() < LINGER {
          // drawn again until then, in case no other list comes.
@@ -603,6 +764,7 @@ fn shows(rail: usize) -> bool {
       rail,
       user: front,
       switched: None,
+      told: now_told,
    };
    true
 }
@@ -896,10 +1058,12 @@ fn rows(known: &Known, part: Part) -> Vec<Row<'_>> {
    let shown = shown_account();
    let front = known.accounts.iter().position(|account| account.user == shown);
    let split = HAS_TILES.load(Ordering::Relaxed);
+   let elsewhere = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
    let mut rows = Vec::new();
    for (at, account) in known.accounts.iter().enumerate() {
       let above = split && front.is_some_and(|front| at < front);
-      if account.user == shown || account.entries.is_empty() || above != (part == Part::Above) {
+      let left_out = account.user == shown || elsewhere.contains(&account.user);
+      if left_out || account.entries.is_empty() || above != (part == Part::Above) {
          continue;
       }
       if part == Part::Below {
@@ -910,6 +1074,7 @@ fn rows(known: &Known, part: Part) -> Vec<Row<'_>> {
          rows.push(Row::Divider);
       }
    }
+   drop(elsewhere);
    rows
 }
 
@@ -1766,7 +1931,7 @@ fn refresh() {
    let spawned = std::thread::Builder::new()
       .name("sunbird-account-servers".to_owned())
       .spawn(|| {
-         let (accounts, user, front) = read_accounts().unwrap_or_default();
+         let (accounts, user) = read_accounts().unwrap_or_default();
          let mut owners = BTreeMap::new();
          for account in accounts.iter().rev() {
             for entry in &account.entries {
@@ -1782,7 +1947,6 @@ fn refresh() {
          }
          let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
          let changed = known.accounts != accounts || known.user != user;
-         known.front = front;
          known.owners = owners;
          known.at = Some(Instant::now());
          known.reading = false;
@@ -1798,13 +1962,13 @@ fn refresh() {
    }
 }
 
-/// Every signed-in account with its entries, in the list's order, the one on
-/// screen, and that one's servers.
+/// Every signed-in account with its entries, in the list's order, and the one
+/// on screen.
 ///
 /// Phoenix keeps a store for each account it syncs, which `accounts.json`
 /// does not always list, and keeps it past a sign out, so only accounts with
 /// a running client count.
-fn read_accounts() -> Option<(Vec<Account>, u64, BTreeSet<u64>)> {
+fn read_accounts() -> Option<(Vec<Account>, u64)> {
    let files = phoenix_runtime::state()?.files_dir();
    let (front, mut users) = signed_in_users(&files)?;
    users.sort_unstable();
@@ -1822,18 +1986,7 @@ fn read_accounts() -> Option<(Vec<Account>, u64, BTreeSet<u64>)> {
       })
       .collect();
    sort_accounts(&mut accounts);
-   let servers = phoenix_runtime::store::query(&db(front), "SELECT k FROM guilds", &[])
-      .map_or_else(
-         |_| BTreeSet::new(),
-         |rows| {
-            rows
-               .rows
-               .iter()
-               .filter_map(|row| row.first()?.text()?.parse().ok())
-               .collect()
-         },
-      );
-   Some((accounts, front, servers))
+   Some((accounts, front))
 }
 
 fn order_file() -> std::path::PathBuf {
@@ -2686,6 +2839,7 @@ unsafe fn press(
    app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
+      crate::rail_views::enter(window);
       if phase != modal::PHASE_BUBBLE || !modal::hovered(hitbox, window) {
          return;
       }
@@ -2719,6 +2873,7 @@ unsafe fn release(
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
+      crate::rail_views::enter(window);
       if phase != modal::PHASE_BUBBLE || ARMED.load(Ordering::Acquire) != data.addr() {
          return;
       }
@@ -2811,7 +2966,9 @@ fn rows_of(known: &Known, target: Target) -> Rows {
       },
       Target::Server { user, guild } => {
          let mut open = Vec::new();
-         if known.front.contains(&guild) {
+         let shown = shown_account();
+         let front = known.accounts.iter().find(|account| account.user == shown);
+         if front.is_some_and(|front| front.entries.iter().any(|entry| holds(entry, guild))) {
             open.push(("Open Here".to_owned(), Action::Open { user: None, guild }));
          }
          open.extend(open_as(known, guild, user));
@@ -2857,10 +3014,11 @@ pub fn menu_beside(guild: u64) -> Rows {
 /// Opening `guild` with each other account in it, `first` ahead of the rest.
 fn open_as(known: &Known, guild: u64, first: u64) -> Vec<(String, Action)> {
    let shown = shown_account();
+   let elsewhere = ELSEWHERE.lock().unwrap_or_else(PoisonError::into_inner);
    let mut with: Vec<&Account> = known
       .accounts
       .iter()
-      .filter(|account| account.user != shown)
+      .filter(|account| account.user != shown && !elsewhere.contains(&account.user))
       .filter(|account| account.entries.iter().any(|entry| holds(entry, guild)))
       .collect();
    with.sort_by_key(|account| account.user != first);
@@ -3146,6 +3304,7 @@ unsafe fn on_move(
       if !bounds.iter().all(|value| value.is_finite()) {
          return;
       }
+      crate::rail_views::enter(window);
       let over = modal::hovered(hitbox, window);
       let Some(target) = target_of(data) else {
          return;
@@ -3172,9 +3331,20 @@ unsafe fn on_move(
 #[cfg(test)]
 mod tests {
    use super::{
+      closest,
       initials,
       moved_past,
    };
+
+   #[test]
+   fn a_list_is_the_account_with_its_servers() {
+      let accounts = [(1, [10, 11, 12].into()), (2, [11, 20].into()), (3, [11, 20].into())];
+      assert_eq!(closest(&[10, 11].into(), &accounts, [2, 0]), Some(1));
+      assert_eq!(closest(&[11, 20].into(), &accounts, [0, 3]), Some(3));
+      assert_eq!(closest(&[11, 20].into(), &accounts, [1, 1]), Some(2));
+      assert_eq!(closest(&[].into(), &accounts, [1, 1]), None);
+      assert_eq!(closest(&[99].into(), &accounts, [1, 1]), None);
+   }
 
    #[test]
    fn lists_the_newest_server_first() {

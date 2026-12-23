@@ -138,12 +138,13 @@ pub fn row_at(id: &str) -> Option<u64> {
 unsafe extern "C" fn press(
    data: *const u64,
    _event: *const c_void,
-   _window: *mut c_void,
+   window: *mut c_void,
    _app: *mut c_void,
 ) {
    if data.is_null() {
       return;
    }
+   crate::rail_views::enter(window);
    // SAFETY: `data` is the row's place in its `Rc`.
    let at = unsafe { data.read_unaligned() };
    let _ = panic::catch_unwind(|| {

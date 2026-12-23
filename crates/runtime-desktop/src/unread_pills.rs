@@ -66,6 +66,22 @@ static HEIGHTS: OnceLock<HeightTable> = OnceLock::new();
 /// whether before it, as `index << 1 | before`, or `usize::MAX`.
 static SECTION: [AtomicUsize; 3] = [const { AtomicUsize::new(usize::MAX) }; 3];
 
+/// A window's own [`SECTION`], see [`crate::rail_views`].
+pub struct View([usize; 3]);
+
+impl Default for View {
+   fn default() -> Self {
+      Self([usize::MAX; 3])
+   }
+}
+
+/// Trades the entries held here for `view`'s.
+pub fn swap(view: &mut View) {
+   for (held, section) in SECTION.iter().zip(&mut view.0) {
+      *section = held.swap(*section, Ordering::AcqRel);
+   }
+}
+
 /// A pill: the entry it scrolls to, how far into it, its height and whether
 /// it is shown, which reads 2 for no pill.
 const PILL_SIZE: usize = 0x18;

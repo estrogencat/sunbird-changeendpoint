@@ -20,8 +20,8 @@ use std::{
       OnceLock,
       PoisonError,
       atomic::{
-         AtomicBool,
          AtomicU8,
+         AtomicU32,
          Ordering,
       },
       mpsc,
@@ -111,13 +111,30 @@ const SEMIBOLD: f32 = 600.0;
 
 static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
 static HEIGHTS: OnceLock<Heights> = OnceLock::new();
-/// Set when the buttons came or went since the list last measured Home.
-static REMEASURE: AtomicBool = AtomicBool::new(false);
+/// Counts what every list has to measure its entries again for, as when the
+/// buttons came or went, and how far the list held here is with it.
+static REMEASURE: AtomicU32 = AtomicU32::new(0);
+static MEASURED: AtomicU32 = AtomicU32::new(0);
 /// Renders in a row that found an entry without room for what it is drawn
 /// with, and how often the list measured again for it.
 static SQUEEZED: AtomicU8 = AtomicU8::new(0);
 static RETRIED: AtomicU8 = AtomicU8::new(0);
 static BUTTONS: Mutex<Vec<Button>> = Mutex::new(Vec::new());
+
+/// A window's own state of the list, see [`crate::rail_views`].
+#[derive(Default)]
+pub struct View {
+   measured: u32,
+   squeezed: u8,
+   retried:  u8,
+}
+
+/// Trades the state held here for `view`'s.
+pub fn swap(view: &mut View) {
+   view.measured = MEASURED.swap(view.measured, Ordering::AcqRel);
+   view.squeezed = SQUEEZED.swap(view.squeezed, Ordering::Relaxed);
+   view.retried = RETRIED.swap(view.retried, Ordering::Relaxed);
+}
 
 /// Hooks the server list's entries and its render from [`crate::prepare`].
 /// Both are found before either is hooked: the entries without the render
@@ -186,8 +203,7 @@ pub fn set(button: Button) {
       buttons.push(button);
    }
    drop(buttons);
-   REMEASURE.store(true, Ordering::Release);
-   invalidate();
+   remeasure();
 }
 
 pub fn remove(ids: &[u64]) {
@@ -196,14 +212,13 @@ pub fn remove(ids: &[u64]) {
    buttons.retain(|button| !ids.contains(&button.id));
    if buttons.len() != before {
       drop(buttons);
-      REMEASURE.store(true, Ordering::Release);
-      invalidate();
+      remeasure();
    }
 }
 
 /// Has the list measure every entry again at its next render, and redraws.
 pub fn remeasure() {
-   REMEASURE.store(true, Ordering::Release);
+   REMEASURE.fetch_add(1, Ordering::AcqRel);
    invalidate();
 }
 
@@ -221,13 +236,16 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
    // The jump is written just before `HEIGHTS` is set, all before Discord
    // runs.
    let heights = HEIGHTS.wait();
+   crate::rail_views::enter(window);
    let mut placed = [None; 3];
    let mut fresh = false;
    if !rail.is_null() {
       // SAFETY: Discord hands its live `Rail`.
       let begun = unsafe { account_servers::begin(rail) };
       let grown = Part::ALL.map(account_servers::grown);
-      let mut forget = REMEASURE.swap(false, Ordering::AcqRel) || begun != Begun::Same;
+      let wanted = REMEASURE.load(Ordering::Acquire);
+      let mut forget =
+         MEASURED.swap(wanted, Ordering::AcqRel) != wanted || begun != Begun::Same;
       fresh = begun == Begun::Fresh;
       // SAFETY: the `Rail` is live. `remeasure` panics on a held borrow, so a
       // borrowed list waits for the next render.
@@ -264,7 +282,7 @@ extern "C" fn render(out: *mut u8, rail: *mut u8, window: *mut c_void, cx: *mut 
                placed = Part::ALL.map(|part| account_servers::place(rail, part));
             }
          } else if forget || grown.iter().any(|&by| by != 0.0) {
-            REMEASURE.store(true, Ordering::Release);
+            MEASURED.store(wanted.wrapping_sub(1), Ordering::Release);
          }
       }
    }
@@ -388,6 +406,7 @@ extern "C" fn item(
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
+   crate::rail_views::enter(ptr::with_exposed_provenance(a6));
    if !crate::rail_row::drawing() {
       let _ = panic::catch_unwind(|| crate::rail_row::saw(index, a3, a4, a5, a6));
    }

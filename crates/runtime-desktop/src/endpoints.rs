@@ -89,7 +89,8 @@ fn default_data_dir() -> PathBuf {
       .join("DiscordPhoenix")
 }
 
-pub fn media_url(url: &str) -> Option<String> {
+/// Where the picture at `url` really is, which `fetcher` loads.
+pub fn media_url(url: &str, fetcher: usize) -> Option<String> {
    ORIGINAL.get()?;
    {
       static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -123,7 +124,7 @@ pub fn media_url(url: &str) -> Option<String> {
       return Some(direct);
    }
    INSTALLED.get()?;
-   on_server(url, signed_in_owner(url))
+   on_server(url, signed_in_owner(url).or_else(|| crate::media_owner::owner(url, fetcher)))
 }
 
 /// The signed-in account a user image belongs to. The account switcher shows

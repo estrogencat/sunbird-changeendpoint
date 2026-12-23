@@ -77,6 +77,20 @@ struct Known {
    tiles: Vec<Tile>,
 }
 
+/// A window's own tiles, see [`crate::rail_views`].
+#[derive(Default)]
+pub struct View {
+   front: u64,
+   tiles: Vec<Tile>,
+}
+
+/// Trades the tiles held here for `view`'s.
+pub fn swap(view: &mut View) {
+   let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+   std::mem::swap(&mut known.front, &mut view.front);
+   std::mem::swap(&mut known.tiles, &mut view.tiles);
+}
+
 static KNOWN: Mutex<Known> = Mutex::new(Known {
    front: 0,
    all:   None,
@@ -86,8 +100,9 @@ static KNOWN: Mutex<Known> = Mutex::new(Known {
 static READ: Mutex<Option<Vec<Dm>>> = Mutex::new(None);
 
 /// Brings the tiles up to date for a frame of the list, `front` being the
-/// account on screen. In a `fresh` list they are just there.
-pub fn step(front: u64, now: Instant, fresh: bool) {
+/// account on screen and `elsewhere` the ones in other windows. In a `fresh`
+/// list they are just there.
+pub fn step(front: u64, elsewhere: &[u64], now: Instant, fresh: bool) {
    reader();
    let read = READ.lock().unwrap_or_else(PoisonError::into_inner).take();
    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
@@ -100,7 +115,7 @@ pub fn step(front: u64, now: Instant, fresh: bool) {
       .all
       .iter()
       .flatten()
-      .filter(|dm| front != 0 && dm.user != front)
+      .filter(|dm| front != 0 && dm.user != front && !elsewhere.contains(&dm.user))
       .cloned()
       .collect();
    known.tiles = merged(std::mem::take(&mut known.tiles), shown, still, now);

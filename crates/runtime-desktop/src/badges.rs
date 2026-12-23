@@ -119,7 +119,7 @@ unsafe fn media_fetch_detour(
          // `libdiscord_media`.
          let bytes = unsafe { slice::from_raw_parts(url_ptr, url_len) };
          let url = str::from_utf8(bytes).ok()?;
-         let decoded = unwrap_badge_url(url).or_else(|| crate::endpoints::media_url(url))?;
+         let decoded = unwrap_badge_url(url).or_else(|| crate::endpoints::media_url(url, this.addr()))?;
          // The returned future borrows `&str` across `.await` points, so intern
          // it to `'static` lifetime (bounded by distinct badge URLs seen).
          Some(gpui::intern_str(&decoded))

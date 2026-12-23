@@ -58,6 +58,8 @@ static SELECT_CHANNEL: OnceLock<SelectFn> = OnceLock::new();
 static OPEN: OnceLock<OpenFn> = OnceLock::new();
 /// The user to switch to at the next render, or 0.
 static PENDING: AtomicU64 = AtomicU64::new(0);
+/// The window to switch in, or 0 for whichever draws next.
+static PENDING_IN: AtomicUsize = AtomicUsize::new(0);
 /// What to open once switched.
 static WANTED: Mutex<Option<Place>> = Mutex::new(None);
 /// The switch whose place has not been settled yet.
@@ -158,13 +160,17 @@ pub fn request(user: u64, place: Place) -> bool {
       return false;
    }
    *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Some(place);
+   PENDING_IN.store(crate::rail_views::current(), Ordering::Release);
    PENDING.store(user, Ordering::Release);
    crate::accessories::invalidate_discord_windows();
    true
 }
 
 extern "C" fn render(out: *mut u8, app: *mut u8, window: *mut c_void, cx: *mut c_void) -> *mut u8 {
-   let user = PENDING.swap(0, Ordering::AcqRel);
+   // SAFETY: the render hands its live context.
+   unsafe { crate::rail_views::drawn(window, cx) };
+   let here = [0, window.addr()].contains(&PENDING_IN.load(Ordering::Acquire));
+   let user = if here { PENDING.swap(0, Ordering::AcqRel) } else { 0 };
    if user != 0
       && let Some(&switch) = SWITCH.get()
    {

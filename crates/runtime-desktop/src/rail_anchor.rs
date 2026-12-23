@@ -55,6 +55,31 @@ struct Hold {
    layout: (f64, f64),
 }
 
+/// A window's own place in the list, see [`crate::rail_views`].
+pub struct View {
+   seen: Seen,
+   hold: Option<Hold>,
+}
+
+impl Default for View {
+   fn default() -> Self {
+      Self {
+         seen: Seen {
+            starts: Vec::new(),
+            shown:  0.0,
+            top:    true,
+         },
+         hold: None,
+      }
+   }
+}
+
+/// Trades the place held here for `view`'s.
+pub fn swap(view: &mut View) {
+   std::mem::swap(&mut *SEEN.lock().unwrap_or_else(PoisonError::into_inner), &mut view.seen);
+   std::mem::swap(&mut *HOLD.lock().unwrap_or_else(PoisonError::into_inner), &mut view.hold);
+}
+
 static SEEN: Mutex<Seen> = Mutex::new(Seen {
    starts: Vec::new(),
    shown:  0.0,
