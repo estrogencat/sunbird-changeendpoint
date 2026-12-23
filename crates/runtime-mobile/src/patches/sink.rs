@@ -47,6 +47,7 @@ use crate::{
       aids,
       colors,
       held::overlay,
+      images,
       patches,
       profile::{
          avatar_user_in_mirror,
@@ -172,8 +173,9 @@ impl Sink for PatchSink {
       let active = ACTIVE.load(Ordering::Acquire);
       let debug = phoenix_runtime::remote::enabled();
       let has_badge_uri = memmem::find(batch, b"/badge-icons/phx_u_").is_some();
+      let has_pictures = images::any(batch);
       let no_haptics = crate::bridge::haptics_disabled();
-      if !active && !GUARDING.load(Ordering::Acquire) && !has_badge_uri && !no_haptics {
+      if !active && !GUARDING.load(Ordering::Acquire) && !has_badge_uri && !has_pictures && !no_haptics {
          let root = ROOT_ID.load(Ordering::Acquire);
          if !debug && root != 0 && memmem::find(batch, &root.to_le_bytes()).is_none() {
             return Action::Pass;
@@ -208,6 +210,7 @@ impl Sink for PatchSink {
       }
       let restored = restore_originals(&mut ops)
          | (has_badge_uri && unwrap_badge_uris(&mut ops))
+         | (has_pictures && images::route(&mut ops))
          | (no_haptics && phoenix_ui_mobile::strip_haptic_props(&mut ops))
          | colors::apply(&mut ops);
       let rewritten = if active {

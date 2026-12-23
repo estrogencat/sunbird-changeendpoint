@@ -17,10 +17,15 @@ pub enum Method {
    KeyboardDismiss,
    HapticsPerform,
    UpdatesRestart,
+   WebSocketOpen,
+   WebSocketAdopt,
+   WebSocketSendText,
+   WebSocketClose,
+   StorageSet,
 }
 
 impl Method {
-   pub const ALL: [Self; 12] = [
+   pub const ALL: [Self; 17] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -33,6 +38,11 @@ impl Method {
       Self::KeyboardDismiss,
       Self::HapticsPerform,
       Self::UpdatesRestart,
+      Self::WebSocketOpen,
+      Self::WebSocketAdopt,
+      Self::WebSocketSendText,
+      Self::WebSocketClose,
+      Self::StorageSet,
    ];
 
    #[must_use]
@@ -50,6 +60,11 @@ impl Method {
          Self::KeyboardDismiss => "Keyboard.dismiss",
          Self::HapticsPerform => "Haptics.perform",
          Self::UpdatesRestart => "Updates.restart",
+         Self::WebSocketOpen => "WebSocket.open",
+         Self::WebSocketAdopt => "WebSocket.adopt",
+         Self::WebSocketSendText => "WebSocket.sendText",
+         Self::WebSocketClose => "WebSocket.close",
+         Self::StorageSet => "Storage.set",
       }
    }
 
@@ -124,10 +139,14 @@ pub enum Field {
    WindowBackground,
    LightBarIcons,
    StatusBarLight,
+   Origin,
+   Event,
+   Code,
+   Key,
 }
 
 impl Field {
-   pub const ALL: [Self; 27] = [
+   pub const ALL: [Self; 31] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -155,6 +174,10 @@ impl Field {
       Self::WindowBackground,
       Self::LightBarIcons,
       Self::StatusBarLight,
+      Self::Origin,
+      Self::Event,
+      Self::Code,
+      Self::Key,
    ];
 
    #[must_use]
@@ -187,6 +210,10 @@ impl Field {
          Self::WindowBackground => "windowBackground",
          Self::LightBarIcons => "lightBarIcons",
          Self::StatusBarLight => "statusBarLight",
+         Self::Origin => "origin",
+         Self::Event => "event",
+         Self::Code => "code",
+         Self::Key => "key",
       }
    }
 }

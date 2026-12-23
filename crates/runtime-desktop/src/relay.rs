@@ -8,7 +8,6 @@
 mod feedback;
 mod leave;
 mod media;
-mod sanitise;
 #[cfg(windows)]
 mod upstream;
 #[cfg(target_os = "linux")]
@@ -31,6 +30,7 @@ use std::{
 use upstream_curl as upstream;
 
 use upstream::Socket;
+use phoenix_spacebar::sanitise;
 use wire::Message;
 
 use crate::servers::{self, Identity};

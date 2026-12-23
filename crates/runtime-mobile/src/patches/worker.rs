@@ -53,6 +53,7 @@ use crate::{
       delete_confirm,
       double_tap,
       emoji,
+      login,
       menu::{
          Answer,
          MenuItem,
@@ -414,6 +415,9 @@ fn callback(call: impl FnOnce(&Engine)) -> Vec<Op> {
 
 /// Runs `contribution`'s press in the engine that owns it.
 fn press(contribution: ContributionId, place: &Place) -> Vec<Op> {
+   if login::pressed(contribution) {
+      return Vec::new();
+   }
    let context = press_context(place);
    if wasm::press(contribution, subject(place, &context)) {
       return Vec::new();

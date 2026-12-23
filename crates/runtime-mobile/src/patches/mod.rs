@@ -20,6 +20,8 @@ mod emoji;
 pub mod events;
 pub mod held;
 pub mod hidden;
+mod images;
+mod login;
 pub mod menu;
 pub mod mentions;
 pub mod mount;
@@ -567,6 +569,7 @@ pub fn start() {
    emoji::install();
    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
    pending_delete::install();
+   login::start();
    bridge::install(Box::new(PatchSink));
    // The chat header and message box are built once, before the first
    // gateway event would attach the bridge.

@@ -544,6 +544,21 @@ pub fn encode_view_event(node: i32, event: Key, payload: &Value) -> Vec<u8> {
    out
 }
 
+/// The frame Java sends Rust for host event `event`, which is laid out like a
+/// [`HostCall`].
+#[must_use]
+pub fn encode_host_event(event: u16, args: &Value, body: &[u8]) -> Vec<u8> {
+   let mut out = HostCall {
+      module: 0,
+      method: event,
+      args:   args.clone(),
+      body:   body.to_vec(),
+   }
+   .encode();
+   out[0] = EVENT;
+   out
+}
+
 /// Wraps `frames` in one kind-4 batch with an empty header.
 #[must_use]
 pub fn encode_batch(frames: &[Vec<u8>]) -> Vec<u8> {

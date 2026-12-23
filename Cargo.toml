@@ -14,6 +14,7 @@ members  = [
   "crates/sdk-macros",
   "crates/sigs",
   "crates/sigscan",
+  "crates/spacebar",
   "crates/stand-in",
   "crates/stand-in-demo",
   "crates/themes",
@@ -58,6 +59,7 @@ phoenix-runtime         = { path = "crates/runtime" }
 phoenix-runtime-desktop = { path = "crates/runtime-desktop" }
 phoenix-runtime-mobile  = { path = "crates/runtime-mobile" }
 phoenix-sigs            = { path = "crates/sigs" }
+phoenix-spacebar        = { path = "crates/spacebar" }
 phoenix-themes          = { path = "crates/themes" }
 phoenix-ui-desktop      = { path = "crates/ui-desktop" }
 phoenix-ui-mobile       = { path = "crates/ui-mobile" }

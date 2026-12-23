@@ -7,6 +7,7 @@
 mod bridge;
 mod debug;
 mod discord;
+mod gateway;
 #[cfg(target_os = "android")] mod discord_update;
 #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
 mod favorite_media;
@@ -26,6 +27,7 @@ mod patches;
 mod picker;
 mod settings;
 mod socket;
+mod spacebar;
 #[cfg(target_os = "android")] mod staff;
 #[cfg(target_os = "android")] mod store;
 mod themes;
@@ -218,12 +220,14 @@ impl Platform for Mobile {
       if let Some(state) = phoenix_runtime::state() {
          loader::forget_update(&state.files_dir());
       }
-      std::thread::spawn(|| {
-         match host::load() {
-            Ok(()) => themes::names_loaded(),
-            Err(err) => log::error!("host names: {err}"),
-         }
-      });
+      // Before the guest starts, so no request goes out unrouted.
+      spacebar::start();
+      match host::load() {
+         Ok(()) => {
+            std::thread::spawn(themes::names_loaded);
+         },
+         Err(err) => log::error!("host names: {err}"),
+      }
       #[cfg(target_os = "android")]
       phoenix_runtime::initial_plugins::start_downloads();
       settings::start();

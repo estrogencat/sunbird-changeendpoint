@@ -704,7 +704,8 @@ fn add_contribution<'js>(
       | Target::ChannelAction
       | Target::ServerAction
       | Target::GifPicker
-      | Target::Status => (label.is_some(), "label and onPress"),
+      | Target::Status
+      | Target::Login => (label.is_some(), "label and onPress"),
       Target::Content
       | Target::Timestamp
       | Target::Mark

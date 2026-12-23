@@ -55,6 +55,7 @@ use crate::{
    bridge::{
       self,
       Action,
+      translated,
    },
    jvm::{
       CLASS,
@@ -150,6 +151,16 @@ pub fn attach() {
    // shares across threads and keeps for the life of the process.
    let (functions, saved) = unsafe { (*env, (**env).v1_6) };
    if SAVED.set(Table(saved)).is_err() {
+      return;
+   }
+
+   if translated::running() {
+      let mut table = saved;
+      table.CallVoidMethodA = call_void_method_a;
+      table.CallObjectMethodA = call_object_method_a;
+      // SAFETY: both came from the VM on this thread.
+      unsafe { translated::attach(vm, env, &table) };
+      log::info!("bridge: running on an emulator, each thread's JNI table swapped");
       return;
    }
 

@@ -32,6 +32,8 @@ pub const MESSAGE_ROW_PREFIX: &str = "message.actions.";
 /// status: one radio each, in one group.
 pub const STATUS_ONLINE: &str = "Online";
 pub const STATUS_INVISIBLE: &str = "Invisible";
+/// The button on the log in page.
+pub const LOGIN_BUTTON: &str = "login-submit";
 
 /// The part of a message a `message.<part>:<id>` id names.
 #[derive(Clone, Copy, PartialEq, Eq)]

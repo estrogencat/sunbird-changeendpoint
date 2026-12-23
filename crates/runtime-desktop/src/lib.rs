@@ -12,7 +12,6 @@ mod account_servers;
 mod app_switch;
 mod account_switch;
 mod attachment_links;
-mod attachments;
 mod audio;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod autoscroll;
@@ -25,7 +24,6 @@ mod cache;
 mod call_buttons;
 mod call_idle;
 mod channel_icons;
-mod channel_order;
 mod channel_gate;
 mod channels;
 #[cfg(x86_desktop)] mod char_count;
@@ -47,7 +45,6 @@ mod discord_pins;
 mod discord_text;
 #[cfg(any(windows, target_os = "linux"))] mod discord_update;
 mod discord_version;
-mod discover;
 mod dm_list;
 #[cfg(any(windows, target_os = "linux"))]
 #[path = "../../inject/src/distro.rs"]
@@ -73,7 +70,6 @@ mod gif_menu;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod gif_paste;
 mod gif_picker;
-mod gifs;
 mod gpui;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod gpui_actions;
@@ -123,7 +119,6 @@ mod redraw;
 #[cfg(windows)]
 mod restart;
 mod roles;
-mod servers;
 mod rows;
 mod safe_mode;
 mod scrolling;
@@ -149,7 +144,6 @@ mod timestamps;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
-mod tweaks;
 mod tween;
 mod upload_limit;
 mod unread_badge;
@@ -191,6 +185,11 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
+pub(crate) use phoenix_spacebar::{
+   attachments,
+   discover,
+   servers,
+};
 use phoenix_runtime::{
    ButtonSpec,
    ButtonStyle,
@@ -552,6 +551,16 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    };
 
    phoenix_runtime::set_platform(&Desktop);
+   phoenix_spacebar::start(phoenix_spacebar::Host {
+      home:           || endpoints::data_dir().join("sunbird"),
+      session:        || Some(endpoints::data_dir().join("session.json")),
+      fetch:          fetch::send,
+      front:          account_servers::front_identity,
+      history_loaded: account_switch::history_loaded,
+      changed:        upload_limit::refresh,
+      links:          attachment_links::remember,
+      channel:        channel_icons::note,
+   });
    icon_packs::load(home);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);

@@ -69,6 +69,7 @@ use crate::{
       self,
       Action,
    },
+   spacebar,
    host::{
       Event,
       Field,
@@ -202,31 +203,81 @@ pub fn intercept_call(frame: &[u8]) -> Action {
    let (method, url) = (method.to_owned(), url.to_owned());
    observe_call(&call, keys, &method, &url);
    let headers = headers(&call.args, keys.headers);
+   let mut target = None;
+   let mut changed = false;
    match observe_request(&method, &url, &headers, &call.body).now_or_pass() {
-      RequestAction::Pass => Action::Pass,
-      RequestAction::Drop => Action::Drop,
+      RequestAction::Pass => {},
+      RequestAction::Drop => return Action::Drop,
       RequestAction::Respond { .. } => {
          log::warn!("discord onRequest: mobile can't answer a request, dropping it");
-         Action::Drop
+         return Action::Drop;
       },
       RequestAction::Replace(body) => {
          replace_body(&mut call, keys, body);
-         Action::Replace(call.encode())
+         changed = true;
       },
       RequestAction::Rewrite { path, body } => {
-         let Some(target) = rewritten_url(&url, &path) else {
-            return Action::Pass;
-         };
-         if let Value::Obj(ref mut fields) = call.args {
-            for (key, value) in fields.iter_mut() {
-               if *key == keys.url {
-                  *value = Value::Str(target.clone());
-               }
+         if let Some(rewritten) = rewritten_url(&url, &path) {
+            target = Some(rewritten);
+            replace_body(&mut call, keys, body);
+         }
+      },
+   }
+   let routed =
+      spacebar::outgoing(&method, target.as_deref().unwrap_or(&url), &headers, &call.body);
+   if let Some(body) = routed.body {
+      replace_body(&mut call, keys, body);
+      changed = true;
+   }
+   if let Some(authorization) = routed.authorization {
+      replace_authorization(&mut call, keys, &authorization);
+      changed = true;
+   }
+   if let Some(answer) = routed.answer
+      && let Some(id) = call.args.field(keys.id).and_then(Value::as_i32)
+   {
+      spacebar::expect(id, answer);
+   }
+   if let Some(target) = routed.url.or(target) {
+      if let Value::Obj(ref mut fields) = call.args {
+         for (key, value) in fields.iter_mut() {
+            if *key == keys.url {
+               *value = Value::Str(target.clone());
             }
          }
-         replace_body(&mut call, keys, body);
-         Action::Replace(call.encode())
-      },
+      }
+      changed = true;
+   }
+   if changed {
+      Action::Replace(call.encode())
+   } else {
+      Action::Pass
+   }
+}
+
+/// Puts `authorization` in place of the request's own, or drops the header
+/// when it is empty.
+fn replace_authorization(call: &mut HostCall, keys: Numbers, authorization: &str) {
+   let is_authorization = |pair: &Value| {
+      matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if name.eq_ignore_ascii_case("authorization")))
+   };
+   if let Value::Obj(ref mut fields) = call.args {
+      for (key, value) in fields.iter_mut() {
+         if *key == keys.headers
+            && let Value::Arr(pairs) = value
+         {
+            if authorization.is_empty() {
+               pairs.retain(|pair| !is_authorization(pair));
+               continue;
+            }
+            for pair in pairs.iter_mut().filter(|pair| is_authorization(pair)) {
+               *pair = Value::Arr(vec![
+                  Value::Str("authorization".to_owned()),
+                  Value::Str(authorization.to_owned()),
+               ]);
+            }
+         }
+      }
    }
 }
 
@@ -288,6 +339,7 @@ pub fn filter(bytes: &[u8]) -> Action {
       .is_some_and(|authorizing| authorizing.call.is_some());
    if !watching
       && !responses_pending()
+      && !spacebar::expecting()
       && PENDING
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -314,11 +366,19 @@ pub fn filter(bytes: &[u8]) -> Action {
             if let Some(new) = authorized(id, frame, body) {
                return Some((item.offset, Some(new)));
             }
+            let status = args
+               .field(keys.status)
+               .and_then(Value::as_i32)
+               .unwrap_or_default();
+            let fixed = spacebar::answered(id, status, body).map(|new| {
+               let mut out = frame[..frame.len() - body.len()].to_vec();
+               out.extend_from_slice(&new);
+               (out, new)
+            });
+            let (frame, body) = fixed
+               .as_ref()
+               .map_or((frame, body), |(frame, body)| (frame.as_slice(), body.as_slice()));
             if let Some(in_flight) = take_response(key(id)) {
-               let status = args
-                  .field(keys.status)
-                  .and_then(Value::as_i32)
-                  .unwrap_or_default();
                let owned_frame = frame.to_vec();
                let owned_body = body.to_vec();
                std::thread::spawn(move || {
@@ -326,7 +386,7 @@ pub fn filter(bytes: &[u8]) -> Action {
                });
                return Some((item.offset, None));
             }
-            return None;
+            return fixed.map(|(frame, _)| (item.offset, Some(frame)));
          }
          let waiter = PENDING
             .lock()
@@ -378,7 +438,15 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, merged) = session_request(Account::Latest, path, headers)?;
+   let (url, mut merged) = session_request(Account::Latest, path, headers)?;
+   // This goes past the filter that sends each account's requests to its
+   // server.
+   let routed = spacebar::outgoing(method, &url, &merged, &body);
+   let url = routed.url.unwrap_or(url);
+   if let Some(authorization) = routed.authorization {
+      merged.retain(|(name, _)| !name.eq_ignore_ascii_case("authorization"));
+      merged.push(("authorization".to_owned(), authorization));
+   }
    let keys = Numbers::get().ok_or(DiscordError::NoHostNames)?;
    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let pairs = merged

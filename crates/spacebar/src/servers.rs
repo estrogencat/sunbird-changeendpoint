@@ -137,6 +137,7 @@ fn builtin() -> BTreeMap<String, Server> {
    ])
 }
 
+#[must_use]
 pub fn is_builtin(key: &str) -> bool {
    builtin().contains_key(key)
 }
@@ -145,6 +146,7 @@ pub fn is_builtin(key: &str) -> bool {
 /// the gateway over them.
 const ACTIVITY_SERVERS: [&str; 3] = ["spacebar", "hazletbar", "itchat"];
 
+#[must_use]
 pub fn activity_default(key: &str) -> bool {
    ACTIVITY_SERVERS.contains(&key)
 }
@@ -184,12 +186,12 @@ pub struct Routes {
    accounts: HashMap<u64, String>,
    linked: Vec<(u64, String)>,
    login: Option<String>,
-   login_discord: bool,
    activities: BTreeMap<String, bool>,
    tweaks: Tweaks,
 }
 
 impl Routes {
+   #[must_use]
    pub const fn tweaks(&self) -> Tweaks {
       self.tweaks
    }
@@ -201,25 +203,30 @@ impl Routes {
          .map(|(key, server)| (key.as_str(), server))
    }
 
+   #[must_use]
    pub fn server(&self, key: &str) -> Option<&Server> {
       self.servers.get(key)
    }
 
    /// Accounts and the server each one is on, by user ID.
+   #[must_use]
    pub fn linked(&self) -> &[(u64, String)] {
       &self.linked
    }
 
    /// The server key new logins go to, `discord` included.
+   #[must_use]
    pub fn login_key(&self) -> String {
       self.login_choices().1
    }
 
+   #[must_use]
    pub fn login(&self) -> Option<&Server> {
       self.servers.get(self.login.as_deref()?)
    }
 
    /// The servers new logins can go to, as `(value, label)`, and the chosen one.
+   #[must_use]
    pub fn login_choices(&self) -> (Vec<(String, String)>, String) {
       let mut choices: Vec<(String, String)> = self
          .servers
@@ -233,16 +240,13 @@ impl Routes {
          .collect();
       choices.sort();
       choices.push(("discord".to_owned(), "Discord".to_owned()));
-      let chosen = if self.login_discord {
-         "discord".to_owned()
-      } else {
-         self.login.clone().unwrap_or_default()
-      };
+      let chosen = self.login.clone().unwrap_or_else(|| "discord".to_owned());
       (choices, chosen)
    }
 
    /// Whether the server gets activities. Servers added by address start
    /// without.
+   #[must_use]
    pub fn shows_activity(&self, key: &str) -> bool {
       self
          .activities
@@ -251,6 +255,7 @@ impl Routes {
          .unwrap_or_else(|| activity_default(key))
    }
 
+   #[must_use]
    pub fn of_user(&self, id: u64) -> Option<&Server> {
       self.servers.get(self.accounts.get(&id)?)
    }
@@ -279,8 +284,19 @@ static ACTIVE: Mutex<Option<(Option<SystemTime>, Option<u64>)>> = Mutex::new(Non
 static VIEWER: Mutex<Option<Identity>> = Mutex::new(None);
 static SEEN: Mutex<BTreeMap<u64, Identity>> = Mutex::new(BTreeMap::new());
 
+/// Sunbird's folder, or the working directory's in tests.
+fn home() -> PathBuf {
+   crate::host().map_or_else(PathBuf::new, |host| (host.home)())
+}
+
+fn notify() {
+   if let Some(host) = crate::host() {
+      (host.changed)();
+   }
+}
+
 fn viewer_file() -> PathBuf {
-   crate::endpoints::data_dir().join("sunbird").join("viewer")
+   home().join("viewer")
 }
 
 /// The account last on screen, remembered across restarts so images load
@@ -298,11 +314,8 @@ fn viewer() -> Option<Identity> {
    *current
 }
 
-fn storage_file(data_dir: &Path) -> PathBuf {
-   data_dir
-      .join("sunbird")
-      .join("storage")
-      .join("spacebar.json")
+fn storage_file() -> PathBuf {
+   home().join("storage").join("spacebar.json")
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -310,15 +323,13 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 fn config_file() -> PathBuf {
-   crate::endpoints::data_dir()
-      .join("sunbird")
-      .join("servers.json")
+   home().join("servers.json")
 }
 
 /// The plugin's servers, links and login choice, the first time Sunbird runs
 /// with the Servers page.
 fn carried_over() -> Config {
-   let stored = fs::read(storage_file(&crate::endpoints::data_dir()))
+   let stored = fs::read(storage_file())
       .ok()
       .and_then(|bytes| serde_json::from_slice::<PluginStored>(&bytes).ok())
       .unwrap_or_default();
@@ -336,6 +347,7 @@ fn carried_over() -> Config {
    }
 }
 
+#[must_use]
 pub fn config() -> Config {
    let mut config = fs::read(config_file()).map_or_else(
       |_| carried_over(),
@@ -368,7 +380,7 @@ pub fn update(change: impl FnOnce(&mut Config)) -> std::io::Result<()> {
    )?;
    fs::rename(&staged, &path)?;
    *ROUTES.lock().unwrap_or_else(PoisonError::into_inner) = None;
-   crate::upload_limit::refresh();
+   notify();
    Ok(())
 }
 
@@ -408,7 +420,6 @@ pub fn routes() -> Arc<Routes> {
    let routes = Arc::new(Routes {
       accounts: linked.iter().cloned().collect(),
       linked,
-      login_discord: config.login.as_deref() == Some("discord"),
       login: config.login.filter(|key| servers.contains_key(key)),
       activities: config.activities,
       tweaks: config.tweaks,
@@ -433,6 +444,7 @@ pub fn record_login(token: &str, server: &str) {
 
 /// The server key a login request goes to, when `url` is one. `None` for
 /// requests that carry a token.
+#[must_use]
 pub fn login_target(method: &str, url: &str, authorization: Option<&str>) -> Option<String> {
    let routes = routes();
    if authorization.is_some() || !method.eq_ignore_ascii_case("POST") {
@@ -446,7 +458,13 @@ pub fn login_target(method: &str, url: &str, authorization: Option<&str>) -> Opt
    (key != "discord" && routes.server(&key).is_some()).then_some(key)
 }
 
+/// The account the platform says is on screen.
+fn front() -> Option<Identity> {
+   (crate::host()?.front)()
+}
+
 /// The account on screen.
+#[must_use]
 pub fn viewing() -> Option<Identity> {
    viewer()
 }
@@ -461,7 +479,7 @@ fn active_user() -> Option<u64> {
    struct Session {
       user_id: Option<String>,
    }
-   let path = crate::endpoints::data_dir().join("session.json");
+   let path = (crate::host()?.session)()?;
    let stamp = modified(&path);
    let mut cache = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
    if let Some((seen, user)) = cache.as_ref()
@@ -477,6 +495,7 @@ fn active_user() -> Option<u64> {
    user
 }
 
+#[must_use]
 pub fn bare_token(authorization: &str) -> &str {
    authorization
       .strip_prefix("Bearer ")
@@ -499,6 +518,7 @@ fn remember(authorization: &str, who: Identity) {
 }
 
 /// Discord tokens open with the user ID in base64.
+#[must_use]
 pub fn discord_user_id(token: &str) -> Option<u64> {
    let first = token.split('.').next()?;
    std::str::from_utf8(&base64url(first.as_bytes())?).ok()?.parse().ok()
@@ -512,7 +532,75 @@ pub fn identity_of_user(user: u64) -> Option<Identity> {
    SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&user).copied()
 }
 
+/// The middle of a [`disguise`]d token, which no Discord token has.
+const DISGUISE: &str = "sunbird";
+
+fn to_base64url(bytes: &[u8]) -> String {
+   const LETTERS: &[u8; 64] =
+      b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+   let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+   for chunk in bytes.chunks(3) {
+      let word = chunk
+         .iter()
+         .enumerate()
+         .fold(0u32, |word, (at, &byte)| word | u32::from(byte) << (16 - 8 * at));
+      for at in 0..=chunk.len() {
+         out.push(char::from(LETTERS[(word >> (18 - 6 * at)) as usize & 63]));
+      }
+   }
+   out
+}
+
+/// A Spacebar `token` in the shape of a Discord one, which opens with the
+/// user's id, or `None` when it isn't Spacebar's or already is.
+#[must_use]
+pub fn disguise(token: &str) -> Option<String> {
+   if undisguised(token).is_some() {
+      return None;
+   }
+   let Identity::Jwt(id) = identity(token) else {
+      return None;
+   };
+   let user = to_base64url(id.to_string().as_bytes());
+   Some(format!("{user}.{DISGUISE}.{}", token.replace('.', "~")))
+}
+
+/// The token inside a [`disguise`]d one.
+#[must_use]
+pub fn undisguised(token: &str) -> Option<String> {
+   let mut parts = token.splitn(3, '.');
+   let (_, middle, inner) = (parts.next()?, parts.next()?, parts.next()?);
+   (middle == DISGUISE).then(|| inner.replace('~', "."))
+}
+
+/// A gateway payload with its token undisguised, or `None` when it has none.
+#[must_use]
+pub fn undisguised_payload(payload: &[u8]) -> Option<Vec<u8>> {
+   let marker = format!(".{DISGUISE}.");
+   if !payload.windows(marker.len()).any(|window| window == marker.as_bytes()) {
+      return None;
+   }
+   let mut value = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+   let token = value.get_mut("d")?.get_mut("token")?;
+   *token = serde_json::Value::String(undisguised(token.as_str()?)?);
+   serde_json::to_vec(&value).ok()
+}
+
+/// Whether `url` is on a known Spacebar server's API.
+#[must_use]
+pub fn is_spacebar(url: &str) -> bool {
+   routes()
+      .apis()
+      .chain(legacy().map(|server| server.api.as_str()))
+      .any(|api| {
+         url.strip_prefix(api).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+      })
+}
+
 pub fn identity(authorization: &str) -> Identity {
+   if let Some(token) = undisguised(bare_token(authorization)) {
+      return identity(&token);
+   }
    let token = bare_token(authorization);
    let mut parts = token.split('.');
    let header = parts.next().unwrap_or_default();
@@ -542,6 +630,7 @@ struct Claims {
    id: Snowflake,
 }
 
+#[must_use]
 pub fn jwt_user_id(token: &[u8]) -> Option<u64> {
    let mut parts = token.split(|&byte| byte == b'.');
    let (_, payload, _) = (parts.next()?, parts.next()?, parts.next()?);
@@ -557,6 +646,7 @@ pub fn jwt_user_id(token: &[u8]) -> Option<u64> {
    }
 }
 
+#[must_use]
 pub fn base64url(text: &[u8]) -> Option<Vec<u8>> {
    let value = |byte: u8| match byte {
       b'A'..=b'Z' => Some(byte - b'A'),
@@ -612,7 +702,7 @@ pub fn set_viewer(viewer: Identity) {
          "discord".to_owned()
       };
       let _ = fs::write(viewer_file(), text);
-      crate::upload_limit::refresh();
+      notify();
    }
 }
 
@@ -640,17 +730,18 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
    if let Some(viewer @ (Identity::Discord | Identity::Jwt(_))) = who
       && loads_history(method, rest)
    {
-      crate::account_switch::history_loaded(viewer);
+      if let Some(host) = crate::host() {
+         (host.history_loaded)(viewer);
+      }
       // the account switched from may still load some after the switch.
-      if crate::account_servers::front_identity().is_none_or(|front| front == viewer) {
+      if front().is_none_or(|front| front == viewer) {
          set_viewer(viewer);
       }
    }
    let base = match who {
-      None if routes.login_discord => DISCORD_API,
+      // a login nobody picked a server for is Discord's, never sent elsewhere.
       None => routes
          .login()
-         .or_else(legacy)
          .map_or(DISCORD_API, |server| server.api.as_str()),
       Some(Identity::Discord) => DISCORD_API,
       Some(Identity::Jwt(id)) => {
@@ -718,8 +809,9 @@ pub fn media_server_of(identity: Identity) -> Option<Server> {
 
 /// The server images of no account in particular come from, the one of the
 /// account on screen.
+#[must_use]
 pub fn media_server() -> Option<Server> {
-   if let Some(front) = crate::account_servers::front_identity()
+   if let Some(front) = front()
       && viewer() != Some(front)
    {
       log::info!("servers: images came from another account's server than the one on screen");
@@ -730,9 +822,58 @@ pub fn media_server() -> Option<Server> {
       Some(identity @ (Identity::Jwt(_) | Identity::Discord)) => return media_server_of(identity),
       Some(Identity::Unreadable) | None => {},
    }
-   match active_user() {
-      Some(id) => routes.of_user(id).or_else(legacy).cloned(),
-      None if routes.login_discord => None,
-      None => routes.login().or_else(legacy).cloned(),
+   active_user()
+      .map_or_else(|| routes.login(), |id| routes.of_user(id).or_else(legacy))
+      .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   fn jwt() -> String {
+      let part = |json: &str| to_base64url(json.as_bytes());
+      format!("{}.{}.c2ln-_", part(r#"{"alg":"ES512"}"#), part(r#"{"id":"1234567890123456789"}"#))
+   }
+
+   #[test]
+   fn disguises_spacebar_tokens() {
+      let token = jwt();
+      let disguised = disguise(&token).unwrap();
+      assert_eq!(discord_user_id(&disguised), Some(1_234_567_890_123_456_789));
+      assert_eq!(disguised.split('.').count(), 3);
+      assert_eq!(undisguised(&disguised), Some(token));
+      assert!(identity(&disguised) == Identity::Jwt(1_234_567_890_123_456_789));
+      // it is only ever put on once.
+      assert_eq!(disguise(&disguised), None);
+   }
+
+   #[test]
+   fn leaves_discord_tokens() {
+      let token = format!("{}.abcdef.a-signature_here", to_base64url(b"80351110224678912"));
+      assert_eq!(disguise(&token), None);
+      assert_eq!(undisguised(&token), None);
+      assert!(identity(&token) == Identity::Discord);
+   }
+
+   #[test]
+   fn undisguises_payloads() {
+      let disguised = disguise(&jwt()).unwrap();
+      let payload = format!(r#"{{"op":2,"d":{{"token":"{disguised}","large_threshold":250}}}}"#);
+      let bare = undisguised_payload(payload.as_bytes()).unwrap();
+      let bare = serde_json::from_slice::<serde_json::Value>(&bare).unwrap();
+      assert_eq!(bare["d"]["token"], jwt());
+      assert_eq!(bare["d"]["large_threshold"], 250);
+      assert_eq!(undisguised_payload(br#"{"op":1,"d":5}"#), None);
+   }
+
+   #[test]
+   fn logins_are_discords_until_a_server_is_picked() {
+      let routes = Routes {
+         servers: builtin(),
+         ..Routes::default()
+      };
+      assert_eq!(routes.login_key(), "discord");
+      assert!(routes.login().is_none());
    }
 }

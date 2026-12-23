@@ -67,6 +67,7 @@ pub mod gif_menu;
 pub mod gif_picker;
 #[cfg(desktop_locators)]
 pub mod guild_badge;
+#[cfg(desktop_locators)]
 pub mod guild_icon;
 #[cfg(desktop_locators)]
 pub mod header;

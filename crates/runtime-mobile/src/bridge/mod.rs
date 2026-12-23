@@ -11,6 +11,7 @@
 
 #[cfg(target_os = "ios")] pub mod ios;
 #[cfg(target_os = "android")] pub mod jni;
+#[cfg(target_os = "android")] mod translated;
 use std::{
    panic::{
       AssertUnwindSafe,
@@ -170,6 +171,19 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
          },
       };
    }
+   if crate::host::table().is_none()
+      && !phoenix_spacebar::servers::routes().linked().is_empty()
+   {
+      // Nothing can tell whose request this is, so none may leave.
+      return Action::Drop;
+   }
+   if crate::spacebar::saves(head) {
+      crate::spacebar::saved(&frame());
+      return Action::Pass;
+   }
+   if crate::gateway::wants(head) {
+      return crate::gateway::call(&frame());
+   }
    if discord::wants(head) {
       discord::intercept_call(&frame())
    } else {
@@ -221,6 +235,11 @@ fn dispatched(payload: &[u8]) -> Action {
       Action::Replace(rest) => Some(rest),
    };
    match crate::host::filter(replaced.as_deref().unwrap_or(payload)) {
+      Action::Drop => return Action::Drop,
+      Action::Pass => {},
+      Action::Replace(rest) => replaced = Some(rest),
+   }
+   match crate::gateway::filter(replaced.as_deref().unwrap_or(payload)) {
       Action::Drop => return Action::Drop,
       Action::Pass => {},
       Action::Replace(rest) => replaced = Some(rest),

@@ -1863,6 +1863,7 @@ dependencies = [
  "phoenix-hook",
  "phoenix-runtime",
  "phoenix-sigs",
+ "phoenix-spacebar",
  "phoenix-themes",
  "phoenix-ui-desktop",
  "rquickjs",
@@ -1889,6 +1890,7 @@ dependencies = [
  "phoenix-hook",
  "phoenix-runtime",
  "phoenix-sigs",
+ "phoenix-spacebar",
  "phoenix-themes",
  "phoenix-ui-mobile",
  "phoenix-wire",
@@ -1908,6 +1910,16 @@ dependencies = [
  "object 0.41.0",
  "phoenix-hook",
  "serde",
+]
+
+[[package]]
+name = "phoenix-spacebar"
+version = "0.8.7"
+dependencies = [
+ "log",
+ "phoenix-runtime",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

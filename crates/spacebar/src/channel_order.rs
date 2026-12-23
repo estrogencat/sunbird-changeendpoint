@@ -1,4 +1,6 @@
-//! Channel moves on Spacebar servers. Phoenix sends only the moved channels,
+//! Channel moves on Spacebar servers.
+//!
+//! Phoenix sends only the moved channels,
 //! with positions counted the way Discord sorts them, but Spacebar reads each
 //! position as a slot in one flat list of every channel, so moves landed
 //! categories and channels in the wrong spots. Moves go out as the whole
@@ -48,6 +50,12 @@ fn parse(channel: &Value) -> Option<(String, Channel)> {
    }))
 }
 
+fn note(channel: &Value) {
+   if let Some(host) = crate::host() {
+      (host.channel)(channel);
+   }
+}
+
 /// Remembers the channels of a server from `READY` or `GUILD_CREATE`.
 pub fn remember_guild(guild: &Value) {
    let Some(id) = guild
@@ -60,7 +68,7 @@ pub fn remember_guild(guild: &Value) {
    let Some(Value::Array(channels)) = guild.get("channels") else {
       return;
    };
-   channels.iter().for_each(crate::channel_icons::note);
+   channels.iter().for_each(note);
    let channels = channels.iter().filter_map(parse).collect();
    with_guilds(|guilds| guilds.insert(id.to_owned(), channels));
 }
@@ -75,7 +83,7 @@ pub fn follow(event: &str, data: &Value) {
       },
       "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "CHANNEL_DELETE" => {
          if event != "CHANNEL_DELETE" {
-            crate::channel_icons::note(data);
+            note(data);
          }
          let Some(guild) = data.get("guild_id").and_then(Value::as_str) else {
             return;

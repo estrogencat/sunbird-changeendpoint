@@ -32,6 +32,7 @@ pub enum Fix {
 
 impl Fix {
    /// The fix a request needs, if it goes to a Spacebar server.
+   #[must_use]
    pub fn of(method: &str, url: &str, body: &[u8]) -> Option<Self> {
       #[derive(Deserialize)]
       struct Refresh {
@@ -61,9 +62,10 @@ impl Fix {
 
    /// The reshaped answer, or `None` when it needs no change.
    pub fn apply(&self, body: &[u8]) -> Option<Vec<u8>> {
-      if matches!(self, Self::Messages | Self::RefreshUrls(_)) {
-         crate::attachment_links::remember(body);
-      }
+      if matches!(self, Self::Messages | Self::RefreshUrls(_))
+         && let Some(host) = crate::host() {
+            (host.links)(body);
+         }
       match self {
          Self::Messages => flag_response(body),
          Self::RefreshUrls(asked) => paired_refresh(body, asked),
@@ -98,8 +100,64 @@ fn spacebar_path(url: &str) -> Option<&str> {
    (!path.contains("discord.com/") && !path.contains("discordapp.com/")).then_some(path)
 }
 
+/// Everything Spacebar takes in a message. It refuses the whole message over
+/// any other field, and phones add some about their connection.
+const MESSAGE: [&str; 23] = [
+   "type",
+   "content",
+   "mobile_network_type",
+   "nonce",
+   "channel_id",
+   "tts",
+   "flags",
+   "embeds",
+   "embed",
+   "allowed_mentions",
+   "message_reference",
+   "payload_json",
+   "file",
+   "attachments",
+   "sticker_ids",
+   "components",
+   "poll",
+   "enforce_nonce",
+   "applied_tags",
+   "thread_name",
+   "avatar_url",
+   "interaction",
+   "interaction_metadata",
+];
+
+/// What phones add to a forum post's first message, which takes less.
+const PHONE: [&str; 3] = ["mobile_network_type", "signal_strength", "has_poggermode_enabled"];
+
+/// A message body without the fields Spacebar refuses.
+fn known_fields(body: &[u8]) -> Option<Vec<u8>> {
+   let mut value = serde_json::from_slice::<Value>(body).ok()?;
+   let fields = value.as_object_mut()?;
+   let sent = fields.len();
+   fields.retain(|key, _| {
+      let known = MESSAGE.contains(&key.as_str());
+      if !known {
+         log::debug!("servers: left {key} out of a message");
+      }
+      known
+   });
+   (fields.len() != sent).then(|| serde_json::to_vec(&value).ok()).flatten()
+}
+
+/// A new forum post without what phones add to its message.
+fn post(body: &[u8]) -> Option<Vec<u8>> {
+   let mut value = serde_json::from_slice::<Value>(body).ok()?;
+   let message = value.get_mut("message")?.as_object_mut()?;
+   let sent = message.len();
+   message.retain(|key, _| !PHONE.contains(&key.as_str()));
+   (message.len() != sent).then(|| serde_json::to_vec(&value).ok()).flatten()
+}
+
 /// A request body to send in place of the one Phoenix built, for message
-/// sends and edits, server edits and channel moves to a Spacebar server.
+/// sends and edits, forum posts, server edits and channel moves to a Spacebar
+/// server.
 pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> {
    let path = spacebar_path(url)?;
    if method == "PATCH"
@@ -125,10 +183,14 @@ pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> 
                   .strip_prefix('/')
                   .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
          });
+   if method == "POST" && path.contains("/channels/") && path.ends_with("/threads") {
+      return post(body);
+   }
    if !sends {
       return None;
    }
-   let spoilered = spoiler_names(body);
+   let known = known_fields(body);
+   let spoilered = spoiler_names(known.as_deref().unwrap_or(body)).or(known);
    crate::gifs::outgoing(spoilered.as_deref().unwrap_or(body)).or(spoilered)
 }
 
@@ -230,6 +292,7 @@ fn is_webp_media(media: &Value) -> bool {
 }
 
 /// Flags the webp attachments and embeds of a message and the one it replies to.
+///
 /// Spacebar's `components: null` becomes a list, since Phoenix can't read it
 /// and shows a send as failed until the gateway's copy arrives.
 /// Returns whether anything changed.
@@ -306,6 +369,20 @@ mod tests {
       let body = br#"{"id":"1","embeds":[{"type":"image","thumbnail":{"url":"https://x.test/a.webp?b=1"}}]}"#;
       let out: serde_json::Value = serde_json::from_slice(&flag_response(body).unwrap()).unwrap();
       assert_eq!(out["embeds"][0]["thumbnail"]["flags"], 32);
+   }
+
+   #[test]
+   fn leaves_out_what_phones_add() {
+      let messages = "https://spacebar.example/api/v9/channels/1/messages";
+      let sent = br#"{"content":"hi","mobile_network_type":"wifi","signal_strength":4,"has_poggermode_enabled":false}"#;
+      let out: serde_json::Value =
+         serde_json::from_slice(&rewrite_request("POST", messages, sent).unwrap()).unwrap();
+      assert_eq!(out, serde_json::json!({"content":"hi","mobile_network_type":"wifi"}));
+      let threads = "https://spacebar.example/api/v9/channels/1/threads";
+      let sent = br#"{"name":"a","message":{"content":"hi","signal_strength":4}}"#;
+      let out: serde_json::Value =
+         serde_json::from_slice(&rewrite_request("POST", threads, sent).unwrap()).unwrap();
+      assert_eq!(out, serde_json::json!({"name":"a","message":{"content":"hi"}}));
    }
 
    #[test]

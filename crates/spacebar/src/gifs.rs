@@ -27,6 +27,7 @@ static FILES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::de
 const FILES_CAP: usize = 4096;
 
 /// Whether a GIF picker request goes to these paths.
+#[must_use]
 pub fn is_picker(path: &str) -> bool {
    ["/gifs/search", "/gifs/trending", "/gifs/trending-gifs"]
       .iter()

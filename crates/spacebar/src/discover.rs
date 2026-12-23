@@ -1,4 +1,6 @@
-//! Finds a Spacebar server's endpoints from its address. Servers publish them
+//! Finds a Spacebar server's endpoints from its address.
+//!
+//! Servers publish them
 //! in `.well-known` documents and `/policies/instance/domains`, with fields
 //! that differ between versions, so every API candidate is pinged.
 
@@ -51,7 +53,7 @@ struct Ping {
 }
 
 fn get<T: DeserializeOwned>(url: &str) -> Option<T> {
-   let response = crate::fetch::send(&Request {
+   let response = (crate::host()?.fetch)(&Request {
       url: url.to_owned(),
       method: "GET".to_owned(),
       headers: vec![("Accept".to_owned(), "application/json".to_owned())],
@@ -66,6 +68,7 @@ fn get<T: DeserializeOwned>(url: &str) -> Option<T> {
 }
 
 /// The bare host of an address, without scheme or path.
+#[must_use]
 pub fn host_of(address: &str) -> &str {
    let address = address.trim();
    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);

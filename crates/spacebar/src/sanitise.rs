@@ -1,6 +1,7 @@
-//! Trims identify (op 2) and presence (op 3) payloads to what Spacebar's
-//! schemas accept. Stricter servers such as Harmony close the gateway on any
-//! key Discord added after them, and Phoenix sends plenty.
+//! Trims what Phoenix sends to what Spacebar's schemas accept.
+//!
+//! Stricter servers such as Harmony close the gateway on any key Discord added
+//! after them, and Phoenix sends plenty.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,20 @@ const PROPERTIES: [&str; 24] = [
 
 /// Top-level identify keys Spacebar never accepted.
 const DROPPED: [&str; 2] = ["qos_token", "client_state"];
+
+/// Everything Spacebar takes in a voice state update. Phones always send
+/// `preferred_regions` too, which closes the gateway.
+const VOICE_STATE: [&str; 9] = [
+   "guild_id",
+   "channel_id",
+   "self_mute",
+   "self_deaf",
+   "self_video",
+   "preferred_region",
+   "request_to_speak_timestamp",
+   "suppress",
+   "flags",
+];
 
 enum Shape {
    Leaf,
@@ -193,14 +208,47 @@ fn identify(mut data: Map<String, Value>, activities: bool, tweaks: Tweaks) -> M
 
 /// The trimmed payload, or `None` to send the frame as it is. Without
 /// `activities` the presence goes out with none.
+#[must_use]
 pub fn sanitise(frame: &[u8], activities: bool, tweaks: Tweaks) -> Option<Vec<u8>> {
    let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
    payload.d = match (payload.op, payload.d) {
       (2, Value::Object(data)) => Value::Object(identify(data, activities, tweaks)),
       (3, Value::Object(data)) => Value::Object(presence(data, activities)?),
+      (4, Value::Object(mut data)) => {
+         let sent = data.len();
+         data.retain(|key, _| VOICE_STATE.contains(&key.as_str()));
+         if data.len() == sent {
+            return None;
+         }
+         Value::Object(data)
+      },
+      (37, mut data) => {
+         if !subscriptions(&mut data) {
+            return None;
+         }
+         data
+      },
       _ => return None,
    };
    serde_json::to_vec(&payload).ok()
+}
+
+/// Harmony closes the gateway over a subscription turned off with `false`,
+/// which phones send for accounts in the background. Leaving it out means the
+/// same.
+fn subscriptions(data: &mut Value) -> bool {
+   let Some(Value::Object(guilds)) = data.get_mut("subscriptions") else {
+      return false;
+   };
+   let mut changed = false;
+   for guild in guilds.values_mut() {
+      if let Value::Object(wanted) = guild {
+         let sent = wanted.len();
+         wanted.retain(|_, value| *value != Value::Bool(false));
+         changed |= wanted.len() != sent;
+      }
+   }
+   changed
 }
 
 /// Harmony sends a guild's `version` as a string where Discord sends a
@@ -371,8 +419,7 @@ fn unread_dms(data: &mut Value) {
    };
    let muted: Vec<u64> = data
       .get("user_guild_settings")
-      .map(list)
-      .unwrap_or_default()
+      .map_or_else(Vec::new, list)
       .iter()
       .filter(|settings| settings.get("guild_id").is_none_or(Value::is_null))
       .filter_map(|settings| settings.get("channel_overrides")?.as_array())
@@ -535,6 +582,30 @@ mod tests {
          out,
          serde_json::json!({"op":2,"d":{"token":"t","properties":{"os":"Windows"},"presence":{"status":"online","since":null,"activities":[{"name":"x","type":0,"flags":"3","created_at":5,"timestamps":{"start":1,"end":2}}]}}})
       );
+   }
+
+   #[test]
+   fn leaves_out_subscriptions_turned_off() {
+      let frame = br#"{"op":37,"d":{"subscriptions":{"1":{"typing":false,"activities":false,"threads":true,"channels":{}}}}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, OFF).unwrap()).unwrap();
+      assert_eq!(
+         out,
+         serde_json::json!({"op":37,"d":{"subscriptions":{"1":{"threads":true,"channels":{}}}}})
+      );
+      let wanted = br#"{"op":37,"d":{"subscriptions":{"1":{"typing":true}}}}"#;
+      assert!(sanitise(wanted, true, OFF).is_none());
+   }
+
+   #[test]
+   fn trims_voice_states() {
+      let frame = br#"{"op":4,"d":{"guild_id":null,"channel_id":null,"self_mute":false,"preferred_regions":["london"]}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, OFF).unwrap()).unwrap();
+      assert_eq!(
+         out,
+         serde_json::json!({"op":4,"d":{"guild_id":null,"channel_id":null,"self_mute":false}})
+      );
+      let known = br#"{"op":4,"d":{"guild_id":null,"self_mute":false}}"#;
+      assert!(sanitise(known, true, OFF).is_none());
    }
 
    #[test]

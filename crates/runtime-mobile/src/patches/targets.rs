@@ -25,6 +25,7 @@ use crate::patches::{
       MessagePart,
       message_part,
    },
+   login,
    menu::SheetBody,
    profile::profile_avatar,
    tabs,
@@ -74,10 +75,12 @@ pub enum Target {
    GifPicker,
    /// The account sheet, where you set your status, under its statuses.
    Status,
+   /// The log in page, above its button. Only Sunbird adds to it.
+   Login,
 }
 
 impl Target {
-   pub const ALL: [Self; 17] = [
+   pub const ALL: [Self; 18] = [
       Self::Header,
       Self::Composer,
       Self::Content,
@@ -95,6 +98,7 @@ impl Target {
       Self::Author,
       Self::GifPicker,
       Self::Status,
+      Self::Login,
    ];
 
    /// The target whose contributions this one draws.
@@ -132,6 +136,7 @@ impl Target {
          Self::Author => matches!(message_part(aid), Some((MessagePart::Author, _))),
          Self::GifPicker => aid == aids::EXPRESSION_SEARCH,
          Self::Status => aid == aids::STATUS_INVISIBLE,
+         Self::Login => aid == aids::LOGIN_BUTTON,
       }
    }
 
@@ -231,6 +236,7 @@ impl Target {
             })
          },
          Self::Status => after(mirror, statuses(mirror, id)?, Place::Screen),
+         Self::Login => login::place(mirror, id),
       }
    }
 
@@ -721,6 +727,9 @@ impl Templates {
                .collect()
          },
          Target::Mark => marks(contributions, outcome),
+         Target::Login => {
+            contributions.iter().map(|contribution| login::draw(contribution.id)).collect()
+         },
          Target::Action | Target::ChannelAction | Target::Status => {
             self.group(Self::action_rows(contributions, place, outcome))
          },

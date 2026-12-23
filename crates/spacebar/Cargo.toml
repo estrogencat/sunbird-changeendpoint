@@ -1,0 +1,15 @@
+[package]
+name              = "phoenix-spacebar"
+description       = "Spacebar servers on every platform: account routing and payload fixes"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+log             = { workspace = true }
+phoenix-runtime = { workspace = true }
+serde           = { workspace = true }
+serde_json      = { workspace = true }
+
+[lints]
+workspace = true
