@@ -163,6 +163,21 @@ pub fn host_names(apk: &[u8], names: &[&str]) -> Result<Vec<Option<u16>>, Error>
    Ok(numbers)
 }
 
+/// Sunbird's own classes, which the manifest names, after the app's last dex.
+/// Built from `java/` by its `build.sh`.
+fn own_dex<'a>(names: &HashSet<String>, gate: Gate) -> Result<Option<Entry<'a>>, Error> {
+   const CLASSES: &[u8] = include_bytes!("../sunbird.dex");
+   if gate != Gate::Open {
+      return Ok(None);
+   }
+   // Android stops at the first gap, so the next number it is.
+   let next = (2..100)
+      .map(|number| format!("classes{number}.dex"))
+      .find(|name| !names.contains(name))
+      .ok_or(Error::Overflow)?;
+   Entry::stored(next, CLASSES).map(Some)
+}
+
 fn is_dex(name: &str) -> bool {
    name
       .strip_prefix("classes")
@@ -795,9 +810,11 @@ pub fn merge<'a>(
                "manifest: removed {} split attribute(s), splits.required=false: {}",
                patched.removed, patched.flipped
             );
-            if patched.added_permission {
-               line.push_str(", +REQUEST_INSTALL_PACKAGES");
-            }
+            let _ = write!(
+               line,
+               ", {} permission(s) and {} service(s) added",
+               patched.added_permissions, patched.services
+            );
             if patched.renamed > 0 {
                let _ = write!(line, ", {} value(s) renamed to {package}", patched.renamed);
                if let Some(shown) = label {
@@ -824,6 +841,7 @@ pub fn merge<'a>(
          _ => out.push(entry),
       }
    }
+   out.extend(own_dex(&names, prepared.gate)?);
    out.extend(
       abi_entries
          .into_iter()
@@ -1047,9 +1065,11 @@ where
                "manifest: removed {} split attribute(s), splits.required=false: {}",
                patched.removed, patched.flipped
             );
-            if patched.added_permission {
-               line.push_str(", +REQUEST_INSTALL_PACKAGES");
-            }
+            let _ = write!(
+               line,
+               ", {} permission(s) and {} service(s) added",
+               patched.added_permissions, patched.services
+            );
             if patched.renamed > 0 {
                let _ = write!(line, ", {} value(s) renamed to {package}", patched.renamed);
                if let Some(shown) = label {
@@ -1103,6 +1123,10 @@ where
    }
 
    if let Some(entry) = font.into_entry()? {
+      names.insert(entry.name.clone());
+      stream.emit_entry(entry)?;
+   }
+   if let Some(entry) = own_dex(&names, prepared.gate)? {
       names.insert(entry.name.clone());
       stream.emit_entry(entry)?;
    }

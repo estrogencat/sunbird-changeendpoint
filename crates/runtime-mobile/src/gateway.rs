@@ -122,6 +122,8 @@ pub fn call(frame: &[u8]) -> Action {
       Method::WebSocketSendText => send(id, call),
       Method::WebSocketClose => {
          let held = sockets().as_mut().and_then(|sockets| sockets.remove(&id));
+         #[cfg(target_os = "android")]
+         crate::notify::left(id);
          match held {
             Some(Socket::Held { .. }) => Action::Drop,
             _ => Action::Pass,
@@ -249,6 +251,10 @@ fn connect(
       opened: false,
       fixes,
    });
+   #[cfg(target_os = "android")]
+   if let servers::Identity::Jwt(user) = servers::identity(token) {
+      crate::notify::opens(id, user, token);
+   }
    // The identify goes on right after this, to a socket that must exist.
    if !bridge::invoke_ahead(&open.encode()) {
       sockets().get_or_insert_default().remove(&id);
@@ -425,11 +431,15 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
          drop(held);
          let tweaks = fixes?.tweaks;
          voice::note_server(body);
+         #[cfg(target_os = "android")]
+         crate::notify::heard(id, body);
          sanitise::dispatch(body, tweaks).map(Edit::Body)
       },
       "close" | "error" => {
          sockets.remove(&id);
          drop(held);
+         #[cfg(target_os = "android")]
+         crate::notify::left(id);
          fixes?;
          let code = host::field(args, Field::Code).and_then(Value::as_i32);
          log::info!("gateway: server ended the connection ({kind} {code:?})");

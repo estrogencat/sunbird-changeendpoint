@@ -165,6 +165,10 @@ enum Press {
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
    ToggleChannel,
+   /// How Spacebar accounts hear about messages, by its index in
+   /// [`crate::notify::Mode::ALL`].
+   #[cfg(target_os = "android")]
+   Notify(usize),
    /// Whether the install page leaves out the plugins that are already on.
    ToggleHideInstalled,
    /// A plugin's row under Sunbird's in Discord's Settings list, by its id.

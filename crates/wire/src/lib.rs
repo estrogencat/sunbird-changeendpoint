@@ -398,6 +398,12 @@ impl HostCall {
    }
 }
 
+/// The record and body the host answers a [`HostCall`] with, framed like it.
+pub fn decode_answer(frame: &[u8]) -> Result<(Value, &[u8]), DecodeError> {
+   const ANSWER: u8 = 2;
+   host_frame(frame, ANSWER).map(|(_, _, record, body)| (record, body))
+}
+
 /// The module, method, args and body of a host frame of `kind`. An empty args
 /// record reads as [`Value::Null`].
 fn host_frame(frame: &[u8], kind: u8) -> Result<(u16, u16, Value, &[u8]), DecodeError> {

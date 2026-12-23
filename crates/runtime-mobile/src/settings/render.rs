@@ -368,6 +368,8 @@ impl Settings {
             | Press::SelectIconPack(_)
             | Press::ToggleHideInstalled),
          ) => self.rerender_all(Some(press)),
+         #[cfg(target_os = "android")]
+         Job::Press(press @ Press::Notify(_)) => self.rerender_all(Some(press)),
          Job::Radius(file, slider, percent) => self.radius_ops(&file, slider, percent),
          Job::Press(Press::Back) => self.close_top(),
          Job::Press(Press::Uninstall(_) | Press::DeleteTheme(_) | Press::DeleteIconPack(_)) => {

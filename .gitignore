@@ -53,6 +53,11 @@
 !crates/themes/tests/fixtures/mobile/*
 !crates/ui-mobile/src/props.in
 !crates/ui-mobile/src/templates.json
+!crates/patcher/sunbird.dex
+!crates/patcher/java/
+!crates/patcher/java/**/
+!crates/patcher/java/build.sh
+!crates/patcher/java/**/*.java
 !crates/patcher/keys/
 !crates/patcher/keys/README.md
 !crates/patcher/keys/lineage

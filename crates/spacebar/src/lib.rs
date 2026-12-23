@@ -8,6 +8,7 @@ pub mod channel_order;
 pub mod discover;
 pub mod gifs;
 pub mod media;
+pub mod notify;
 pub mod sanitise;
 pub mod servers;
 pub mod tweaks;

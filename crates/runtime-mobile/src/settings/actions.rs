@@ -271,6 +271,12 @@ fn press(pressed: Press) {
          phoenix_runtime::set_remote_shell_enabled(!phoenix_runtime::remote_shell_enabled());
       },
       Press::ToggleChannel => toggle_channel(),
+      #[cfg(target_os = "android")]
+      Press::Notify(index) => {
+         if let Some(&mode) = crate::notify::Mode::ALL.get(index) {
+            crate::notify::set_mode(mode);
+         }
+      },
       Press::SelectIconPack(index) => select_icon_pack(index),
       Press::DeleteIconPack(index) => delete_icon_pack(index),
       Press::PickIcon => crate::picker::pick(crate::settings::picked_icon),

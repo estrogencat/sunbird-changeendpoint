@@ -4,6 +4,7 @@
 
 #![cfg(any(target_os = "android", target_os = "ios"))]
 
+#[cfg(target_os = "android")] mod alive;
 mod bridge;
 #[cfg(target_os = "android")] mod curves;
 mod debug;
@@ -21,6 +22,7 @@ mod favorite_media;
 mod host;
 mod icons;
 #[cfg(target_os = "android")] mod install;
+#[cfg(target_os = "android")] mod java;
 mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
@@ -31,10 +33,13 @@ mod patches;
 mod picker;
 mod settings;
 mod socket;
+#[cfg(target_os = "android")] mod notify;
+#[cfg(target_os = "android")] mod push;
 mod spacebar;
 #[cfg(target_os = "android")] mod staff;
 #[cfg(target_os = "android")] mod store;
 mod themes;
+#[cfg(target_os = "android")] mod tls;
 #[cfg(target_os = "android")] mod trust;
 
 #[cfg(target_os = "ios")] pub use bridge::ios::{
@@ -230,11 +235,7 @@ impl Platform for Mobile {
       }
       // Before the guest starts, so no request goes out unrouted.
       #[cfg(target_os = "android")]
-      {
-         trust::start();
-         curves::start();
-         outline::start();
-      }
+      natives::start();
       spacebar::start();
       match host::load() {
          Ok(()) => {
@@ -253,6 +254,8 @@ impl Platform for Mobile {
          plugin:      "Sunbird".to_owned(),
       });
       bridge::install(Box::new(socket::Socket));
+      #[cfg(target_os = "android")]
+      notify::start();
    }
 
    fn refresh(&self) {

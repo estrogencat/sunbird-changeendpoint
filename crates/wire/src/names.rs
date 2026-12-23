@@ -24,10 +24,13 @@ pub enum Method {
    WebSocketSendBinary,
    StorageSet,
    StorageRemove,
+   StorageGet,
+   PushShow,
+   PushRequestToken,
 }
 
 impl Method {
-   pub const ALL: [Self; 19] = [
+   pub const ALL: [Self; 22] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -47,6 +50,9 @@ impl Method {
       Self::WebSocketSendBinary,
       Self::StorageSet,
       Self::StorageRemove,
+      Self::StorageGet,
+      Self::PushShow,
+      Self::PushRequestToken,
    ];
 
    #[must_use]
@@ -71,6 +77,9 @@ impl Method {
          Self::WebSocketSendBinary => "WebSocket.sendBinary",
          Self::StorageSet => "Storage.set",
          Self::StorageRemove => "Storage.remove",
+         Self::StorageGet => "Storage.get",
+         Self::PushShow => "Push.show",
+         Self::PushRequestToken => "Push.requestToken",
       }
    }
 
@@ -149,10 +158,11 @@ pub enum Field {
    Event,
    Code,
    Key,
+   Secure,
 }
 
 impl Field {
-   pub const ALL: [Self; 31] = [
+   pub const ALL: [Self; 32] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -184,6 +194,7 @@ impl Field {
       Self::Event,
       Self::Code,
       Self::Key,
+      Self::Secure,
    ];
 
    #[must_use]
@@ -220,6 +231,7 @@ impl Field {
          Self::Event => "event",
          Self::Code => "code",
          Self::Key => "key",
+         Self::Secure => "secure",
       }
    }
 }

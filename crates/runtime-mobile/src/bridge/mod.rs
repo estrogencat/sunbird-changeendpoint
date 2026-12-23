@@ -144,6 +144,8 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
 /// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
 /// which only Discord's requests and theme need.
 fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+   #[cfg(target_os = "android")]
+   crate::natives::settled();
    if phoenix_runtime::remote::enabled()
       && let Some((module, method)) = phoenix_wire::HostCall::target(head)
    {
@@ -182,6 +184,10 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
    }
    if crate::gateway::wants(head) {
       return crate::gateway::call(&frame());
+   }
+   #[cfg(target_os = "android")]
+   if crate::push::wants(head) {
+      return crate::push::shows(&frame());
    }
    if discord::wants(head) {
       discord::intercept_call(&frame())
@@ -304,6 +310,12 @@ pub fn invoke_ahead(frame: &[u8]) -> bool {
    return ios::invoke_ahead(frame);
    #[cfg(target_os = "android")]
    return jni::invoke(frame);
+}
+
+/// Like [`invoke`], with what the host returns, empty when that is nothing.
+#[cfg(target_os = "android")]
+pub fn ask(frame: &[u8]) -> Option<Vec<u8>> {
+   jni::ask(frame)
 }
 
 /// Queues view `frame` for the guest as if the host had dispatched it. The

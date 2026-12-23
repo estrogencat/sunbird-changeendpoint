@@ -71,7 +71,10 @@ use crate::settings::{
 /// The Sunbird page: developer switches and what this build runs.
 pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    let enabled = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
-   vec![
+   let mut sections = Vec::new();
+   #[cfg(target_os = "android")]
+   sections.extend(notify_section());
+   sections.extend([
       debug_section(),
       section("About", vec![
          value_row("Version", phoenix_runtime::update::VERSION),
@@ -88,7 +91,29 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
          ),
          value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
       ]),
-   ]
+   ]);
+   sections
+}
+
+/// How Spacebar accounts hear about messages, for someone who has one.
+#[cfg(target_os = "android")]
+fn notify_section() -> Option<Tree> {
+   use crate::{
+      notify::Mode,
+      settings::rows::select_row,
+   };
+
+   if phoenix_spacebar::servers::routes().linked().is_empty() {
+      return None;
+   }
+   let chosen = crate::notify::mode();
+   let mut rows = Mode::ALL
+      .iter()
+      .enumerate()
+      .map(|(index, &mode)| select_row(mode.label(), mode == chosen, Press::Notify(index)))
+      .collect::<Vec<_>>();
+   rows.push(line(chosen.description(), Color::Muted.argb()));
+   Some(section("Spacebar notifications", rows))
 }
 
 pub fn plugins_sections(plugins: &[PluginInfo]) -> Vec<Tree> {

@@ -212,6 +212,15 @@ pub fn send_ahead(method: Method, args: &[(Field, Value)], body: Vec<u8>) -> Res
    went(bridge::invoke_ahead(&frame(method, args, body)?))
 }
 
+/// Calls `method`, which answers right away, and gives the answer's body.
+#[cfg(target_os = "android")]
+pub fn read(method: Method, args: &[(Field, Value)]) -> Result<Vec<u8>, CallError> {
+   let answer = bridge::ask(&frame(method, args, Vec::new())?).ok_or(CallError::NoBridge)?;
+   phoenix_wire::decode_answer(&answer)
+      .map(|(_, body)| body.to_vec())
+      .map_err(|_| CallError::NoAnswer(method.name()))
+}
+
 fn went(out: bool) -> Result<(), CallError> {
    out.then_some(()).ok_or(CallError::NoBridge)
 }

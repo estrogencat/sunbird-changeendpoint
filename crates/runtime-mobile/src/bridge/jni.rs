@@ -186,24 +186,25 @@ pub fn attach() {
 
 /// Passes `frame` to `GuestHost.invoke`.
 pub fn invoke(frame: &[u8]) -> bool {
-   on_thread_stack(|| invoke_here(frame)).unwrap_or(false)
+   ask(frame).is_some()
 }
 
-fn invoke_here(frame: &[u8]) -> bool {
+/// [`invoke`] with what it returns, empty when that is nothing.
+pub fn ask(frame: &[u8]) -> Option<Vec<u8>> {
+   on_thread_stack(|| ask_here(frame)).flatten()
+}
+
+fn ask_here(frame: &[u8]) -> Option<Vec<u8>> {
    let guest_host = GUEST_HOST.load(Ordering::Acquire);
    if guest_host.is_null() {
-      return false;
+      return None;
    }
-   let Some(env) = env() else {
-      return false;
-   };
+   let env = env()?;
 
    // SAFETY: `env` belongs to this thread, `guest_host` is a global ref, and
    // the method is `GuestHost.invoke([B)[B`, which takes the one byte array.
    unsafe {
-      let Some((array, _)) = new_bytes(env, frame) else {
-         return false;
-      };
+      let (array, _) = new_bytes(env, frame)?;
       let method = INVOKE_METHOD.load(Ordering::Acquire);
       let result = jni!(
          env,
@@ -212,16 +213,17 @@ fn invoke_here(frame: &[u8]) -> bool {
          method,
          [jvalue { l: array }].as_ptr()
       );
-      if !result.is_null() {
-         jni!(env, DeleteLocalRef, result);
-      }
       jni!(env, DeleteLocalRef, array);
       if clear_exception(env) {
          log::warn!("bridge: GuestHost.invoke threw on a phoenix frame");
-         return false;
+         return None;
       }
+      let answer = read_bytes(env, result, None);
+      if !result.is_null() {
+         jni!(env, DeleteLocalRef, result);
+      }
+      Some(answer)
    }
-   true
 }
 
 /// Wakes `wasm-guest` to deliver the deferred frames.
@@ -742,7 +744,7 @@ pub unsafe fn app_class(env: *mut JNIEnv, class: Class) -> Option<jclass> {
 /// # Safety
 ///
 /// `env` is the current thread's `JNIEnv`, and `anchor` is a live object.
-unsafe fn load_class(env: *mut JNIEnv, anchor: jobject, class: Class) -> Option<jclass> {
+pub unsafe fn load_class(env: *mut JNIEnv, anchor: jobject, class: Class) -> Option<jclass> {
    // SAFETY: forwarded from the caller. Each method id is checked before the
    // call that uses it.
    unsafe {

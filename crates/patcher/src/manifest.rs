@@ -4,7 +4,8 @@
 //! `com.android.vending.splits.required` turns false, so it installs on its
 //! own. A rename changes `package`, provider authorities, `com.discord.*`
 //! permissions and task affinities so it installs next to the original, and
-//! class names stay.
+//! class names stay. Two services no patched app uses make room for Sunbird's
+//! own.
 
 use std::collections::{
    HashMap,
@@ -22,7 +23,28 @@ use crate::{
 };
 
 pub const ORIGINAL: &str = "com.discord";
-const INSTALL_PACKAGES: &str = "android.permission.REQUEST_INSTALL_PACKAGES";
+/// What Sunbird asks for on top: its updater installs APKs, and
+/// [`CONNECTION`] runs with this type.
+const PERMISSIONS: [&str; 2] = [
+   "android.permission.REQUEST_INSTALL_PACKAGES",
+   "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
+];
+const CONNECTION: &str = "com.estrogencat.sunbird.Connection";
+/// Services nothing starts in an app that Play didn't install, and Sunbird's
+/// that take their places: one for Play's asset packs, and a job of Google
+/// Analytics, which Android has to be allowed to start.
+const REPLACED: [(&str, &str); 2] = [
+   (
+      "com.google.android.play.core.assetpacks.ExtractionForegroundService",
+      CONNECTION,
+   ),
+   (
+      "com.google.android.gms.analytics.AnalyticsJobService",
+      "com.estrogencat.sunbird.Check",
+   ),
+];
+/// `foregroundServiceType="remoteMessaging"`.
+const REMOTE_MESSAGING: u32 = 0x200;
 const SPLITS_REQUIRED: &str = "com.android.vending.splits.required";
 
 const RES_XML: u16 = 0x0003;
@@ -34,6 +56,8 @@ const RES_XML_END_ELEMENT: u16 = 0x0103;
 /// `requiredSplitTypes`, `splitTypes` and `isSplitRequired`.
 const DROPPED: [u32; 3] = [0x0101_064E, 0x0101_064F, 0x0101_0591];
 const ATTR_NAME: u32 = 0x0101_0003;
+const ATTR_ENABLED: u32 = 0x0101_000E;
+const ATTR_SERVICE_TYPE: u32 = 0x0101_0599;
 const ATTR_VALUE: u32 = 0x0101_0024;
 const ATTR_LABEL: u32 = 0x0101_0001;
 const ATTR_AUTHORITIES: u32 = 0x0101_0018;
@@ -45,14 +69,17 @@ const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
 const TYPE_BOOLEAN: u8 = 0x12;
 const TYPE_INT_DEC: u8 = 0x10;
+const TYPE_INT_HEX: u8 = 0x11;
 const NO_STRING: u32 = 0xFFFF_FFFF;
 
 pub struct Patched {
-   pub data:             Vec<u8>,
-   pub removed:          usize,
-   pub flipped:          bool,
-   pub renamed:          usize,
-   pub added_permission: bool,
+   pub data:              Vec<u8>,
+   pub removed:           usize,
+   pub flipped:           bool,
+   pub renamed:           usize,
+   pub added_permissions: usize,
+   /// Sunbird's services that found a place.
+   pub services:          usize,
 }
 
 /// What an installed APK's manifest says about the app.
@@ -132,8 +159,8 @@ fn chunks(bytes: Bytes<'_>, len: usize) -> Result<Vec<Chunk>, Error> {
    Ok(chunks)
 }
 
-/// Patches the manifest for `package` and `label`. An open `gate` also asks
-/// for the install permission Sunbird's updater needs.
+/// Patches the manifest for `package` and `label`. An open `gate` also adds
+/// Sunbird's permissions and services.
 pub fn patch(
    source: &[u8],
    package: &str,
@@ -146,7 +173,7 @@ pub fn patch(
    let mut plan = Plan {
       package,
       label,
-      install: gate == Gate::Open,
+      open: gate == Gate::Open,
       ..Plan::default()
    };
    let mut pool: Option<(usize, Pool<'_>)> = None;
@@ -260,7 +287,8 @@ impl<'a> Element<'a> {
 
 enum Edit {
    String(u32),
-   False,
+   Bool(bool),
+   Flags(u32),
 }
 
 /// What the scan decided, applied by [`Plan::emit`]. Attributes are keyed by
@@ -273,8 +301,11 @@ struct Plan<'a> {
    edits:             HashMap<usize, Edit>,
    drops:             HashSet<usize>,
    app_label:         Option<u32>,
-   install:           bool,
-   has_install:       bool,
+   /// Whether the app gets Sunbird, and so what that needs.
+   open:              bool,
+   /// Which of [`PERMISSIONS`] the app has already.
+   has:               [bool; PERMISSIONS.len()],
+   services:          usize,
    sample_permission: Option<usize>,
    flipped:           bool,
    renamed:           usize,
@@ -311,7 +342,9 @@ impl Plan<'_> {
    /// it, which makes a lone `uses-permission` a template for another.
    fn visit(&mut self, element: &Element<'_>, index: usize, ends: bool) -> Result<(), Error> {
       if element.is("uses-permission") {
-         self.has_install |= element.names(INSTALL_PACKAGES)?;
+         for (has, permission) in self.has.iter_mut().zip(PERMISSIONS) {
+            *has |= element.names(permission)?;
+         }
          if self.sample_permission.is_none()
             && ends
             && let [only] = element.attributes[..]
@@ -331,9 +364,16 @@ impl Plan<'_> {
       if element.is("meta-data") && element.names(SPLITS_REQUIRED)? {
          for &attribute in &element.attributes {
             if element.resource(attribute)? == Some(ATTR_VALUE) {
-               self.edits.insert(attribute, Edit::False);
+               self.edits.insert(attribute, Edit::Bool(false));
                self.flipped = true;
                break;
+            }
+         }
+      }
+      if self.open && element.is("service") {
+         for (theirs, ours) in REPLACED {
+            if element.names(theirs)? {
+               self.replace(element, ours)?;
             }
          }
       }
@@ -343,6 +383,22 @@ impl Plan<'_> {
       for &attribute in &element.attributes {
          self.visit_attribute(element, attribute)?;
       }
+      Ok(())
+   }
+
+   /// Makes the service at `element` the one of class `ours`.
+   fn replace(&mut self, element: &Element<'_>, ours: &str) -> Result<(), Error> {
+      let name = self.intern(element.strings.raws.len(), ours.to_owned())?;
+      for &attribute in &element.attributes {
+         let edit = match element.resource(attribute)? {
+            Some(ATTR_NAME) => Edit::String(name),
+            Some(ATTR_ENABLED) => Edit::Bool(true),
+            Some(ATTR_SERVICE_TYPE) => Edit::Flags(REMOTE_MESSAGING),
+            _ => continue,
+         };
+         self.edits.insert(attribute, edit);
+      }
+      self.services += 1;
       Ok(())
    }
 
@@ -416,15 +472,14 @@ impl Plan<'_> {
       pool_index: usize,
       mut pool: Pool<'_>,
    ) -> Result<Patched, Error> {
-      let install = match self.sample_permission {
-         Some(sample) if self.install && !self.has_install => {
-            Some((
-               sample,
-               self.intern(pool.raws.len(), INSTALL_PACKAGES.to_owned())?,
-            ))
-         },
-         _ => None,
-      };
+      let mut permissions = Vec::new();
+      if self.open && self.sample_permission.is_some() {
+         for (at, permission) in PERMISSIONS.into_iter().enumerate() {
+            if !self.has[at] {
+               permissions.push(self.intern(pool.raws.len(), permission.to_owned())?);
+            }
+         }
+      }
       let has_new_strings = !self.added.is_empty();
       for string in &self.added {
          pool.push(string)?;
@@ -444,15 +499,17 @@ impl Plan<'_> {
          }
          if chunk.kind(bytes)? != RES_XML_START_ELEMENT {
             out.extend_from_slice(whole);
-            if let Some((sample, string)) = install
+            if let Some(sample) = self.sample_permission
                && index == sample + 1
             {
-               let mut copy = chunks[sample].bytes(bytes)?.to_vec();
-               let first = 16 + usize::from(Bytes(&copy).u16(24)?);
-               Bytes(&copy).slice(first..first + 20)?;
-               set_string(&mut copy, first, string);
-               out.extend_from_slice(&copy);
-               out.extend_from_slice(whole);
+               for &string in &permissions {
+                  let mut copy = chunks[sample].bytes(bytes)?.to_vec();
+                  let first = 16 + usize::from(Bytes(&copy).u16(24)?);
+                  Bytes(&copy).slice(first..first + 20)?;
+                  set_string(&mut copy, first, string);
+                  out.extend_from_slice(&copy);
+                  out.extend_from_slice(whole);
+               }
             }
             continue;
          }
@@ -466,7 +523,8 @@ impl Plan<'_> {
          removed,
          flipped: self.flipped,
          renamed: self.renamed,
-         added_permission: install.is_some(),
+         added_permissions: permissions.len(),
+         services: self.services,
       })
    }
 
@@ -523,11 +581,10 @@ impl Plan<'_> {
          let element = &mut out[start..];
          match self.edits.get(&attribute) {
             Some(Edit::String(id)) => set_string(element, at, *id),
-            Some(Edit::False) => {
-               element[at + 8..at + 12].copy_from_slice(&NO_STRING.to_le_bytes());
-               element[at + 15] = TYPE_BOOLEAN;
-               element[at + 16..at + 20].copy_from_slice(&0u32.to_le_bytes());
+            Some(Edit::Bool(on)) => {
+               set_number(element, at, TYPE_BOOLEAN, if *on { u32::MAX } else { 0 });
             },
+            Some(Edit::Flags(flags)) => set_number(element, at, TYPE_INT_HEX, *flags),
             None => {},
          }
       }
@@ -542,6 +599,12 @@ fn set_string(out: &mut [u8], at: usize, id: u32) {
    out[at + 14] = 0;
    out[at + 15] = TYPE_STRING;
    out[at + 16..at + 20].copy_from_slice(&id.to_le_bytes());
+}
+
+fn set_number(out: &mut [u8], at: usize, kind: u8, value: u32) {
+   out[at + 8..at + 12].copy_from_slice(&NO_STRING.to_le_bytes());
+   out[at + 15] = kind;
+   out[at + 16..at + 20].copy_from_slice(&value.to_le_bytes());
 }
 
 /// File offsets of a start element's attributes.
