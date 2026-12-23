@@ -68,6 +68,12 @@ const MAX_RTT_MS: u64 = 10_000;
 /// Browsers keep sending Opus frames this small while silent (DTX), and
 /// Phoenix shows anyone it gets audio from as speaking.
 const SILENCE_LEN: usize = 3;
+/// The server sets viewers up when it hears of our video and gives up on them
+/// 5 seconds later without a packet, which a slow camera takes longer for. So
+/// it only hears once there is one, or after this long without any.
+const VIDEO_WAIT: Duration = Duration::from_secs(10);
+/// How long the server gets to expect our video before it comes.
+const VIDEO_LEAD: Duration = Duration::from_millis(300);
 const TAG_LEN: usize = 16;
 const NONCE_TAIL: usize = 4;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -468,6 +474,12 @@ struct Media {
    phoenix_video: u32,
    our_video: (u32, u32),
    video: VideoState,
+   /// When Phoenix turned its video on.
+   video_since: Option<Instant>,
+   /// Whether a packet of it came since.
+   video_flows: bool,
+   /// When the server was told about it.
+   video_told: Option<Instant>,
    last_keyframe: Option<Instant>,
    fir_seq: u8,
    announce_at: Vec<Instant>,
@@ -499,6 +511,9 @@ impl Media {
          phoenix_video: 0,
          our_video: (0, 0),
          video: VideoState::Never,
+         video_since: None,
+         video_flows: false,
+         video_told: None,
          last_keyframe: None,
          fir_seq: 0,
          announce_at: Vec::new(),
@@ -848,6 +863,9 @@ impl Media {
    }
 
    fn send_video(&mut self, mid: Mid, codec: VideoCodec, payload: Vec<u8>, timestamp: u32, marker: bool) {
+      if !self.video_expected() {
+         return;
+      }
       let seq = SeqNo::from(self.video_seq);
       self.video_seq += 1;
       let now = Instant::now();
@@ -861,6 +879,16 @@ impl Media {
          );
          Ok(())
       });
+   }
+
+   /// Whether the server expects our video by now. The first packet has it told.
+   fn video_expected(&mut self) -> bool {
+      let now = Instant::now();
+      if !self.video_flows {
+         self.video_flows = true;
+         self.announce_at.push(now);
+      }
+      self.video_told.is_some_and(|at| now - at >= VIDEO_LEAD)
    }
 
    /// Passes Phoenix's keyframe requests for other people's video on to the
@@ -932,6 +960,13 @@ impl Media {
       if turning_on && before == VideoState::Off {
          self.fresh_video_ssrc();
       }
+      if turning_on {
+         let now = Instant::now();
+         self.video_since = Some(now);
+         self.video_flows = false;
+         self.video_told = None;
+         self.announce_at.push(now + VIDEO_WAIT);
+      }
       if on {
          self.video = VideoState::On;
       } else if before == VideoState::On {
@@ -941,10 +976,7 @@ impl Media {
          return;
       }
       let ours = self.shared.our_ssrc.load(Ordering::Relaxed);
-      self.shared.to_server(12, &self.media_state(ours, !turning_on));
-      if turning_on {
-         self.announce_at.push(Instant::now() + Duration::from_millis(400));
-      }
+      self.tell_media_state(ours, !turning_on);
    }
 
    /// Medooze rebuilds each viewer's copy of a republished track with the same
@@ -980,12 +1012,25 @@ impl Media {
       }
    }
 
+   fn tell_media_state(&mut self, audio: u32, video_on: bool) {
+      let state = self.media_state(audio, video_on);
+      if self.video_told.is_none() && ssrc_field(&state, "video_ssrc").is_some() {
+         let now = Instant::now();
+         self.video_told = Some(now);
+         // Nothing leaves before the lead is over, so the next keyframe is due
+         // right then.
+         self.last_keyframe = now.checked_sub(KEYFRAME_REFRESH.saturating_sub(VIDEO_LEAD));
+      }
+      self.shared.to_server(12, &state);
+   }
+
    /// What we send as op 12: Phoenix's video state with our SSRCs in place
    /// of its own. Spacebar only publishes video that was off in the update
    /// before, and a Go Live connection starts out with it on, so turning video
    /// on sends it off first.
    fn media_state(&self, audio: u32, video_on: bool) -> Value {
-      let (video, rtx) = if !video_on || self.video != VideoState::On {
+      let comes = self.video_flows || self.video_since.is_some_and(|at| at.elapsed() >= VIDEO_WAIT);
+      let (video, rtx) = if !video_on || !comes || self.video != VideoState::On {
          (0, 0)
       } else {
          self.our_video
@@ -1083,7 +1128,7 @@ impl Media {
          self.announce_at.push(Instant::now() + Duration::from_millis(400));
          0
       };
-      self.shared.to_server(12, &self.media_state(audio, audio != 0));
+      self.tell_media_state(audio, audio != 0);
    }
 }
 
@@ -1376,6 +1421,45 @@ fn offered_extmaps(offer: &str, kind: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   struct Nowhere;
+
+   impl Sockets for Nowhere {
+      fn to_phoenix(&self, _: Vec<u8>) {}
+      fn close_phoenix(&self, _: u16, _: &str) {}
+      fn to_server(&self, _: Vec<u8>) {}
+      fn close_server(&self) {}
+   }
+
+   #[test]
+   fn video_is_told_once_it_comes() {
+      let (work, _inbox) = mpsc::channel();
+      let shared = Arc::new(Shared {
+         sockets: Box::new(Nowhere),
+         seq: AtomicU64::new(0),
+         our_ssrc: AtomicU32::new(1),
+         phoenix_port: AtomicU16::new(0),
+         server_rtt_ms: AtomicU64::new(0),
+         closed: AtomicBool::new(false),
+         work,
+      });
+      let udp = UdpSocket::bind(("127.0.0.1", 0)).expect("socket");
+      let mut media = Media::new(shared, udp, "voice.example.org".to_owned());
+      media.our_video = (5, 6);
+      let on = json!({ "video_ssrc": 9, "streams": [{ "active": true }] });
+      media.outgoing_video(on.clone());
+      assert_eq!(media.media_state(1, true)["video_ssrc"], 0);
+      assert!(!media.video_expected());
+      assert_eq!(media.media_state(1, true)["video_ssrc"], 5);
+      media.tell_media_state(1, true);
+      assert!(!media.video_expected());
+      media.video_told = Instant::now().checked_sub(VIDEO_LEAD);
+      assert!(media.video_expected());
+      media.outgoing_video(json!({ "video_ssrc": 0 }));
+      media.outgoing_video(on);
+      assert_eq!(media.media_state(1, true)["video_ssrc"], 0);
+      assert!(!media.video_expected());
+   }
 
    #[test]
    fn seals_and_opens_phoenix_packets() {
