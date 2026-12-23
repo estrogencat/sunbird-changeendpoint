@@ -42,6 +42,7 @@ use crate::{
       Field,
       Method,
    },
+   voice,
 };
 
 /// The close code Discord gives a token it doesn't know.
@@ -80,6 +81,7 @@ fn method_of(head: &[u8]) -> Option<Method> {
       Method::WebSocketAdopt,
       Method::WebSocketSendText,
       Method::WebSocketClose,
+      Method::WebSocketSendBinary,
    ]
    .into_iter()
    .find(|method| host.call(*method) == Some(target))
@@ -104,6 +106,9 @@ pub fn call(frame: &[u8]) -> Action {
    let Some(id) = host::field(&call.args, Field::Id).and_then(Value::as_i32) else {
       return Action::Pass;
    };
+   if let Some(action) = voice::sent(id, method, &call.body) {
+      return action;
+   }
    match method {
       Method::WebSocketOpen | Method::WebSocketAdopt => open(id, call),
       Method::WebSocketSendText => send(id, call),
@@ -118,7 +123,10 @@ pub fn call(frame: &[u8]) -> Action {
    }
 }
 
-fn open(id: i32, call: HostCall) -> Action {
+fn open(id: i32, mut call: HostCall) -> Action {
+   if let Some(action) = voice::open(id, &mut call) {
+      return action;
+   }
    let gateway = host::field(&call.args, Field::Url)
       .and_then(Value::as_str)
       .is_some_and(is_gateway);
@@ -223,6 +231,19 @@ fn connect(
 /// Makes `open` a plain, uncompressed connection to `gateway`, whose payloads
 /// can be read and fixed. Phoenix reads those the same way.
 fn point_at(open: &mut HostCall, gateway: &str) -> bool {
+   let query = host::field(&open.args, Field::Url)
+      .and_then(Value::as_str)
+      .and_then(|url| url.split_once('?'))
+      .map_or("", |(_, query)| query)
+      .split('&')
+      .filter(|param| !param.starts_with("compress="))
+      .collect::<Vec<_>>()
+      .join("&");
+   connect_to(open, &format!("{}/?{query}", gateway.trim_end_matches('/')))
+}
+
+/// Makes `open` a connection to `to`, from no page of Discord's.
+pub fn connect_to(open: &mut HostCall, to: &str) -> bool {
    let Some(host) = host::table() else {
       return false;
    };
@@ -240,13 +261,7 @@ fn point_at(open: &mut HostCall, gateway: &str) -> bool {
       if *key == url_key
          && let Value::Str(url) = value
       {
-         let query = url.split_once('?').map_or("", |(_, query)| query);
-         let kept = query
-            .split('&')
-            .filter(|param| !param.starts_with("compress="))
-            .collect::<Vec<_>>()
-            .join("&");
-         *url = format!("{}/?{kept}", gateway.trim_end_matches('/'));
+         to.clone_into(url);
       }
    }
    open.module = module;
@@ -268,15 +283,24 @@ fn outgoing(call: &mut HostCall, fixes: Fixes) -> Action {
 }
 
 /// Gives Phoenix a socket event of its own.
-fn tell(id: i32, event: &str, code: Option<i32>) {
-   let Some(frame) = socket_event(id, event, code) else {
+pub fn tell(id: i32, event: &str, code: Option<i32>) {
+   deliver(socket_event(id, event, code, &[]));
+}
+
+/// Gives Phoenix a message on socket `id`.
+pub fn tell_text(id: i32, text: &[u8]) {
+   deliver(socket_event(id, "text", None, text));
+}
+
+fn deliver(frame: Option<Vec<u8>>) {
+   let Some(frame) = frame else {
       log::warn!("gateway: this build names no socket events");
       return;
    };
    bridge::dispatch_deferred(frame);
 }
 
-fn socket_event(id: i32, event: &str, code: Option<i32>) -> Option<Vec<u8>> {
+fn socket_event(id: i32, event: &str, code: Option<i32>, body: &[u8]) -> Option<Vec<u8>> {
    let host = host::table()?;
    let mut args = vec![
       (host.key(Field::Id)?, Value::I32(id)),
@@ -285,13 +309,13 @@ fn socket_event(id: i32, event: &str, code: Option<i32>) -> Option<Vec<u8>> {
    if let Some(code) = code {
       args.push((host.key(Field::Code)?, Value::I32(code)));
    }
-   Some(encode_host_event(host.event(Event::Ws)?, &Value::Obj(args), &[]))
+   Some(encode_host_event(host.event(Event::Ws)?, &Value::Obj(args), body))
 }
 
 /// Takes the open Phoenix already had out of a dispatch, and fixes what
 /// Spacebar servers send.
 pub fn filter(bytes: &[u8]) -> Action {
-   if sockets().as_ref().is_none_or(HashMap::is_empty) {
+   if sockets().as_ref().is_none_or(HashMap::is_empty) && voice::idle() {
       return Action::Pass;
    }
    let Some(ws) = host::table().and_then(|host| host.event(Event::Ws)) else {
@@ -341,6 +365,10 @@ enum Edit {
 }
 
 fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
+   if voice::holds(id) {
+      voice::received(id, kind, body);
+      return Some(Edit::Take);
+   }
    let mut held = sockets();
    let sockets = held.as_mut()?;
    let Socket::Connected { opened, fixes } = sockets.get_mut(&id)? else {
@@ -354,7 +382,9 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
       },
       "text" => {
          drop(held);
-         sanitise::dispatch(body, fixes?.tweaks).map(Edit::Body)
+         let tweaks = fixes?.tweaks;
+         voice::note_server(body);
+         sanitise::dispatch(body, tweaks).map(Edit::Body)
       },
       "close" | "error" => {
          sockets.remove(&id);
@@ -366,7 +396,7 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
          if kind == "error" || code.is_some_and(|code| (4000..5000).contains(&code)) {
             return None;
          }
-         socket_event(id, "close", Some(RESUME)).map(Edit::Frame)
+         socket_event(id, "close", Some(RESUME), &[]).map(Edit::Frame)
       },
       _ => None,
    }

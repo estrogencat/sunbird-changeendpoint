@@ -1854,7 +1854,6 @@ dependencies = [
 name = "phoenix-runtime-desktop"
 version = "0.8.7"
 dependencies = [
- "aes-gcm 0.10.3",
  "base64",
  "brotli-decompressor",
  "crc32fast",
@@ -1870,8 +1869,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "str0m",
- "str0m-rust-crypto",
  "tar",
  "windows-sys",
 ]
@@ -1916,10 +1913,13 @@ dependencies = [
 name = "phoenix-spacebar"
 version = "0.8.7"
 dependencies = [
+ "aes-gcm 0.10.3",
  "log",
  "phoenix-runtime",
  "serde",
  "serde_json",
+ "str0m",
+ "str0m-rust-crypto",
 ]
 
 [[package]]

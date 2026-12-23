@@ -6,10 +6,13 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-log             = { workspace = true }
-phoenix-runtime = { workspace = true }
-serde           = { workspace = true }
-serde_json      = { workspace = true }
+aes-gcm           = { workspace = true }
+log               = { workspace = true }
+phoenix-runtime   = { workspace = true }
+serde             = { workspace = true }
+serde_json        = { workspace = true }
+str0m             = { workspace = true }
+str0m-rust-crypto = { workspace = true }
 
 [lints]
 workspace = true

@@ -11,6 +11,7 @@ pub mod media;
 pub mod sanitise;
 pub mod servers;
 pub mod tweaks;
+pub mod voice;
 
 use std::{
    path::PathBuf,

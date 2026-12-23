@@ -23,9 +23,6 @@ serde_json         = { workspace = true }
 brotli-decompressor = "5"
 sha2                = { default-features = false, version = "0.11" }
 tar                 = { default-features = false, version = "0.4" }
-aes-gcm             = { workspace = true }
-str0m               = { workspace = true }
-str0m-rust-crypto   = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 libc = { workspace = true }

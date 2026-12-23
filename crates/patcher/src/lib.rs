@@ -543,8 +543,9 @@ fn patch_split<'a>(
             .needed
             .map_or_else(String::new, |needed| format!(", liblog.so -> {needed}"));
          log(&format!(
-            "{name}: access evaluator {:#x} returns true{renamed}",
-            patched.access
+            "{name}: access evaluator {:#x} returns true, voice without DAVE {}{renamed}",
+            patched.access,
+            if patched.voice { "allowed" } else { "not found" }
          ));
          dirs.push((dir.to_owned(), patched.machine));
          progress.host.push(patched.machine);
@@ -1150,8 +1151,10 @@ where
             .needed
             .map_or_else(String::new, |needed| format!(", liblog.so -> {needed}"));
          log(&format!(
-            "{}: access evaluator {:#x} returns true{renamed}",
-            record.name, patched.access
+            "{}: access evaluator {:#x} returns true, voice without DAVE {}{renamed}",
+            record.name,
+            patched.access,
+            if patched.voice { "allowed" } else { "not found" }
          ));
          dirs.push((dir.to_owned(), patched.machine));
          progress.host.push(patched.machine);

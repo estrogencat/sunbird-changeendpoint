@@ -5,7 +5,6 @@
 //! presence payloads are trimmed to their schemas, and their gateway is read
 //! uncompressed so READY can be fixed up for Phoenix.
 
-mod feedback;
 mod leave;
 mod media;
 #[cfg(windows)]

@@ -8,6 +8,7 @@ mod bridge;
 mod debug;
 mod discord;
 mod gateway;
+mod voice;
 #[cfg(target_os = "android")] mod discord_update;
 #[cfg(all(any(target_os = "android", target_os = "ios"), target_arch = "aarch64"))]
 mod favorite_media;

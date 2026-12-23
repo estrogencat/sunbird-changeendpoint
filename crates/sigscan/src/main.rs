@@ -977,7 +977,12 @@ fn check(
                locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}"))
             });
          },
-         Machine::Aarch64 | Machine::Arm => {},
+         Machine::Aarch64 => {
+            checks.report("voice without DAVE", || {
+               locate::mobile::dave_downgrade_allow(image).map(|check| format!("{check:#x}"))
+            });
+         },
+         Machine::Arm => {},
       }
       if family == Family::Desktop && !macho && image.pdata.is_none() {
          checks.report("wayland frame", || {

@@ -55,9 +55,14 @@ const _: () = assert!(INJECTED.len() == REPLACED.len());
 /// experiment table whose first entry is `{"2026-11-phoenix-app-access", 26}`.
 const EXPERIMENT: &str = "2026-11-phoenix-app-access";
 
+/// arm64's `nop`.
+const NOP: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
+
 pub struct Patched {
    pub machine: Machine,
    pub access:  usize,
+   /// Whether calls on Spacebar servers can connect, which never have DAVE.
+   pub voice:   bool,
 }
 
 /// `e_machine` of an ELF file, without mapping it.
@@ -79,17 +84,22 @@ pub fn machine(path: &str, data: &[u8]) -> Result<Machine, Error> {
    }
 }
 
-/// Makes the access evaluator return true and, with `needed`, renames the
-/// host's `DT_NEEDED` `liblog.so` to it.
+/// Makes the access evaluator return true, lets voice go without DAVE where
+/// the check is found and, with `needed`, renames the host's `DT_NEEDED`
+/// `liblog.so` to it.
 pub fn patch(path: &str, data: &mut [u8], needed: Option<&str>) -> Result<Patched, Error> {
-   let (machine, name, access, access_at) = {
+   let (machine, name, access, access_at, dave_at) = {
       let file = ElfFile::parse(path, data).map_err(Error::Elf)?;
       let name = needed.map(|_| needed_name(path, data)).transpose()?;
       let access = access_evaluator(path, data, &file)?;
       let access_at = file
          .file_offset(access)
          .ok_or_else(|| Error::Host(format!("{path}: access evaluator has no file backing")))?;
-      (file.machine, name, access, access_at)
+      let dave_at = (file.machine == Machine::Aarch64)
+         .then(|| locate::mobile::dave_downgrade_allow(&file.image).ok())
+         .flatten()
+         .and_then(|check| file.file_offset(check));
+      (file.machine, name, access, access_at, dave_at)
    };
 
    if let (Some(at), Some(needed)) = (name, needed) {
@@ -103,7 +113,14 @@ pub fn patch(path: &str, data: &mut [u8], needed: Option<&str>) -> Result<Patche
       Machine::Arm => &[0x01, 0x20, 0x70, 0x47],
    };
    data[access_at..access_at + return_true.len()].copy_from_slice(return_true);
-   Ok(Patched { machine, access })
+   if let Some(at) = dave_at {
+      data[at..at + NOP.len()].copy_from_slice(&NOP);
+   }
+   Ok(Patched {
+      machine,
+      access,
+      voice: dave_at.is_some(),
+   })
 }
 
 /// Renames a library's `DT_NEEDED` `liblog.so` to `needed`, the same length.

@@ -1,7 +1,11 @@
 //! Locators for the Android and iOS hosts, one Rust tree.
 
 use memchr::memmem;
-use phoenix_hook::arm64::Insn;
+use phoenix_hook::{
+   arm64::Insn,
+   image::Image,
+   pattern::Pattern,
+};
 
 use crate::{
    Found,
@@ -18,6 +22,16 @@ use crate::{
    locate::CodePatch,
    one,
 };
+
+/// The `b.eq` in the voice connection's DAVE version check on arm64, the phone
+/// counterpart of [`super::sunbird::dave_downgrade_allow`]. It leaves version
+/// 0 to be refused, so without it any version is accepted.
+pub fn dave_downgrade_allow(image: &Image<'_>) -> Found<usize> {
+   /// `tst w2, #0xffff; mov <out>, x8; b.eq; mov w8, #0xff; b`.
+   const CHECK: Pattern =
+      Pattern::new("5F 3C 00 72 ?? 03 08 AA ?? ?? ?? 54 E8 1F 80 52 ?? ?? ?? 14");
+   Ok(one("DAVE version check", &image.scan(CHECK))? + 8)
+}
 
 /// The access gate's two evaluators, which open it when both return
 /// `Some(true)`. They share a body: compare the gate state with 2, read a
