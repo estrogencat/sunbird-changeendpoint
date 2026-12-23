@@ -257,6 +257,7 @@ fn subscriptions(data: &mut Value) -> bool {
 /// for a guild's AFK timeout, which Phoenix reads as a count of seconds.
 fn guild(guild: &mut Value) {
    nest(guild);
+   each(guild, "roles", role);
    if let Some(version) = guild.get_mut("version")
       && let Value::String(text) = version
    {
@@ -361,6 +362,21 @@ fn force_bools(fields: &mut Value, keys: &[&str]) -> bool {
    for &key in keys {
       if fields.get(key).is_some_and(|value| !value.is_boolean()) {
          fields.insert(key.to_owned(), Value::Bool(false));
+         changed = true;
+      }
+   }
+   changed
+}
+
+/// Spacebar leaves the unused one of a role's icon and emoji empty, and
+/// Phoenix then shows that one, which is blank.
+fn role(role: &mut Value) -> bool {
+   let mut changed = false;
+   for key in ["icon", "unicode_emoji"] {
+      if let Some(value) = role.get_mut(key)
+         && value.as_str() == Some("")
+      {
+         *value = Value::Null;
          changed = true;
       }
    }
@@ -479,10 +495,12 @@ fn each(data: &mut Value, key: &str, fix: fn(&mut Value) -> bool) {
 /// attachment flags, and the Servers page's tweaks), or `None` to pass it as
 /// it is.
 pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
-   let names: [&[u8]; 12] = [
+   let names: [&[u8]; 14] = [
       b"\"t\":\"READY\"",
       b"\"t\":\"GUILD_CREATE\"",
       b"\"t\":\"GUILD_UPDATE\"",
+      b"\"t\":\"GUILD_ROLE_CREATE\"",
+      b"\"t\":\"GUILD_ROLE_UPDATE\"",
       b"\"t\":\"USER_UPDATE\"",
       b"\"t\":\"MESSAGE_CREATE\"",
       b"\"t\":\"MESSAGE_UPDATE\"",
@@ -531,7 +549,17 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
             crate::tweaks::boost(&mut payload.d);
          }
       },
-      Some("GUILD_UPDATE") if tweaks.boosts => crate::tweaks::boost(&mut payload.d),
+      Some("GUILD_UPDATE") => {
+         each(&mut payload.d, "roles", role);
+         if tweaks.boosts {
+            crate::tweaks::boost(&mut payload.d);
+         }
+      },
+      Some("GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE") => {
+         if !payload.d.get_mut("role").is_some_and(role) {
+            return None;
+         }
+      },
       Some("USER_UPDATE") => {
          if !crate::tweaks::account(&mut payload.d, tweaks) {
             return None;
@@ -594,6 +622,19 @@ mod tests {
       );
       let wanted = br#"{"op":37,"d":{"subscriptions":{"1":{"typing":true}}}}"#;
       assert!(sanitise(wanted, true, OFF).is_none());
+   }
+
+   #[test]
+   fn empty_role_icons_are_none() {
+      let frame = br#"{"op":0,"t":"GUILD_CREATE","s":1,"d":{"id":"1","properties":{},"roles":[{"id":"1","icon":"","unicode_emoji":"x"},{"id":"2","icon":"a","unicode_emoji":""}]}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      assert_eq!(
+         out["d"]["roles"],
+         serde_json::json!([{"id":"1","icon":null,"unicode_emoji":"x"},{"id":"2","icon":"a","unicode_emoji":null}])
+      );
+      let frame = br#"{"op":0,"t":"GUILD_ROLE_UPDATE","s":1,"d":{"guild_id":"1","role":{"id":"1","icon":""}}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      assert_eq!(out["d"]["role"]["icon"], serde_json::Value::Null);
    }
 
    #[test]
