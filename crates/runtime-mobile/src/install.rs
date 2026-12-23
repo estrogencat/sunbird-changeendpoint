@@ -558,7 +558,7 @@ unsafe fn start_view(env: *mut JNIEnv, app: jobject, uri: jobject) -> Result<(),
 /// # Safety
 ///
 /// `env` is the current thread's `JNIEnv`.
-unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobject, String> {
+pub unsafe fn checked(env: *mut JNIEnv, object: jobject, what: &str) -> Result<jobject, String> {
    // SAFETY: forwarded from the caller.
    unsafe {
       if jni!(env, ExceptionCheck) || object.is_null() {

@@ -24,6 +24,7 @@ mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
 #[cfg(any(target_os = "android", target_os = "ios"))] mod located;
+#[cfg(target_os = "android")] mod outline;
 mod patches;
 mod picker;
 mod settings;
@@ -32,6 +33,7 @@ mod spacebar;
 #[cfg(target_os = "android")] mod staff;
 #[cfg(target_os = "android")] mod store;
 mod themes;
+#[cfg(target_os = "android")] mod trust;
 
 #[cfg(target_os = "ios")] pub use foundation::force_engine;
 
@@ -222,6 +224,10 @@ impl Platform for Mobile {
          loader::forget_update(&state.files_dir());
       }
       // Before the guest starts, so no request goes out unrouted.
+      #[cfg(target_os = "android")]
+      trust::start();
+      #[cfg(target_os = "android")]
+      outline::start();
       spacebar::start();
       match host::load() {
          Ok(()) => {
