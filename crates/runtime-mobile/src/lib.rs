@@ -5,6 +5,7 @@
 #![cfg(any(target_os = "android", target_os = "ios"))]
 
 mod bridge;
+#[cfg(target_os = "android")] mod curves;
 mod debug;
 mod discord;
 mod gateway;
@@ -24,6 +25,7 @@ mod js;
 #[cfg(target_os = "android")] mod jvm;
 #[cfg(target_os = "android")] mod loader;
 #[cfg(any(target_os = "android", target_os = "ios"))] mod located;
+#[cfg(target_os = "android")] mod natives;
 #[cfg(target_os = "android")] mod outline;
 mod patches;
 mod picker;
@@ -225,9 +227,11 @@ impl Platform for Mobile {
       }
       // Before the guest starts, so no request goes out unrouted.
       #[cfg(target_os = "android")]
-      trust::start();
-      #[cfg(target_os = "android")]
-      outline::start();
+      {
+         trust::start();
+         curves::start();
+         outline::start();
+      }
       spacebar::start();
       match host::load() {
          Ok(()) => {

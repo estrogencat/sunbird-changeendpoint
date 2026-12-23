@@ -1,12 +1,7 @@
-//! Secure connections on Android 7, which is too old for most Spacebar
-//! servers: it doesn't trust Let's Encrypt, and its own networking lacks the
-//! encryption some of them need. Google Play services brings a newer one.
+//! Let's Encrypt's root certificate for Android 7, which came out before
+//! phones trusted it. Most Spacebar servers use it.
 
-use std::{
-   ffi::CStr,
-   ptr,
-   thread,
-};
+use std::ptr;
 
 use jni_sys::{
    JNIEnv,
@@ -16,15 +11,10 @@ use jni_sys::{
 
 use crate::{
    discord_update::property,
-   install::{
-      application,
-      checked,
-   },
+   install::checked,
    jvm::{
       Class,
       STRING,
-      CLASS,
-      CLASS_LOADER,
       class,
       env,
       jni,
@@ -41,14 +31,9 @@ const ROOT: &[u8] = include_bytes!("isrg-root-x1.der");
 /// Android 8, where every phone has the certificate.
 const TRUSTED_SINCE: u32 = 26;
 const FAILED: &str = "nothing came back";
-const PLAY_SERVICES: &CStr = c"com.google.android.gms";
-const PROVIDER: &CStr = c"com.google.android.gms.common.security.ProviderInstallerImpl";
-/// `CONTEXT_INCLUDE_CODE | CONTEXT_IGNORE_SECURITY`
-const WITH_CODE: i32 = 3;
 
 const INPUT_STREAM: Class = class!(java::io::InputStream);
 const BYTES_STREAM: Class = class!(java::io::ByteArrayInputStream);
-const CONTEXT: Class = class!(android::content::Context);
 const LIST: Class = class!(java::util::List);
 const OBJECT: Class = class!(java::lang::Object);
 const KEY_STORE: Class = class!(java::security::KeyStore);
@@ -65,21 +50,13 @@ pub fn start() {
    if sdk.is_none_or(|sdk| sdk >= TRUSTED_SINCE) {
       return;
    }
-   run("add Let's Encrypt's certificate", add_root);
-   // This loads a library, which waits until Android is done loading ours.
-   thread::spawn(|| {
-      run("use Play services for connections", use_play_services);
-   });
-}
-
-fn run(what: &str, step: unsafe fn(*mut JNIEnv) -> Result<(), String>) {
-   match on_thread_stack(|| framed(step)).unwrap_or_else(|| Err("no Java".to_owned())) {
-      Ok(()) => log::info!("trust: {what}: done"),
-      Err(err) => log::warn!("trust: {what}: {err}"),
+   match on_thread_stack(framed).unwrap_or_else(|| Err("no Java".to_owned())) {
+      Ok(()) => log::info!("trust: added Let's Encrypt's certificate"),
+      Err(err) => log::warn!("trust: could not add Let's Encrypt's certificate: {err}"),
    }
 }
 
-fn framed(step: unsafe fn(*mut JNIEnv) -> Result<(), String>) -> Result<(), String> {
+fn framed() -> Result<(), String> {
    let env = env().ok_or("no Java")?;
    // SAFETY: `env` belongs to this thread, and every call below passes
    // references made on it with the argument types its signature names.
@@ -87,7 +64,7 @@ fn framed(step: unsafe fn(*mut JNIEnv) -> Result<(), String>) -> Result<(), Stri
       if jni!(env, PushLocalFrame, 32) != 0 {
          return Err(failed(env));
       }
-      let result = step(env);
+      let result = add_root(env);
       jni!(env, PopLocalFrame, ptr::null_mut());
       result
    }
@@ -150,61 +127,6 @@ unsafe fn add_root(env: *mut JNIEnv) -> Result<(), String> {
       let entries = checked(env, jni!(env, GetObjectField, config, entries), FAILED)?;
       let add = method(env, LIST.find(env)?, c"add", signature!((OBJECT) -> boolean))?;
       jni!(env, CallBooleanMethodA, entries, add, [jvalue { l: entry }].as_ptr());
-      if jni!(env, ExceptionCheck) {
-         return Err(failed(env));
-      }
-   }
-   Ok(())
-}
-
-/// Has Play services put its own networking before the system's.
-///
-/// # Safety
-///
-/// `env` is the current thread's `JNIEnv` inside a local frame.
-unsafe fn use_play_services(env: *mut JNIEnv) -> Result<(), String> {
-   // SAFETY: forwarded from the caller.
-   unsafe {
-      let app = application(env)?;
-      let context_class = CONTEXT.find(env)?;
-      let open = method(
-         env,
-         context_class,
-         c"createPackageContext",
-         signature!((STRING, int) -> CONTEXT),
-      )?;
-      let name = jni!(env, NewStringUTF, PLAY_SERVICES.as_ptr());
-      let args = [jvalue { l: name }, jvalue { i: WITH_CODE }];
-      let services = jni!(env, CallObjectMethodA, app, open, args.as_ptr());
-      let services = checked(env, services, "no Play services")?;
-
-      let loader = method(
-         env,
-         context_class,
-         c"getClassLoader",
-         signature!(() -> CLASS_LOADER),
-      )?;
-      let loader = jni!(env, CallObjectMethodA, services, loader, ptr::null());
-      let loader = checked(env, loader, FAILED)?;
-      let load = method(
-         env,
-         CLASS_LOADER.find(env)?,
-         c"loadClass",
-         signature!((STRING) -> CLASS),
-      )?;
-      let args = [jvalue {
-         l: jni!(env, NewStringUTF, PROVIDER.as_ptr()),
-      }];
-      let provider = jni!(env, CallObjectMethodA, loader, load, args.as_ptr());
-      let provider = checked(env, provider, FAILED)?;
-      let insert = static_method(
-         env,
-         provider,
-         c"insertProvider",
-         signature!((CONTEXT) -> void),
-      )?;
-      let args = [jvalue { l: services }];
-      jni!(env, CallStaticVoidMethodA, provider, insert, args.as_ptr());
       if jni!(env, ExceptionCheck) {
          return Err(failed(env));
       }
