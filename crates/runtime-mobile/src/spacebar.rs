@@ -35,10 +35,13 @@ use phoenix_wire::{
    Value,
 };
 
-use crate::host::{
-   self,
-   Field,
-   Method,
+use crate::{
+   bridge::Action,
+   host::{
+      self,
+      Field,
+      Method,
+   },
 };
 
 /// Where a request that must not leave goes instead, so Phoenix still gets an
@@ -65,6 +68,9 @@ pub fn start() {
 
 /// Where Phoenix saves the id of the account on screen.
 const ACCOUNT: &str = "account";
+/// The gateway the host connects to at the next start, ahead of Phoenix. It is
+/// always Discord's, which a Spacebar account has no use for.
+const EARLY_GATEWAY: &str = "early_gateway";
 
 /// The account on screen, once Phoenix saved one since it started, or 0.
 static FRONT: AtomicU64 = AtomicU64::new(0);
@@ -82,18 +88,43 @@ pub fn saves(head: &[u8]) -> bool {
       .is_some_and(|(target, set)| target == set)
 }
 
-/// Follows the account on screen, which Phoenix saves on each switch.
-pub fn saved(frame: &[u8]) {
-   let Ok(call) = HostCall::decode(frame) else {
-      return;
+/// Follows the account on screen, which Phoenix saves on each switch, and
+/// keeps the host from connecting ahead for a Spacebar one.
+pub fn saved(frame: &[u8]) -> Action {
+   let Ok(mut call) = HostCall::decode(frame) else {
+      return Action::Pass;
    };
-   if host::field(&call.args, Field::Key).and_then(Value::as_str) != Some(ACCOUNT) {
-      return;
+   match host::field(&call.args, Field::Key).and_then(Value::as_str) {
+      Some(ACCOUNT) => {},
+      Some(EARLY_GATEWAY)
+         if matches!(front().or_else(servers::viewing), Some(Identity::Jwt(_))) =>
+      {
+         let Some((module, method)) = host::table().and_then(|host| host.call(Method::StorageRemove))
+         else {
+            return Action::Drop;
+         };
+         (call.module, call.method) = (module, method);
+         call.body.clear();
+         return Action::Replace(call.encode());
+      },
+      _ => return Action::Pass,
    }
    let user = std::str::from_utf8(&call.body).ok().and_then(|id| id.parse().ok());
    FRONT.store(user.unwrap_or(0), Ordering::Release);
    if let Some(front) = front() {
       servers::set_viewer(front);
+      if matches!(front, Identity::Jwt(_)) {
+         forget_early_gateway();
+      }
+   }
+   Action::Pass
+}
+
+/// Phoenix leaves the one it saved for good, so it is taken away here.
+fn forget_early_gateway() {
+   let key = (Field::Key, Value::Str(EARLY_GATEWAY.to_owned()));
+   if let Err(err) = host::send_ahead(Method::StorageRemove, &[key], Vec::new()) {
+      log::warn!("servers: could not remove the early gateway: {err}");
    }
 }
 

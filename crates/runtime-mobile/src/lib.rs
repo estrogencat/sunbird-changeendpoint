@@ -37,6 +37,10 @@ mod spacebar;
 mod themes;
 #[cfg(target_os = "android")] mod trust;
 
+#[cfg(target_os = "ios")] pub use bridge::ios::{
+   release,
+   start as hook_bridge,
+};
 #[cfg(target_os = "ios")] pub use foundation::force_engine;
 
 pub(crate) use phoenix_runtime::highlight;
@@ -214,7 +218,6 @@ impl Platform for Mobile {
    fn before_plugins(&self, home: &Path) {
       if let Some(state) = phoenix_runtime::state() {
          themes::start(&state.image, home);
-         bridge::ios::start(&state.image);
       }
    }
 

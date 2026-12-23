@@ -178,8 +178,7 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
       return Action::Drop;
    }
    if crate::spacebar::saves(head) {
-      crate::spacebar::saved(&frame());
-      return Action::Pass;
+      return crate::spacebar::saved(&frame());
    }
    if crate::gateway::wants(head) {
       return crate::gateway::call(&frame());
@@ -296,6 +295,15 @@ fn send_ops(mut ops: Vec<Op>) -> bool {
 /// it returns. Same conditions as [`apply_ops`].
 pub fn invoke(frame: &[u8]) -> bool {
    backend::invoke(frame)
+}
+
+/// Like [`invoke`] from inside one of the guest's own calls, but the host has
+/// taken `frame` before that call goes on.
+pub fn invoke_ahead(frame: &[u8]) -> bool {
+   #[cfg(target_os = "ios")]
+   return ios::invoke_ahead(frame);
+   #[cfg(target_os = "android")]
+   return jni::invoke(frame);
 }
 
 /// Queues view `frame` for the guest as if the host had dispatched it. The

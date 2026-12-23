@@ -28,9 +28,16 @@ use crate::{
 /// 0 to be refused, so without it any version is accepted.
 pub fn dave_downgrade_allow(image: &Image<'_>) -> Found<usize> {
    /// `tst w2, #0xffff; mov <out>, x8; b.eq; mov w8, #0xff; b`.
-   const CHECK: Pattern =
+   const ANDROID: Pattern =
       Pattern::new("5F 3C 00 72 ?? 03 08 AA ?? ?? ?? 54 E8 1F 80 52 ?? ?? ?? 14");
-   Ok(one("DAVE version check", &image.scan(CHECK))? + 8)
+   /// `tst w2, #0xffff; b.eq; mov w8, #0xff; strb w8, [<out>]; b`.
+   const IOS: Pattern =
+      Pattern::new("5F 3C 00 72 ?? ?? ?? 54 E8 1F 80 52 ?? ?? 00 39 ?? ?? ?? 14");
+   let mut checks = Vec::new();
+   for (pattern, branch) in [(ANDROID, 8), (IOS, 4)] {
+      checks.extend(image.scan(pattern).into_iter().map(|at| at + branch));
+   }
+   one("DAVE version check", &checks)
 }
 
 /// The access gate's two evaluators, which open it when both return

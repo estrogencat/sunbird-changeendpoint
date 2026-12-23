@@ -737,6 +737,10 @@ mod ios {
          CStr,
          c_void,
       },
+      panic::{
+         AssertUnwindSafe,
+         catch_unwind,
+      },
       sync::atomic::{
          AtomicBool,
          Ordering,
@@ -757,7 +761,7 @@ mod ios {
       unsafe { _dyld_register_func_for_add_image(added) };
    }
 
-   extern "C" fn added(header: *const c_void, _slide: isize) {
+   extern "C" fn added(header: *const c_void, slide: isize) {
       let mut info = libc::Dl_info {
          dli_fname: std::ptr::null(),
          dli_fbase: std::ptr::null_mut(),
@@ -773,13 +777,23 @@ mod ios {
       if !path.to_bytes().ends_with(b"/PhoenixFatClient") || STARTED.swap(true, Ordering::AcqRel) {
          return;
       }
+      // Unwinding into dyld would abort the app.
+      let hooked = catch_unwind(AssertUnwindSafe(|| {
+         // SAFETY: dyld just mapped this image, and none of its code ran yet.
+         unsafe { phoenix_runtime_mobile::hook_bridge(header, slide) };
+      }));
+      if hooked.is_err() {
+         log::error!("phoenix panicked while hooking the bridge");
+      }
       // dyld holds its lock while it runs this, and starting walks its image
-      // list.
-      if let Err(err) = std::thread::Builder::new()
-         .name("phoenix-start".to_owned())
-         .spawn(super::run)
-      {
+      // list. Phoenix's guest waits for the release.
+      let starting = std::thread::Builder::new().name("phoenix-start".to_owned()).spawn(|| {
+         super::run();
+         phoenix_runtime_mobile::release();
+      });
+      if let Err(err) = starting {
          log::error!("phoenix could not start a thread: {err}");
+         phoenix_runtime_mobile::release();
       }
    }
 }

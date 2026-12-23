@@ -6,10 +6,14 @@
 //! - The guest makes every host call, UI batches included, through `call(data,
 //!   bytes, len)` in the vtable of the host's callbacks.
 //!
-//! [`start`] swaps both slots before the guest exists, so phoenix sees the
-//! first frame either way. The host has no queue onto the guest thread that
-//! Rust can reach, so injected and deferred frames wait for the next dispatch,
-//! which delivers them after its own frame. [`wake`] asks for one.
+//! [`start`] swaps both slots while dyld adds the image, before any of its code
+//! runs. The guest reads its accounts and connects in its first calls, so a
+//! later swap misses those. Phoenix itself starts beside the app, so the guest
+//! waits at its first call or frame until [`release`].
+//!
+//! The host has no queue onto the guest thread that Rust can reach, so injected
+//! and deferred frames wait for the next dispatch, which delivers them after
+//! its own frame. [`wake`] asks for one.
 
 use std::{
    ffi::c_void,
@@ -21,13 +25,19 @@ use std::{
    ptr,
    slice,
    sync::{
+      Condvar,
       Mutex,
       OnceLock,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicPtr,
          Ordering,
       },
+   },
+   time::{
+      Duration,
+      Instant,
    },
 };
 
@@ -65,6 +75,12 @@ struct Answer {
 
 const NO_ANSWER: isize = -1;
 
+/// How long the guest waits for phoenix at most.
+const HOLD: Duration = Duration::from_secs(8);
+
+static RELEASED: AtomicBool = AtomicBool::new(false);
+static STARTING: Mutex<()> = Mutex::new(());
+static STARTED: Condvar = Condvar::new();
 static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
 static HOST_CALL: OnceLock<HostCall> = OnceLock::new();
 /// The host callbacks' `data`, the first argument of every host call.
@@ -77,6 +93,8 @@ static OUTGOING: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
 #[derive(Debug, flub::Error)]
 enum BridgeError {
+   #[error("the library has no Mach-O header")]
+   Header,
    #[error("{0}")]
    Anchor(String),
    #[error("the slot at {0:#x} is unmapped")]
@@ -87,10 +105,21 @@ enum BridgeError {
    Swap(#[source] phoenix_hook::Error),
 }
 
-/// Hooks both vtable slots.
-pub fn start(image: &Image<'static>) {
-   match hook(image) {
-      Ok(()) => log::info!("bridge: hooked the guest and host vtables"),
+/// Hooks both vtable slots of the image at `header`. It has to be done before
+/// this returns to dyld, which holds a lock meanwhile, so it asks dyld nothing.
+///
+/// # Safety
+///
+/// `header` is the Mach-O header of `PhoenixFatClient`, which dyld just mapped
+/// with `slide` and whose code has not run yet.
+pub unsafe fn start(header: *const c_void, slide: isize) {
+   let began = Instant::now();
+   // SAFETY: forwarded from the caller. The app never unloads its framework.
+   let hooked = unsafe { Image::at(header, slide, String::new()) }
+      .ok_or(BridgeError::Header)
+      .and_then(|image| hook(&image));
+   match hooked {
+      Ok(()) => log::info!("bridge: hooked the guest and host vtables in {:?}", began.elapsed()),
       Err(err) => log::warn!("bridge: {err}, the UI stays unhooked"),
    }
 }
@@ -142,6 +171,29 @@ fn swap(
    }
 }
 
+/// Lets the guest go on, once phoenix has started or failed to. Nothing may
+/// keep this from running, or the app stays blank for [`HOLD`].
+pub fn release() {
+   let guard = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+   RELEASED.store(true, Ordering::Release);
+   drop(guard);
+   STARTED.notify_all();
+}
+
+/// Keeps the guest from drawing or asking for anything until [`release`]. The
+/// main thread never waits, since phoenix may need it to start.
+fn hold() {
+   // SAFETY: takes nothing and only reads which thread this is.
+   if RELEASED.load(Ordering::Acquire) || unsafe { libc::pthread_main_np() } != 0 {
+      return;
+   }
+   let guard = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+   let waited = STARTED.wait_timeout_while(guard, HOLD, |()| !RELEASED.load(Ordering::Acquire));
+   if waited.is_ok_and(|(_, result)| result.timed_out()) && !RELEASED.swap(true, Ordering::AcqRel) {
+      log::warn!("bridge: phoenix took too long to start, going on without it");
+   }
+}
+
 pub fn ready() -> bool {
    HOST_CALL.get().is_some() && !CALLBACKS.load(Ordering::Acquire).is_null()
 }
@@ -178,6 +230,21 @@ pub fn invoke(frame: &[u8]) -> bool {
    // SAFETY: the main queue lives as long as the process, and `on_main` takes
    // back the box exactly once.
    unsafe { dispatch_async_f(&raw const _dispatch_main_q, call.cast(), on_main) };
+   true
+}
+
+/// Calls the host from inside one of the guest's calls, on the thread that
+/// makes it.
+pub fn invoke_ahead(frame: &[u8]) -> bool {
+   let (Some(&original), callbacks) = (HOST_CALL.get(), CALLBACKS.load(Ordering::Acquire)) else {
+      return false;
+   };
+   if callbacks.is_null() {
+      return false;
+   }
+   // SAFETY: the guest is making the same call here with the same first
+   // argument.
+   unsafe { original(callbacks, frame.as_ptr(), frame.len()) };
    true
 }
 
@@ -249,6 +316,7 @@ unsafe extern "C" fn dispatch(
    let Some(&original) = DISPATCH.get() else {
       return ptr::null_mut();
    };
+   hold();
    if bytes.is_null() {
       // SAFETY: the host's own arguments, passed on unchanged.
       return unsafe { original(data, bytes, len, out) };
@@ -295,6 +363,7 @@ unsafe extern "C" fn host_call(callbacks: *mut c_void, bytes: *const u8, len: us
    let Some(&original) = HOST_CALL.get() else {
       return no_answer;
    };
+   hold();
    CALLBACKS.store(callbacks, Ordering::Release);
    if bytes.is_null() {
       // SAFETY: the guest's own arguments, passed on unchanged.

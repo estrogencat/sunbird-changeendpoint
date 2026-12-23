@@ -976,6 +976,9 @@ fn check(
             checks.report("build expiry", || {
                locate::mobile::build_expiry(ix).map(|check| format!("{check:#x}"))
             });
+            checks.report("voice without DAVE", || {
+               locate::mobile::dave_downgrade_allow(image).map(|check| format!("{check:#x}"))
+            });
          },
          Machine::Aarch64 => {
             checks.report("voice without DAVE", || {

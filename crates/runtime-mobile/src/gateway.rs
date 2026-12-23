@@ -12,6 +12,10 @@ use std::{
       Mutex,
       MutexGuard,
       PoisonError,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
    },
 };
 
@@ -53,6 +57,8 @@ const RESUME: i32 = 4000;
 enum Socket {
    /// Not connected yet, with the call that opened it and what was sent since.
    Held { open: HostCall, sent: Vec<Vec<u8>> },
+   /// Closed by [`stray`], until the host says so too.
+   Closing,
    Connected {
       /// Whether Phoenix already took this one as open.
       opened: bool,
@@ -68,6 +74,8 @@ struct Fixes {
 }
 
 static SOCKETS: Mutex<Option<HashMap<i32, Socket>>> = Mutex::new(None);
+/// Set by [`stray`], so the next open is held even without a linked account.
+static STRAYED: AtomicBool = AtomicBool::new(false);
 
 fn sockets() -> MutexGuard<'static, Option<HashMap<i32, Socket>>> {
    SOCKETS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -131,7 +139,8 @@ fn open(id: i32, mut call: HostCall) -> Action {
       .and_then(Value::as_str)
       .is_some_and(is_gateway);
    // Without a Spacebar account Discord's own connection is left alone.
-   if !gateway || servers::routes().linked().is_empty() {
+   let spacebar = || !servers::routes().linked().is_empty() || STRAYED.load(Ordering::Acquire);
+   if !gateway || !spacebar() {
       return Action::Pass;
    }
    sockets().get_or_insert_default().insert(id, Socket::Held {
@@ -145,9 +154,11 @@ fn open(id: i32, mut call: HostCall) -> Action {
 fn send(id: i32, mut call: HostCall) -> Action {
    let mut held = sockets();
    let Some(socket) = held.as_mut().and_then(|sockets| sockets.get_mut(&id)) else {
-      return Action::Pass;
+      drop(held);
+      return stray(id, &call.body);
    };
    match socket {
+      Socket::Closing => Action::Drop,
       Socket::Connected { fixes, .. } => {
          let Some(fixes) = *fixes else {
             return Action::Pass;
@@ -168,6 +179,27 @@ fn send(id: i32, mut call: HostCall) -> Action {
          }
       },
    }
+}
+
+/// Keeps a Spacebar account off a gateway whose open was never seen here, which
+/// can only be Discord's. Discord refuses the token, and Phoenix takes that as a
+/// logout. After this close it opens another one instead.
+fn stray(id: i32, body: &[u8]) -> Action {
+   let spacebar = session_token(body)
+      .and_then(|token| servers::gateway_for(&token))
+      .is_some_and(|gateway| gateway.spacebar);
+   if !spacebar {
+      return Action::Pass;
+   }
+   log::warn!("gateway: a Spacebar account was about to sign in to Discord, connecting again");
+   STRAYED.store(true, Ordering::Release);
+   sockets().get_or_insert_default().insert(id, Socket::Closing);
+   let args = [(Field::Id, Value::I32(id)), (Field::Code, Value::I32(1000))];
+   if let Err(err) = host::send(Method::WebSocketClose, &args, Vec::new()) {
+      log::warn!("gateway: close: {err}");
+   }
+   tell(id, "close", Some(RESUME));
+   Action::Drop
 }
 
 /// The token of an identify (op 2) or resume (op 6). Never logged.
@@ -217,13 +249,14 @@ fn connect(
       opened: false,
       fixes,
    });
-   if !bridge::invoke(&open.encode()) {
+   // The identify goes on right after this, to a socket that must exist.
+   if !bridge::invoke_ahead(&open.encode()) {
       sockets().get_or_insert_default().remove(&id);
       tell(id, "close", Some(RESUME));
       return Action::Drop;
    }
    for frame in sent {
-      bridge::invoke(&frame);
+      bridge::invoke_ahead(&frame);
    }
    fixes.map_or(Action::Pass, |fixes| outgoing(&mut identify, fixes))
 }
@@ -371,8 +404,16 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
    }
    let mut held = sockets();
    let sockets = held.as_mut()?;
-   let Socket::Connected { opened, fixes } = sockets.get_mut(&id)? else {
-      return None;
+   let (opened, fixes) = match sockets.get_mut(&id)? {
+      Socket::Connected { opened, fixes } => (opened, fixes),
+      // The host knows nothing of a held one, so this is about an older one.
+      Socket::Held { .. } => return Some(Edit::Take),
+      Socket::Closing => {
+         if matches!(kind, "close" | "error") {
+            sockets.remove(&id);
+         }
+         return Some(Edit::Take);
+      },
    };
    let fixes = *fixes;
    match kind {

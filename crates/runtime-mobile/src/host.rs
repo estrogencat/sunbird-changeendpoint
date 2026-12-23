@@ -204,6 +204,19 @@ pub enum CallError {
 
 /// Calls `method` with `args` and `body`, as Phoenix's guest would.
 pub fn send(method: Method, args: &[(Field, Value)], body: Vec<u8>) -> Result<(), CallError> {
+   went(bridge::invoke(&frame(method, args, body)?))
+}
+
+/// Like [`send`], from inside one of the guest's own calls and before it.
+pub fn send_ahead(method: Method, args: &[(Field, Value)], body: Vec<u8>) -> Result<(), CallError> {
+   went(bridge::invoke_ahead(&frame(method, args, body)?))
+}
+
+fn went(out: bool) -> Result<(), CallError> {
+   out.then_some(()).ok_or(CallError::NoBridge)
+}
+
+fn frame(method: Method, args: &[(Field, Value)], body: Vec<u8>) -> Result<Vec<u8>, CallError> {
    let host = table().ok_or(CallError::NotLoaded)?;
    let (module, number) = host
       .call(method)
@@ -223,11 +236,7 @@ pub fn send(method: Method, args: &[(Field, Value)], body: Vec<u8>) -> Result<()
       args: Value::Obj(args),
       body,
    };
-   if bridge::invoke(&call.encode()) {
-      Ok(())
-   } else {
-      Err(CallError::NoBridge)
-   }
+   Ok(call.encode())
 }
 
 /// `wanted` of a call's or event's arguments.

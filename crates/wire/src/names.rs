@@ -23,10 +23,11 @@ pub enum Method {
    WebSocketClose,
    WebSocketSendBinary,
    StorageSet,
+   StorageRemove,
 }
 
 impl Method {
-   pub const ALL: [Self; 18] = [
+   pub const ALL: [Self; 19] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -45,6 +46,7 @@ impl Method {
       Self::WebSocketClose,
       Self::WebSocketSendBinary,
       Self::StorageSet,
+      Self::StorageRemove,
    ];
 
    #[must_use]
@@ -68,6 +70,7 @@ impl Method {
          Self::WebSocketClose => "WebSocket.close",
          Self::WebSocketSendBinary => "WebSocket.sendBinary",
          Self::StorageSet => "Storage.set",
+         Self::StorageRemove => "Storage.remove",
       }
    }
 

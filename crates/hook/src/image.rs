@@ -357,11 +357,44 @@ impl Image<'static> {
    /// The segments borrow mapped memory, which dyld keeps mapped while an image
    /// is loaded.
    #[must_use]
-   #[expect(
-      clippy::too_many_lines,
-      reason = "one walk over each image's load commands"
-   )]
    pub unsafe fn loaded() -> Vec<Self> {
+      // SAFETY: a plain query.
+      let count = unsafe { _dyld_image_count() };
+      (0..count)
+         .filter_map(|index| {
+            // SAFETY: index is below the count dyld reported.
+            let header = unsafe { _dyld_get_image_header(index) };
+            if header.is_null() {
+               return None;
+            }
+            // SAFETY: a header dyld reported.
+            let slide = unsafe { _dyld_get_image_slide(header) };
+            // SAFETY: index is below the count dyld reported.
+            let name = unsafe { _dyld_get_image_name(index) };
+            let path = if name.is_null() {
+               String::new()
+            } else {
+               // SAFETY: dyld returns a NUL-terminated path.
+               unsafe { CStr::from_ptr(name) }
+                  .to_string_lossy()
+                  .into_owned()
+            };
+            // SAFETY: a header dyld reported, with its slide.
+            unsafe { Self::at(header, slide, path) }
+         })
+         .collect()
+   }
+
+   /// The image whose Mach-O header is at `header`, moved by `slide`, read like
+   /// [`Self::loaded`] reads it. Asks dyld nothing, so it works while dyld is
+   /// still adding the image.
+   ///
+   /// # Safety
+   ///
+   /// `header` is the header of an image dyld mapped with that slide, which
+   /// stays loaded.
+   #[must_use]
+   pub unsafe fn at(header: *const c_void, slide: isize, path: String) -> Option<Self> {
       const MH_MAGIC_64: u32 = 0xFEED_FACF;
       const LC_SEGMENT_64: u32 = 0x19;
       const LC_UUID: u32 = 0x1B;
@@ -381,104 +414,84 @@ impl Image<'static> {
          &name[..name.iter().position(|&byte| byte == 0).unwrap_or(16)]
       };
 
-      // SAFETY: a plain query.
-      let count = unsafe { _dyld_image_count() };
-      (0..count)
-         .filter_map(|index| {
-            // SAFETY: index is below the count dyld reported.
-            let header = unsafe { _dyld_get_image_header(index) };
-            if header.is_null() || u32_at(header as usize) != MH_MAGIC_64 {
-               return None;
-            }
-            // SAFETY: a header dyld reported.
-            let slide = unsafe { _dyld_get_image_slide(header) };
-            // SAFETY: index is below the count dyld reported.
-            let name = unsafe { _dyld_get_image_name(index) };
-            let path = if name.is_null() {
-               String::new()
-            } else {
-               // SAFETY: dyld returns a NUL-terminated path.
-               unsafe { CStr::from_ptr(name) }
-                  .to_string_lossy()
-                  .into_owned()
-            };
-            let (mut build_id, mut segments) = (None, Vec::new());
-            // `(fileoff - vmaddr)` of `__LINKEDIT` and `__TEXT`'s vmaddr, so a
-            // file offset there maps to memory; then the starts' file range.
-            let (mut linkedit, mut text, mut starts) = (None, None, None);
-            let mut push = |addr: usize, len: usize, executable: bool, writable: bool| {
-               let addr = addr.wrapping_add_signed(slide);
-               // SAFETY: dyld maps the segment for the image's lifetime.
-               let bytes = unsafe { slice::from_raw_parts(addr as *const u8, len) };
-               segments.push(Segment {
-                  addr,
-                  bytes: Cow::Borrowed(bytes),
-                  executable,
-                  writable,
-               });
-            };
+      if u32_at(header as usize) != MH_MAGIC_64 {
+         return None;
+      }
+      let (mut build_id, mut segments) = (None, Vec::new());
+      // `(fileoff - vmaddr)` of `__LINKEDIT` and `__TEXT`'s vmaddr, so a
+      // file offset there maps to memory; then the starts' file range.
+      let (mut linkedit, mut text, mut starts) = (None, None, None);
+      let mut push = |addr: usize, len: usize, executable: bool, writable: bool| {
+         let addr = addr.wrapping_add_signed(slide);
+         // SAFETY: dyld maps the segment for the image's lifetime.
+         let bytes = unsafe { slice::from_raw_parts(addr as *const u8, len) };
+         segments.push(Segment {
+            addr,
+            bytes: Cow::Borrowed(bytes),
+            executable,
+            writable,
+         });
+      };
 
-            let base = header as usize;
-            let mut command = base + 32;
-            for _ in 0..u32_at(base + 16) {
-               let kind = u32_at(command);
-               if kind == LC_SEGMENT_64 {
-                  let (vmaddr, vmsize) = (word_at(command + 24), word_at(command + 32));
-                  match name_at(command + 8) {
-                     b"__TEXT" => text = Some(vmaddr),
-                     b"__LINKEDIT" => linkedit = Some((vmaddr, word_at(command + 40))),
-                     _ => {},
-                  }
-                  let initprot = u32_at(command + 60).cast_signed();
-                  let readable = vmsize != 0 && initprot & libc::PROT_READ != 0;
-                  if readable && initprot & libc::PROT_EXEC != 0 {
-                     for at in 0..u32_at(command + 64) as usize {
-                        let section = command + SEGMENT_COMMAND_SIZE + at * SECTION_SIZE;
-                        let flags = u32_at(section + 64);
-                        let (addr, size) = (word_at(section + 32), word_at(section + 40));
-                        push(addr, size, flags & INSTRUCTIONS != 0, false);
-                     }
-                  } else if readable {
-                     let writable = initprot & libc::PROT_WRITE != 0
-                        && !READ_ONLY_AFTER_FIXUPS.contains(&name_at(command + 8));
-                     push(vmaddr, vmsize, false, writable);
-                  }
-               } else if kind == LC_FUNCTION_STARTS {
-                  starts = Some((u32_at(command + 8) as usize, u32_at(command + 12) as usize));
-               } else if kind == LC_UUID && build_id.is_none() {
-                  // SAFETY: LC_UUID carries a 16-byte UUID at offset 8.
-                  let uuid = unsafe { slice::from_raw_parts((command + 8) as *const u8, 16) };
-                  build_id = BuildId::from_bytes(uuid);
-               }
-               command += u32_at(command + 4) as usize;
+      let base = header as usize;
+      let mut command = base + 32;
+      for _ in 0..u32_at(base + 16) {
+         let kind = u32_at(command);
+         if kind == LC_SEGMENT_64 {
+            let (vmaddr, vmsize) = (word_at(command + 24), word_at(command + 32));
+            match name_at(command + 8) {
+               b"__TEXT" => text = Some(vmaddr),
+               b"__LINKEDIT" => linkedit = Some((vmaddr, word_at(command + 40))),
+               _ => {},
             }
-            let function_starts = match (starts, linkedit, text) {
-               (Some((offset, len)), Some((vmaddr, fileoff)), Some(text)) if len > 0 => {
-                  offset.checked_sub(fileoff).map(|into| {
-                     FunctionStarts::new(
-                        (vmaddr + into).wrapping_add_signed(slide),
-                        len,
-                        text.wrapping_add_signed(slide),
-                     )
-                  })
-               },
-               _ => None,
-            };
-            Some(Image {
-               path,
-               format: Format::MachO,
-               build_id,
-               segments,
-               eh_frame_hdr: None,
-               arm_exidx: None,
-               pdata: None,
-               guard_dispatch: None,
-               pointer_width: size_of::<usize>(),
-               function_starts,
-               data_hits: DataHits::default(),
+            let initprot = u32_at(command + 60).cast_signed();
+            let readable = vmsize != 0 && initprot & libc::PROT_READ != 0;
+            if readable && initprot & libc::PROT_EXEC != 0 {
+               for at in 0..u32_at(command + 64) as usize {
+                  let section = command + SEGMENT_COMMAND_SIZE + at * SECTION_SIZE;
+                  let flags = u32_at(section + 64);
+                  let (addr, size) = (word_at(section + 32), word_at(section + 40));
+                  push(addr, size, flags & INSTRUCTIONS != 0, false);
+               }
+            } else if readable {
+               let writable = initprot & libc::PROT_WRITE != 0
+                  && !READ_ONLY_AFTER_FIXUPS.contains(&name_at(command + 8));
+               push(vmaddr, vmsize, false, writable);
+            }
+         } else if kind == LC_FUNCTION_STARTS {
+            starts = Some((u32_at(command + 8) as usize, u32_at(command + 12) as usize));
+         } else if kind == LC_UUID && build_id.is_none() {
+            // SAFETY: LC_UUID carries a 16-byte UUID at offset 8.
+            let uuid = unsafe { slice::from_raw_parts((command + 8) as *const u8, 16) };
+            build_id = BuildId::from_bytes(uuid);
+         }
+         command += u32_at(command + 4) as usize;
+      }
+      let function_starts = match (starts, linkedit, text) {
+         (Some((offset, len)), Some((vmaddr, fileoff)), Some(text)) if len > 0 => {
+            offset.checked_sub(fileoff).map(|into| {
+               FunctionStarts::new(
+                  (vmaddr + into).wrapping_add_signed(slide),
+                  len,
+                  text.wrapping_add_signed(slide),
+               )
             })
-         })
-         .collect()
+         },
+         _ => None,
+      };
+      Some(Image {
+         path,
+         format: Format::MachO,
+         build_id,
+         segments,
+         eh_frame_hdr: None,
+         arm_exidx: None,
+         pdata: None,
+         guard_dispatch: None,
+         pointer_width: size_of::<usize>(),
+         function_starts,
+         data_hits: DataHits::default(),
+      })
    }
 
    /// Atomically swaps each `(slot, value)` pair in this image and returns the
