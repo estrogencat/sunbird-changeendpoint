@@ -72,7 +72,7 @@ fn live_guild(id: u64) -> Server {
    live_server(id).unwrap_or(Server::Unknown)
 }
 
-fn live_server(id: u64) -> Option<Server> {
+pub fn live_server(id: u64) -> Option<Server> {
    #[derive(serde::Deserialize)]
    struct Placed {
       channel_id: Option<String>,

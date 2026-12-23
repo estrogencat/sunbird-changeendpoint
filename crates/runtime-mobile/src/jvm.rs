@@ -5,6 +5,7 @@
 //! bridge swapped two of its slots, so phoenix never sees its own calls.
 
 use std::{
+   cell::RefCell,
    ffi::{
       CStr,
       c_char,
@@ -541,10 +542,30 @@ fn on_own_stack() -> bool {
    BOUNDS.with(|bounds| bounds.is_some_and(|(low, high)| (low..high).contains(&here)))
 }
 
-/// The current thread's `JNIEnv`, attaching the thread if needed. Attached
-/// threads stay attached. None on a stack ART doesn't know, see
-/// [`on_thread_stack`].
+/// Detaches the thread [`env`] attached as the thread ends. ART requires it,
+/// and otherwise keeps the ended thread in its list.
+struct Attached(*mut JavaVM);
+
+impl Drop for Attached {
+   fn drop(&mut self) {
+      // SAFETY: the VM lives as long as the process, and this thread, which
+      // `env` attached, has no Java frames left as it ends.
+      unsafe { ((**self.0).v1_2.DetachCurrentThread)(self.0) };
+   }
+}
+
+/// The current thread's `JNIEnv`, attaching the thread if needed. A thread
+/// attached here stays so until it ends. None on a stack ART doesn't know,
+/// see [`on_thread_stack`].
 pub fn env() -> Option<*mut JNIEnv> {
+   thread_local! {
+      #[allow(
+         clippy::missing_const_for_thread_local,
+         reason = "fires on Android only, where the initializer is already const"
+      )]
+      static ATTACHED: RefCell<Option<Attached>> = const { RefCell::new(None) };
+   }
+
    if !on_own_stack() {
       log::error!("jni: called off the thread's stack, wrap the call in on_thread_stack");
       return None;
@@ -560,9 +581,15 @@ pub fn env() -> Option<*mut JNIEnv> {
       if ((**vm).v1_2.GetEnv)(vm, &raw mut env, JNI_VERSION_1_6) == JNI_OK {
          return Some(env.cast());
       }
-      (((**vm).v1_2.AttachCurrentThread)(vm, &raw mut env, ptr::null_mut()) == JNI_OK)
-         .then_some(env.cast())
+      // Checked first, since a thread whose locals are gone could not detach.
+      if ATTACHED.try_with(|_| ()).is_err()
+         || ((**vm).v1_2.AttachCurrentThread)(vm, &raw mut env, ptr::null_mut()) != JNI_OK
+      {
+         return None;
+      }
    }
+   ATTACHED.set(Some(Attached(vm)));
+   Some(env.cast())
 }
 
 /// # Safety

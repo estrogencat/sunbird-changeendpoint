@@ -57,6 +57,17 @@ mod emoji;
 mod endpoints;
 #[cfg(x86_desktop)]
 mod favorite_media;
+#[cfg(x86_desktop)]
+mod media_actions;
+/// Only x86 builds hook the favorite star the buttons sit beside.
+#[cfg(not(x86_desktop))]
+mod media_actions {
+   pub const fn active() -> bool {
+      false
+   }
+
+   pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
+}
 mod fetch;
 mod floating_panels;
 mod folder_column;
@@ -120,6 +131,8 @@ mod recovery;
 mod redraw;
 #[cfg(windows)]
 mod restart;
+#[cfg(x86_desktop)]
+mod role_colors;
 mod roles;
 mod rows;
 mod safe_mode;
@@ -230,6 +243,7 @@ use phoenix_runtime::{
    WasmCompletions,
    WasmDecorator,
    WasmGifAction,
+   WasmMediaAction,
    WasmTab,
    account::FrontAccount,
    discord::{
@@ -292,6 +306,7 @@ const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
       drag_anywhere: look.drag_anywhere,
       minimizable:   look.minimizable,
       closable:      look.closable,
+      close_outside: look.close_outside,
       max_height:    look.max_height,
       width:         look.width,
       min_width:     look.min_width,
@@ -653,6 +668,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("message_toolbar", || message_toolbar::install(&image, &ix));
    #[cfg(x86_desktop)]
    feature("message_folds", || folds::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("role_colors", || role_colors::install(&image, &ix));
    feature("profile_roles", || roles::install(&ix));
    feature("members", || members::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -1432,6 +1449,7 @@ impl Platform for Desktop {
          Tweak::NativeTitlebar => Hold::NativeTitlebar,
          Tweak::MiddleClickAutoscroll => Hold::Autoscroll,
          Tweak::NoAnimationMessageFade => Hold::NoMessageFade,
+         Tweak::RoleColors(place) => Hold::RoleColors(place),
          Tweak::CtrlEnterSend => Hold::CtrlEnterSend,
          Tweak::GifPaste => Hold::GifPaste,
          Tweak::PlainFolderIcons => Hold::PlainFolders,
@@ -1813,7 +1831,7 @@ impl Platform for Desktop {
       let config = config::load();
       if config.auto_update {
          std::thread::spawn(|| {
-            phoenix_runtime::update::check_and_notify();
+            phoenix_runtime::update::check_and_apply_plugins();
             recovery::refresh_launcher();
          });
       }
@@ -2196,6 +2214,23 @@ impl Platform for Desktop {
 
    fn gif_action_removed(&self, action: &WasmGifAction) {
       gif_menu::removed(action.id);
+   }
+
+   fn media_action_added(&self, action: &WasmMediaAction) -> Result<(), UiRefusal> {
+      #[cfg(x86_desktop)]
+      return media_actions::added(action);
+      #[cfg(not(x86_desktop))]
+      {
+         let _ = action;
+         Err(UiRefusal::NotFoundInThisBuild)
+      }
+   }
+
+   fn media_action_removed(&self, action: &WasmMediaAction) {
+      #[cfg(x86_desktop)]
+      media_actions::removed(action.id);
+      #[cfg(not(x86_desktop))]
+      let _ = action;
    }
 
    fn completions_added(&self, rows: WasmCompletions) -> Result<(), UiRefusal> {

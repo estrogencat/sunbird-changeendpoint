@@ -351,7 +351,8 @@ interface ui {
    record rendered {
       pieces: list<piece>,
       /// Under a message's content, also the color of its author and text. At `message-text`,
-      /// mixed into the body text's own color with its alpha as the share, and at `message-row`
+      /// mixed into the body text's own color with its alpha as the share. Up to two additional
+      /// stops can follow as color-only pieces, each mixed by its own alpha. At `message-row`
       /// washed over the row's background, its alpha the strength.
       tint: option<argb>,
    }
@@ -390,7 +391,7 @@ interface ui {
       /// A person, wherever one is right clicked: the member list, a message's author, a voice
       /// channel, a DM.
       user,
-      /// A channel in the server's channel list or a group DM.
+      /// A channel in the server's channel list, a group DM, or on phones any DM.
       channel,
       /// A server in the server list.
       guild,
@@ -414,7 +415,7 @@ interface ui {
       /// `MenuRow` names. Names stay strings so a new one never changes this interface. Where a
       /// menu lacks that row, like Roles on someone who isn't in the server, ours stays at the
       /// end. Desktop answers `not-found-in-this-build` for a name it doesn't know, and phones
-      /// take only `before` `first`, the top of the message menu.
+      /// take only `before` `first`, the top of the message menu or a channel's.
       place: func(side: menu-side, row: string) -> result<_, ui-error>;
    }
 
@@ -430,6 +431,9 @@ interface ui {
 
    /// Dropping it takes the row down.
    resource gif-action;
+
+   /// Dropping it takes the button down.
+   resource media-action;
 
    /// A row in the message box's `:` autocomplete.
    record completion {
@@ -540,6 +544,11 @@ interface ui {
    /// A row in the menu a right click on a GIF in the GIF picker opens. Its tag gets
    /// `gif-handler.on-gif-action`. Desktop only.
    add-gif-action: func(tag: u32, row: choice) -> result<gif-action, ui-error>;
+   /// A button on the images and videos in messages, beside Discord's favorite star and shown
+   /// with it, drawn as `row`'s icon with its label as a tooltip, else as its label. Its tag gets
+   /// `ui-handler.on-message-action` with the message the media is in, and no `child`. Desktop
+   /// only.
+   add-media-action: func(tag: u32, row: choice) -> result<media-action, ui-error>;
    /// Rows in the message box's `:` autocomplete, matched by name. Desktop only.
    /// Up to 1024 rows per plugin, with nonempty names of at most 256 bytes and inserts
    /// of at most 2048 bytes. The host can also refuse rows when its shared list is full.
@@ -644,6 +653,17 @@ interface ui {
    /// Asks `click-handler.message-clicked` on each single left click on a message, which on a
    /// phone is a tap on it.
    add-message-click: func(tag: u32) -> result<mounted, ui-error>;
+   /// Where a click on a message landed.
+   enum click-spot {
+      /// On the message itself. Every plugin asking hears the click.
+      message,
+      /// On something this plugin drew on the message with a decorator. Only this plugin hears
+      /// the click.
+      decoration,
+   }
+   /// Where the click that `click-handler.message-clicked` is asked about landed. `message`
+   /// outside that call. A phone tells only a `message-mark` from the row it is on.
+   clicked-on: func() -> click-spot;
    /// What `add-image-lens` starts each press with.
    record image-lens {
       /// How many times as large the lens shows the picture, from 1 to 50.
@@ -748,8 +768,8 @@ interface ui-handler {
 interface click-handler {
    use entities.{message};
 
-   /// Whether this plugin takes a click on `message` from Discord. Every plugin asking hears each
-   /// click. Asked on Discord's UI thread, so slow work belongs in `host.defer`.
+   /// Only the owner hears a click on its decoration. Every listener hears a message click.
+   /// Return true to take it from Discord. Defer slow work off the UI thread.
    message-clicked: func(tag: u32, message: borrow<message>) -> bool;
 }
 

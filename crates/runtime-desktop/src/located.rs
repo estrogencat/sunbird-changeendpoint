@@ -704,7 +704,6 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      #[cfg(x86_desktop)]
       &NODE_STYLE,
       &HEADER_TEXT,
       #[cfg(x86_desktop)]

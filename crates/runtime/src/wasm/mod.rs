@@ -21,6 +21,7 @@ pub mod commands;
 pub mod decorations;
 pub mod endpoint;
 pub mod entities;
+mod database;
 mod files;
 pub mod imports;
 pub mod json;
@@ -165,7 +166,7 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 26] = [
+const GRANTED: [(&str, Option<Permission>); 27] = [
    ("types", None),
    ("entities", None),
    ("host", None),
@@ -185,6 +186,7 @@ const GRANTED: [(&str, Option<Permission>); 26] = [
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("database", Some(Permission::Database)),
    ("files", Some(Permission::Files)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
@@ -216,6 +218,11 @@ pub struct Guest {
    allowed:  Duration,
    /// Why `init` refused, which the executor turns into the failed state.
    refused:  Option<String>,
+   /// While `on-request` runs on a request that can be held: the token the
+   /// plugin asked to hold it under, if it did.
+   hold:     imports::HoldAsk,
+   /// While `message-clicked` runs: where the click landed.
+   clicked:  bindings::sunbird::plugin::ui::ClickSpot,
 }
 
 /// A plugin's state that outlives its store across restarts.
@@ -228,6 +235,7 @@ pub struct Shared {
    storage:     PathBuf,
    io:          Mutex<Io>,
    stored:      Arc<Mutex<imports::Stored>>,
+   database:    Mutex<Option<rusqlite::Connection>>,
 }
 
 impl Shared {
@@ -861,6 +869,7 @@ impl Host {
             specs:       Mutex::new(Vec::new()),
             shortcuts:   Mutex::new(Vec::new()),
             chosen:      Mutex::new(chosen),
+            database:    Mutex::default(),
             stored:      imports::stored(&storage),
             storage,
             io:          Mutex::default(),
@@ -901,6 +910,8 @@ impl Host {
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
          refused:  None,
+         hold:     imports::HoldAsk::Closed,
+         clicked:  bindings::sunbird::plugin::ui::ClickSpot::Message,
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);

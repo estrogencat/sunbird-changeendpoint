@@ -1854,6 +1854,9 @@ declare namespace Phoenix {
     /// Whether the header draws the collapse and close controls, both by default.
     minimizable?: boolean;
     closable?: boolean;
+    /// Whether a press outside the panel closes it, as its close control does
+    /// (`onClose` runs). Off by default, so a press passes to whatever is behind it.
+    dismissOnOutsidePress?: boolean;
     /// How tall the body grows before it scrolls, or `"fit"` for no cap. Just over half
     /// the window by default, and Discord's window caps it either way (on arm64 Linux, where
     /// the window is not measured, the default is 520).

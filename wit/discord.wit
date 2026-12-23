@@ -168,6 +168,16 @@ interface discord-write {
    authorize: async func(client-id: snowflake, redirect-uri: string, scopes: list<string>) -> result<string, string>;
    intercept-requests: func(tag: u32, route: route) -> interceptor;
    intercept-responses: func(tag: u32, route: route) -> interceptor;
+   /// Called from `discord-write-handler.on-request`, holds the request back until the plugin
+   /// calls `release-request(token)`, so it can do async work, like a translation, before the
+   /// request goes out. The hooks after the one that holds it are not asked. False where the
+   /// request cannot be held, like outside `on-request` or while a JavaScript plugin hooks the
+   /// same request; it goes on then.
+   hold-request: func(token: u64) -> bool;
+   /// Lets go of a request held with `hold-request(token)`: with `body`, the request goes out
+   /// with it, else as it was. A request no one lets go of within 60 seconds goes out
+   /// as the hooks before the holding one left it.
+   release-request: func(token: u64, body: option<string>);
 }
 
 interface discord-write-handler {

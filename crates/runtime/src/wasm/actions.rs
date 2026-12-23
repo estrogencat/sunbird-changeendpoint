@@ -1,5 +1,6 @@
-//! `ui.add-message-action` and `ui.choose`: wasm plugins' rows in the
-//! message long-press menu, and pickers.
+//! `ui.add-message-action`, `ui.add-media-action` and `ui.choose`: wasm
+//! plugins' rows in the message long-press menu, buttons on media, and
+//! pickers.
 
 use std::sync::{
    Arc,
@@ -34,6 +35,7 @@ use crate::{
    TapModifiers,
    WasmAction,
    WasmGifAction,
+   WasmMediaAction,
    wasm::{
       Guest,
       bindings::{
@@ -128,6 +130,27 @@ impl Drop for GifAction {
 
 impl ui::HostGifAction for Guest {
    fn drop(&mut self, action: Resource<GifAction>) -> wasmtime::Result<()> {
+      self.table.delete(action)?;
+      Ok(())
+   }
+}
+
+static MEDIA_REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
+
+/// A plugin's button on media in messages, which it takes down when dropped.
+pub struct MediaAction(WasmMediaAction);
+
+impl Drop for MediaAction {
+   fn drop(&mut self) {
+      lock(&MEDIA_REGISTRATIONS).retain(|registration| registration.id != self.0.id);
+      if let Some(platform) = crate::platform() {
+         platform.media_action_removed(&self.0);
+      }
+   }
+}
+
+impl ui::HostMediaAction for Guest {
+   fn drop(&mut self, action: Resource<MediaAction>) -> wasmtime::Result<()> {
       self.table.delete(action)?;
       Ok(())
    }
@@ -247,6 +270,29 @@ impl Guest {
          .map_err(|_| ui::UiError::Failed)
    }
 
+   pub(crate) fn add_media_action(
+      &mut self,
+      tag: u32,
+      row: ui::Choice,
+   ) -> Result<Resource<MediaAction>, ui::UiError> {
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let action = WasmMediaAction {
+         id:     next_id(),
+         plugin: self.plugin.name.clone(),
+         row:    self.choice(row)?,
+      };
+      platform.media_action_added(&action).map_err(refusal)?;
+      lock(&MEDIA_REGISTRATIONS).push(Registration {
+         id:      action.id,
+         session: self.session.clone(),
+         tag,
+      });
+      self
+         .table
+         .push(MediaAction(action))
+         .map_err(|_| ui::UiError::Failed)
+   }
+
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {
       options
          .into_iter()
@@ -317,7 +363,12 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
 
 /// The session and `tag` of action `id`.
 fn registered(id: u64) -> Option<(Arc<Session>, u32)> {
-   lock(&REGISTRATIONS)
+   registered_in(&REGISTRATIONS, id)
+}
+
+/// The session and `tag` of registration `id` in `registry`.
+fn registered_in(registry: &Mutex<Vec<Registration>>, id: u64) -> Option<(Arc<Session>, u32)> {
+   lock(registry)
       .iter()
       .find(|registration| registration.id == id)
       .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
@@ -377,7 +428,7 @@ pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<G
       let session = tap.session.upgrade()?;
       let root = lease.root();
       session
-         .blocking(async |accessor, exports| {
+         .blocking("double tap", async |accessor, exports| {
             let Some(handler) = exports.ui.as_ref() else {
                return Ok(None);
             };
@@ -452,7 +503,7 @@ pub fn voice_join(channel: u64) -> bool {
          continue;
       };
       let allowed = session
-         .blocking(async |accessor, exports| {
+         .blocking("voice join", async |accessor, exports| {
             let Some(handler) = exports.voice.as_ref() else {
                return Ok(true);
             };
@@ -476,9 +527,9 @@ static CLICKS: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
 pub(crate) fn add_click(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
    let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
    let mut clicks = lock(&CLICKS);
-   if clicks.is_empty() {
-      platform.message_clicks(true).map_err(refusal)?;
-   }
+   // Phones refresh marks when their owner starts or stops listening,
+   // even if another plugin still takes row clicks.
+   platform.message_clicks(true).map_err(refusal)?;
    clicks.push((id, session, tag));
    drop(clicks);
    Ok(())
@@ -487,11 +538,17 @@ pub(crate) fn add_click(id: u64, session: Weak<Session>, tag: u32) -> Result<(),
 pub(crate) fn remove_click(id: u64) {
    let mut clicks = lock(&CLICKS);
    clicks.retain(|(click, ..)| *click != id);
-   if clicks.is_empty()
-      && let Some(platform) = crate::platform()
-   {
-      let _ = platform.message_clicks(false);
+   if let Some(platform) = crate::platform() {
+      let _ = platform.message_clicks(!clicks.is_empty());
    }
+}
+
+/// Whether this decoration's own plugin takes message clicks.
+#[must_use]
+pub fn wasm_decorator_clicks(id: u64) -> bool {
+   crate::wasm::decorations::owner(id).is_some_and(|owner| {
+      lock(&CLICKS).iter().any(|(_, session, _)| owner.ptr_eq(session))
+   })
 }
 
 static EDITED: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
@@ -536,26 +593,44 @@ pub fn edited_clicked(message: u64) {
    }
 }
 
-/// Asks every plugin, so one that only watches still hears a click another
-/// takes.
+/// A stale decoration must never turn into a click on the message beneath it.
 #[must_use]
-pub fn clicked(message: &str) -> bool {
+pub fn clicked(message: &str, decorator: Option<u64>) -> bool {
+   let (owner, spot) = match decorator {
+      Some(id) => {
+         let Some(owner) = crate::wasm::decorations::owner(id) else {
+            return false;
+         };
+         (Some(owner), ui::ClickSpot::Decoration)
+      },
+      None => (None, ui::ClickSpot::Message),
+   };
    let clicks = lock(&CLICKS).clone();
    let lease = lease_of(message);
    let mut taken = false;
    for (_, session, tag) in clicks {
+      if owner.as_ref().is_some_and(|owner| !owner.ptr_eq(&session)) {
+         continue;
+      }
       let Some(session) = session.upgrade() else {
          continue;
       };
       let root = lease.root();
-      let took = session.blocking(async |accessor, exports| {
+      let took = session.blocking("message click", async |accessor, exports| {
          let Some(handler) = exports.click.as_ref() else {
             return Ok(false);
          };
-         let message = accessor.with(|mut access| access.get().table.push(root))?;
+         let message = accessor.with(|mut access| {
+            let guest = access.get();
+            guest.table.push(root).inspect(|_| guest.clicked = spot)
+         })?;
          let borrowed = Resource::new_borrow(message.rep());
          let took = handler.call_message_clicked(accessor, tag, borrowed).await;
-         accessor.with(|mut access| access.get().table.delete(message))?;
+         accessor.with(|mut access| {
+            let guest = access.get();
+            guest.clicked = ui::ClickSpot::Message;
+            guest.table.delete(message)
+         })?;
          took
       });
       taken |= took == Some(true);
@@ -626,7 +701,7 @@ pub fn asked(id: u64, message: &str) -> Option<bool> {
    let (session, tag) = registered(id)?;
    let lease = lease_of(message);
    let root = lease.root();
-   let shown = session.blocking(async |accessor, exports| {
+   let shown = session.blocking("message action visibility", async |accessor, exports| {
       let Some(handler) = exports.ui.as_ref() else {
          return Ok(false);
       };
@@ -664,7 +739,7 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
 pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
    let (session, tag) = registered(id)?;
    let target = to_wit(target)?;
-   session.blocking(async |accessor, exports| {
+   session.blocking("menu action visibility", async |accessor, exports| {
       let Some(handler) = exports.menu.as_ref() else {
          return Ok(false);
       };
@@ -678,7 +753,7 @@ pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
 pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceSpec>> {
    let (session, tag) = registered(id)?;
    let target = to_wit(target)?;
-   let rows = session.blocking(async |accessor, exports| {
+   let rows = session.blocking("menu children", async |accessor, exports| {
       let Some(handler) = exports.menu.as_ref() else {
          return Ok(Vec::new());
       };
@@ -715,9 +790,20 @@ pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
 }
 
 pub fn press(id: u64, child: Option<u32>, message: &str) {
-   let Some((session, tag)) = registered(id) else {
-      return;
-   };
+   if let Some((session, tag)) = registered(id) {
+      run_message_action(&session, tag, child, message);
+   }
+}
+
+/// Runs media button `id` on `message`, through the plugin's message action
+/// handler.
+pub fn media_press(id: u64, message: &str) {
+   if let Some((session, tag)) = registered_in(&MEDIA_REGISTRATIONS, id) {
+      run_message_action(&session, tag, None, message);
+   }
+}
+
+fn run_message_action(session: &Arc<Session>, tag: u32, child: Option<u32>, message: &str) {
    let lease = lease_of(message);
    session.run(Box::new(move |accessor, instance| {
       Box::pin(async move {

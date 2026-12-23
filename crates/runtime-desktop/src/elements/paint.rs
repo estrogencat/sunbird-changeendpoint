@@ -104,6 +104,24 @@ unsafe fn painted<const KIND: usize>(mut call: Call) -> usize {
       if KIND == QUAD {
          // SAFETY: `paint_quad`'s own arguments, decoded by `paints`.
          clip = unsafe { turn_marker(&mut call.x) };
+         // SAFETY: as above.
+         unsafe { tell_header_icons(&call.x) };
+      }
+      if KIND == GLYPH && let Some(found) = FOUND.get() {
+         let slot = found.paints.subject[GLYPH];
+         if call.x[slot] != 0 && super::gradient::registered() {
+            // SAFETY: paint_glyph reads a four-float HSLA from this argument.
+            let color = unsafe { (call.x[slot] as *const Floats).read_unaligned() };
+            // SAFETY: the live window of this glyph.
+            if let Some(tint) = unsafe {
+               super::gradient::glyph(call.x[0], call.float(0, 1), call.float(1, 1), color)
+            } {
+               call.x[slot] = FLOATS.with(|cell| {
+                  cell.set(tint);
+                  cell.as_ptr() as usize
+               });
+            }
+         }
       }
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call.x) };
@@ -288,6 +306,28 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
    if let Some(value) = value {
       sides[usize::from(side)] = value;
    }
+}
+
+/// Tells the header icons plugins hear clicks on where this quad is.
+///
+/// # Safety
+/// `x` are the arguments of `paint_quad`.
+unsafe fn tell_header_icons(x: &[usize; 8]) {
+   if !crate::double_click::wasm_clicks() {
+      return;
+   }
+   let Some(found) = FOUND.get() else {
+      return;
+   };
+   let quad = x[found.paints.subject[QUAD]] as *const u8;
+   if quad.is_null() {
+      return;
+   }
+   let shape = &found.paints.shape;
+   // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+   let [color, bounds] = [shape.solid(), shape.bounds]
+      .map(|at| unsafe { quad.add(at).cast::<Floats>().read_unaligned() });
+   crate::double_click::quad_painted(color, bounds);
 }
 
 /// A copy of a `PaintQuad`, its parts where `shape` has them.

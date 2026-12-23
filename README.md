@@ -104,6 +104,7 @@ The bundled filename must stay `spacebar.js` so Sunbird recognizes it as the `sp
 |---|---|
 | [`bigger-stream-preview`](plugins/bigger-stream-preview) | Opens the preview of someone's stream full size from the menu on them (Desktop) |
 | [`clear-urls`](plugins/clear-urls) | Removes tracking parameters from links you send and receive |
+| [`clip-upload`](plugins/clip-upload) | Sends an MP4 of up to 25 MiB as a Discord clip with `/clip`, opening a file picker when run (Desktop) |
 | [`dearrow`](plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
 | [`fakenitro`](https://github.com/sunbird-tools/plugins/tree/main/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
 | [`fix-embeds`](plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
@@ -146,6 +147,7 @@ The bundled filename must stay `spacebar.js` so Sunbird recognizes it as the `sp
 |---|---|
 | [`always-expand-roles`](plugins/always-expand-roles) | Always expands the role list in profile popouts (Desktop) |
 | [`better-folders`](plugins/better-folders) | Shows open folders in a sidebar, opens or closes them as you switch servers, and offers plain or custom folder icons (Desktop) |
+| [`character-counter`](plugins/character-counter) | Always shows the message box's character count as used/limit (Desktop) |
 | [`collapse-channels`](plugins/collapse-channels) | Collapses the channel list to the server rail and brings it back, from a header button or a shortcut |
 | [`ctrl-enter-send`](plugins/ctrl-enter-send) | Enter starts a new line and Ctrl+Enter sends (Desktop) |
 | [`custom-idle`](plugins/custom-idle) | Sets how long Discord waits without input before setting you idle, or never (Windows) |

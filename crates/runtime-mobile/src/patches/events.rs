@@ -497,12 +497,15 @@ impl Patches {
          self.seen.menu_on = self.held_row(node, index);
       }
       if event == LONG_PRESS {
-         // A category reports its own hold, where a channel's row does.
+         // Categories and DMs report their own hold, where a channel's row does.
          self.seen.menu_on = self
             .mirror
             .accessibility_id(node)
-            .and_then(|aid| aids::snowflake(aid, aids::CATEGORY_ROW_PREFIX))
-            .map(|category| Place::Channel(category.to_owned()));
+            .and_then(|aid| {
+               aids::snowflake(aid, aids::CATEGORY_ROW_PREFIX)
+                  .or_else(|| aids::snowflake(aid, aids::DM_ROW_PREFIX))
+            })
+            .map(|channel| Place::Channel(channel.to_owned()));
       }
    }
 

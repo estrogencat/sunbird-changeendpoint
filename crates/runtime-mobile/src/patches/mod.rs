@@ -603,14 +603,14 @@ pub fn add(contribution: Contribution) {
    queue(Job::Refresh(target));
 }
 
-/// Moves contribution `id` from `from` to `target`, `false` when it is
-/// elsewhere.
+/// Moves contribution `id` from `from` to `target`, `false` when it is in
+/// neither.
 pub fn retarget(id: ContributionId, from: Target, target: Target) -> bool {
    let mut state = patches();
    let Some(contribution) = state
       .contributions
       .iter_mut()
-      .find(|contribution| contribution.id == id && contribution.target == from)
+      .find(|contribution| contribution.id == id && [from, target].contains(&contribution.target))
    else {
       return false;
    };

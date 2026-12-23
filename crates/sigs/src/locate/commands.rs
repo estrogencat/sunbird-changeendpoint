@@ -319,6 +319,8 @@ pub struct BuiltinCode {
    /// Option<Matched>`, `Matched` being the command, the section's `String`,
    /// a flag byte, then the `&str` after the name.
    pub matcher:      Callee,
+   /// On newer Win64 builds a word and a flag precede the two intl arguments.
+   pub wide_matcher: bool,
    /// `by_id(out, state, channel, id, len, intl, intl_vtable) ->
    /// Option<Command>` for a `-{kind}` id.
    pub by_id:        Callee,
@@ -351,6 +353,7 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
       .filter(|func| func.start != listing.start && func.calls().contains(&convert.start))
       .one("built-in command matcher")?;
    let command_size = matched_layout(&matcher.flat_steps())?;
+   let wide_matcher = wide_matcher(ix, &matcher, convert.start)?;
    let matcher = Callee::of(ix, &matcher);
    let id_at = id_field(ix, matcher, command_size)?;
    let by_id = ix
@@ -362,7 +365,6 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
    for (func, most, what) in [
       (collect.start, 2, "collect"),
       (make.start, 5, "convert"),
-      (matcher.func, 7, "matcher"),
       (by_id.start, 7, "lookup by id"),
    ] {
       at_most(ix, func, most, what)?;
@@ -372,10 +374,81 @@ pub fn builtin_code(ix: &Index<'_>, table: &BuiltinTable) -> Found<BuiltinCode> 
       convert: Callee::of(ix, &convert),
       make: Callee::of(ix, &make),
       matcher,
+      wide_matcher,
       by_id: Callee::of(ix, &by_id),
       command_size,
       id_at,
    })
+}
+
+/// On Windows 2.0.101989 the matcher takes two extra arguments for command
+/// visibility. The first call still takes the text and length, and conversion
+/// still takes the intl pair, now the last two of nine.
+fn wide_matcher(ix: &Index<'_>, matcher: &Func<'_>, convert: usize) -> Found<bool> {
+   use crate::index::flow::{
+      self,
+      Val,
+   };
+   if ix.isa != (Isa::X86_64 { win64: true }) || reached_arity(ix, matcher) != Some(9) {
+      at_most(ix, matcher.start, 7, "matcher")?;
+      return Ok(false);
+   }
+   let (Some(first), Some(second), Some(text)) = (ix.isa.arg(0), ix.isa.arg(1), ix.isa.arg(3))
+   else {
+      return Err("no built-in matcher arguments".into());
+   };
+   let argument = |val| {
+      match val {
+         Val::Spilled { slot, bias: 0 } => super::stack_arg(ix, slot),
+         _ => None,
+      }
+   };
+   let mut sizes = [0; 5];
+   let mut text_moved = false;
+   let mut text_pair = None;
+   let mut vtable = None;
+   let mut intl_pair = false;
+   flow::walk(ix.isa, &super::framed_steps(matcher), |_, step, regs| {
+      if let Op::Load {
+         base, offset, size, ..
+      } = step.op
+         && let Val::Stack(at) = regs[usize::from(base)]
+         && let Some(arg @ 4..=8) = super::stack_arg(ix, at + offset)
+      {
+         sizes[arg - 4] = sizes[arg - 4].max(size);
+      }
+      if step.writes & (1 << first) != 0 {
+         text_moved = step.op
+            == Op::Move {
+               dst: first,
+               src: text,
+            };
+      }
+      if let Op::Store {
+         value: Value::Reg(reg),
+         base,
+         offset: 0x20,
+         size: 8,
+      } = step.op
+         && base == ix.isa.sp()
+      {
+         vtable = argument(regs[usize::from(reg)]);
+      }
+      if flow::calls(step) {
+         text_pair
+            .get_or_insert_with(|| text_moved && argument(regs[usize::from(second)]) == Some(4));
+         if step.op == Op::Call(convert) {
+            intl_pair = argument(regs[usize::from(text)]) == Some(7) && vtable == Some(8);
+         }
+         vtable = None;
+      }
+   });
+   if sizes != [8, 8, 1, 8, 8] || text_pair != Some(true) || !intl_pair {
+      return Err(format!(
+         "unrecognized built-in matcher arguments: {sizes:?}, text {text_pair:?}, intl {intl_pair}"
+      ));
+   }
+   Ok(true)
 }
 
 /// `getBuiltInCommands`, the loader of the table whose last call is `collect`,

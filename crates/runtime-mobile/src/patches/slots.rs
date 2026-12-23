@@ -182,7 +182,13 @@ impl Patches {
             .collect::<Vec<_>>();
          self.results.retain(|(row, _), _| !rows.contains(row));
       }
-      self.slots.push(Slot {
+      // In a menu of one group both slots go before it, the earlier one first.
+      let index = if target == Target::ChannelActionTop {
+         0
+      } else {
+         self.slots.len()
+      };
+      self.slots.insert(index, Slot {
          kind: SlotKind::Target(target),
          anchor: id,
          parent: placement.parent,
@@ -191,7 +197,6 @@ impl Patches {
          roots: Vec::new(),
          all: Vec::new(),
       });
-      let index = self.slots.len() - 1;
       self.fill(index, out);
       Some(placement.parent)
    }

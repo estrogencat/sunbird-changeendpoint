@@ -170,6 +170,10 @@ fn clear_control_press() {
 
 /// What a floating panel draws around its sections.
 #[derive(Clone, Copy)]
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "each chrome option is its own flag, as in the plugin API"
+)]
 pub struct Chrome {
    /// Whether a press anywhere on the card drags it, not only its header.
    pub drag_anywhere: bool,
@@ -177,6 +181,8 @@ pub struct Chrome {
    /// collapse or close it.
    pub minimizable:   bool,
    pub closable:      bool,
+   /// Whether a press outside the card closes it, as its close control does.
+   pub close_outside: bool,
    pub max_height:    PanelHeight,
    pub width:         PanelWidth,
    /// What the plugin allows the card's width to be. None either way is no
@@ -193,6 +199,7 @@ impl Default for Chrome {
          drag_anywhere: false,
          minimizable:   true,
          closable:      true,
+         close_outside: false,
          max_height:    PanelHeight::Standard,
          width:         PanelWidth::Standard,
          min_width:     None,
@@ -606,6 +613,22 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    // window's.
    #[cfg(all(target_os = "linux", x86_desktop))]
    crate::window_track::track(&mut stack);
+   // A panel that closes on a press outside it lies over a full-window
+   // backdrop: a card swallows its own presses, so a press that lands here
+   // missed every card, and it closes the frontmost panel that asked and
+   // stops there instead of reaching Discord underneath.
+   let closes_outside = drawn.iter().rev().find(|panel| panel.chrome.close_outside);
+   if let Some(id) = closes_outside.map(|panel| panel.id)
+      && let Some(mut backdrop) = gpui::raw_div()
+   {
+      gpui::style_div(&mut backdrop, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.lengths(&s.at.inset, gpui_px(0.0));
+      });
+      if crate::modal::listen_mouse_down(&mut backdrop, id as *mut u8, &OUTSIDE_VTBL) {
+         stack = gpui::push_div(stack, backdrop);
+      }
+   }
    for panel in drawn {
       // Its actions are registered again below, in the order they were, so
       // a press from the frame before still runs its own.
@@ -820,6 +843,7 @@ static CONTROL_VTBL: RcFnVtbl = RcFnVtbl::zst(control_press as *const c_void);
 static RAISE_VTBL: RcFnVtbl = RcFnVtbl::zst(raise_press as *const c_void);
 static DRAG_VTBL: RcFnVtbl = RcFnVtbl::zst(drag_press as *const c_void);
 static CLOSE_VTBL: RcFnVtbl = RcFnVtbl::zst(close_press as *const c_void);
+static OUTSIDE_VTBL: RcFnVtbl = RcFnVtbl::zst(outside_press as *const c_void);
 static MINIMIZE_VTBL: RcFnVtbl = RcFnVtbl::zst(minimize_press as *const c_void);
 
 /// A press that landed on a control, which the card above it then leaves
@@ -898,20 +922,44 @@ unsafe fn close_press(
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
-         let id = data as u64;
-         let on_close = read_panel(id, |panel| panel.on_close.clone()).flatten();
-         // The plugin may have closed it itself in the meantime, and then it
-         // hears no close of the user's.
-         if !close(id) {
-            return;
-         }
-         crate::modal::dismiss_page(move || {
-            if let Some(on_close) = on_close {
-               on_close();
-            }
-            crate::js::ui::closed_floating_panel(id);
-         });
+         dismiss(data as u64);
       }
+   });
+}
+
+/// Closes `id` for the user, telling its plugin unless the plugin had
+/// already closed it itself: then it hears no close of the user's.
+fn dismiss(id: u64) {
+   let on_close = read_panel(id, |panel| panel.on_close.clone()).flatten();
+   if !close(id) {
+      return;
+   }
+   crate::modal::dismiss_page(move || {
+      if let Some(on_close) = on_close {
+         on_close();
+      }
+      crate::js::ui::closed_floating_panel(id);
+   });
+}
+
+/// A press that missed every card, over a panel that closes on one: it
+/// closes that panel and stops, so the press never reaches Discord below it.
+unsafe fn outside_press(
+   data: *const u8,
+   _event: *mut u8,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != crate::modal::PHASE_BUBBLE || !crate::modal::hovered(hitbox, window) {
+         return;
+      }
+      // SAFETY: GPUI hands its live `app` to every mouse listener, as a
+      // modal's backdrop does.
+      unsafe { crate::modal::stop_propagation(app) };
+      dismiss(data as u64);
    });
 }
 

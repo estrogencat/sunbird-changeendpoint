@@ -60,15 +60,22 @@ use sunbird::plugin::{
       held,
       sql,
    },
-   types::Platform,
+   types::{
+      Icon,
+      Platform,
+   },
    ui::{
       Action,
       Choice as Row,
+      ClickSpot,
+      clicked_on,
       Decorator,
+      MediaAction,
       MessageAction,
       Mounted,
       Piece,
       Rendered,
+      add_media_action,
       add_message_action,
       add_message_click,
       decorate,
@@ -121,8 +128,9 @@ struct Options {
    #[setting(
       key = "clickToShow",
       title = "Click to show",
-      description = "A click on a hidden message shows its media. Off, use Show media in the \
-                     message menu, and links in hidden messages open as usual",
+      description = "A click on the note under a hidden message shows its media, on phones a \
+                     tap on the message. Off, use Show media in the message menu, and links in \
+                     hidden messages open as usual",
       default = true
    )]
    click:       bool,
@@ -130,6 +138,8 @@ struct Options {
 
 const SHOW: u32 = 1;
 const HIDE: u32 = 2;
+/// The Hide media button on the media itself.
+const MEDIA: u32 = 8;
 /// `deferred` tag: show the media of a clicked message.
 const CLICK: u32 = 3;
 /// `deferred` tag: forget the oldest hidden messages no account's cache holds.
@@ -190,6 +200,7 @@ thread_local! {
    static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
    static RESPONSES: RefCell<Vec<Interceptor>> = const { RefCell::new(Vec::new()) };
    static ACTIONS: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
+   static MEDIA_BUTTON: RefCell<Option<MediaAction>> = const { RefCell::new(None) };
    static CLICKS: RefCell<Option<Mounted>> = const { RefCell::new(None) };
    /// Clicked hidden messages, until `deferred` shows their media.
    static CLICKED: RefCell<HashMap<u64, Message>> = RefCell::new(HashMap::new());
@@ -1270,7 +1281,7 @@ async fn refetch(channel: u64, id: u64, wanted: &[&'static str]) -> Result<Media
 
 /// Hides the media of a message on request, and remembers the Hide once
 /// Phoenix took it.
-async fn hide(message: &Message) {
+async fn hide(message: &Message, from_media_button: bool) {
    let Some(id) = message.id() else {
       return;
    };
@@ -1280,6 +1291,11 @@ async fn hide(message: &Message) {
    };
    if let Some(staged) = Staged::new(id, &copy.json(), Options::load().hidden(), record) {
       hide_all(vec![staged], true).await;
+   } else if from_media_button {
+      write(
+         Level::Info,
+         "hide-media: this media type is disabled in Hide Media settings",
+      );
    }
 }
 
@@ -1323,6 +1339,31 @@ fn sync_clicks(options: &Options) {
    }
 }
 
+/// Draws the Hide media button on media only while at least one kind that
+/// carries Discord's favorite star (attachments or link previews) is enabled.
+fn sync_media_button(options: &Options) {
+   MEDIA_BUTTON.with_borrow_mut(|button| {
+      if !options.attachments && !options.previews {
+         *button = None;
+      } else if button.is_none() {
+         // Only desktop draws it, so phones go on without.
+         match add_media_action(MEDIA, &Row {
+            label:  "Hide media".to_owned(),
+            icon:   Some(Icon::Mana("EyeSlash".to_owned())),
+            danger: false,
+         }) {
+            Ok(mounted) => *button = Some(mounted),
+            Err(err) => {
+               write(
+                  Level::Warn,
+                  &format!("hide-media: no button on media: {}", err.name()),
+               );
+            },
+         }
+      }
+   });
+}
+
 struct HideMedia;
 
 #[sunbird_sdk::plugin(
@@ -1331,8 +1372,8 @@ struct HideMedia;
    // from, as Discord sent it.
    grants: [gateway, rewrite, discord_write, http],
    description: "Hides attachments, link previews and stickers until you show them",
-   version: "1.0.4",
-   min_sunbird: "2026.12.19.1908",
+   version: "1.0.6",
+   min_sunbird: "2026.12.22.1140",
    author: "DarkPhilosophy",
 )]
 impl Plugin for HideMedia {
@@ -1366,7 +1407,9 @@ impl Plugin for HideMedia {
          action("Show media", SHOW)?,
          action("Hide media", HIDE)?,
       ]);
-      sync_clicks(&Options::load());
+      let options = Options::load();
+      sync_media_button(&options);
+      sync_clicks(&options);
       defer(RECHECK, 0);
       cleanse(false).await;
       Ok(())
@@ -1376,6 +1419,9 @@ impl Plugin for HideMedia {
       if matches!(key, OptionsKey::Click) {
          sync_clicks(&options);
       } else {
+         if matches!(key, OptionsKey::Attachments | OptionsKey::Previews) {
+            sync_media_button(&options);
+         }
          CLEANSES.set(CLEANSES.get() + 1);
          TOUCHED.with_borrow_mut(HashSet::clear);
          cleanse(false).await;
@@ -1428,12 +1474,19 @@ impl Plugin for HideMedia {
    async fn message_action(tag: u32, _child: Option<u32>, message: &Message) {
       match tag {
          SHOW => reveal(message).await,
-         HIDE => hide(message).await,
+         HIDE => hide(message, false).await,
+         MEDIA => hide(message, true).await,
          _ => {},
       }
    }
 
    fn message_clicked(_tag: u32, message: &Message) -> bool {
+      // Only the note under the message shows its media, where the client
+      // tells what a click landed on. A phone tells of a tap on the row.
+      let phone = matches!(running_on(), Platform::Android | Platform::Ios);
+      if !phone && clicked_on() != ClickSpot::Decoration {
+         return false;
+      }
       let Some(id) = message
          .id()
          .filter(|id| missing(*id, &message.json()).any())

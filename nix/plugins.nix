@@ -80,6 +80,8 @@ let
           dir=$(dirname "$manifest")
           [ -e "$dir/native" ] || cp -r --no-preserve=mode "$dir" plugins/repo/
         done
+        # Test even the plugins pinned to a newer SDK against this checkout.
+        sed -i 's|^sunbird-sdk = { git = .*|sunbird-sdk = { workspace = true }|' plugins/repo/*/Cargo.toml
         sed -i 's|^members  = \[|members  = [ "repo/*",|' plugins/Cargo.toml
       '';
       buildPhase = ''

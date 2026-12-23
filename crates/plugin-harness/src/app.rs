@@ -35,7 +35,10 @@ use phoenix_runtime::{
    ShortcutSpec,
    SoundSource,
    Tweak,
-   arguments::Input,
+   arguments::{
+      Argument,
+      Input,
+   },
    discord::{
       self,
    },
@@ -48,6 +51,7 @@ use serde::{
 };
 
 use crate::{
+   RawRequest,
    discord::{
       Device,
       Discord,
@@ -1380,6 +1384,23 @@ impl App {
       }
    }
 
+   /// The one button labeled `label` among those the plugin put on the
+   /// media in messages, if it put one.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin added more than one with that label.
+   #[must_use]
+   pub fn media_button(&self, label: &str) -> Option<MediaButton<'_>> {
+      let found = RECORDER.media_buttons(label);
+      assert!(
+         found.len() <= 1,
+         "more than one media button labeled {label} as {}",
+         self.host
+      );
+      found.first().map(|&id| MediaButton { app: self, id })
+   }
+
    /// Turns the plugin off (`false`) or on (`true`).
    ///
    /// # Panics
@@ -1447,6 +1468,23 @@ impl App {
          .into_iter()
          .map(|(id, label)| {
             UserAction {
+               app: self,
+               id,
+               label,
+            }
+         })
+         .collect()
+   }
+
+   /// Every row the plugin added to the menu on a server, in the order it
+   /// added them. Empty on a client with no such menu.
+   #[must_use]
+   pub fn server_actions(&self) -> Vec<ServerAction<'_>> {
+      RECORDER
+         .actions(MenuTarget::Guild)
+         .into_iter()
+         .map(|(id, label)| {
+            ServerAction {
                app: self,
                id,
                label,
@@ -1577,7 +1615,25 @@ impl App {
    }
 
    fn observed(&self, url: &str, body: Vec<u8>) -> Option<Vec<u8>> {
-      let action = discord::observe_request("POST", url, &[], &body).now_or_pass();
+      // Desktop holds a request a plugin asks to, until the plugin lets go.
+      let action = match discord::observe_request("POST", url, &[], &body) {
+         discord::Observed::Now(action) => action,
+         discord::Observed::Later(later) => {
+            // Longer than the runtime keeps a held request, which then goes
+            // out as it was.
+            let until = std::time::Instant::now() + Duration::from_secs(75);
+            loop {
+               if let Some(action) = later.poll(std::task::Waker::noop()) {
+                  break action;
+               }
+               assert!(
+                  std::time::Instant::now() < until,
+                  "the plugin lets go of the request"
+               );
+               thread::sleep(POLL);
+            }
+         },
+      };
       self.session.wait().expect("the plugin settles");
       action.outgoing(body)
    }
@@ -1746,9 +1802,31 @@ impl App {
    /// When the plugin has no such command.
    #[must_use]
    pub fn command(&self, name: &str, typed: &str) -> CommandOutcome {
+      self.run_command(name, Input::Typed(typed))
+   }
+
+   /// [`App::command`] with the options `picked` in Discord's command UI,
+   /// files as the picker hands them over.
+   #[must_use]
+   pub fn command_with(&self, name: &str, picked: Vec<Argument>) -> CommandOutcome {
+      self.run_command(name, Input::Picked(picked))
+   }
+
+   /// Runs [`App::command_with`] during the next web request, before its
+   /// answer reaches the plugin.
+   pub fn command_on_fetch(&self, name: &str, picked: Vec<Argument>) {
+      let name = name.to_owned();
+      RECORDER.on_fetch(Box::new(move || {
+         let open = RECORDER.discord(|discord| discord.open());
+         commands::run(&name, Input::Picked(picked), open)
+            .unwrap_or_else(|| panic!("the plugin has no /{name}"));
+      }));
+   }
+
+   fn run_command(&self, name: &str, input: Input<'_>) -> CommandOutcome {
       let open = RECORDER.discord(|discord| discord.open());
-      let outcome = commands::run(name, Input::Typed(typed), open)
-         .unwrap_or_else(|| panic!("the plugin has no /{name}"));
+      let outcome =
+         commands::run(name, input, open).unwrap_or_else(|| panic!("the plugin has no /{name}"));
       self.settle();
       outcome
    }
@@ -1843,9 +1921,15 @@ impl App {
 
    /// Clicks `message` holding `held`, and whether a plugin took the click
    /// from Discord, once what the plugin started from it has settled.
+   #[must_use]
    pub fn click(&self, message: &Message, held: HeldKeys) -> bool {
+      self.click_on(message, held, None)
+   }
+
+   /// Press a particular decoration, including a stale one, or the row itself.
+   pub fn click_on(&self, message: &Message, held: HeldKeys, decorator: Option<u64>) -> bool {
       RECORDER.hold(held);
-      let taken = phoenix_runtime::wasm_message_click(&message.json());
+      let taken = phoenix_runtime::wasm_message_click(&message.json(), decorator);
       RECORDER.hold(HeldKeys::default());
       self.session.wait().expect("the plugin settles");
       taken
@@ -2319,6 +2403,13 @@ impl App {
    #[must_use]
    pub fn requests(&self) -> Vec<Api> {
       RECORDER.requests()
+   }
+
+   /// Every request the plugin sent, to Discord's API and other sites, in
+   /// order, for tests of what one carries.
+   #[must_use]
+   pub fn raw_requests(&self) -> Vec<RawRequest> {
+      RECORDER.raw_requests()
    }
 
    /// The toasts the plugin showed, in order.
@@ -2837,6 +2928,25 @@ impl Action<'_> {
    }
 }
 
+/// A button a plugin put on the media in messages.
+pub struct MediaButton<'app> {
+   app: &'app App,
+   id:  u64,
+}
+
+impl MediaButton<'_> {
+   /// Presses the button on the media of `message` and waits for the plugin
+   /// to finish with it.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   pub fn press(&self, message: &Message) {
+      phoenix_runtime::wasm_media_press(self.id, &message.json());
+      self.app.settle();
+   }
+}
+
 /// A row a plugin added to the menu on a user.
 pub struct UserAction<'app> {
    app:   &'app App,
@@ -2885,6 +2995,33 @@ impl UserAction<'_> {
    /// Presses submenu `row` in this action's menu on `user` and waits.
    pub fn press_row(&self, row: u32, user: User) {
       phoenix_runtime::wasm_menu_press(self.id, Some(row), MenuTarget::User, user.0);
+      self.app.settle();
+   }
+}
+
+/// A row a plugin added to the menu on a server.
+pub struct ServerAction<'app> {
+   app:   &'app App,
+   id:    u64,
+   label: String,
+}
+
+impl ServerAction<'_> {
+   #[must_use]
+   pub fn label(&self) -> &str {
+      &self.label
+   }
+
+   /// Whether the row shows in the menu on `server`.
+   #[must_use]
+   pub fn shown_on(&self, server: Server) -> bool {
+      phoenix_runtime::wasm_menu_asked(self.id, MenuTarget::Guild, server.0)
+         .expect("the plugin answers whether its row shows")
+   }
+
+   /// Presses the row in the menu on `server` and waits for the plugin to finish.
+   pub fn press(&self, server: Server) {
+      phoenix_runtime::wasm_menu_press(self.id, None, MenuTarget::Guild, server.0);
       self.app.settle();
    }
 }
@@ -2955,6 +3092,20 @@ pub fn run(test: &str, body: impl FnOnce(&App)) {
 ///
 /// For the same reasons as [`run`].
 pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&App)) {
+   run_with_settings(test, storage, &[], body);
+}
+
+/// Like [`run_with_storage`], with the user's choices in place before migration.
+///
+/// # Panics
+///
+/// For the same reasons as [`run`].
+pub fn run_with_settings(
+   test: &str,
+   storage: Option<&str>,
+   settings: &[(&str, Chosen)],
+   body: impl FnOnce(&App),
+) {
    // Without the test binary's own crate name, as the test harness spells it.
    let test = test.split_once("::").map_or(test, |(_, rest)| rest);
    let plugin = test
@@ -2965,7 +3116,7 @@ pub fn run_with_storage(test: &str, storage: Option<&str>, body: impl FnOnce(&Ap
 
    if let Some(host) = env::var(AS).ok().and_then(|host| host.parse::<Host>().ok()) {
       let paths = Paths::from_env(host).unwrap_or_else(|err| panic!("{err}"));
-      let session = Session::start_with_storage(&paths, host, &plugin, storage)
+      let session = Session::start_with_storage(&paths, host, &plugin, storage, settings)
          .unwrap_or_else(|err| panic!("{err}"));
       match session.state().unwrap_or_else(|err| panic!("{err}")) {
          PluginState::Unsupported { .. } => {},

@@ -220,6 +220,8 @@ pub enum Tweak {
    MiddleClickAutoscroll,
    /// New and deleted messages appear and disappear without fading.
    NoAnimationMessageFade,
+   /// Use a member or role's color in an otherwise plain label.
+   RoleColors(RoleColorPlace),
    /// In a message box Enter starts a new line and Ctrl+Enter sends.
    CtrlEnterSend,
    /// A GIF chosen in the picker goes into the message box instead of being
@@ -298,6 +300,21 @@ impl FromStr for RowLook {
 
 /// The name of [`Tweak::HorizontalServers`] before its [`RowLook`].
 const HORIZONTAL_SERVERS: &str = "horizontal-servers";
+/// Where [`Tweak::RoleColors`] colors names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RoleColorPlace {
+   /// User mentions in chat and, on Windows, in the message box.
+   Mentions,
+   /// The headers of roles in the member list.
+   MemberList,
+   /// People in voice, under their channel.
+   VoiceUsers,
+   /// The dialog of who reacted to a message.
+   Reactors,
+   /// The dialog of who voted in a poll.
+   PollVoters,
+}
+
 /// The name of [`Tweak::QuickReactions`] before its count, like
 /// `quick-reactions-5`.
 const QUICK_REACTIONS: &str = "quick-reactions-";
@@ -333,6 +350,11 @@ impl FromStr for Tweak {
          "wheel-line-height" => Self::WheelLineHeight,
          "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+         "role-color-mentions" => Self::RoleColors(RoleColorPlace::Mentions),
+         "role-color-member-list" => Self::RoleColors(RoleColorPlace::MemberList),
+         "role-color-voice-users" => Self::RoleColors(RoleColorPlace::VoiceUsers),
+         "role-color-reactors" => Self::RoleColors(RoleColorPlace::Reactors),
+         "role-color-poll-voters" => Self::RoleColors(RoleColorPlace::PollVoters),
          "ctrl-enter-send" => Self::CtrlEnterSend,
          "gif-paste" => Self::GifPaste,
          "plain-folder-icons" => Self::PlainFolderIcons,
@@ -438,9 +460,11 @@ pub struct Piece {
 /// What one wasm decorator drew for one item.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rendered {
-   pub priority: i32,
-   pub pieces:   Vec<Piece>,
-   pub tint:     Option<u32>,
+   pub priority:  i32,
+   pub pieces:    Vec<Piece>,
+   pub tint:      Option<u32>,
+   /// The decorator that drew it, which a click on it is told apart by.
+   pub decorator: u64,
 }
 
 impl Rendered {
@@ -627,6 +651,8 @@ pub struct FloatingPanelLook {
    /// Which header controls it draws.
    pub minimizable:   bool,
    pub closable:      bool,
+   /// Whether a press outside the panel closes it, as its close control does.
+   pub close_outside: bool,
    /// How tall its body may grow before it scrolls.
    pub max_height:    PanelHeight,
 }
@@ -1036,6 +1062,14 @@ pub struct WasmAction {
 /// A wasm plugin's row in the menu a GIF in the GIF picker opens.
 #[derive(Clone, Debug)]
 pub struct WasmGifAction {
+   pub id:     u64,
+   pub plugin: String,
+   pub row:    ChoiceSpec,
+}
+
+/// A wasm plugin's button on the images and videos in messages.
+#[derive(Clone, Debug)]
+pub struct WasmMediaAction {
    pub id:     u64,
    pub plugin: String,
    pub row:    ChoiceSpec,
@@ -1762,6 +1796,14 @@ pub trait Platform: Sync {
    }
 
    fn gif_action_removed(&self, _action: &WasmGifAction) {}
+
+   /// Adds `action` as a button on the media in messages. Pressing it reaches
+   /// [`crate::wasm_media_press`].
+   fn media_action_added(&self, _action: &WasmMediaAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   fn media_action_removed(&self, _action: &WasmMediaAction) {}
 
    /// Adds `completions` to the message box's `:` autocomplete.
    fn completions_added(&self, _completions: WasmCompletions) -> Result<(), UiRefusal> {

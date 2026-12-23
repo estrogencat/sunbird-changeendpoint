@@ -38,8 +38,8 @@ impl MenuTarget {
 }
 
 impl MenuSide {
-   /// Phones place a row at the top of the message menu or leave it above
-   /// Delete.
+   /// Phones place a row at the top of the message or channel menu or leave it
+   /// above the last group.
    pub fn on_mobile(self, row: &str) -> Result<(), UiRefusal> {
       (self == Self::Before && row == "first")
          .then_some(())
@@ -109,6 +109,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::WheelLineHeight
          | Tweak::MiddleClickAutoscroll
          | Tweak::NoAnimationMessageFade
+         | Tweak::RoleColors(_)
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste
          | Tweak::FolderColumn
@@ -134,6 +135,9 @@ impl Tweak {
             Err(UiRefusal::NotOnThisPlatform)
          },
          Self::NativeTitlebar if os != "linux" => Err(UiRefusal::NotOnThisPlatform),
+         Self::RoleColors(_) if arch != "x86_64" || !matches!(os, "windows" | "linux") => {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
          Self::NoAnimationMessageFade if arch != "x86_64" => Err(UiRefusal::NotOnThisPlatform),
          Self::MiddleClickAutoscroll | Self::CtrlEnterSend if arch != "x86_64" && os != "macos" => {
             Err(UiRefusal::NotOnThisPlatform)
@@ -159,6 +163,25 @@ mod tests {
       Tweak,
       UiRefusal,
    };
+
+   #[test]
+   fn role_colors_require_a_supported_desktop() {
+      for name in [
+         "role-color-mentions",
+         "role-color-member-list",
+         "role-color-voice-users",
+         "role-color-reactors",
+         "role-color-poll-voters",
+      ] {
+         let tweak = name.parse::<Tweak>().unwrap();
+         for os in ["linux", "windows"] {
+            assert!(tweak.check_desktop((os, "x86_64")).is_ok());
+            assert!(tweak.check_desktop((os, "aarch64")).is_err());
+         }
+         assert!(tweak.check_desktop(("macos", "x86_64")).is_err());
+         assert!(MobileTweak::try_from(tweak).is_err());
+      }
+   }
 
    #[test]
    fn idle_timeout_is_windows_only_and_cannot_shorten_the_default() {

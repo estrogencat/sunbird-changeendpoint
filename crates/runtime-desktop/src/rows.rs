@@ -25,6 +25,10 @@ static LIVE: LazyLock<RwLock<BoundedCache<Seen>>> =
 
 // TapTap needs the author even when no plugin decorates messages.
 fn needs_message() -> bool {
+   #[cfg(x86_desktop)]
+   if crate::role_colors::reads_rows() {
+      return true;
+   }
    crate::double_click::active() || crate::accessories::active() || crate::members::HEADERS.active()
 }
 

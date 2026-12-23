@@ -33,6 +33,9 @@ scenario!(backspace_click_deletes_my_own_message, |app| {
    let mine = Message::new(900).in_channel(500).by(app.me());
    assert!(!app.click(&mine, HeldKeys::default()));
    assert!(!app.click(&Message::new(901).in_channel(500), BACKSPACE));
+   // A removed decoration can remain on screen until the next redraw.
+   assert!(!app.click_on(&mine, BACKSPACE, Some(u64::MAX)));
+   assert!(app.requests().is_empty());
    assert!(app.click(&mine, BACKSPACE));
    assert_eq!(app.requests(), [DELETE]);
 });

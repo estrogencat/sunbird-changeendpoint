@@ -458,7 +458,13 @@ fn evaluate(contribution: ContributionId, place: Place) -> Vec<Op> {
    // same context as the press.
    let action = matches!(
       target,
-      Some(Target::Action | Target::ActionTop | Target::ChannelAction | Target::ServerAction)
+      Some(
+         Target::Action
+            | Target::ActionTop
+            | Target::ChannelAction
+            | Target::ChannelActionTop
+            | Target::ServerAction
+      )
    );
    let context = if action {
       press_context(&place)

@@ -438,13 +438,11 @@ impl Patches {
       }
       for (id, (kind, _)) in created {
          if **kind == ViewKind::Sheet {
-            self
-               .anchors
-               .entry(Target::ChannelAction)
-               .or_default()
-               .insert(*id);
-            if let Some(parent) = self.place(Target::ChannelAction, *id, mine) {
-               touched.insert(parent);
+            for target in [Target::ChannelAction, Target::ChannelActionTop] {
+               self.anchors.entry(target).or_default().insert(*id);
+               if let Some(parent) = self.place(target, *id, mine) {
+                  touched.insert(parent);
+               }
             }
          }
       }

@@ -39,6 +39,11 @@ use crate::patches::{
       self,
       PatchTarget,
    },
+   targets::Target,
+   worker::{
+      Job,
+      queue,
+   },
 };
 
 /// The event hook and node watcher id, past any the JS side hands out.
@@ -62,6 +67,7 @@ pub fn set_clicks(on: bool) {
       ACTIVE.store(true, Ordering::Release);
    }
    CLICKS.store(on, Ordering::Release);
+   queue(Job::Refresh(Target::Mark));
 }
 
 /// Whether `event` may be a click on a message that a wasm plugin takes.
@@ -71,7 +77,7 @@ pub fn clicks(event: Key) -> bool {
 
 /// Whether a wasm plugin took the tap `event` on the row of `message`.
 pub fn clicked(event: Key, message: &str) -> bool {
-   clicks(event) && phoenix_runtime::wasm_message_click(message)
+   clicks(event) && phoenix_runtime::wasm_message_click(message, None)
 }
 
 pub fn set(on: bool) {
