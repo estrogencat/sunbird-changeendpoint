@@ -379,6 +379,36 @@ fn remap_type(chunk: &[u8], keys: &[usize], strings: u32) -> Result<Vec<u8>, Err
    Ok(out)
 }
 
+/// A copy of spec or type chunk `chunk` with empty entries added up to `count`.
+fn pad(chunk: &[u8], count: usize) -> Result<Vec<u8>, Error> {
+   let bytes = Bytes(chunk);
+   let header = usize::from(bytes.u16(2)?);
+   let old = bytes.u32(12)? as usize;
+   let is_type = kind(chunk) == RES_TABLE_TYPE;
+   let (width, fill) = match (is_type, bytes.u8(9)? & TYPE_OFFSET16 != 0) {
+      (true, true) => (2, 0xFF),
+      (true, false) => (4, 0xFF),
+      (false, _) => (4, 0),
+   };
+   let data = if is_type {
+      bytes.u32(16)? as usize
+   } else {
+      header + 4 * old
+   };
+   let start = (header + width * count).next_multiple_of(4);
+
+   let mut out = bytes.slice(0..header + width * old)?.to_vec();
+   out.resize(start, fill);
+   out.extend_from_slice(bytes.slice(data..chunk.len())?);
+   let size = le32(out.len())?;
+   out[4..8].copy_from_slice(&size);
+   out[12..16].copy_from_slice(&le32(count)?);
+   if is_type {
+      out[16..20].copy_from_slice(&le32(start)?);
+   }
+   Ok(out)
+}
+
 /// Merges the split tables into base's and, with `package`, renames the
 /// package, which `getIdentifier` looks resources up by.
 pub fn merge<'a>(
@@ -520,6 +550,34 @@ impl<'a> Merged<'a> {
       Ok(())
    }
 
+   /// Gives every chunk of a type the same number of entries. Android 7 rejects
+   /// the whole table when they differ, and splits often have fewer than base.
+   fn level(&mut self) -> Result<(), Error> {
+      let count = |chunk: &[u8]| -> Result<Option<(u8, usize)>, Error> {
+         let sparse = kind(chunk) == RES_TABLE_TYPE && Bytes(chunk).u8(9)? & TYPE_SPARSE != 0;
+         if sparse || !matches!(kind(chunk), RES_TABLE_TYPE | RES_TABLE_TYPE_SPEC) {
+            return Ok(None);
+         }
+         let id = type_id(chunk).ok_or(Error::Truncated)?;
+         Ok(Some((id, Bytes(chunk).u32(12)? as usize)))
+      };
+      let mut most = HashMap::new();
+      for chunk in &self.chunks {
+         if let Some((id, count)) = count(chunk)? {
+            let most = most.entry(id).or_insert(0);
+            *most = count.max(*most);
+         }
+      }
+      for chunk in &mut self.chunks {
+         if let Some((id, count)) = count(chunk)?
+            && count < most[&id]
+         {
+            *chunk = Cow::Owned(pad(chunk, most[&id])?);
+         }
+      }
+      Ok(())
+   }
+
    fn spec(&self, id: u8) -> Option<usize> {
       self
          .chunks
@@ -527,7 +585,8 @@ impl<'a> Merged<'a> {
          .position(|other| is(other, &[RES_TABLE_TYPE_SPEC], id))
    }
 
-   fn finish(self, package: Option<&str>) -> Result<Vec<u8>, Error> {
+   fn finish(mut self, package: Option<&str>) -> Result<Vec<u8>, Error> {
+      self.level()?;
       let keys = self.keys.build()?;
       let pool = self.pool.build()?;
       let mut header = self.header.to_vec();
@@ -567,5 +626,32 @@ impl<'a> Merged<'a> {
          out.extend_from_slice(chunk);
       }
       Ok(out)
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn padded_type_keeps_its_entries() {
+      let mut chunk = vec![0; 20];
+      chunk[..2].copy_from_slice(&RES_TABLE_TYPE.to_le_bytes());
+      chunk[2] = 20;
+      chunk[8] = 1;
+      chunk[12] = 1;
+      chunk[16] = 24;
+      chunk.extend_from_slice(&0u32.to_le_bytes());
+      chunk.extend_from_slice(b"entry...");
+      chunk[4] = 32;
+
+      let padded = pad(&chunk, 3).unwrap();
+      let bytes = Bytes(&padded);
+      assert_eq!(bytes.u32(4).unwrap() as usize, padded.len());
+      assert_eq!(bytes.u32(12).unwrap(), 3);
+      assert_eq!(bytes.u32(20).unwrap(), 0);
+      assert_eq!(bytes.u32(24).unwrap(), 0xFFFF_FFFF);
+      assert_eq!(bytes.u32(28).unwrap(), 0xFFFF_FFFF);
+      assert_eq!(&padded[bytes.u32(16).unwrap() as usize..], b"entry...");
    }
 }
