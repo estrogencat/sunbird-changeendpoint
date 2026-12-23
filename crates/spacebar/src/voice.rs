@@ -80,6 +80,15 @@ const NOTABLE_LOSS: f32 = 0.02;
 const HIGH_LOSS: f32 = 0.1;
 /// The room for video on the way to the server until it is measured.
 const FIRST_ROOM: Bitrate = Bitrate::kbps(2500);
+/// The least room to go by. A phone's Wi-Fi hiccups look like a full link, and
+/// the estimate then falls below what is being sent, which a camera that just
+/// came on can't climb back from.
+const LEAST_ROOM: Bitrate = FIRST_ROOM;
+/// The least on a link that keeps losing what we send.
+const LEAST_LOSSY_ROOM: Bitrate = Bitrate::kbps(400);
+/// How many checks in a row both of the server's reports have to say so. Each
+/// claims loss on its own at times when everything arrived.
+const LOSSY_CHECKS: u8 = 3;
 /// Phoenix sends no video past this.
 const MOST_ROOM: Bitrate = Bitrate::mbps(10);
 const TAG_LEN: usize = 16;
@@ -525,6 +534,13 @@ struct Media {
    /// When the server was told about it.
    video_told: Option<Instant>,
    room: Room,
+   /// The part of what we sent that the transport-wide reports say never
+   /// arrived.
+   missing: f32,
+   /// Checks in a row that both reports called lossy.
+   lossy: u8,
+   /// The last room logged, in kbps.
+   room_noted: u64,
    last_keyframe: Option<Instant>,
    fir_seq: u8,
    announce_at: Vec<Instant>,
@@ -563,6 +579,9 @@ impl Media {
          video_flows: false,
          video_told: None,
          room: Room::Unknown,
+         missing: 0.0,
+         lossy: 0,
+         room_noted: 0,
          last_keyframe: None,
          fir_seq: 0,
          announce_at: Vec::new(),
@@ -648,6 +667,7 @@ impl Media {
       let mut failed = None;
       let mut room = None;
       let mut lost = None;
+      let mut missing = None;
       {
          let Some(webrtc) = self.webrtc.as_mut() else {
             return;
@@ -670,6 +690,7 @@ impl Media {
                Ok(Output::Event(Event::MediaEgressStats(stats))) if Some(stats.mid) == video_mid => {
                   lost = Some(stats.loss.unwrap_or(0.0));
                },
+               Ok(Output::Event(Event::PeerStats(stats))) => missing = stats.egress_loss_fraction,
                Ok(Output::Event(Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }))) => {
                   room = Some(estimate);
                },
@@ -694,10 +715,16 @@ impl Media {
       for packet in packets {
          self.play(&packet);
       }
+      if let Some(missing) = missing {
+         self.missing = missing;
+      }
       match (self.room, room) {
          // the estimate it starts with says nothing.
          (Room::Unknown, Some(FIRST_ROOM)) => {},
-         (Room::Unknown | Room::Reported(_), Some(room)) => self.set_room(Room::Reported(room), room),
+         (Room::Unknown | Room::Reported(_), Some(estimate)) => {
+            let room = room_reported(estimate, self.lossy >= LOSSY_CHECKS);
+            self.set_room(Room::Reported(room), room);
+         },
          _ => {},
       }
       if let Some(lost) = lost {
@@ -723,11 +750,21 @@ impl Media {
 
    fn set_room(&mut self, room: Room, bitrate: Bitrate) {
       self.room = room;
+      let (now, noted) = (bitrate.as_u64() / 1000, self.room_noted);
+      if now * 2 <= noted || now >= noted * 2 {
+         self.room_noted = now;
+         log::info!("voice: room for {now} kbps");
+      }
       self.feedback.set_room(Some(bitrate.as_u64()));
    }
 
    /// Without reports from the server, looks for its room by the loss.
    fn check_room(&mut self, lost: f32) {
+      self.lossy = if lost.min(self.missing) >= HIGH_LOSS {
+         self.lossy.saturating_add(1)
+      } else {
+         0
+      };
       let told = self.video_told.filter(|_| self.video == VideoState::On);
       let late = told.is_some_and(|at| at.elapsed() >= REPORT_WAIT);
       if matches!(self.room, Room::Unknown) && late {
@@ -1321,6 +1358,11 @@ fn offered_ssrc(sdp: &str) -> Option<u32> {
       .and_then(|ssrc| ssrc.trim().parse().ok())
 }
 
+/// The room to go by when the server's reports come to `estimate`.
+fn room_reported(estimate: Bitrate, lossy: bool) -> Bitrate {
+   estimate.max(if lossy { LEAST_LOSSY_ROOM } else { LEAST_ROOM })
+}
+
 /// The room a link seems to have after losing this much of our video.
 fn room_after(room: Bitrate, lost: f32) -> Bitrate {
    if lost > HIGH_LOSS {
@@ -1768,6 +1810,24 @@ mod tests {
       let sdp = "v=0\r\nm=audio 9 X 111\r\na=ice-ufrag:a\r\na=mid:0\r\na=extmap:3 twcc\r\n\
          m=video 9 X 101\r\na=ice-ufrag:a\r\na=extmap:3 twcc\r\na=rtpmap:101 H264/90000\r\na=ssrc:1 cname:x\r\n";
       assert_eq!(short_offer(sdp), "a=ice-ufrag:a\na=extmap:3 twcc\na=rtpmap:101 H264/90000");
+   }
+
+   #[test]
+   fn a_low_estimate_only_counts_with_loss() {
+      assert_eq!(room_reported(Bitrate::kbps(47), false), LEAST_ROOM);
+      assert_eq!(room_reported(Bitrate::kbps(47), true), LEAST_LOSSY_ROOM);
+      assert_eq!(room_reported(Bitrate::kbps(900), true), Bitrate::kbps(900));
+      assert_eq!(room_reported(MOST_ROOM, false), MOST_ROOM);
+   }
+
+   #[test]
+   fn only_both_reports_together_mean_loss() {
+      let mut media = media(Nowhere(Arc::default()));
+      for (lost, missing, lossy) in [(0.4, 0.0, 0), (0.0, 0.3, 0), (0.4, 0.3, 1), (0.4, 0.3, 2), (0.0, 0.3, 0)] {
+         media.missing = missing;
+         media.check_room(lost);
+         assert_eq!(media.lossy, lossy);
+      }
    }
 
    #[test]
