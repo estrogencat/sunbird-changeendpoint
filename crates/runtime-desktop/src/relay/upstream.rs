@@ -417,14 +417,65 @@ impl Socket {
          4000
       };
       let reason = &reason[..reason.len().min(123)];
-      // SAFETY: `reason` is valid for its length.
-      unsafe {
+      // WinHTTP refuses an empty reason unless its pointer is null.
+      let text = if reason.is_empty() { ptr::null() } else { reason.as_ptr() };
+      // SAFETY: `text` is null or valid for the reason's length.
+      let result = unsafe {
          WinHttpWebSocketShutdown(
             self.handle.0,
             code,
-            reason.as_ptr().cast(),
+            text.cast(),
             u32::try_from(reason.len()).unwrap_or(0),
-         );
+         )
+      };
+      if result != 0 {
+         log::debug!("relay: close upstream: {}", code_error(result, "WinHttpWebSocketShutdown"));
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use std::{
+      io::{BufRead, BufReader, Write},
+      net::TcpListener,
+      sync::{Arc, Mutex},
+      thread,
+   };
+
+   use super::{super::wire, Message, Socket};
+
+   #[test]
+   fn shutdown_tells_the_server() {
+      let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+      let port = listener.local_addr().expect("address").port();
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().expect("connection");
+         let mut reader = BufReader::new(stream.try_clone().expect("stream"));
+         let mut accept = String::new();
+         loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("header");
+            if let Some((name, value)) = line.split_once(':')
+               && name.eq_ignore_ascii_case("sec-websocket-key")
+            {
+               accept = wire::accept_key(value.trim());
+            }
+            if line.trim().is_empty() {
+               break;
+            }
+         }
+         write!(
+            stream,
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+         )
+         .expect("upgrade");
+         wire::read_message(&mut reader, &Arc::new(Mutex::new(stream)))
+      });
+      let socket = Socket::connect(&format!("ws://127.0.0.1:{port}/"), &[]).expect("websocket");
+      socket.shutdown(1000, b"");
+      drop(socket);
+      let message = server.join().expect("server").expect("a close, not a dropped connection");
+      assert!(matches!(message, Message::Close(1000, _)));
    }
 }

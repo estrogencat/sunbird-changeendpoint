@@ -51,19 +51,19 @@ impl Sockets for Pair {
 /// websocket upgrade.
 pub fn bridge(
    reader: &mut BufReader<TcpStream>,
-   phoenix: Writer,
+   phoenix: &Writer,
    host: &str,
    headers: &[(String, String)],
 ) -> io::Result<()> {
    let Some(host) = voice::host_of(host) else {
-      wire::close(&phoenix, 4000, b"bad voice address");
+      wire::close(phoenix, 4000, b"bad voice address");
       return Ok(());
    };
    log::info!("voice: connecting to {host}");
    let server = match Socket::connect(&voice::voice_url(host), headers) {
       Ok(socket) => Arc::new(socket),
       Err(err) => {
-         wire::close(&phoenix, 4015, b"voice server unreachable");
+         wire::close(phoenix, 4015, b"voice server unreachable");
          return Err(err);
       },
    };
@@ -76,7 +76,7 @@ pub fn bridge(
       move || from_server(&call, &server)
    })?;
    while !call.ended() {
-      match wire::read_message(reader, &phoenix) {
+      match wire::read_message(reader, phoenix) {
          Ok(Message::Text(bytes)) => call.phoenix_sent(&bytes),
          Ok(Message::Binary(_)) => {},
          Ok(Message::Close(code, _)) => call.phoenix_left(&format!("Phoenix closed {code}")),

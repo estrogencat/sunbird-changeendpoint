@@ -702,7 +702,7 @@ mod tests {
       assert_eq!(out["d"]["relationships"][0]["stranger_request"], false);
       assert_eq!(out["d"]["relationships"][0]["user_ignored"], false);
       let recipients = &out["d"]["private_channels"][0]["recipients"];
-      let derived = (0x0123_4567_89ab_cde_u64 | 1 << 60).to_string();
+      let derived = (0x0012_3456_789a_bcde_u64 | 1 << 60).to_string();
       assert_eq!(recipients[0]["avatar_decoration_data"]["sku_id"], derived);
       assert_eq!(recipients[1]["avatar_decoration_data"]["sku_id"], "1144058844004233369");
       let friend = br#"{"t":"RELATIONSHIP_ADD","s":2,"op":0,"d":{"id":"2","type":1,"is_spam_request":false}}"#;

@@ -1,6 +1,8 @@
 //! Transport-wide feedback (RTPFB 15) for Phoenix's video. Phoenix only raises
 //! its bitrate when told how its packets arrived, and the voice server's
-//! feedback ends at the bridge, so the bridge reports arrivals itself.
+//! feedback ends at the bridge, so the bridge reports arrivals itself. The way
+//! to the bridge never fills up, so the arrivals are those of a link with as
+//! much room as the way from there to the server.
 
 use std::{
    collections::BTreeMap,
@@ -12,6 +14,8 @@ const INTERVAL: Duration = Duration::from_millis(50);
 /// end.
 const MAX_PENDING: usize = 4096;
 const MAX_STATUS: u64 = 1024;
+/// How far behind the link may fall before it loses packets.
+const MAX_QUEUE: Duration = Duration::from_millis(300);
 const RTPFB: u8 = 205;
 const TRANSPORT_FEEDBACK: u8 = 15;
 const TICK_US: i64 = 250;
@@ -20,6 +24,10 @@ const REFERENCE_US: i64 = 64_000;
 pub struct Feedback {
    epoch: Instant,
    arrivals: BTreeMap<u64, Instant>,
+   /// The link's room in bits a second, once known.
+   room: Option<u64>,
+   /// When the link is done with what it has.
+   busy_until: Option<Instant>,
    next: Option<u64>,
    max: Option<u64>,
    count: u8,
@@ -31,6 +39,8 @@ impl Feedback {
       Self {
          epoch,
          arrivals: BTreeMap::new(),
+         room: None,
+         busy_until: None,
          next: None,
          max: None,
          count: 0,
@@ -38,19 +48,40 @@ impl Feedback {
       }
    }
 
-   pub fn record(&mut self, seq: u16, at: Instant) {
+   pub const fn set_room(&mut self, room: Option<u64>) {
+      self.room = room;
+   }
+
+   /// Notes a packet of `len` bytes.
+   pub fn record(&mut self, seq: u16, len: usize, at: Instant) {
       let seq = extend(self.max, seq);
       if self.next.is_some_and(|next| seq < next) || self.arrivals.len() >= MAX_PENDING {
          return;
       }
       self.next.get_or_insert(seq);
       self.max = Some(self.max.map_or(seq, |max| max.max(seq)));
-      self.arrivals.insert(seq, at);
+      if let Some(arrival) = self.through_link(len, at) {
+         self.arrivals.insert(seq, arrival);
+      }
+   }
+
+   /// When the link is done with a packet that reaches it `at`, or `None` when
+   /// it has no space for it.
+   fn through_link(&mut self, len: usize, at: Instant) -> Option<Instant> {
+      let start = self.busy_until.map_or(at, |busy| busy.max(at));
+      if start - at > MAX_QUEUE {
+         return None;
+      }
+      let took = self.room.map_or(Duration::ZERO, |room| {
+         Duration::from_micros(len as u64 * 8_000_000 / room.max(1))
+      });
+      self.busy_until = Some(start + took);
+      self.busy_until
    }
 
    pub fn due(&self) -> Option<Instant> {
       let first = *self.arrivals.values().next()?;
-      Some(self.last_sent.map_or(first, |at| at + INTERVAL))
+      Some(self.last_sent.map_or(first, |at| first.max(at + INTERVAL)))
    }
 
    /// The next report from `sender` about `media`, covering every arrival
@@ -59,7 +90,8 @@ impl Feedback {
       let (&first, &first_at) = self.arrivals.iter().next()?;
       let next = self.next.unwrap_or(first);
       let base = if first - next >= MAX_STATUS { first } else { next };
-      let end = self.max?.min(base + MAX_STATUS - 1);
+      let arrived = self.arrivals.iter().rev().find(|(_, at)| **at <= now).map(|(&seq, _)| seq)?;
+      let end = arrived.min(base + MAX_STATUS - 1);
       let micros = |at: Instant| {
          i64::try_from(at.saturating_duration_since(self.epoch).as_micros()).unwrap_or(i64::MAX)
       };
@@ -131,10 +163,11 @@ mod tests {
       let epoch = Instant::now();
       let mut feedback = Feedback::new(epoch);
       assert!(feedback.due().is_none());
-      feedback.record(65534, epoch + Duration::from_millis(100));
-      feedback.record(1, epoch + Duration::from_millis(101));
+      feedback.record(65534, 1000, epoch + Duration::from_millis(100));
+      feedback.record(1, 1000, epoch + Duration::from_millis(101));
       assert_eq!(feedback.due(), Some(epoch + Duration::from_millis(100)));
-      let packet = feedback.build(7, 9, epoch).expect("report");
+      assert!(feedback.build(7, 9, epoch).is_none());
+      let packet = feedback.build(7, 9, epoch + Duration::from_millis(101)).expect("report");
       assert_eq!(packet.len() % 4, 0);
       assert_eq!(usize::from(u16::from_be_bytes([packet[2], packet[3]])), packet.len() / 4 - 1);
       assert_eq!(packet[1], RTPFB);
@@ -143,7 +176,24 @@ mod tests {
       assert_eq!(&packet[20..22], &[0xD0, 0x40]);
       assert_eq!(&packet[22..24], &[144, 4]);
       assert!(feedback.due().is_none());
-      feedback.record(65535, epoch);
+      feedback.record(65535, 1000, epoch);
       assert!(feedback.due().is_none());
+   }
+
+   #[test]
+   fn a_full_link_delays_and_then_loses() {
+      let epoch = Instant::now();
+      let mut feedback = Feedback::new(epoch);
+      feedback.set_room(Some(800_000));
+      for seq in 0..100 {
+         feedback.record(seq, 1000, epoch);
+      }
+      let arrivals: Vec<Duration> = feedback.arrivals.values().map(|&at| at - epoch).collect();
+      assert_eq!(arrivals[..2], [Duration::from_millis(10), Duration::from_millis(20)]);
+      assert_eq!(arrivals.len(), 31);
+      assert_eq!(feedback.due(), Some(epoch + Duration::from_millis(10)));
+      feedback.set_room(None);
+      feedback.record(100, 1000, epoch + Duration::from_secs(1));
+      assert_eq!(feedback.arrivals.values().next_back(), Some(&(epoch + Duration::from_secs(1))));
    }
 }

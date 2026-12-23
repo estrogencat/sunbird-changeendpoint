@@ -239,7 +239,7 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
    };
    let writer: Writer = Arc::new(Mutex::new(stream));
    if let Some(host) = upgrade.path.strip_prefix("/r/") {
-      return voice::bridge(&mut reader, writer, host, &upgrade.headers);
+      return voice::bridge(&mut reader, &writer, host, &upgrade.headers);
    }
    let mut pending = Vec::new();
    let token = loop {

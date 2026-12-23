@@ -10,7 +10,7 @@
 mod feedback;
 
 use std::{
-   collections::HashSet,
+   collections::{HashMap, HashSet},
    io,
    net::{SocketAddr, ToSocketAddrs, UdpSocket},
    sync::{
@@ -29,6 +29,7 @@ use aes_gcm::{
 use serde_json::{Value, json};
 use str0m::{
    Candidate, Event, IceConnectionState, Input, Output, Rtc,
+   bwe::{Bitrate, BweKind},
    change::{SdpAnswer, SdpPendingOffer},
    media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt},
    net::{Protocol, Receive},
@@ -68,12 +69,19 @@ const MAX_RTT_MS: u64 = 10_000;
 /// Browsers keep sending Opus frames this small while silent (DTX), and
 /// Phoenix shows anyone it gets audio from as speaking.
 const SILENCE_LEN: usize = 3;
-/// The server sets viewers up when it hears of our video and gives up on them
-/// 5 seconds later without a packet, which a slow camera takes longer for. So
-/// it only hears once there is one, or after this long without any.
-const VIDEO_WAIT: Duration = Duration::from_secs(10);
 /// How long the server gets to expect our video before it comes.
 const VIDEO_LEAD: Duration = Duration::from_millis(300);
+const STATS_EVERY: Duration = Duration::from_secs(2);
+/// How long the server gets to report on our video.
+const REPORT_WAIT: Duration = Duration::from_secs(5);
+/// Below this much loss there is room for more.
+const NOTABLE_LOSS: f32 = 0.02;
+/// Above this much there is too little.
+const HIGH_LOSS: f32 = 0.1;
+/// The room for video on the way to the server until it is measured.
+const FIRST_ROOM: Bitrate = Bitrate::kbps(2500);
+/// Phoenix sends no video past this.
+const MOST_ROOM: Bitrate = Bitrate::mbps(10);
 const TAG_LEN: usize = 16;
 const NONCE_TAIL: usize = 4;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -116,6 +124,7 @@ enum Work {
    Answer(Value),
    Video(Value),
    Remote(Value),
+   Left(Value),
    Announce(Duration),
    Stop,
 }
@@ -370,6 +379,9 @@ fn from_server(shared: &Arc<Shared>, heartbeat: &Arc<AtomicU64>, text: &[u8]) {
       12 => {
          let _ = shared.work.send(Work::Remote(frame.d));
       },
+      13 => {
+         let _ = shared.work.send(Work::Left(frame.d));
+      },
       11 => {
          for delay in [500, 2000] {
             let _ = shared.work.send(Work::Announce(Duration::from_millis(delay)));
@@ -444,6 +456,25 @@ enum VideoState {
    Off,
 }
 
+/// The room for our media on the way to the server.
+#[derive(Clone, Copy)]
+enum Room {
+   Unknown,
+   /// Measured from the server's reports.
+   Reported(Bitrate),
+   /// Found by the loss alone, from a server that never reports.
+   ByLoss(Bitrate),
+}
+
+impl Room {
+   fn kbps(self) -> u64 {
+      match self {
+         Self::Unknown => 0,
+         Self::Reported(room) | Self::ByLoss(room) => room.as_u64() / 1000,
+      }
+   }
+}
+
 struct Webrtc {
    rtc: Rtc,
    socket: UdpSocket,
@@ -452,6 +483,15 @@ struct Webrtc {
    pending: Option<SdpPendingOffer>,
    offer: String,
    connected: bool,
+   /// Whether viewers stay on the SSRC they first got.
+   keeps_tracks: bool,
+}
+
+/// Someone else in the call.
+struct Person {
+   audio: u32,
+   /// Earlier connections of theirs the server hasn't noticed are gone.
+   stale: u32,
 }
 
 struct Media {
@@ -469,17 +509,22 @@ struct Media {
    sent: u64,
    published: bool,
    speakers: HashSet<u32>,
+   people: HashMap<String, Person>,
+   /// Streams named before the call connected. Phoenix ignores those, and the
+   /// server names each only once.
+   early: Vec<Value>,
    /// Phoenix's last video state, with its own SSRCs.
    outgoing: Option<Value>,
    phoenix_video: u32,
    our_video: (u32, u32),
    video: VideoState,
-   /// When Phoenix turned its video on.
-   video_since: Option<Instant>,
-   /// Whether a packet of it came since.
+   /// Whether a packet of Phoenix's video came since it turned on. Pion holds
+   /// up the whole server for 5 seconds per viewer when it hears of video that
+   /// never comes, so it only hears once there is some.
    video_flows: bool,
    /// When the server was told about it.
    video_told: Option<Instant>,
+   room: Room,
    last_keyframe: Option<Instant>,
    fir_seq: u8,
    announce_at: Vec<Instant>,
@@ -492,6 +537,8 @@ impl Media {
    fn new(shared: Arc<Shared>, phoenix_udp: UdpSocket, host: String) -> Self {
       let mut key = [0u8; 32];
       OsRng.fill_bytes(&mut key);
+      let mut feedback = Feedback::new(Instant::now());
+      feedback.set_room(Some(FIRST_ROOM.as_u64()));
       Self {
          shared,
          phoenix_udp,
@@ -507,18 +554,20 @@ impl Media {
          sent: 0,
          published: false,
          speakers: HashSet::new(),
+         people: HashMap::new(),
+         early: Vec::new(),
          outgoing: None,
          phoenix_video: 0,
          our_video: (0, 0),
          video: VideoState::Never,
-         video_since: None,
          video_flows: false,
          video_told: None,
+         room: Room::Unknown,
          last_keyframe: None,
          fir_seq: 0,
          announce_at: Vec::new(),
          next_timeout: None,
-         feedback: Feedback::new(Instant::now()),
+         feedback,
          echoes: Vec::new(),
       }
    }
@@ -542,7 +591,8 @@ impl Media {
             Ok(Work::Phoenix(packet, from)) => self.phoenix_packet(&packet, from),
             Ok(Work::Server(packet, source, destination)) => self.server_packet(&packet, source, destination),
             Ok(Work::Video(d)) => self.outgoing_video(d),
-            Ok(Work::Remote(d)) => self.remote_video(&d),
+            Ok(Work::Remote(d)) => self.stream_named(d),
+            Ok(Work::Left(d)) => self.left(&d),
             Ok(Work::Select(select)) => {
                if let Err(err) = self.start(&select) {
                   log::warn!("voice: could not start WebRTC: {err}");
@@ -596,6 +646,8 @@ impl Media {
       let mut connected = false;
       let mut keyframe = false;
       let mut failed = None;
+      let mut room = None;
+      let mut lost = None;
       {
          let Some(webrtc) = self.webrtc.as_mut() else {
             return;
@@ -614,6 +666,12 @@ impl Media {
                Ok(Output::Event(Event::Connected)) => connected = true,
                Ok(Output::Event(Event::KeyframeRequest(request))) => {
                   keyframe |= Some(request.mid) == video_mid;
+               },
+               Ok(Output::Event(Event::MediaEgressStats(stats))) if Some(stats.mid) == video_mid => {
+                  lost = Some(stats.loss.unwrap_or(0.0));
+               },
+               Ok(Output::Event(Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }))) => {
+                  room = Some(estimate);
                },
                Ok(Output::Event(Event::IceConnectionStateChange(IceConnectionState::Disconnected))) => {
                   failed = Some("the voice connection dropped");
@@ -636,11 +694,23 @@ impl Media {
       for packet in packets {
          self.play(&packet);
       }
+      match (self.room, room) {
+         // the estimate it starts with says nothing.
+         (Room::Unknown, Some(FIRST_ROOM)) => {},
+         (Room::Unknown | Room::Reported(_), Some(room)) => self.set_room(Room::Reported(room), room),
+         _ => {},
+      }
+      if let Some(lost) = lost {
+         self.check_room(lost);
+      }
       if keyframe {
          self.ask_phoenix_for_keyframe();
       }
       if connected {
          log::info!("voice: connected to {}", self.host);
+         for d in std::mem::take(&mut self.early) {
+            self.remote_video(&d);
+         }
          let now = Instant::now();
          for delay in [1500, 4000, 9000] {
             self.announce_at.push(now + Duration::from_millis(delay));
@@ -648,6 +718,36 @@ impl Media {
       }
       if let Some(reason) = failed {
          self.shared.close(4000, reason);
+      }
+   }
+
+   fn set_room(&mut self, room: Room, bitrate: Bitrate) {
+      self.room = room;
+      self.feedback.set_room(Some(bitrate.as_u64()));
+   }
+
+   /// Without reports from the server, looks for its room by the loss.
+   fn check_room(&mut self, lost: f32) {
+      let told = self.video_told.filter(|_| self.video == VideoState::On);
+      let late = told.is_some_and(|at| at.elapsed() >= REPORT_WAIT);
+      if matches!(self.room, Room::Unknown) && late {
+         log::info!("voice: the server doesn't say how our video arrives");
+         self.set_room(Room::ByLoss(FIRST_ROOM), FIRST_ROOM);
+         self.mutate(|rtc| {
+            rtc.bwe().reset(MOST_ROOM);
+            Ok(())
+         });
+      }
+      if let (Room::ByLoss(room), Some(_)) = (self.room, told) {
+         let room = room_after(room, lost);
+         self.set_room(Room::ByLoss(room), room);
+      }
+      if lost >= NOTABLE_LOSS {
+         log::info!(
+            "voice: {:.0}% of our video got lost on the way, with room for {} kbps",
+            lost * 100.0,
+            self.room.kbps()
+         );
       }
    }
 
@@ -664,6 +764,9 @@ impl Media {
       let now = Instant::now();
       let mut config = Rtc::builder()
          .set_rtp_mode(true)
+         .set_stats_interval(Some(STATS_EVERY))
+         .enable_bwe(Some(FIRST_ROOM))
+         .set_bwe_smoothing(false)
          .clear_codecs()
          .enable_opus(true, false)
          .set_crypto_provider(Arc::new(str0m_rust_crypto::default_provider()));
@@ -709,15 +812,17 @@ impl Media {
          pending: Some(pending),
          offer: sdp.clone(),
          connected: false,
+         keeps_tracks: false,
       });
       self.drain();
+      let offer = short_offer(&sdp);
       let id = rtc_connection_id.map_or_else(|| format!("{:032x}", OsRng.next_u64()), str::to_owned);
       self.shared.to_server(
          1,
          &json!({
             "protocol": "webrtc",
-            "data": sdp,
-            "sdp": sdp,
+            "data": offer,
+            "sdp": offer,
             "codecs": codecs,
             "rtc_connection_id": id,
          }),
@@ -729,6 +834,7 @@ impl Media {
       let webrtc = self.webrtc.as_mut().ok_or("no offer was made")?;
       let pending = webrtc.pending.take().ok_or("already answered")?;
       let compact = d.get("sdp").and_then(Value::as_str).unwrap_or_default();
+      webrtc.keeps_tracks = keeps_tracks(compact);
       let sdp = answer_sdp(compact, &webrtc.offer, webrtc.mid, webrtc.video);
       let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|err| err.to_string())?;
       webrtc.rtc.sdp_api().accept_answer(pending, answer).map_err(|err| err.to_string())?;
@@ -833,7 +939,7 @@ impl Media {
          return;
       };
       if let Some(seq) = transport_seq {
-         self.feedback.record(seq, Instant::now());
+         self.feedback.record(seq, packet.len(), Instant::now());
       }
       if payload.is_empty() {
          return;
@@ -957,15 +1063,20 @@ impl Media {
       let on = self.phoenix_video != 0 && streams_active(&d);
       self.outgoing = Some(d);
       let turning_on = on && before != VideoState::On;
-      if turning_on && before == VideoState::Off {
+      let keeps_tracks = self.webrtc.as_ref().is_some_and(|webrtc| webrtc.keeps_tracks);
+      if turning_on && before == VideoState::Off && !keeps_tracks {
          self.fresh_video_ssrc();
       }
       if turning_on {
-         let now = Instant::now();
-         self.video_since = Some(now);
          self.video_flows = false;
          self.video_told = None;
-         self.announce_at.push(now + VIDEO_WAIT);
+      }
+      if on != (before == VideoState::On) {
+         let wanted = if on { MOST_ROOM } else { Bitrate::ZERO };
+         self.mutate(|rtc| {
+            rtc.bwe().set_bitrate(Bitrate::ZERO, wanted);
+            Ok(())
+         });
       }
       if on {
          self.video = VideoState::On;
@@ -975,13 +1086,19 @@ impl Media {
       if !self.published || !self.webrtc.as_ref().is_some_and(|webrtc| webrtc.connected) {
          return;
       }
-      let ours = self.shared.our_ssrc.load(Ordering::Relaxed);
-      self.tell_media_state(ours, !turning_on);
+      let audio = if self.silent() { 0 } else { self.shared.our_ssrc.load(Ordering::Relaxed) };
+      self.tell_media_state(audio, !turning_on);
+   }
+
+   /// Whether nothing of ours has come from Phoenix yet.
+   const fn silent(&self) -> bool {
+      self.sent == 0 && !self.video_flows
    }
 
    /// Medooze rebuilds each viewer's copy of a republished track with the same
    /// SSRC and restarted sequence numbers, which SRTP then drops as replays
-   /// until everyone rejoins, so every restart of our video gets a new SSRC.
+   /// until everyone rejoins, so every restart of our video gets a new SSRC
+   /// there.
    fn fresh_video_ssrc(&mut self) {
       let Some(mid) = self.webrtc.as_ref().and_then(|webrtc| webrtc.video).map(|(mid, _)| mid) else {
          return;
@@ -1029,8 +1146,7 @@ impl Media {
    /// before, and a Go Live connection starts out with it on, so turning video
    /// on sends it off first.
    fn media_state(&self, audio: u32, video_on: bool) -> Value {
-      let comes = self.video_flows || self.video_since.is_some_and(|at| at.elapsed() >= VIDEO_WAIT);
-      let (video, rtx) = if !video_on || !comes || self.video != VideoState::On {
+      let (video, rtx) = if !video_on || !self.video_flows || self.video != VideoState::On {
          (0, 0)
       } else {
          self.our_video
@@ -1056,11 +1172,20 @@ impl Media {
       json!({ "audio_ssrc": audio, "video_ssrc": video, "rtx_ssrc": rtx, "streams": streams })
    }
 
+   fn stream_named(&mut self, d: Value) {
+      if self.webrtc.as_ref().is_some_and(|webrtc| webrtc.connected) {
+         self.remote_video(&d);
+      } else if self.early.len() < MAX_SPEAKERS {
+         self.early.push(d);
+      }
+   }
+
    /// Someone else's streams, which str0m has to expect before it lets their
    /// packets through.
    fn remote_video(&mut self, d: &Value) {
       if let Some(audio) = ssrc_field(d, "audio_ssrc") {
          self.learn_speaker(audio);
+         self.note_person(d, audio);
       }
       let mid = self.webrtc.as_ref().and_then(|webrtc| webrtc.video).map(|(mid, _)| mid);
       if let (Some(mid), Some(video)) = (mid, ssrc_field(d, "video_ssrc"))
@@ -1074,6 +1199,35 @@ impl Media {
          });
       }
       self.shared.to_phoenix(12, d);
+   }
+
+   /// Someone with new audio who never left came back before the server
+   /// noticed their old connection was gone.
+   fn note_person(&mut self, d: &Value, audio: u32) {
+      let Some(id) = d.get("user_id").and_then(Value::as_str) else {
+         return;
+      };
+      if let Some(person) = self.people.get_mut(id) {
+         if person.audio != audio {
+            person.audio = audio;
+            person.stale += 1;
+         }
+      } else if self.people.len() < MAX_SPEAKERS {
+         self.people.insert(id.to_owned(), Person { audio, stale: 0 });
+      }
+   }
+
+   /// The server announces the end of an old connection as if the person left,
+   /// and Phoenix would stop playing the new one.
+   fn left(&mut self, d: &Value) {
+      if let Some(id) = d.get("user_id").and_then(Value::as_str) {
+         if let Some(person) = self.people.get_mut(id).filter(|person| person.stale > 0) {
+            person.stale -= 1;
+            return;
+         }
+         self.people.remove(id);
+      }
+      self.shared.to_phoenix(13, d);
    }
 
    fn play(&mut self, packet: &RtpPacket) {
@@ -1105,8 +1259,8 @@ impl Media {
       let _ = self.phoenix_udp.send_to(&sealed, to);
    }
 
-   /// Tells the server about our audio once Phoenix is sending, first with no
-   /// stream and then with ours, which the server needs before it forwards it.
+   /// Tells the server that we send nothing, which it otherwise waits for, and
+   /// then about our audio and video once Phoenix sends some.
    fn announce(&mut self) {
       if self.shared.closed.load(Ordering::Acquire)
          || !self.webrtc.as_ref().is_some_and(|webrtc| webrtc.connected)
@@ -1117,18 +1271,15 @@ impl Media {
       if ours == 0 {
          return;
       }
-      if self.sent == 0 && self.phoenix_video == 0 {
-         self.announce_at.push(Instant::now() + Duration::from_millis(500));
-         return;
-      }
-      let audio = if self.published {
-         ours
-      } else {
+      if !self.published {
          self.published = true;
          self.announce_at.push(Instant::now() + Duration::from_millis(400));
-         0
-      };
-      self.tell_media_state(audio, audio != 0);
+         self.tell_media_state(0, false);
+      } else if self.silent() {
+         self.announce_at.push(Instant::now() + Duration::from_millis(500));
+      } else {
+         self.tell_media_state(ours, true);
+      }
    }
 }
 
@@ -1150,6 +1301,17 @@ fn ssrc_field(d: &Value, name: &str) -> Option<u32> {
       .filter(|&ssrc| ssrc != 0)
 }
 
+/// Whether the voice server behind this answer is pion, which keeps forwarding
+/// a track that stopped and started again but never tells viewers about a new
+/// SSRC. Only pion numbers its candidates, the others always say 1.
+fn keeps_tracks(answer: &str) -> bool {
+   answer
+      .lines()
+      .find_map(|line| line.trim().strip_prefix("a=candidate:"))
+      .and_then(|candidate| candidate.split(' ').next())
+      .is_some_and(|foundation| foundation != "1")
+}
+
 /// The SSRC our offer announces, which str0m only sets up a stream for once
 /// the answer is in.
 fn offered_ssrc(sdp: &str) -> Option<u32> {
@@ -1157,6 +1319,31 @@ fn offered_ssrc(sdp: &str) -> Option<u32> {
       .find_map(|line| line.strip_prefix("a=ssrc:"))
       .and_then(|rest| rest.split(' ').next())
       .and_then(|ssrc| ssrc.trim().parse().ok())
+}
+
+/// The room a link seems to have after losing this much of our video.
+fn room_after(room: Bitrate, lost: f32) -> Bitrate {
+   if lost > HIGH_LOSS {
+      (room * f64::from(1.0 - lost / 2.0)).max(FIRST_ROOM * 0.2)
+   } else if lost < NOTABLE_LOSS {
+      (room * 1.08).min(MOST_ROOM)
+   } else {
+      room
+   }
+}
+
+/// The offer the way Discord's web client writes it. Medooze reads the header
+/// extensions of a whole one as none, and then never reports arrivals.
+fn short_offer(sdp: &str) -> String {
+   let kept = ["ice-ufrag:", "ice-pwd:", "ice-options:", "fingerprint:", "setup:", "extmap:", "rtpmap:"];
+   let mut lines: Vec<&str> = Vec::new();
+   for line in sdp.lines().map(str::trim) {
+      let wanted = line.strip_prefix("a=").is_some_and(|line| kept.iter().any(|name| line.starts_with(name)));
+      if wanted && !lines.contains(&line) {
+         lines.push(line);
+      }
+   }
+   lines.join("\n")
 }
 
 /// The address this machine reaches `host` from.
@@ -1383,6 +1570,7 @@ fn answer_sdp(compact: &str, offer: &str, audio: Mid, video: Option<(Mid, VideoC
       section(&mut out, "video", &formats, mid);
       out.extend([
          format!("a=rtpmap:{pt} H264/90000"),
+         format!("a=rtcp-fb:{pt} transport-cc"),
          format!("a=rtcp-fb:{pt} nack"),
          format!("a=rtcp-fb:{pt} nack pli"),
          format!("a=rtcp-fb:{pt} ccm fir"),
@@ -1422,20 +1610,23 @@ fn offered_extmaps(offer: &str, kind: &str) -> Vec<String> {
 mod tests {
    use super::*;
 
-   struct Nowhere;
+   /// Keeps what Phoenix is sent.
+   #[derive(Clone, Default)]
+   struct Nowhere(Arc<std::sync::Mutex<Vec<Frame>>>);
 
    impl Sockets for Nowhere {
-      fn to_phoenix(&self, _: Vec<u8>) {}
+      fn to_phoenix(&self, text: Vec<u8>) {
+         self.0.lock().expect("frames").push(serde_json::from_slice(&text).expect("frame"));
+      }
       fn close_phoenix(&self, _: u16, _: &str) {}
       fn to_server(&self, _: Vec<u8>) {}
       fn close_server(&self) {}
    }
 
-   #[test]
-   fn video_is_told_once_it_comes() {
-      let (work, _inbox) = mpsc::channel();
+   fn media(sockets: Nowhere) -> Media {
+      let (work, _) = mpsc::channel();
       let shared = Arc::new(Shared {
-         sockets: Box::new(Nowhere),
+         sockets: Box::new(sockets),
          seq: AtomicU64::new(0),
          our_ssrc: AtomicU32::new(1),
          phoenix_port: AtomicU16::new(0),
@@ -1444,7 +1635,47 @@ mod tests {
          work,
       });
       let udp = UdpSocket::bind(("127.0.0.1", 0)).expect("socket");
-      let mut media = Media::new(shared, udp, "voice.example.org".to_owned());
+      Media::new(shared, udp, "voice.example.org".to_owned())
+   }
+
+   #[test]
+   fn a_late_leave_keeps_someone_who_came_back() {
+      let sockets = Nowhere::default();
+      let mut media = media(sockets.clone());
+      let state = |ssrc: u32| json!({ "user_id": "7", "audio_ssrc": ssrc });
+      let leave = json!({ "user_id": "7" });
+      media.remote_video(&state(1));
+      media.remote_video(&state(1));
+      media.remote_video(&state(2));
+      media.left(&leave);
+      let leaves = || sockets.0.lock().expect("frames").iter().filter(|frame| frame.op == 13).count();
+      assert_eq!(leaves(), 0);
+      media.left(&leave);
+      assert_eq!(leaves(), 1);
+      media.remote_video(&state(3));
+      media.left(&leave);
+      assert_eq!(leaves(), 2);
+   }
+
+   #[test]
+   fn streams_named_early_wait_for_the_call() {
+      let sockets = Nowhere::default();
+      let mut media = media(sockets.clone());
+      media.stream_named(json!({ "user_id": "7", "audio_ssrc": 1 }));
+      assert_eq!(media.early.len(), 1);
+      assert!(sockets.0.lock().expect("frames").is_empty());
+   }
+
+   #[test]
+   fn knows_which_server_keeps_tracks() {
+      assert!(keeps_tracks("c=IN IP4 1.2.3.4\na=candidate:3988109820 1 udp 2130706431 1.2.3.4 3005 typ host\n"));
+      assert!(!keeps_tracks("a=candidate:1 1 udp 33554431 1.2.3.4 3005 typ host\n"));
+      assert!(!keeps_tracks(""));
+   }
+
+   #[test]
+   fn video_is_told_once_it_comes() {
+      let mut media = media(Nowhere::default());
       media.our_video = (5, 6);
       let on = json!({ "video_ssrc": 9, "streams": [{ "active": true }] });
       media.outgoing_video(on.clone());
@@ -1530,6 +1761,22 @@ mod tests {
       let mut direct = rtc.direct_api();
       let stream = direct.stream_tx_by_mid(video, None).expect("video stream");
       assert!(stream.rtx().is_some());
+   }
+
+   #[test]
+   fn shortens_the_offer() {
+      let sdp = "v=0\r\nm=audio 9 X 111\r\na=ice-ufrag:a\r\na=mid:0\r\na=extmap:3 twcc\r\n\
+         m=video 9 X 101\r\na=ice-ufrag:a\r\na=extmap:3 twcc\r\na=rtpmap:101 H264/90000\r\na=ssrc:1 cname:x\r\n";
+      assert_eq!(short_offer(sdp), "a=ice-ufrag:a\na=extmap:3 twcc\na=rtpmap:101 H264/90000");
+   }
+
+   #[test]
+   fn loss_narrows_the_room() {
+      let room = Bitrate::mbps(4);
+      assert_eq!(room_after(room, 0.5), Bitrate::mbps(3));
+      assert_eq!(room_after(room, 0.05), room);
+      assert!(room_after(room, 0.0) > room);
+      assert_eq!(room_after(MOST_ROOM, 0.0), MOST_ROOM);
    }
 
    #[test]
