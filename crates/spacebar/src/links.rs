@@ -266,6 +266,41 @@ pub fn ready(file: &str, waker: &Waker) -> bool {
    false
 }
 
+/// Whether `text` is nothing but a picked GIF or video on a server's CDN whose
+/// link runs out. Discord uploads what other people send, and so does this.
+#[must_use]
+pub fn is_lone(text: &str) -> bool {
+   const KINDS: [&str; 4] = [".gif", ".webp", ".mp4", ".webm"];
+   !text.contains(char::is_whitespace)
+      && signed(text).is_some_and(|(file, _)| {
+         let file = file.to_ascii_lowercase();
+         KINDS.iter().any(|kind| file.ends_with(kind))
+      })
+}
+
+/// A link to `url`'s file that works and gives the file as it was sent. Asks
+/// its server when there is none yet, which takes a moment.
+#[must_use]
+pub fn working(url: &str) -> Option<String> {
+   const PATIENCE: Duration = Duration::from_secs(10);
+   let begun = Instant::now();
+   if wait_for(url).is_some() {
+      while asking(url) && begun.elapsed() < PATIENCE {
+         thread::sleep(Duration::from_millis(50));
+      }
+   }
+   let link = match expired(url) {
+      Some((file, _)) => kept(file)?,
+      None => url.to_owned(),
+   };
+   let (file, query) = signed(&link)?;
+   let signature: Vec<&str> = query
+      .split('&')
+      .filter(|pair| SIGNATURE.contains(&pair.split('=').next().unwrap_or(pair)))
+      .collect();
+   Some(format!("{file}?{}", signature.join("&")))
+}
+
 /// Whether a server is being asked to sign `url` again.
 #[must_use]
 pub fn asking(url: &str) -> bool {

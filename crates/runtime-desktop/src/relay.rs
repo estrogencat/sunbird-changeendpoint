@@ -28,7 +28,7 @@ use std::{
 use upstream_curl as upstream;
 
 use upstream::Socket;
-use phoenix_spacebar::{leave::Leave, sanitise};
+use phoenix_spacebar::{sanitise, session::Session};
 use wire::Message;
 
 use crate::servers::{self, Identity};
@@ -272,20 +272,23 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
       },
    };
    let tweaks = servers::routes().tweaks();
-   let leave = gateway.spacebar.then(|| {
-      let socket = socket.clone();
-      Leave::new(move |update| {
-         if let Err(err) = socket.send(&Message::Text(update)) {
-            log::warn!("relay: send upstream: {err}");
+   let session = gateway.spacebar.then(|| {
+      let say = || {
+         let socket = socket.clone();
+         move |payload| {
+            if let Err(err) = socket.send(&Message::Text(payload)) {
+               log::warn!("relay: send upstream: {err}");
+            }
          }
-      })
+      };
+      Session::new(say(), say())
    });
    let send = |message: Message| {
-      let Some(leave) = &leave else {
+      let Some(session) = &session else {
          return socket.send(&message);
       };
       match trimmed(message, gateway.takes, tweaks) {
-         Message::Text(text) if !leave.up(&text, || text.clone()) => Ok(()),
+         Message::Text(text) if !session.up(&text, || text.clone()) => Ok(()),
          message => socket.send(&message),
       }
    };
@@ -296,10 +299,10 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
    let down = {
       let socket = socket.clone();
       let writer = writer.clone();
-      let spacebar = leave
+      let spacebar = session
          .clone()
          .zip(line.as_ref().map(|(_, line)| line.clone()))
-         .map(|(leave, line)| (tweaks, leave, line));
+         .map(|(session, line)| (tweaks, session, line));
       thread::Builder::new()
          .name("sunbird-relay-down".to_owned())
          .spawn(move || pump_down(&socket, &writer, spacebar.as_ref()))?
@@ -336,7 +339,7 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
 fn pump_down(
    socket: &Socket,
    writer: &Writer,
-   spacebar: Option<&(servers::Tweaks, Arc<Leave>, Arc<Line>)>,
+   spacebar: Option<&(servers::Tweaks, Arc<Session>, Arc<Line>)>,
 ) {
    let mut signed_in = false;
    loop {
@@ -357,21 +360,29 @@ fn pump_down(
             break;
          },
          Ok(message) => {
+            let mut then = Vec::new();
             let message = match message {
                Message::Text(bytes) => {
-                  let fixed = spacebar.and_then(|(tweaks, leave, line)| {
-                     leave.down(&bytes);
+                  let fixed = spacebar.and_then(|(tweaks, session, line)| {
+                     let down = session.down(&bytes);
+                     then = down.then;
                      if let Some(seq) = sequence(&bytes) {
                         signed_in = true;
                         line.seq.store(seq, Ordering::Release);
                      }
-                     voice_server(&bytes).or_else(|| sanitise::dispatch(&bytes, *tweaks))
+                     down
+                        .frame
+                        .or_else(|| voice_server(&bytes))
+                        .or_else(|| sanitise::dispatch(&bytes, *tweaks))
                   });
                   Message::Text(fixed.unwrap_or(bytes))
                },
                other => other,
             };
-            if wire::write_message(writer, &message).is_err() {
+            let sent = std::iter::once(message)
+               .chain(then.into_iter().map(Message::Text))
+               .try_for_each(|message| wire::write_message(writer, &message));
+            if sent.is_err() {
                socket.shutdown(4000, b"");
                break;
             }

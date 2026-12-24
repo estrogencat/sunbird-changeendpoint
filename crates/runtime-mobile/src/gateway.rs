@@ -21,13 +21,13 @@ use std::{
 };
 
 use phoenix_spacebar::{
-   leave::Leave,
    sanitise,
    servers::{
       self,
       Takes,
       Tweaks,
    },
+   session::Session,
 };
 use phoenix_wire::{
    DispatchEvent,
@@ -74,9 +74,9 @@ enum Socket {
 
 #[derive(Clone)]
 struct Fixes {
-   takes:  Takes,
-   tweaks: Tweaks,
-   leave:  Arc<Leave>,
+   takes:   Takes,
+   tweaks:  Tweaks,
+   session: Arc<Session>,
 }
 
 static SOCKETS: Mutex<Option<HashMap<i32, Socket>>> = Mutex::new(None);
@@ -173,7 +173,7 @@ fn send(id: i32, mut call: HostCall) -> Action {
          };
          drop(held);
          let changed = outgoing(&mut call, &fixes);
-         if fixes.leave.up(&call.body, || call.encode()) {
+         if fixes.session.up(&call.body, || call.encode()) {
             changed
          } else {
             Action::Drop
@@ -245,13 +245,21 @@ fn connect(
       return Action::Drop;
    };
    let fixes = gateway.spacebar.then(|| Fixes {
-      takes:  gateway.takes,
-      tweaks: servers::routes().tweaks(),
-      leave:  Leave::new(|update| {
-         if !bridge::invoke(&update) {
-            log::warn!("gateway: leaving a call could not be sent");
-         }
-      }),
+      takes:   gateway.takes,
+      tweaks:  servers::routes().tweaks(),
+      session: Session::new(
+         |update| {
+            if !bridge::invoke(&update) {
+               log::warn!("gateway: leaving a call could not be sent");
+            }
+         },
+         move |payload| {
+            let args = [(Field::Id, Value::I32(id))];
+            if let Err(err) = host::send(Method::WebSocketSendText, &args, payload) {
+               log::warn!("gateway: send: {err}");
+            }
+         },
+      ),
    });
    if fixes.is_some() && !point_at(&mut open, &gateway.url) {
       tell(id, "close", Some(RESUME));
@@ -448,11 +456,14 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
          *signed_in = *signed_in || sanitise::is_ready(body);
          drop(held);
          let fixes = fixes?;
-         fixes.leave.down(body);
+         let down = fixes.session.down(body);
+         for frame in &down.then {
+            tell_text(id, frame);
+         }
          voice::note_server(body);
          #[cfg(target_os = "android")]
          crate::notify::heard(id, body);
-         sanitise::dispatch(body, fixes.tweaks).map(Edit::Body)
+         down.frame.or_else(|| sanitise::dispatch(body, fixes.tweaks)).map(Edit::Body)
       },
       "close" | "error" => {
          let signed_in = *signed_in;

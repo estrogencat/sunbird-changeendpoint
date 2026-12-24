@@ -1,6 +1,5 @@
-//! Holds the account on screen to its Spacebar server's upload limit. Phoenix
-//! picks the limit by Nitro tier, which Spacebar accounts never have, so a
-//! server allowing far more was held to 10 MB.
+//! Holds the account on screen to its Spacebar server's limits, for the size of
+//! a file and the length of a message. Phoenix picks both by Nitro tier.
 
 use std::{
    collections::HashMap,
@@ -9,7 +8,7 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
-      atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+      atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
    },
 };
 
@@ -26,9 +25,24 @@ static FUNC: AtomicUsize = AtomicUsize::new(0);
 static FIELD: AtomicUsize = AtomicUsize::new(0);
 /// The limit for the account on screen in bytes, 0 for Phoenix's own.
 static LIMIT: AtomicU64 = AtomicU64::new(0);
+/// The same for the length of a message in characters.
+static LENGTH: AtomicU32 = AtomicU32::new(0);
+/// Where the perks hold that, once it was seen there, or [`UNSEEN`].
+static LENGTH_FIELD: AtomicUsize = AtomicUsize::new(UNSEEN);
+const UNSEEN: usize = usize::MAX;
+/// The lengths Phoenix picks, without and with Nitro.
+const LENGTHS: [u32; 2] = [2000, 4000];
+/// How far into the perks those can be.
+const PERKS: usize = 0x50;
 static STARTED: AtomicBool = AtomicBool::new(false);
 /// Each server's limit by API, `None` while it is being asked.
-static LIMITS: Mutex<Option<HashMap<String, Option<u64>>>> = Mutex::new(None);
+static LIMITS: Mutex<Option<HashMap<String, Option<Limits>>>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct Limits {
+   file:   u64,
+   length: u32,
+}
 
 pub fn install(image: &Image<'static>, ix: &Index<'_>) {
    let found = sunbird::upload_limit(image, ix);
@@ -88,7 +102,39 @@ unsafe extern "C" fn detour(out: *mut u8, state: *mut c_void) -> *mut u8 {
             .write_unaligned(limit);
       }
    }
+   let length = LENGTH.load(Ordering::Acquire);
+   if length != 0 && !out.is_null() {
+      // SAFETY: `out` is the perks the original just wrote.
+      unsafe { lengthen(out, length) };
+   }
    out
+}
+
+/// Puts `length` in place of the one Phoenix picked. Which field that is shows
+/// from its value, as no other perk has it.
+///
+/// # Safety
+///
+/// `perks` holds at least [`PERKS`] bytes.
+unsafe fn lengthen(perks: *mut u8, length: u32) {
+   // SAFETY: forwarded from the caller, and `at` stays inside.
+   let read = |at: usize| unsafe { perks.add(at).cast::<u32>().read_unaligned() };
+   let known = LENGTH_FIELD.load(Ordering::Acquire);
+   let field = if known == UNSEEN {
+      let mut found = (0..PERKS).step_by(4).filter(|&at| LENGTHS.contains(&read(at)));
+      let (Some(field), None) = (found.next(), found.next()) else {
+         return;
+      };
+      LENGTH_FIELD.store(field, Ordering::Release);
+      log::info!("upload limit: messages have their length at {field:#x}");
+      field
+   } else {
+      known
+   };
+   if LENGTHS.contains(&read(field)) {
+      // SAFETY: as above.
+      unsafe { perks.add(field).cast::<u32>().write_unaligned(length) };
+   }
 }
 
 /// Picks the limit for the account on screen again.
@@ -103,13 +149,14 @@ pub fn refresh() {
       },
       _ => None,
    };
-   let limit = server.and_then(|server| known(&server.api));
-   LIMIT.store(limit.unwrap_or(0), Ordering::Release);
+   let limits = server.and_then(|server| known(&server.api));
+   LIMIT.store(limits.map_or(0, |limits| limits.file), Ordering::Release);
+   LENGTH.store(limits.map_or(0, |limits| limits.length), Ordering::Release);
 }
 
-/// The server's limit, or `None` while it is asked in the background, which
+/// The server's limits, or `None` while it is asked in the background, which
 /// refreshes once it answers.
-fn known(api: &str) -> Option<u64> {
+fn known(api: &str) -> Option<Limits> {
    let mut guard = LIMITS.lock().unwrap_or_else(PoisonError::into_inner);
    let limits = guard.get_or_insert_default();
    if let Some(limit) = limits.get(api) {
@@ -121,17 +168,17 @@ fn known(api: &str) -> Option<u64> {
    let asked = std::thread::Builder::new()
       .name("sunbird-upload-limit".to_owned())
       .spawn(move || {
-         let limit = ask(&api);
+         let limits = ask(&api);
          let host = crate::discover::host_of(&api).to_owned();
          let mut guard = LIMITS.lock().unwrap_or_else(PoisonError::into_inner);
-         let limits = guard.get_or_insert_default();
-         if let Some(limit) = limit {
-            limits.insert(api, Some(limit));
+         let known = guard.get_or_insert_default();
+         if let Some(limits) = limits {
+            known.insert(api, Some(limits));
             drop(guard);
-            log::info!("upload limit: {limit} bytes on {host}");
+            log::info!("upload limit: {} bytes and {} characters on {host}", limits.file, limits.length);
             refresh();
          } else {
-            limits.remove(&api);
+            known.remove(&api);
             drop(guard);
             log::info!("upload limit: {host} didn't say");
          }
@@ -142,15 +189,17 @@ fn known(api: &str) -> Option<u64> {
    None
 }
 
-/// The largest attachment Spacebar's limits allow.
-fn ask(api: &str) -> Option<u64> {
+/// The largest attachment and longest message Spacebar's limits allow.
+fn ask(api: &str) -> Option<Limits> {
    #[derive(serde::Deserialize)]
    #[serde(rename_all = "camelCase")]
    struct Message {
       max_attachment_size: u64,
+      #[serde(default)]
+      max_characters:      u32,
    }
    #[derive(serde::Deserialize)]
-   struct Limits {
+   struct Policy {
       message: Message,
    }
    let response = crate::fetch::send(&Request {
@@ -164,6 +213,9 @@ fn ask(api: &str) -> Option<u64> {
    if !(200..300).contains(&response.status) {
       return None;
    }
-   let limits = serde_json::from_slice::<Limits>(&response.body).ok()?;
-   Some(limits.message.max_attachment_size).filter(|&size| size > 0)
+   let Policy { message } = serde_json::from_slice(&response.body).ok()?;
+   (message.max_attachment_size > 0).then_some(Limits {
+      file:   message.max_attachment_size,
+      length: message.max_characters,
+   })
 }

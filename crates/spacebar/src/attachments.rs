@@ -30,6 +30,10 @@ pub enum Fix {
    Me,
    /// A server, shown boosted.
    Guild,
+   /// A server standing in for its profile card, and the color just picked.
+   Profile(Option<Value>),
+   /// A sign-up, which may need a token.
+   SignUp,
    /// Uploads opened by a request to an address, and the files it named.
    Uploads(String, Vec<Value>),
 }
@@ -43,6 +47,9 @@ impl Fix {
          attachment_urls: Vec<String>,
       }
       let path = spacebar_path(url)?;
+      if crate::profile::is(url) {
+         return Some(Self::Profile(crate::profile::color(body)));
+      }
       if method == "GET" && crate::gifs::is_picker(path) {
          return Some(Self::Gifs);
       }
@@ -59,12 +66,21 @@ impl Fix {
          let refresh = serde_json::from_slice::<Refresh>(body).ok()?;
          return Some(Self::RefreshUrls(refresh.attachment_urls));
       }
+      if method == "POST" && path.ends_with("/auth/register") {
+         return Some(Self::SignUp);
+      }
       if method == "POST" && path.contains("/channels/") && path.ends_with("/attachments") {
          return Some(Self::Uploads(url.to_owned(), spoilers::files(body)?));
       }
       (matches!(method, "GET" | "POST" | "PATCH")
-         && (path.contains("/messages") || path.ends_with("/pins")))
+         && (path.contains("/messages") || path.ends_with("/pins") || path.ends_with("/post-data")))
       .then_some(Self::Messages)
+   }
+
+   /// Whether it is for refusals.
+   #[must_use]
+   pub const fn on_refusal(&self) -> bool {
+      matches!(self, Self::SignUp)
    }
 
    /// The reshaped answer, or `None` when it needs no change.
@@ -82,6 +98,8 @@ impl Fix {
             })
          },
          Self::Guild => reshaped(body, crate::tweaks::boost),
+         Self::SignUp => crate::answers::closed(body),
+         Self::Profile(color) => crate::profile::shown(body, color.as_ref()),
          Self::Uploads(opened, files) => {
             spoilers::note(opened, files, body);
             None
@@ -170,6 +188,9 @@ fn post(body: &[u8]) -> Option<Vec<u8>> {
 /// server.
 pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> {
    let path = spacebar_path(url)?;
+   if method == "PATCH" && crate::profile::is(url) {
+      return crate::profile::as_server(body);
+   }
    if method == "PATCH"
       && let Some(id) = path.strip_suffix("/channels").and_then(guild_id)
    {
@@ -201,7 +222,16 @@ pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> 
    }
    let known = known_fields(body);
    let spoilered = spoiler_names(known.as_deref().unwrap_or(body)).or(known);
-   crate::gifs::outgoing(spoilered.as_deref().unwrap_or(body)).or(spoilered)
+   let gifs = crate::gifs::outgoing(spoilered.as_deref().unwrap_or(body)).or(spoilered);
+   invites(gifs.as_deref().unwrap_or(body)).or(gifs)
+}
+
+/// A message body with invite links as they were typed.
+fn invites(body: &[u8]) -> Option<Vec<u8>> {
+   let mut value = serde_json::from_slice::<Value>(body).ok()?;
+   let typed = crate::invites::typed(value.get("content")?.as_str()?)?;
+   value["content"] = Value::String(typed);
+   serde_json::to_vec(&value).ok()
 }
 
 /// A message body with spoilered attachments named `SPOILER_` instead of
@@ -311,6 +341,12 @@ pub fn flag_message(message: &mut Value) -> bool {
    if changed {
       message["components"] = Value::Array(Vec::new());
    }
+   if let Some(Value::String(content)) = message.get_mut("content")
+      && let Some(shown) = crate::invites::shown(content)
+   {
+      *content = shown;
+      changed = true;
+   }
    if let Some(Value::Array(attachments)) = message.get_mut("attachments") {
       for attachment in attachments {
          if is_webp(attachment) {
@@ -335,11 +371,17 @@ pub fn flag_message(message: &mut Value) -> bool {
    if let Some(reply) = message.get_mut("referenced_message") {
       changed |= flag_message(reply);
    }
+   if let Some(Value::Array(forwards)) = message.get_mut("message_snapshots") {
+      for forwarded in forwards.iter_mut().filter_map(|forward| forward.get_mut("message")) {
+         changed |= flag_message(forwarded);
+      }
+   }
    changed
 }
 
 /// A messages response with its webp attachments flagged, or `None` when
-/// nothing changed. Takes a message list, one message, or search results.
+/// nothing changed. Takes a message list, one message, search results, pins or
+/// what a forum shows of its posts.
 pub fn flag_response(body: &[u8]) -> Option<Vec<u8>> {
    let mut value = serde_json::from_slice::<Value>(body).ok()?;
    let changed = if let Some(Value::Array(groups)) = value.get_mut("messages") {
@@ -351,6 +393,16 @@ pub fn flag_response(body: &[u8]) -> Option<Vec<u8>> {
    } else if let Value::Array(messages) = &mut value {
       messages
          .iter_mut()
+         .fold(false, |changed, message| flag_message(message) | changed)
+   } else if let Some(Value::Array(pins)) = value.get_mut("items") {
+      pins
+         .iter_mut()
+         .filter_map(|pin| pin.get_mut("message"))
+         .fold(false, |changed, message| flag_message(message) | changed)
+   } else if let Some(Value::Object(posts)) = value.get_mut("threads") {
+      posts
+         .values_mut()
+         .filter_map(|post| post.get_mut("first_message"))
          .fold(false, |changed, message| flag_message(message) | changed)
    } else {
       value.is_object() && flag_message(&mut value)
@@ -379,6 +431,24 @@ mod tests {
       let body = br#"{"id":"1","embeds":[{"type":"image","thumbnail":{"url":"https://x.test/a.webp?b=1"}}]}"#;
       let out: serde_json::Value = serde_json::from_slice(&flag_response(body).unwrap()).unwrap();
       assert_eq!(out["embeds"][0]["thumbnail"]["flags"], 32);
+   }
+
+   #[test]
+   fn flags_messages_in_other_lists() {
+      let message = r#"{"id":"1","content":"https://sbar.fyi/i/a","attachments":[{"filename":"SPOILER_a.png"}]}"#;
+      for (body, at) in [
+         (format!(r#"{{"items":[{{"message":{message}}}],"has_more":false}}"#), "/items/0/message"),
+         (format!(r#"{{"threads":{{"5":{{"owner":null,"first_message":{message}}}}}}}"#), "/threads/5/first_message"),
+         (format!(r#"[{{"id":"2","message_snapshots":[{{"message":{message}}}]}}]"#), "/0/message_snapshots/0/message"),
+      ] {
+         let out: serde_json::Value = serde_json::from_slice(&flag_response(body.as_bytes()).unwrap()).unwrap();
+         let message = out.pointer(at).unwrap();
+         assert_eq!(message["attachments"][0]["flags"], 8);
+         assert_eq!(message["content"], "[sbar.fyi/i/a](https://discord.gg/a)");
+      }
+      let edit = br#"{"content":"see [sbar.fyi/i/a](https://discord.gg/a)"}"#;
+      let sent = rewrite_request("PATCH", "https://spacebar.example/api/v9/channels/1/messages/2", edit).unwrap();
+      assert_eq!(sent, br#"{"content":"see https://sbar.fyi/i/a"}"#);
    }
 
    #[test]

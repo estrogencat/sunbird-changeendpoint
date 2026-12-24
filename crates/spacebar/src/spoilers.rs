@@ -5,6 +5,9 @@
 //! was uploaded under. Phoenix uploads files before it knows. So what each
 //! upload sent is kept until its message goes out, and a file sent as a spoiler
 //! goes up again under the name that covers it first.
+//!
+//! A favorite GIF someone once uploaded goes out as a link that soon stops
+//! working for everyone, so that is uploaded first too.
 
 use std::{
    panic::{
@@ -44,7 +47,7 @@ const FAILED: &str = "Couldn't hide the spoiler, so your message wasn't sent. At
 
 /// Uploads the same file to another address.
 pub type Again = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-type Fetch = dyn Fn(&Request) -> Result<Response, FetchError>;
+type Fetch<'a> = dyn Fn(&Request) -> Result<Response, FetchError> + 'a;
 
 struct Upload {
    /// Where Phoenix sends the file.
@@ -152,6 +155,17 @@ pub fn keep(url: &str, size: usize, again: Again) {
    });
 }
 
+/// The link a message is when it is only a file to upload instead.
+fn lone(body: &[u8]) -> Option<String> {
+   #[derive(Deserialize)]
+   struct Message {
+      content: String,
+   }
+   memchr::memmem::find(body, b"/attachments/")?;
+   let Message { content } = serde_json::from_slice(body).ok()?;
+   crate::links::is_lone(content.trim()).then(|| content.trim().to_owned())
+}
+
 /// The attachments of a message, or of a post's first one.
 fn attachments(body: &mut Value) -> Option<&mut Vec<Value>> {
    let path = if body.get("attachments").is_some() {
@@ -175,6 +189,9 @@ fn uncovered(attachment: &Value) -> Option<&str> {
 #[must_use]
 pub fn needs(method: &str, url: &str, body: &[u8]) -> bool {
    let path = url.split('?').next().unwrap_or(url);
+   if method == "POST" && path.ends_with("/messages") && lone(body).is_some() {
+      return true;
+   }
    if method != "POST"
       || !(path.ends_with("/messages") || path.ends_with("/threads"))
       || memchr::memmem::find(body, b"\"uploaded_filename\"").is_none()
@@ -202,8 +219,18 @@ pub fn needs(method: &str, url: &str, body: &[u8]) -> bool {
 
 /// The message `body` with its spoilers uploaded again under names that cover
 /// them. Takes as long as the uploads do.
-pub fn cover(fetch: &Fetch, authorization: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+pub fn cover(fetch: &Fetch<'_>, url: &str, authorization: &str, body: &[u8]) -> Result<Vec<u8>, String> {
    let mut message = serde_json::from_slice::<Value>(body).map_err(|err| err.to_string())?;
+   if let Some(link) = lone(body) {
+      match upload(fetch, url, authorization, &link) {
+         Ok(attachment) => {
+            message["content"] = Value::from("");
+            message["attachments"] = Value::Array(vec![attachment]);
+         },
+         // The link is better than nothing.
+         Err(err) => log::warn!("spoilers: a GIF goes out as a link: {err}"),
+      }
+   }
    for attachment in attachments(&mut message).into_iter().flatten() {
       let Some(name) = uncovered(attachment).map(str::to_owned) else {
          continue;
@@ -230,16 +257,63 @@ fn held_back(why: &str) {
 
 /// Like [`Covering`], for a thread that can wait.
 #[must_use]
-pub fn covered(authorization: &str, body: &[u8]) -> Covered {
-   start(authorization, body).inspect_err(|err| held_back(err)).ok()
+pub fn covered(url: &str, authorization: &str, body: &[u8]) -> Covered {
+   start(url, authorization, body).inspect_err(|err| held_back(err)).ok()
 }
 
-fn start(authorization: &str, body: &[u8]) -> Result<Vec<u8>, String> {
-   cover(&crate::host().ok_or("not started")?.fetch, authorization, body)
+fn start(url: &str, authorization: &str, body: &[u8]) -> Result<Vec<u8>, String> {
+   cover(&crate::host().ok_or("not started")?.fetch, url, authorization, body)
+}
+
+/// Opens an upload for `file` at `opened`.
+fn open(fetch: &Fetch<'_>, opened: String, authorization: &str, file: &Value) -> Result<Slot, String> {
+   let request = Request {
+      url:              opened,
+      method:           "POST".to_owned(),
+      headers:          vec![
+         ("Authorization".to_owned(), authorization.to_owned()),
+         ("Content-Type".to_owned(), "application/json".to_owned()),
+      ],
+      body:             serde_json::to_vec(&serde_json::json!({ "files": [file] })).ok(),
+      follow_redirects: false,
+   };
+   let answer = fetch(&request).map_err(|err| err.to_string())?;
+   if !(200..300).contains(&answer.status) {
+      return Err(format!("the server answered {}", answer.status));
+   }
+   serde_json::from_slice::<Answer>(&answer.body)
+      .ok()
+      .and_then(|answer| answer.attachments.into_iter().next())
+      .ok_or_else(|| "the server opened no upload".to_owned())
+}
+
+/// Uploads the file at `link` for a message to `url`, and gives the attachment.
+fn upload(fetch: &Fetch<'_>, url: &str, authorization: &str, link: &str) -> Result<Value, String> {
+   let channel = url.split('?').next().and_then(|url| url.strip_suffix("/messages")).ok_or("not a message")?;
+   let link = crate::links::working(link).ok_or("its link stopped working")?;
+   let request = |url: String, method: &str, body| Request {
+      url,
+      method: method.to_owned(),
+      headers: Vec::new(),
+      body,
+      follow_redirects: false,
+   };
+   let name = link.split('?').next().and_then(|file| file.rsplit('/').next()).unwrap_or("image.gif").to_owned();
+   let found = fetch(&request(link, "GET", None)).map_err(|err| err.to_string())?;
+   if found.status != 200 {
+      return Err(format!("the file was answered with {}", found.status));
+   }
+   let file = serde_json::json!({ "id": "0", "filename": name, "file_size": found.body.len() });
+   let slot = open(fetch, format!("{channel}/attachments"), authorization, &file)?;
+   let sent = fetch(&request(slot.upload_url, "PUT", Some(found.body))).map_err(|err| err.to_string())?;
+   if !(200..300).contains(&sent.status) {
+      return Err(format!("the upload was answered with {}", sent.status));
+   }
+   Ok(serde_json::json!({ "id": "0", "filename": name, "uploaded_filename": slot.upload_filename }))
 }
 
 /// Uploads the file messages call `name` again, and gives its new name.
-fn again(fetch: &Fetch, authorization: &str, name: &str) -> Result<String, String> {
+fn again(fetch: &Fetch<'_>, authorization: &str, name: &str) -> Result<String, String> {
    let found = with(|uploads| {
       let upload = uploads.iter().find(|upload| upload.name == name)?;
       Some((
@@ -259,24 +333,7 @@ fn again(fetch: &Fetch, authorization: &str, name: &str) -> Result<String, Strin
       return Err("its upload was opened without a file".to_owned());
    }
    file["filename"] = Value::String(format!("{PREFIX}{shown}"));
-   let request = Request {
-      url:              opened,
-      method:           "POST".to_owned(),
-      headers:          vec![
-         ("Authorization".to_owned(), authorization.to_owned()),
-         ("Content-Type".to_owned(), "application/json".to_owned()),
-      ],
-      body:             serde_json::to_vec(&serde_json::json!({ "files": [file] })).ok(),
-      follow_redirects: false,
-   };
-   let answer = fetch(&request).map_err(|err| err.to_string())?;
-   if !(200..300).contains(&answer.status) {
-      return Err(format!("the server answered {}", answer.status));
-   }
-   let slot = serde_json::from_slice::<Answer>(&answer.body)
-      .ok()
-      .and_then(|answer| answer.attachments.into_iter().next())
-      .ok_or("the server opened no upload")?;
+   let slot = open(fetch, opened, authorization, &file)?;
    content(&slot.upload_url)?;
    with(|uploads| {
       if let Some(upload) = uploads.iter_mut().find(|upload| upload.name == name) {
@@ -304,14 +361,14 @@ pub struct Covering(Mutex<State>);
 impl Covering {
    /// Covers the spoilers of `body` on a thread of its own.
    #[must_use]
-   pub fn start(authorization: &str, body: &[u8]) -> Arc<Self> {
+   pub fn start(url: &str, authorization: &str, body: &[u8]) -> Arc<Self> {
       let covering = Arc::new(Self::default());
-      let (authorization, body) = (authorization.to_owned(), body.to_vec());
+      let (url, authorization, body) = (url.to_owned(), authorization.to_owned(), body.to_vec());
       let settles = covering.clone();
       let started = thread::Builder::new().name("sunbird-spoilers".to_owned()).spawn(move || {
          // The message waits until this settles, so a panic must not skip it.
          let covered =
-            panic::catch_unwind(AssertUnwindSafe(|| start(&authorization, &body)))
+            panic::catch_unwind(AssertUnwindSafe(|| start(&url, &authorization, &body)))
                .unwrap_or_else(|_| Err("it panicked".to_owned()));
          settles.settle(covered);
       });
@@ -407,7 +464,49 @@ mod tests {
       assert!(!needs("POST", SEND, &message("7/plain/0/a.png", false)));
       let fetch = |_: &Request| unreachable!("it isn't known anymore");
       assert!(needs("POST", SEND, &message("7/plain/0/a.png", true)));
-      assert!(cover(&fetch, "", &message("7/plain/0/a.png", true)).is_err());
+      assert!(cover(&fetch, SEND, "", &message("7/plain/0/a.png", true)).is_err());
+   }
+
+   #[test]
+   fn uploads_a_lone_gif() {
+      let far = "1ffffffffff";
+      let link = format!("https://cdn.rory.server.spacebar.chat/attachments/1/2/Cat.gif?ex={far}&is=1&hm=ab");
+      let body = |text: &str| json!({ "content": text, "nonce": "1" }).to_string().into_bytes();
+      assert!(needs("POST", SEND, &body(&link)));
+      assert!(!needs("POST", SEND, &body(&format!("look {link}"))));
+      assert!(!needs("POST", SEND, &body(&link.replace(".gif", ".zip"))));
+      assert!(!needs("POST", SEND, &body("https://example.test/attachments/1/2/a.gif?ex=1&is=1&hm=ab")));
+      let asked = Mutex::new(Vec::new());
+      let fetch = |request: &Request| {
+         asked.lock().unwrap().push(format!("{} {}", request.method, request.url));
+         let body = match request.method.as_str() {
+            "GET" => b"gif".to_vec(),
+            "POST" => {
+               json!({ "attachments": [{ "id": "0", "upload_url": "https://cdn.example.test/up", "upload_filename": "7/new/0/Cat.gif" }] })
+                  .to_string()
+                  .into_bytes()
+            },
+            _ => {
+               assert_eq!(request.body.as_deref(), Some(b"gif".as_slice()));
+               Vec::new()
+            },
+         };
+         Ok(Response { status: 200, headers: Vec::new(), body })
+      };
+      let sent = cover(&fetch, SEND, "token", &body(&format!("{link}&width=5"))).unwrap();
+      let sent = serde_json::from_slice::<Value>(&sent).unwrap();
+      assert_eq!(sent, json!({ "content": "", "nonce": "1", "attachments": [
+         { "id": "0", "filename": "Cat.gif", "uploaded_filename": "7/new/0/Cat.gif" },
+      ] }));
+      assert_eq!(*asked.lock().unwrap(), [
+         format!("GET {link}"),
+         format!("POST {ASKED}"),
+         "PUT https://cdn.example.test/up".to_owned(),
+      ]);
+      // without the file, the link still goes.
+      let gone = |_: &Request| Ok(Response { status: 404, headers: Vec::new(), body: Vec::new() });
+      let sent = cover(&gone, SEND, "token", &body(&link)).unwrap();
+      assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap()["content"], link);
    }
 
    #[test]
@@ -438,7 +537,7 @@ mod tests {
       });
       // a message that failed goes out again, and the file doesn't.
       for _ in 0..2 {
-         let sent = cover(&fetch, "token", &message("7/marked/0/b.png", true)).unwrap();
+         let sent = cover(&fetch, SEND, "token", &message("7/marked/0/b.png", true)).unwrap();
          let sent = serde_json::from_slice::<Value>(&sent).unwrap();
          assert_eq!(sent["attachments"][0]["uploaded_filename"], "7/new/0/SPOILER_b.png");
          assert_eq!(sent["attachments"][0]["filename"], "SPOILER_a.png");

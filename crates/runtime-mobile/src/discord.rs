@@ -70,6 +70,10 @@ use phoenix_runtime::{
       Response,
    },
 };
+use phoenix_spacebar::answers::{
+   self,
+   Answer,
+};
 use phoenix_wire::{
    DispatchEvent,
    HostCall,
@@ -77,6 +81,7 @@ use phoenix_wire::{
    Value,
    decode_dispatch,
    edit_frames,
+   encode_host_event,
 };
 use serde::Deserialize;
 
@@ -263,6 +268,8 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
       .unwrap_or_default()
       .to_owned();
    let headers = headers(&call.args, keys.headers);
+   let id = call.args.field(keys.id).and_then(Value::as_i32);
+   let own = answers::asked(&method, target.as_deref().unwrap_or(url), &headers, &call.body);
    let routed = spacebar::outgoing(&method, target.as_deref().unwrap_or(url), &headers, &call.body);
    let spoilers = routed.spoilers.then(|| call.body.clone());
    if let Some(body) = routed.body {
@@ -273,10 +280,12 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
       replace_authorization(&mut call, keys, &authorization);
       changed = true;
    }
-   if let Some(answer) = routed.answer
-      && let Some(id) = call.args.field(keys.id).and_then(Value::as_i32)
-   {
+   if let Some((answer, id)) = routed.answer.zip(id) {
       spacebar::expect(id, answer);
+   }
+   if let Some((own, id)) = own.zip(id) {
+      thread::spawn(move || reply(keys, id, own.answer()));
+      return Action::Drop;
    }
    if let Some(target) = routed.url.or(target) {
       point_at(&mut call, keys, &target);
@@ -293,6 +302,19 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
    }
 }
 
+/// Gives Phoenix the `answer` to its request `id`, which never went out.
+fn reply(keys: Numbers, id: i32, answer: Answer) {
+   let status = i32::from(answer.status);
+   let body = spacebar::answered(id, status, &answer.body).unwrap_or(answer.body);
+   let args = Value::Obj(vec![(keys.id, Value::I32(id)), (keys.status, Value::I32(status))]);
+   let frame = encode_host_event(keys.http, &args, &body);
+   if let Some(in_flight) = take_response(key(id)) {
+      redispatch(in_flight, status, frame, body);
+   } else {
+      bridge::dispatch_deferred(frame);
+   }
+}
+
 /// Sends `call` with the `message` it was made of once its spoilers are
 /// covered, or to nowhere when they can't be, so Phoenix shows it as failed.
 fn cover(mut call: HostCall, keys: Numbers, method: String, message: Vec<u8>) {
@@ -305,7 +327,7 @@ fn cover(mut call: HostCall, keys: Numbers, method: String, message: Vec<u8>) {
       .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
       .map_or_else(String::new, |(_, value)| value);
    thread::spawn(move || {
-      if let Some(body) = phoenix_spacebar::spoilers::covered(&authorization, &message) {
+      if let Some(body) = phoenix_spacebar::spoilers::covered(&url, &authorization, &message) {
          let body = phoenix_spacebar::attachments::rewrite_request(&method, &url, &body).unwrap_or(body);
          replace_body(&mut call, keys, body);
       } else {

@@ -310,19 +310,28 @@ fn guild(guild: &mut Value) {
    {
       *version = text.parse::<u64>().map_or(Value::Null, Value::from);
    }
-   let flags = ["premium_progress_bar_enabled"];
    let fields = if guild.get("properties").is_some_and(Value::is_object) {
       &mut guild["properties"]
    } else {
       &mut *guild
    };
-   force_bools(fields, &flags);
+   flags(fields);
+   voice_states(guild);
+}
+
+/// Spacebar leaves some flags of people in a call empty, and Phoenix leaves
+/// out whoever it can't read.
+fn voice_states(guild: &mut Value) -> bool {
+   let Some(Value::Array(states)) = guild.get_mut("voice_states") else {
+      return false;
+   };
+   states.iter_mut().fold(false, |changed, state| force_bools(state, &VOICE_FLAGS) | changed)
+}
+
+/// What Phoenix can't read among a guild's settings.
+fn flags(fields: &mut Value) {
+   force_bools(fields, &["premium_progress_bar_enabled"]);
    afk_timeout(fields);
-   if let Some(Value::Array(states)) = guild.get_mut("voice_states") {
-      for state in states {
-         force_bools(state, &VOICE_FLAGS);
-      }
-   }
 }
 
 /// What Phoenix reads from a guild's `properties`.
@@ -557,8 +566,9 @@ pub fn is_ready(frame: &[u8]) -> bool {
 /// attachment flags, and the Servers page's tweaks), or `None` to pass it as
 /// it is.
 pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
-   let names: [&[u8]; 14] = [
+   let names: [&[u8]; 15] = [
       b"\"t\":\"READY\"",
+      b"\"t\":\"READY_SUPPLEMENTAL\"",
       b"\"t\":\"GUILD_CREATE\"",
       b"\"t\":\"GUILD_UPDATE\"",
       b"\"t\":\"GUILD_ROLE_CREATE\"",
@@ -579,6 +589,7 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
    let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
    match payload.rest.get("t").and_then(Value::as_str) {
       Some("READY") => {
+         crate::profile::note(&payload.d);
          each(&mut payload.d, "guilds", |value| {
             guild(value);
             crate::channel_order::remember_guild(value);
@@ -597,6 +608,14 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
          unread_dms(&mut payload.d);
          decorations(&mut payload.d);
       },
+      Some("READY_SUPPLEMENTAL") => {
+         let Some(Value::Array(guilds)) = payload.d.get_mut("guilds") else {
+            return None;
+         };
+         if !guilds.iter_mut().fold(false, |changed, guild| voice_states(guild) | changed) {
+            return None;
+         }
+      },
       Some("GUILD_CREATE") => {
          guild(&mut payload.d);
          crate::channel_order::remember_guild(&payload.d);
@@ -606,6 +625,7 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
       },
       Some("GUILD_UPDATE") => {
          each(&mut payload.d, "roles", role);
+         flags(&mut payload.d);
          if tweaks.boosts {
             crate::tweaks::boost(&mut payload.d);
          }
@@ -751,6 +771,9 @@ mod tests {
       let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
       assert_eq!(out["d"]["guilds"][0]["version"], 1);
       assert!(dispatch(br#"{"t":"READY_SUPPLEMENTAL","s":2,"op":0,"d":{}}"#, OFF).is_none());
+      let frame = br#"{"t":"READY_SUPPLEMENTAL","s":2,"op":0,"d":{"guilds":[{"id":"1","voice_states":[{"user_id":"2","self_video":null}]}]}}"#;
+      let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
+      assert_eq!(out["d"]["guilds"][0]["voice_states"][0]["self_video"], false);
       let frame = br#"{"t":"READY","s":1,"op":0,"d":{"guilds":[{"id":"1","properties":{"premium_progress_bar_enabled":null},"voice_states":[{"self_stream":null,"self_mute":true}]}]}}"#;
       let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, OFF).unwrap()).unwrap();
       let guild = &out["d"]["guilds"][0];

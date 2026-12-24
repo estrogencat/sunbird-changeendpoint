@@ -15,6 +15,7 @@ mod pages;
 mod plugin;
 mod render;
 mod rows;
+mod servers;
 pub mod theme;
 mod themes;
 mod tree;
@@ -92,6 +93,7 @@ const ICON_FILE: &str = "res://ic_mana_file_up";
 const ICON_THEMES: &str = "res://ic_mana_paint_palette";
 const ICON_SETTINGS: &str = "res://ic_mana_settings";
 const ICON_SEARCH: &str = "res://ic_mana_magnifying_glass";
+const ICON_SERVERS: &str = "res://ic_mana_server";
 const ICON_EXPORT: &str = "res://ic_mana_cloud_upload";
 
 /// Plugins are named by their index in [`phoenix_runtime::plugins`] as of the
@@ -169,6 +171,14 @@ enum Press {
    /// [`crate::notify::Mode::ALL`].
    #[cfg(target_os = "android")]
    Notify(usize),
+   OpenServers,
+   /// The server new logins go to, by its index in the choices.
+   LoginServer(usize),
+   /// A server's activity switch, and removing it, by its index in the list.
+   ServerActivity(usize),
+   RemoveServer(usize),
+   /// One of the switches for Spacebar servers.
+   ServerTweak(usize),
    /// Whether the install page leaves out the plugins that are already on.
    ToggleHideInstalled,
    /// A plugin's row under Sunbird's in Discord's Settings list, by its id.
@@ -187,6 +197,7 @@ enum PageKind {
    Plugin(usize),
    Code(usize),
    DiscordUpdate,
+   Servers,
    Themes,
    Theme(usize),
    IconPack(usize),
@@ -239,6 +250,8 @@ enum Field {
    ThemeParam(usize, usize),
    /// A plugin repository to add.
    Repository,
+   /// The address of a server to add.
+   Server,
    /// A text or number setting, indexed like [`Press::Setting`].
    Setting(usize, usize),
    /// A plugin's code, by its index in [`phoenix_runtime::plugins`].
@@ -320,6 +333,9 @@ struct Settings {
    install_status: Option<(String, i64)>,
    /// What the last theme import or delete did, shown on the Themes page.
    theme_status:   Option<(String, i64)>,
+   /// What adding a server did, and the server whose removal was tapped once.
+   server_status:  Option<(String, i64)>,
+   removing:       Option<String>,
    /// Site plugins downloading now, whose rows offer no button meanwhile.
    installing:     Vec<String>,
    /// Whether the install page leaves out the plugins that are already installed.
@@ -346,6 +362,8 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       force_seq:      1 << 40,
       install_status: None,
       theme_status:   None,
+      server_status:  None,
+      removing:       None,
       installing:     Vec::new(),
       hide_installed: false,
       adding_repo:    false,
@@ -412,6 +430,7 @@ pub fn start() {
                      Field::Eval
                      | Field::Install
                      | Field::Repository
+                     | Field::Server
                      | Field::ThemeUrl
                      | Field::IconUrl
                      | Field::Search(_)

@@ -294,5 +294,6 @@ pub fn answered(id: i32, status: i32, body: &[u8]) -> Option<Vec<u8>> {
    {
       refused(what, status, body);
    }
-   (200..300).contains(&status).then(|| answer.apply(body)).flatten()
+   let wanted = (200..300).contains(&status) || answer.fix.as_ref().is_some_and(Fix::on_refusal);
+   wanted.then(|| answer.apply(body)).flatten()
 }

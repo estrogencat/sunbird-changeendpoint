@@ -97,6 +97,9 @@ const fn feedback(pressed: Press) -> bool {
          | Press::ToggleStaff
          | Press::ToggleRemoteShell
          | Press::ToggleChannel
+         | Press::LoginServer(_)
+         | Press::ServerActivity(_)
+         | Press::ServerTweak(_)
          | Press::ToggleTheme(_)
          | Press::SelectIconPack(_)
          | Press::ThemeParam(..)
@@ -133,6 +136,7 @@ fn submit(field: Field) {
       Field::IconUrl if !input.is_empty() => icon_status(download_icon(input)),
       Field::ThemeParam(theme, at) => pick_param(theme, at, |param, _| typed(param, input)),
       Field::Repository if !input.is_empty() => add_repo(draft.clone()),
+      Field::Server if !input.is_empty() => super::servers::add(input.to_owned()),
       Field::Setting(index, at) => {
          let Some(plugin) = plugin(index) else {
             return;
@@ -171,6 +175,7 @@ fn submit(field: Field) {
       | Field::ThemeUrl
       | Field::IconUrl
       | Field::Repository
+      | Field::Server
       | Field::Search(_)
       | Field::Code(_) => {},
    }
@@ -277,6 +282,15 @@ fn press(pressed: Press) {
             crate::notify::set_mode(mode);
          }
       },
+      Press::OpenServers => {
+         let mut state = settings();
+         state.server_status = None;
+         state.removing = None;
+      },
+      Press::LoginServer(index) => super::servers::log_in_at(index),
+      Press::ServerActivity(index) => super::servers::toggle_activity(index),
+      Press::ServerTweak(index) => super::servers::toggle_tweak(index),
+      Press::RemoveServer(index) => super::servers::remove(index),
       Press::SelectIconPack(index) => select_icon_pack(index),
       Press::DeleteIconPack(index) => delete_icon_pack(index),
       Press::PickIcon => crate::picker::pick(crate::settings::picked_icon),

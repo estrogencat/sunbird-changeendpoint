@@ -746,6 +746,12 @@ fn api_rest<'a>(url: &'a str, routes: &Routes) -> Option<&'a str> {
       .map(|base| &url[base.len()..])
 }
 
+/// What `url` asks an API for, past its address.
+#[must_use]
+pub fn rest_of(url: &str) -> Option<String> {
+   api_rest(url, &routes()).map(str::to_owned)
+}
+
 /// Makes `viewer` the account whose server images come from.
 pub fn set_viewer(viewer: Identity) {
    if viewer == Identity::Unreadable {
@@ -819,7 +825,11 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
          return Route::Block;
       },
    };
-   let next = format!("{base}{rest}");
+   let moved = match who {
+      Some(Identity::Jwt(id)) => crate::profile::moved(id, method, rest),
+      _ => None,
+   };
+   let next = format!("{base}{}", moved.as_deref().unwrap_or(rest));
    if next == url {
       Route::Keep
    } else {

@@ -325,12 +325,16 @@ impl Settings {
             | Press::RemoveRepo(_)
             | Press::RefetchRepos
             | Press::StartDiscordUpdate
+            | Press::LoginServer(_)
+            | Press::RemoveServer(_)
             | Press::ThemeParam(..),
          )
          | Job::Picked(_)
          | Job::PickedTheme(_)
          | Job::PickedIcon(_) => self.rerender_all(None),
-         Job::Press(Press::Submit(field @ (Field::Install | Field::ThemeUrl | Field::IconUrl))) => {
+         Job::Press(
+            Press::Submit(field @ (Field::Install | Field::ThemeUrl | Field::IconUrl | Field::Server)),
+         ) => {
             let mut ops = self.clear_ops(field);
             ops.extend(self.rerender_all(None));
             ops
@@ -340,6 +344,7 @@ impl Settings {
             self.theme_status = None;
             self.open_page(PageKind::Themes)
          },
+         Job::Press(Press::OpenServers) => self.open_page(PageKind::Servers),
          Job::Press(Press::OpenMain) => self.open_page(PageKind::Main),
          Job::Press(Press::OpenPlugins) => self.open_page(PageKind::Plugins),
          Job::Press(Press::OpenImport(page)) => self.open_page(PageKind::Import(page)),
@@ -364,6 +369,8 @@ impl Settings {
             | Press::ToggleStaff
             | Press::ToggleRemoteShell
             | Press::ToggleChannel
+            | Press::ServerActivity(_)
+            | Press::ServerTweak(_)
             | Press::ToggleTheme(_)
             | Press::SelectIconPack(_)
             | Press::ToggleHideInstalled),
@@ -451,6 +458,12 @@ impl Settings {
             )
          },
          PageKind::Theme(index) => themes::theme_page(index),
+         PageKind::Servers => {
+            (
+               "Servers".to_owned(),
+               super::servers::sections(self.server_status.as_ref(), self.removing.as_deref()),
+            )
+         },
          PageKind::DiscordUpdate => {
             #[cfg(target_os = "android")]
             let sections = super::updater::sections();

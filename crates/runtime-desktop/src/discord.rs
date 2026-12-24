@@ -59,9 +59,15 @@ use phoenix_runtime::{
    },
    fetch::Response,
 };
-use phoenix_spacebar::spoilers::{
-   self,
-   Covering,
+use phoenix_spacebar::{
+   answers::{
+      self,
+      Coming,
+   },
+   spoilers::{
+      self,
+      Covering,
+   },
 };
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
@@ -747,15 +753,10 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
          let fields = unsafe { fields(req, installed.request) };
          // SAFETY: as above, and `self_ptr` is the transport sending it.
          unsafe { outgoing::observe(self_ptr, req, &fields) };
-         let authorization = fields
-            .headers
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-            .map(|(_, value)| value.as_str());
-         if let Some(check) =
-            crate::bot_login::asked(&fields.method, &fields.url, authorization, fields.body)
+         if let Some(own) =
+            answers::asked(&fields.method, &fields.url, &fields.headers, fields.body)
          {
-            return Err(check);
+            return Err(Coming::start(own));
          }
          let stale = (fields.method == "GET")
             .then(|| phoenix_spacebar::links::wait_for(&fields.url))
@@ -766,9 +767,9 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       .ok()
    };
    let observed = match observed {
-      Some(Err(check)) => {
+      Some(Err(coming)) => {
          // SAFETY: `req` is the live request `send` was handed to own.
-         return match unsafe { deferred::wrap(self_ptr, req, deferred::Waiting::Bot(check)) } {
+         return match unsafe { deferred::wrap(self_ptr, req, deferred::Waiting::Own(coming)) } {
             Ok(future) => future,
             // SAFETY: as above.
             Err(action) => unsafe { finish(self_ptr, req, action) },
@@ -844,7 +845,7 @@ unsafe fn covering(
       crate::servers::Route::Block => return None,
    };
    (crate::servers::is_spacebar(&to) && spoilers::needs(&fields.method, &to, body))
-      .then(|| Covering::start(authorization, body))
+      .then(|| Covering::start(&to, authorization, body))
 }
 
 /// Applies the hooks' `action` to `req` and hands it to Discord's `send`.
@@ -1074,9 +1075,13 @@ mod deferred {
       RequestAction,
    };
 
-   use phoenix_spacebar::spoilers::Covering;
-
-   use crate::bot_login::Check;
+   use phoenix_spacebar::{
+      answers::{
+         Answer,
+         Coming,
+      },
+      spoilers::Covering,
+   };
 
    /// What a held request waits for.
    pub enum Waiting {
@@ -1085,8 +1090,8 @@ mod deferred {
       Hooks(Later, Option<Vec<u8>>),
       /// The server signing an expired attachment link again, then `action`.
       Link(String, RequestAction),
-      /// The server saying whose token a bot login has.
-      Bot(Arc<Check>),
+      /// An answer Sunbird gives itself.
+      Own(Arc<Coming>),
       /// A message whose spoilers are being covered.
       Spoilers(Arc<Covering>),
    }
@@ -1097,8 +1102,7 @@ mod deferred {
          match self {
             Self::Hooks(_, sent) => with_sent(RequestAction::Pass, sent),
             Self::Link(_, action) => action,
-            Self::Bot(_) => crate::bot_login::unavailable(),
-            Self::Spoilers(_) => RequestAction::Drop,
+            Self::Own(_) | Self::Spoilers(_) => RequestAction::Drop,
          }
       }
    }
@@ -1205,7 +1209,10 @@ mod deferred {
             Waiting::Hooks(later, _) => later.poll(waker)?,
             Waiting::Link(file, _) => phoenix_spacebar::links::ready(file, waker)
                .then_some(RequestAction::Pass)?,
-            Waiting::Bot(check) => check.poll(waker)?,
+            Waiting::Own(coming) => {
+               let Answer { status, body } = coming.poll(waker)?;
+               RequestAction::Respond { status, body }
+            },
             Waiting::Spoilers(covering) => {
                covering.poll(waker)?.map_or(RequestAction::Drop, RequestAction::Replace)
             },
@@ -1222,7 +1229,7 @@ mod deferred {
                }
             },
             Waiting::Link(_, action) => break action,
-            Waiting::Bot(_) | Waiting::Spoilers(_) => break verdict,
+            Waiting::Own(_) | Waiting::Spoilers(_) => break verdict,
          }
       };
       // SAFETY: `req` is the request `wrap` moved here, sent once.

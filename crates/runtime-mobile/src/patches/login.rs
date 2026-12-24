@@ -1,11 +1,15 @@
-//! The server picker on the log in page, above Discord's own button.
+//! The server picker on the log in page, above Discord's own button, and the
+//! switch that has the page take a bot's token.
 
 use std::{
    sync::OnceLock,
    thread,
 };
 
-use phoenix_spacebar::servers;
+use phoenix_spacebar::{
+   bots,
+   servers,
+};
 use phoenix_ui_mobile::{
    Prop,
    ViewKind,
@@ -44,21 +48,23 @@ const ICON_CHOSEN: &str = "res://ic_mana_checkmark_large";
 const ICON_OPEN: &str = "res://ic_mana_chevron_small_down";
 
 static PICKER: OnceLock<ContributionId> = OnceLock::new();
+static BOT: OnceLock<ContributionId> = OnceLock::new();
 
-/// Adds the picker, which shows whenever the log in page is up.
+/// Adds both, which show whenever the log in page is up.
 pub fn start() {
-   let id = *PICKER.get_or_init(ContributionId::next);
-   super::add(Contribution {
-      id,
-      plugin: "Sunbird".to_owned(),
-      target: Target::Login,
-      label: String::new(),
-      icon: None,
-      tint: None,
-      danger: false,
-      priority: 0,
-      conditional: false,
-   });
+   for id in [&PICKER, &BOT] {
+      super::add(Contribution {
+         id: *id.get_or_init(ContributionId::next),
+         plugin: "Sunbird".to_owned(),
+         target: Target::Login,
+         label: String::new(),
+         icon: None,
+         tint: None,
+         danger: false,
+         priority: 0,
+         conditional: false,
+      });
+   }
 }
 
 /// Above the frame that holds the log in button `id`.
@@ -95,8 +101,86 @@ fn label(text: &str, color: Color, size: f64, weight: i32) -> Draft {
    )
 }
 
-/// "Server" over a field with the chosen one, like the email's.
 pub fn draw(contribution: ContributionId) -> Draft {
+   if BOT.get() == Some(&contribution) {
+      switch(contribution)
+   } else {
+      picker(contribution)
+   }
+}
+
+/// A row that has the page take a bot's token, on servers with bots.
+fn switch(contribution: ContributionId) -> Draft {
+   if !bots::offered() {
+      return draft(ViewKind::View, Vec::new(), Vec::new());
+   }
+   let on = bots::on();
+   let mut lines = vec![label("Log in as a bot", Color::Text, 16.0, 400)];
+   if on {
+      let mut how = label(
+         "Paste your bot's token as the email, and type anything as the password.",
+         Color::Muted,
+         14.0,
+         400,
+      );
+      how.set(prop!("maxLines"), None);
+      lines.push(how);
+   }
+   let text = draft(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), Value::Str("column".to_owned())),
+         (prop!("flex"), Value::F64(1.0)),
+         (Prop::GAP, Value::F64(4.0)),
+      ],
+      lines,
+   );
+   let mark = draft(
+      ViewKind::Image,
+      vec![
+         (Prop::URI, Value::Str(ICON_CHOSEN.to_owned())),
+         (prop!("width"), Value::F64(20.0)),
+         (Prop::HEIGHT, Value::F64(20.0)),
+         (Prop::TINT, Value::I64(Color::Text.argb())),
+      ],
+      Vec::new(),
+   );
+   let mut kids = vec![text];
+   if on {
+      kids.push(mark);
+   }
+   let mut row = draft(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), Value::Str("row".to_owned())),
+         (prop!("width"), Value::Str("fill".to_owned())),
+         (prop!("minHeight"), Value::F64(48.0)),
+         (prop!("align"), Value::Str("center".to_owned())),
+         (Prop::GAP, Value::F64(12.0)),
+         (Prop::MARGIN, Value::Rect([0.0, 8.0, 0.0, 0.0])),
+         (Prop::PADDING, Value::Rect([16.0, 10.0, 16.0, 10.0])),
+         (prop!("background"), Value::I64(FIELD_FILL)),
+         (Prop::RADIUS, Value::F64(12.0)),
+         (prop!("borderColor"), Value::I64(FIELD_LINE)),
+         (prop!("borderWidth"), Value::F64(1.0)),
+         (prop!("role"), Value::Str("switch".to_owned())),
+         (Prop::ACCESSIBILITY_CHECKED, Value::Bool(on)),
+         (Prop::ACCESSIBILITY_LABEL, Value::Str("Log in as a bot".to_owned())),
+         (Prop::ACCESSIBILITY_ID, Value::Str("sunbird.login-bot".to_owned())),
+         (Prop::ON, Value::Arr(vec![Value::Str("press".to_owned())])),
+      ],
+      kids,
+   );
+   row.press = Some(Handler::Press {
+      contribution,
+      place: Place::Screen,
+      dismiss: false,
+   });
+   row
+}
+
+/// "Server" over a field with the chosen one, like the email's.
+fn picker(contribution: ContributionId) -> Draft {
    let (choices, chosen) = servers::routes().login_choices();
    let name = choices
       .iter()
@@ -151,8 +235,14 @@ pub fn draw(contribution: ContributionId) -> Draft {
    )
 }
 
-/// Opens the list of servers if `contribution` is the picker.
+/// Opens the list of servers if `contribution` is the picker, or turns the
+/// switch if it is that.
 pub fn pressed(contribution: ContributionId) -> bool {
+   if BOT.get() == Some(&contribution) {
+      bots::set(!bots::on());
+      queue(Job::Refresh(Target::Login));
+      return true;
+   }
    if PICKER.get() != Some(&contribution) {
       return false;
    }

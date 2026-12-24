@@ -20,12 +20,12 @@ use crate::servers::Tweaks;
 /// Boosts for level 3, where Discord unlocks every perk below.
 const BOOSTS: u64 = 14;
 
-const PERKS: [&str; 10] = [
+/// Custom invite links aren't among them, as Spacebar checks that one itself.
+const PERKS: [&str; 9] = [
    "ANIMATED_ICON",
    "ANIMATED_BANNER",
    "BANNER",
    "INVITE_SPLASH",
-   "VANITY_URL",
    "MORE_EMOJI",
    "MORE_STICKERS",
    "MORE_SOUNDBOARD",
@@ -129,6 +129,10 @@ pub fn account(user: &mut Value, tweaks: Tweaks) -> bool {
    }
    if bot || tweaks.verified {
       fields.insert("verified".to_owned(), Value::Bool(true));
+      // The highest level asks for a phone number, and Spacebar takes none.
+      if fields.get("phone").is_none_or(Value::is_null) {
+         fields.insert("phone".to_owned(), Value::from("+10000000000"));
+      }
    }
    bot || tweaks.verified
 }

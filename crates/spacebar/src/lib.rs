@@ -3,16 +3,24 @@
 //! expect of each other. The platform says where it keeps things and what it
 //! does about changes through [`Host`].
 
+pub mod answers;
 pub mod attachments;
+pub mod bots;
+pub mod calls;
 pub mod channel_order;
 pub mod discover;
 pub mod gifs;
+pub mod invites;
 pub mod leave;
 pub mod links;
 pub mod media;
+pub mod members;
 pub mod notify;
+pub mod page;
+pub mod profile;
 pub mod sanitise;
 pub mod servers;
+pub mod session;
 pub mod spoilers;
 pub mod tweaks;
 pub mod voice;
