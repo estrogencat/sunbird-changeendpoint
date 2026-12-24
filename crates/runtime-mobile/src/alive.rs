@@ -151,6 +151,11 @@ pub fn listen() -> Result<(), String> {
          if jni!(env, RegisterNatives, class, &raw const method, 1) != JNI_OK {
             return Err(jvm::take_exception(env).unwrap_or_default());
          }
+         let ready = jni!(env, GetStaticFieldID, class, c"ready".as_ptr(), c"Z".as_ptr());
+         if let Some(err) = jvm::take_exception(env) {
+            return Err(err);
+         }
+         jni!(env, SetStaticBooleanField, class, ready, JNI_TRUE);
          Ok(())
       }
    })

@@ -13,7 +13,14 @@ public final class Check extends JobService {
    private static final int ID = 0x5342;
    private static final long OFTEN = 15 * 60 * 1000;
    /** How long Sunbird may take to come up, in steps of 200 ms. */
-   private static final int TRIES = 100;
+   private static final int TRIES = 300;
+
+   /**
+    * Set by Sunbird once {@link #look} is in place. Calling it earlier has
+    * Android search the library that is just loading, and both then wait for
+    * each other for good.
+    */
+   static volatile boolean ready;
 
    /** Sunbird calls this. */
    static void schedule(Context context, boolean on) {
@@ -41,21 +48,15 @@ public final class Check extends JobService {
       new Thread("sunbird-check") {
          @Override
          public void run() {
-            for (int tries = 0; tries < TRIES; tries++) {
-               try {
-                  look();
-                  break;
-               } catch (UnsatisfiedLinkError early) {
-                  // Sunbird puts it in place as it starts.
-                  try {
-                     Thread.sleep(200);
-                  } catch (InterruptedException stop) {
-                     break;
-                  }
-               } catch (RuntimeException error) {
-                  Log.w(Boot.TAG, "looking for messages failed", error);
-                  break;
+            try {
+               for (int tries = 0; !ready && tries < TRIES; tries++) {
+                  Thread.sleep(200);
                }
+               if (ready) {
+                  look();
+               }
+            } catch (InterruptedException | RuntimeException error) {
+               Log.w(Boot.TAG, "looking for messages failed", error);
             }
             jobFinished(job, false);
          }
