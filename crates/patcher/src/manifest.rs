@@ -30,10 +30,11 @@ const PERMISSIONS: [&str; 2] = [
    "android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING",
 ];
 const CONNECTION: &str = "com.estrogencat.sunbird.Connection";
-/// Services nothing starts in an app that Play didn't install, and Sunbird's
-/// that take their places: one for Play's asset packs, and a job of Google
-/// Analytics, which Android has to be allowed to start.
-const REPLACED: [(&str, &str); 2] = [
+/// Services of the app that Sunbird's go in beside as a copy with another
+/// class: one that runs in the foreground, and a job, which Android has to be
+/// allowed to start. The app's own stay, since Play's asset packs turn theirs
+/// on at the first launch and crash without it.
+const COPIED: [(&str, &str); 2] = [
    (
       "com.google.android.play.core.assetpacks.ExtractionForegroundService",
       CONNECTION,
@@ -78,7 +79,7 @@ pub struct Patched {
    pub flipped:           bool,
    pub renamed:           usize,
    pub added_permissions: usize,
-   /// Sunbird's services that found a place.
+   /// Sunbird's services that went in.
    pub services:          usize,
 }
 
@@ -305,7 +306,8 @@ struct Plan<'a> {
    open:              bool,
    /// Which of [`PERMISSIONS`] the app has already.
    has:               [bool; PERMISSIONS.len()],
-   services:          usize,
+   /// Sunbird's services: the chunk each is a copy of, and what differs.
+   services:          Vec<(usize, HashMap<usize, Edit>)>,
    sample_permission: Option<usize>,
    flipped:           bool,
    renamed:           usize,
@@ -370,10 +372,10 @@ impl Plan<'_> {
             }
          }
       }
-      if self.open && element.is("service") {
-         for (theirs, ours) in REPLACED {
+      if self.open && ends && element.is("service") {
+         for (theirs, ours) in COPIED {
             if element.names(theirs)? {
-               self.replace(element, ours)?;
+               self.copy_service(element, index, ours)?;
             }
          }
       }
@@ -386,9 +388,11 @@ impl Plan<'_> {
       Ok(())
    }
 
-   /// Makes the service at `element` the one of class `ours`.
-   fn replace(&mut self, element: &Element<'_>, ours: &str) -> Result<(), Error> {
+   /// Plans a copy of the service at `element`, chunk `index`, with the class
+   /// `ours`.
+   fn copy_service(&mut self, element: &Element<'_>, index: usize, ours: &str) -> Result<(), Error> {
       let name = self.intern(element.strings.raws.len(), ours.to_owned())?;
+      let mut edits = HashMap::new();
       for &attribute in &element.attributes {
          let edit = match element.resource(attribute)? {
             Some(ATTR_NAME) => Edit::String(name),
@@ -396,9 +400,9 @@ impl Plan<'_> {
             Some(ATTR_SERVICE_TYPE) => Edit::Flags(REMOTE_MESSAGING),
             _ => continue,
          };
-         self.edits.insert(attribute, edit);
+         edits.insert(attribute, edit);
       }
-      self.services += 1;
+      self.services.push((index, edits));
       Ok(())
    }
 
@@ -511,9 +515,13 @@ impl Plan<'_> {
                   out.extend_from_slice(whole);
                }
             }
+            for (_, edits) in self.services.iter().filter(|(service, _)| index == service + 1) {
+               self.emit_element(bytes, chunks[index - 1], edits, &mut out)?;
+               out.extend_from_slice(whole);
+            }
             continue;
          }
-         removed += self.emit_element(bytes, *chunk, &mut out)?;
+         removed += self.emit_element(bytes, *chunk, &self.edits, &mut out)?;
       }
 
       let total = le32(out.len())?;
@@ -524,23 +532,24 @@ impl Plan<'_> {
          flipped: self.flipped,
          renamed: self.renamed,
          added_permissions: permissions.len(),
-         services: self.services,
+         services: self.services.len(),
       })
    }
 
    /// Writes a start element without its dropped attributes and with its
-   /// edits, and returns how many it dropped.
+   /// `edits`, and returns how many it dropped.
    fn emit_element(
       &self,
       bytes: Bytes<'_>,
       chunk: Chunk,
+      edits: &HashMap<usize, Edit>,
       out: &mut Vec<u8>,
    ) -> Result<usize, Error> {
       let whole = chunk.bytes(bytes)?;
       let attributes = attributes(bytes, chunk.at)?;
       if !attributes
          .iter()
-         .any(|attribute| self.drops.contains(attribute) || self.edits.contains_key(attribute))
+         .any(|attribute| self.drops.contains(attribute) || edits.contains_key(attribute))
       {
          out.extend_from_slice(whole);
          return Ok(0);
@@ -579,7 +588,7 @@ impl Plan<'_> {
          let at = out.len() - start;
          out.extend_from_slice(bytes.slice(attribute..attribute + width)?);
          let element = &mut out[start..];
-         match self.edits.get(&attribute) {
+         match edits.get(&attribute) {
             Some(Edit::String(id)) => set_string(element, at, *id),
             Some(Edit::Bool(on)) => {
                set_number(element, at, TYPE_BOOLEAN, if *on { u32::MAX } else { 0 });
@@ -651,5 +660,34 @@ mod tests {
          version_name: original.version_name,
          label:        Some("Phoenix".to_owned()),
       });
+      assert_eq!(patched.services, super::COPIED.len());
+      let named = services(&patched.data);
+      for pair in super::COPIED {
+         for name in <[&str; 2]>::from(pair) {
+            assert_eq!(named.iter().filter(|service| *service == name).count(), 1, "{name}");
+         }
+      }
+      assert_eq!(named.len(), services(&source).len() + super::COPIED.len());
+   }
+
+   fn services(manifest: &[u8]) -> Vec<String> {
+      let bytes = super::Bytes(manifest);
+      let chunks = super::chunks(bytes, manifest.len()).unwrap();
+      let of = |kind| chunks.iter().filter(move |chunk| chunk.kind(bytes).unwrap() == kind);
+      let strings = super::Pool::parse(of(super::RES_STRING_POOL).next().unwrap().bytes(bytes).unwrap()).unwrap();
+      let map = of(super::RES_XML_RESOURCE_MAP).next().unwrap();
+      let ids: Vec<u32> = (0..(map.size - 8) / 4).map(|id| bytes.u32(map.at + 8 + 4 * id).unwrap()).collect();
+      of(super::RES_XML_START_ELEMENT)
+         .map(|chunk| super::Element::parse(bytes, chunk.at, &strings, &ids).unwrap())
+         .filter(|element| element.is("service"))
+         .filter_map(|element| {
+            let name = element
+               .attributes
+               .iter()
+               .copied()
+               .find(|&attribute| element.resource(attribute).unwrap() == Some(super::ATTR_NAME))?;
+            element.value(name).unwrap()
+         })
+         .collect()
    }
 }
