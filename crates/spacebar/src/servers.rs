@@ -1,5 +1,5 @@
 use std::{
-   collections::{BTreeMap, HashMap},
+   collections::{BTreeMap, BTreeSet, HashMap, HashSet},
    fs,
    path::{Path, PathBuf},
    sync::{Arc, LazyLock, Mutex, PoisonError},
@@ -47,6 +47,40 @@ pub struct Config {
    pub activities: BTreeMap<String, bool>,
    #[serde(default)]
    pub tweaks: Tweaks,
+   /// Accounts whose link was taken away, which may go nowhere until they log
+   /// in again.
+   #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+   pub unlinked: BTreeSet<String>,
+   /// Set once the links were lost, when an account without one could be on
+   /// any server.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub lost: bool,
+}
+
+impl Config {
+   /// Takes away the account's link to its server.
+   pub fn unlink(&mut self, account: &str) {
+      if self.accounts.remove(account).is_some() {
+         self.unlinked.insert(account.to_owned());
+      }
+   }
+
+   /// Forgets a server added by address, and the links to it.
+   pub fn remove_server(&mut self, key: &str) {
+      self.custom.remove(key);
+      let on_it: Vec<String> = self
+         .accounts
+         .iter()
+         .filter(|(_, linked)| *linked == key)
+         .map(|(account, _)| account.clone())
+         .collect();
+      for account in on_it {
+         self.unlink(&account);
+      }
+      if self.login.as_deref() == Some(key) {
+         self.login = None;
+      }
+   }
 }
 
 /// Changes to what Spacebar servers send and expect, all on by default.
@@ -185,12 +219,44 @@ pub struct Routes {
    servers: BTreeMap<String, Server>,
    accounts: HashMap<u64, String>,
    linked: Vec<(u64, String)>,
+   /// Accounts whose server is gone.
+   homeless: HashSet<u64>,
+   lost: bool,
    login: Option<String>,
    activities: BTreeMap<String, bool>,
    tweaks: Tweaks,
 }
 
 impl Routes {
+   fn of(config: Config) -> Self {
+      let mut servers = builtin();
+      for (key, server) in config.custom {
+         if let (false, Some(server)) = (servers.contains_key(&key), usable(server)) {
+            servers.insert(key, server);
+         }
+      }
+      let (linked, gone): (Vec<_>, Vec<_>) = config
+         .accounts
+         .into_iter()
+         .filter_map(|(id, key)| Some((id.parse::<u64>().ok()?, key)))
+         .partition(|(_, key)| servers.contains_key(key));
+      Self {
+         accounts: linked.iter().cloned().collect(),
+         linked,
+         homeless: config
+            .unlinked
+            .iter()
+            .filter_map(|id| id.parse().ok())
+            .chain(gone.into_iter().map(|(id, _)| id))
+            .collect(),
+         lost: config.lost,
+         login: config.login.filter(|key| servers.contains_key(key)),
+         activities: config.activities,
+         tweaks: config.tweaks,
+         servers,
+      }
+   }
+
    #[must_use]
    pub const fn tweaks(&self) -> Tweaks {
       self.tweaks
@@ -258,6 +324,16 @@ impl Routes {
    #[must_use]
    pub fn of_user(&self, id: u64) -> Option<&Server> {
       self.servers.get(self.accounts.get(&id)?)
+   }
+
+   /// The server account `id` is on, or `None` when that isn't known and its
+   /// token must stay here. Accounts from before there were links are on the
+   /// built-in Spacebar server.
+   #[must_use]
+   pub fn home(&self, id: u64) -> Option<&Server> {
+      self
+         .of_user(id)
+         .or_else(|| (!self.lost && !self.homeless.contains(&id)).then(legacy).flatten())
    }
 
    fn apis(&self) -> impl Iterator<Item = &str> {
@@ -342,22 +418,29 @@ fn carried_over() -> Config {
          .collect(),
       accounts: stored.accounts,
       login: stored.login,
-      activities: BTreeMap::new(),
-      tweaks: Tweaks::default(),
+      // Only the plugin's accounts can be older than their links.
+      lost: !storage_file().exists(),
+      ..Config::default()
    }
+}
+
+/// The saved config, or an empty one that trusts no account without a link
+/// when it doesn't read.
+fn parse(bytes: &[u8]) -> Config {
+   // Notepad and PowerShell put a mark first that JSON has no place for.
+   let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+   serde_json::from_slice(text).unwrap_or_else(|err| {
+      log::warn!("servers: servers.json is unreadable ({err}), starting empty");
+      Config {
+         lost: true,
+         ..Config::default()
+      }
+   })
 }
 
 #[must_use]
 pub fn config() -> Config {
-   let mut config = fs::read(config_file()).map_or_else(
-      |_| carried_over(),
-      |bytes| {
-         serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            log::warn!("servers: servers.json is unreadable ({err}), starting empty");
-            Config::default()
-         })
-      },
-   );
+   let mut config = fs::read(config_file()).map_or_else(|_| carried_over(), |bytes| parse(&bytes));
    fold_into_builtins(&mut config);
    config
 }
@@ -404,27 +487,7 @@ pub fn routes() -> Arc<Routes> {
    {
       return routes.clone();
    }
-   let config = config();
-   let mut servers = builtin();
-   for (key, server) in config.custom {
-      if let (false, Some(server)) = (servers.contains_key(&key), usable(server)) {
-         servers.insert(key, server);
-      }
-   }
-   let linked: Vec<(u64, String)> = config
-      .accounts
-      .into_iter()
-      .filter(|(_, key)| servers.contains_key(key))
-      .filter_map(|(id, key)| Some((id.parse().ok()?, key)))
-      .collect();
-   let routes = Arc::new(Routes {
-      accounts: linked.iter().cloned().collect(),
-      linked,
-      login: config.login.filter(|key| servers.contains_key(key)),
-      activities: config.activities,
-      tweaks: config.tweaks,
-      servers,
-   });
+   let routes = Arc::new(Routes::of(config()));
    *cache = Some((stamp, routes.clone()));
    routes
 }
@@ -435,7 +498,9 @@ pub fn record_login(token: &str, server: &str) {
       return;
    };
    match update(|config| {
-      config.accounts.insert(id.to_string(), server.to_owned());
+      let id = id.to_string();
+      config.unlinked.remove(&id);
+      config.accounts.insert(id, server.to_owned());
    }) {
       Ok(()) => log::info!("servers: account {id} is on {server}"),
       Err(err) => log::warn!("servers: could not link account {id}: {err}"),
@@ -469,8 +534,8 @@ pub fn viewing() -> Option<Identity> {
    viewer()
 }
 
-/// The built-in Spacebar server, for Spacebar accounts no server claims.
-pub fn legacy<'a>() -> Option<&'a Server> {
+/// The built-in Spacebar server, for accounts from before there were links.
+fn legacy<'a>() -> Option<&'a Server> {
    FALLBACK.as_ref()
 }
 
@@ -591,7 +656,6 @@ pub fn undisguised_payload(payload: &[u8]) -> Option<Vec<u8>> {
 pub fn is_spacebar(url: &str) -> bool {
    routes()
       .apis()
-      .chain(legacy().map(|server| server.api.as_str()))
       .any(|api| {
          url.strip_prefix(api).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
       })
@@ -674,7 +738,6 @@ fn api_rest<'a>(url: &'a str, routes: &Routes) -> Option<&'a str> {
    DISCORD_APIS
       .into_iter()
       .chain(routes.apis())
-      .chain(legacy().map(|server| server.api.as_str()))
       .filter(|base| {
          url.strip_prefix(base)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
@@ -745,7 +808,7 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
          .map_or(DISCORD_API, |server| server.api.as_str()),
       Some(Identity::Discord) => DISCORD_API,
       Some(Identity::Jwt(id)) => {
-         let Some(server) = routes.of_user(id).or_else(legacy) else {
+         let Some(server) = routes.home(id) else {
             log::warn!("servers: an account with no known server made a request, blocked");
             return Route::Block;
          };
@@ -768,31 +831,40 @@ pub struct Gateway {
    pub url: String,
    /// Spacebar servers get payloads trimmed to their schemas.
    pub spacebar: bool,
+   pub takes: Takes,
+}
+
+/// What a server takes in a presence.
+#[derive(Clone, Copy, Debug)]
+pub struct Takes {
    pub activities: bool,
+   /// Refuses an activity without `created_at`, which others refuse on some.
+   pub dates: bool,
 }
 
 /// The gateway the account behind `token` connects to, or `None` when no
 /// known server holds it.
+#[must_use]
 pub fn gateway_for(token: &str) -> Option<Gateway> {
    match identity(token) {
       Identity::Discord => Some(Gateway {
          url: DISCORD_GATEWAY.to_owned(),
          spacebar: false,
-         activities: true,
+         takes: Takes {
+            activities: true,
+            dates: false,
+         },
       }),
       Identity::Jwt(id) => {
          let routes = routes();
-         let key = routes
-            .accounts
-            .get(&id)
-            .filter(|key| routes.servers.contains_key(*key));
-         let server = key
-            .and_then(|key| routes.servers.get(key))
-            .or_else(legacy)?;
+         let key = routes.accounts.get(&id);
          Some(Gateway {
-            url: server.gateway.clone(),
+            url: routes.home(id)?.gateway.clone(),
             spacebar: true,
-            activities: key.is_none_or(|key| routes.shows_activity(key)),
+            takes: Takes {
+               activities: key.is_none_or(|key| routes.shows_activity(key)),
+               dates: key.is_some_and(|key| key == "harmony"),
+            },
          })
       },
       Identity::Unreadable => None,
@@ -800,9 +872,10 @@ pub fn gateway_for(token: &str) -> Option<Gateway> {
 }
 
 /// The server `identity`'s images come from, `None` for Discord's.
+#[must_use]
 pub fn media_server_of(identity: Identity) -> Option<Server> {
    match identity {
-      Identity::Jwt(id) => routes().of_user(id).or_else(legacy).cloned(),
+      Identity::Jwt(id) => routes().home(id).cloned(),
       Identity::Discord | Identity::Unreadable => None,
    }
 }
@@ -823,7 +896,7 @@ pub fn media_server() -> Option<Server> {
       Some(Identity::Unreadable) | None => {},
    }
    active_user()
-      .map_or_else(|| routes.login(), |id| routes.of_user(id).or_else(legacy))
+      .map_or_else(|| routes.login(), |id| routes.home(id))
       .cloned()
 }
 
@@ -865,6 +938,40 @@ mod tests {
       assert_eq!(bare["d"]["token"], jwt());
       assert_eq!(bare["d"]["large_threshold"], 250);
       assert_eq!(undisguised_payload(br#"{"op":1,"d":5}"#), None);
+   }
+
+   #[test]
+   fn unlinked_accounts_go_nowhere() {
+      let mut config = Config::default();
+      config.custom.insert("mine".to_owned(), Server {
+         name: None,
+         api: "https://api.example.test/api/v9".to_owned(),
+         gateway: "wss://gateway.example.test".to_owned(),
+         origin: None,
+         cdn: None,
+         media: None,
+      });
+      for (account, server) in [("1", "mine"), ("2", "hazletbar"), ("3", "gone")] {
+         config.accounts.insert(account.to_owned(), server.to_owned());
+      }
+      let api = |config: &Config, id| Routes::of(config.clone()).home(id).map(|server| server.api.clone());
+      assert_eq!(api(&config, 1).as_deref(), Some("https://api.example.test/api/v9"));
+      // its server is in no list.
+      assert_eq!(api(&config, 3), None);
+      // never linked, so from before there were links.
+      assert_eq!(api(&config, 4), legacy().map(|server| server.api.clone()));
+      config.remove_server("mine");
+      config.unlink("2");
+      let saved = serde_json::to_vec(&config).unwrap();
+      let config = parse(&saved);
+      assert_eq!(api(&config, 1), None);
+      assert_eq!(api(&config, 2), None);
+   }
+
+   #[test]
+   fn lost_links_are_not_guessed() {
+      assert!(Routes::of(parse(b"{")).home(1).is_none());
+      assert!(Routes::of(parse(b"\xEF\xBB\xBF{\"accounts\":{\"1\":\"itchat\"}}")).of_user(1).is_some());
    }
 
    #[test]

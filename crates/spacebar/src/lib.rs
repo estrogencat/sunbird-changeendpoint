@@ -7,10 +7,13 @@ pub mod attachments;
 pub mod channel_order;
 pub mod discover;
 pub mod gifs;
+pub mod leave;
+pub mod links;
 pub mod media;
 pub mod notify;
 pub mod sanitise;
 pub mod servers;
+pub mod spoilers;
 pub mod tweaks;
 pub mod voice;
 
@@ -19,14 +22,25 @@ use std::{
    sync::OnceLock,
 };
 
-use phoenix_runtime::fetch::{
-   FetchError,
-   Request,
-   Response,
+use phoenix_runtime::{
+   discord::DiscordError,
+   fetch::{
+      FetchError,
+      Request,
+      Response,
+   },
 };
 use serde_json::Value;
 
 use crate::servers::Identity;
+
+pub type SendAs = fn(
+   holds: &dyn Fn(&str) -> bool,
+   method: &str,
+   url: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError>;
 
 /// What the platform does for this crate.
 pub struct Host {
@@ -41,8 +55,9 @@ pub struct Host {
    pub history_loaded: fn(Identity),
    /// The servers, or the account on screen, changed.
    pub changed:        fn(),
-   /// An answer held attachment links.
-   pub links:          fn(&[u8]),
+   /// Sends a request to any API as an account whose token the first argument
+   /// picks.
+   pub send_as:        SendAs,
    /// A server described a channel.
    pub channel:        fn(&Value),
 }

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::servers::Tweaks;
+use crate::servers::{Takes, Tweaks};
 
 /// Identify properties Harmony accepts. Its source also lists the native
 /// client ones (`os_arch`, `app_arch`, `os_sdk_version`,
@@ -139,16 +139,41 @@ fn pick(mut value: Map<String, Value>, shape: &[(&str, Shape)]) -> Map<String, V
    picked
 }
 
+/// Whether Spacebar's newer check takes `activity`, which refuses these fields.
+/// Its older one then has to, and that refuses any `created_at`.
+fn plain(activity: &Map<String, Value>) -> bool {
+   const REFUSED: [&str; 6] =
+      ["buttons", "party", "platform", "supported_platforms", "parent_application_id", "state_url"];
+   let nested = |key: &str| activity.get(key).is_none_or(Value::is_object);
+   !REFUSED.iter().any(|key| activity.contains_key(*key))
+      && ["timestamps", "assets", "secrets", "metadata"].into_iter().all(nested)
+      && match activity.get("emoji") {
+         Some(Value::Object(emoji)) => {
+            emoji.get("name").is_some_and(Value::is_string)
+               && emoji.get("animated").is_some_and(Value::is_boolean)
+         },
+         emoji => emoji.is_none_or(Value::is_null),
+      }
+}
+
 /// Spacebar types activity flags as a string, Discord sends a number. Harmony
 /// also requires `created_at` and a timestamps `start`, which custom statuses
-/// leave out.
-fn presence(mut value: Map<String, Value>, shown: bool) -> Option<Map<String, Value>> {
+/// leave out. Elsewhere they only go out when nothing else would then keep the
+/// server from taking them.
+fn presence(mut value: Map<String, Value>, takes: Takes) -> Option<Map<String, Value>> {
    let Some(Value::Array(mut activities)) = value.remove("activities") else {
       return None;
    };
-   if !shown {
+   if !takes.activities {
       activities.clear();
    }
+   for activity in &mut activities {
+      if let Value::Object(fields) = activity {
+         *fields = pick(std::mem::take(fields), ACTIVITY);
+      }
+   }
+   let dated =
+      takes.dates || activities.iter().filter_map(Value::as_object).all(plain);
    let now = SystemTime::now()
       .duration_since(UNIX_EPOCH)
       .map_or(0, |elapsed| {
@@ -158,14 +183,18 @@ fn presence(mut value: Map<String, Value>, shown: bool) -> Option<Map<String, Va
       .into_iter()
       .map(|activity| match activity {
          Value::Object(activity) => {
-            let mut activity = pick(activity, ACTIVITY);
+            let mut activity = activity;
             if let Some(Value::Number(flags)) = activity.get("flags") {
                let flags = flags.to_string();
                activity.insert("flags".to_owned(), Value::String(flags));
             }
-            activity.entry("created_at").or_insert(Value::from(now));
-            if let Some(Value::Object(timestamps)) = activity.get_mut("timestamps") {
-               timestamps.entry("start").or_insert(Value::from(now));
+            if dated {
+               activity.entry("created_at").or_insert(Value::from(now));
+               if let Some(Value::Object(timestamps)) = activity.get_mut("timestamps") {
+                  timestamps.entry("start").or_insert(Value::from(now));
+               }
+            } else {
+               activity.remove("created_at");
             }
             Value::Object(activity)
          },
@@ -188,7 +217,7 @@ fn announce(data: &mut Map<String, Value>) {
    }
 }
 
-fn identify(mut data: Map<String, Value>, activities: bool, tweaks: Tweaks) -> Map<String, Value> {
+fn identify(mut data: Map<String, Value>, takes: Takes, tweaks: Tweaks) -> Map<String, Value> {
    for key in DROPPED {
       data.remove(key);
    }
@@ -196,7 +225,7 @@ fn identify(mut data: Map<String, Value>, activities: bool, tweaks: Tweaks) -> M
       properties.retain(|key, _| PROPERTIES.contains(&key.as_str()));
    }
    if let Some(Value::Object(presence)) = data.get("presence").cloned()
-      && let Some(trimmed) = self::presence(presence, activities)
+      && let Some(trimmed) = self::presence(presence, takes)
    {
       data.insert("presence".to_owned(), Value::Object(trimmed));
    }
@@ -206,14 +235,32 @@ fn identify(mut data: Map<String, Value>, activities: bool, tweaks: Tweaks) -> M
    data
 }
 
-/// The trimmed payload, or `None` to send the frame as it is. Without
-/// `activities` the presence goes out with none.
+/// Whether a server that closes before READY does it over the token. Spacebar
+/// says so with 4000, after which Phoenix connects again for good.
 #[must_use]
-pub fn sanitise(frame: &[u8], activities: bool, tweaks: Tweaks) -> Option<Vec<u8>> {
+pub fn refuses_token(code: i32, reason: &[u8]) -> bool {
+   const REASONS: [&str; 5] = [
+      "invalid token",
+      "user not found",
+      "user disabled",
+      "failed to decode token",
+      "unsupported token algorithm",
+   ];
+   code == 4000
+      && REASONS.iter().any(|known| {
+         reason
+            .get(..known.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(known.as_bytes()))
+      })
+}
+
+/// The trimmed payload, or `None` to send the frame as it is.
+#[must_use]
+pub fn sanitise(frame: &[u8], takes: Takes, tweaks: Tweaks) -> Option<Vec<u8>> {
    let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
    payload.d = match (payload.op, payload.d) {
-      (2, Value::Object(data)) => Value::Object(identify(data, activities, tweaks)),
-      (3, Value::Object(data)) => Value::Object(presence(data, activities)?),
+      (2, Value::Object(data)) => Value::Object(identify(data, takes, tweaks)),
+      (3, Value::Object(data)) => Value::Object(presence(data, takes)?),
       (4, Value::Object(mut data)) => {
          let sent = data.len();
          data.retain(|key, _| VOICE_STATE.contains(&key.as_str()));
@@ -491,6 +538,21 @@ fn each(data: &mut Value, key: &str, fix: fn(&mut Value) -> bool) {
    }
 }
 
+/// Whether `frame` is the dispatch `name`, which servers put before or after
+/// `d`, never inside it.
+#[must_use]
+pub fn is(frame: &[u8], name: &[u8]) -> bool {
+   [&frame[..frame.len().min(64)], &frame[frame.len().saturating_sub(64)..]]
+      .iter()
+      .any(|end| end.windows(name.len()).any(|window| window == name))
+}
+
+/// Whether `frame` says that the server took the token.
+#[must_use]
+pub fn is_ready(frame: &[u8]) -> bool {
+   is(frame, b"\"t\":\"READY\"")
+}
+
 /// A server dispatch fixed up for Phoenix (guild versions, friends and DMs,
 /// attachment flags, and the Servers page's tweaks), or `None` to pass it as
 /// it is.
@@ -511,14 +573,7 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
       b"\"t\":\"GUILD_DELETE\"",
       b"\"t\":\"VOICE_STATE_UPDATE\"",
    ];
-   // Servers put the event name before or after `d`, never inside it.
-   let ends = [&frame[..frame.len().min(64)], &frame[frame.len().saturating_sub(64)..]];
-   let has = |name: &[u8]| {
-      ends
-         .iter()
-         .any(|end| end.windows(name.len()).any(|window| window == name))
-   };
-   if !names.into_iter().any(has) {
+   if !names.into_iter().any(|name| is(frame, name)) {
       return None;
    }
    let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
@@ -592,7 +647,17 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
    use super::{dispatch, sanitise};
-   use crate::servers::Tweaks;
+   use super::refuses_token;
+   use crate::servers::{Takes, Tweaks};
+
+   const SHOWN: Takes = Takes {
+      activities: true,
+      dates: true,
+   };
+   const HIDDEN: Takes = Takes {
+      activities: false,
+      dates: true,
+   };
 
    const OFF: Tweaks = Tweaks {
       boosts: false,
@@ -605,7 +670,7 @@ mod tests {
    #[test]
    fn trims_identify() {
       let frame = br#"{"op":2,"d":{"token":"t","qos_token":"q","client_state":{},"properties":{"os":"Windows","client_app_state":"focused"},"presence":{"status":"online","since":null,"broadcast":null,"activities":[{"name":"x","type":0,"flags":3,"extra":1,"created_at":5,"timestamps":{"start":1,"end":2}}]}}}"#;
-      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, OFF).unwrap()).unwrap();
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, SHOWN, OFF).unwrap()).unwrap();
       assert_eq!(
          out,
          serde_json::json!({"op":2,"d":{"token":"t","properties":{"os":"Windows"},"presence":{"status":"online","since":null,"activities":[{"name":"x","type":0,"flags":"3","created_at":5,"timestamps":{"start":1,"end":2}}]}}})
@@ -615,13 +680,13 @@ mod tests {
    #[test]
    fn leaves_out_subscriptions_turned_off() {
       let frame = br#"{"op":37,"d":{"subscriptions":{"1":{"typing":false,"activities":false,"threads":true,"channels":{}}}}}"#;
-      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, OFF).unwrap()).unwrap();
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, SHOWN, OFF).unwrap()).unwrap();
       assert_eq!(
          out,
          serde_json::json!({"op":37,"d":{"subscriptions":{"1":{"threads":true,"channels":{}}}}})
       );
       let wanted = br#"{"op":37,"d":{"subscriptions":{"1":{"typing":true}}}}"#;
-      assert!(sanitise(wanted, true, OFF).is_none());
+      assert!(sanitise(wanted, SHOWN, OFF).is_none());
    }
 
    #[test]
@@ -640,13 +705,13 @@ mod tests {
    #[test]
    fn trims_voice_states() {
       let frame = br#"{"op":4,"d":{"guild_id":null,"channel_id":null,"self_mute":false,"preferred_regions":["london"]}}"#;
-      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, OFF).unwrap()).unwrap();
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, SHOWN, OFF).unwrap()).unwrap();
       assert_eq!(
          out,
          serde_json::json!({"op":4,"d":{"guild_id":null,"channel_id":null,"self_mute":false}})
       );
       let known = br#"{"op":4,"d":{"guild_id":null,"self_mute":false}}"#;
-      assert!(sanitise(known, true, OFF).is_none());
+      assert!(sanitise(known, SHOWN, OFF).is_none());
    }
 
    #[test]
@@ -677,7 +742,7 @@ mod tests {
 
    #[test]
    fn leaves_other_ops() {
-      assert!(sanitise(br#"{"op":1,"d":5}"#, true, OFF).is_none());
+      assert!(sanitise(br#"{"op":1,"d":5}"#, SHOWN, OFF).is_none());
    }
 
    #[test]
@@ -723,10 +788,10 @@ mod tests {
    fn applies_tweaks() {
       let on = Tweaks::default();
       let frame = br#"{"op":2,"d":{"token":"t","presence":{"status":"idle","activities":[]}}}"#;
-      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, on).unwrap()).unwrap();
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, SHOWN, on).unwrap()).unwrap();
       assert_eq!(out["d"]["presence"]["status"], "offline");
       let frame = br#"{"op":2,"d":{"token":"t","presence":{"status":"invisible","activities":[]}}}"#;
-      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, true, on).unwrap()).unwrap();
+      let out: serde_json::Value = serde_json::from_slice(&sanitise(frame, SHOWN, on).unwrap()).unwrap();
       assert_eq!(out["d"]["presence"]["status"], "invisible");
       let frame = br#"{"t":"READY","s":1,"op":0,"d":{"user":{"id":"1","verified":false},"guilds":[{"id":"9","properties":{"premium_tier":0,"features":[]}}]}}"#;
       let out: serde_json::Value = serde_json::from_slice(&dispatch(frame, on).unwrap()).unwrap();
@@ -739,10 +804,49 @@ mod tests {
    }
 
    #[test]
+   fn dates_only_what_every_check_takes() {
+      let takes = Takes {
+         activities: true,
+         dates: false,
+      };
+      let sent = |activity: &str| {
+         let frame = format!(r#"{{"op":3,"d":{{"status":"online","activities":[{activity}]}}}}"#);
+         let out = sanitise(frame.as_bytes(), takes, OFF).unwrap();
+         serde_json::from_slice::<serde_json::Value>(&out).unwrap()["d"]["activities"][0].clone()
+      };
+      let dated = |activity: &str| sent(activity).get("created_at").is_some();
+      assert!(dated(r#"{"name":"x","type":0,"timestamps":{"end":5}}"#));
+      assert!(dated(r#"{"name":"Custom Status","type":4,"state":"hi","emoji":null}"#));
+      for refused in [
+         r#"{"name":"x","type":0,"created_at":5,"buttons":["a"],"metadata":{"button_urls":["b"]}}"#,
+         r#"{"name":"Spotify","type":2,"created_at":5,"party":{"id":"spotify:1"}}"#,
+         r#"{"name":"x","type":0,"platform":"desktop"}"#,
+         r#"{"name":"x","type":0,"assets":null}"#,
+         r#"{"name":"Custom Status","type":4,"emoji":{"name":"a"}}"#,
+      ] {
+         assert!(!dated(refused), "{refused}");
+      }
+      assert_eq!(
+         sent(r#"{"name":"x","type":0,"buttons":["a"],"timestamps":{"end":5}}"#),
+         serde_json::json!({"name":"x","type":0,"buttons":["a"],"timestamps":{"end":5}})
+      );
+   }
+
+   #[test]
+   fn knows_a_refused_token() {
+      assert!(refuses_token(4000, b"Invalid Token"));
+      assert!(refuses_token(4000, b"Invalid Token meow TokenExpiredError: jwt expired"));
+      assert!(refuses_token(4000, b"User disabled"));
+      assert!(!refuses_token(4000, b"Unknown opcode error while handling opcode 2"));
+      assert!(!refuses_token(4000, b""));
+      assert!(!refuses_token(4009, b"Invalid Token"));
+   }
+
+   #[test]
    fn hides_activities() {
       let frame = br#"{"op":3,"d":{"status":"online","activities":[{"name":"x","type":0}]}}"#;
       let out: serde_json::Value =
-         serde_json::from_slice(&sanitise(frame, false, OFF).unwrap()).unwrap();
+         serde_json::from_slice(&sanitise(frame, HIDDEN, OFF).unwrap()).unwrap();
       assert_eq!(
          out,
          serde_json::json!({"op":3,"d":{"status":"online","activities":[]}})

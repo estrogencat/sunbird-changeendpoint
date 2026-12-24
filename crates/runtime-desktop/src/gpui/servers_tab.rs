@@ -189,18 +189,10 @@ pub fn press(press: Press) {
          ui.servers_confirm = None;
          ui.servers_open = None;
          drop(ui);
-         report(servers::update(|config| {
-            config.custom.remove(&key);
-            config.accounts.retain(|_, linked| *linked != key);
-            if config.login.as_deref() == Some(key.as_str()) {
-               config.login = None;
-            }
-         }));
+         report(servers::update(|config| config.remove_server(&key)));
       },
       Press::Unlink(id) => {
-         report(servers::update(|config| {
-            config.accounts.remove(&id.to_string());
-         }));
+         report(servers::update(|config| config.unlink(&id.to_string())));
       },
       Press::Add => {
          crate::modal::open_server_editor(ServerField {
@@ -305,25 +297,25 @@ pub fn edit_server(spec: &str, text: &str) -> Result<(), String> {
 fn status(b: &Builder, routes: &servers::Routes) -> RawDiv {
    let (title, subtitle) = match servers::viewing() {
       Some(Identity::Jwt(id)) => {
-         let found = routes
+         let key = routes
             .linked()
             .iter()
             .find(|(user, _)| *user == id)
-            .and_then(|(_, key)| Some((key.as_str(), routes.server(key)?)));
-         match (found, servers::legacy()) {
-            (Some((key, server)), _) => (
-               format!("Connected to {}", label(key, server)),
-               format!("Account {id} · {}", host(&server.api)),
-            ),
-            (None, Some(legacy)) => (
-               format!("Connected to {}", label("spacebar", legacy)),
-               format!("Account {id} · {}", host(&legacy.api)),
-            ),
-            (None, None) => (
-               "Connected to an unknown server".to_owned(),
-               format!("Account {id} is linked to no server"),
-            ),
-         }
+            .map_or("spacebar", |(_, key)| key.as_str());
+         routes.home(id).map_or_else(
+            || {
+               (
+                  "Not connected".to_owned(),
+                  format!("Account {id} is linked to no server, log in to it again"),
+               )
+            },
+            |server| {
+               (
+                  format!("Connected to {}", label(key, server)),
+                  format!("Account {id} · {}", host(&server.api)),
+               )
+            },
+         )
       },
       Some(Identity::Discord) => ("Connected to Discord".to_owned(), "discord.com".to_owned()),
       _ => (
@@ -428,7 +420,7 @@ fn server_card(
       b.action_row(
          &format!("sunbird-servers-remove-{key}"),
          "Remove Server",
-         "Accounts linked to it are unlinked.",
+         "Accounts on it can't connect until you log in to them again.",
          if confirm { "Confirm Remove" } else { "Remove" },
          BtnVariant::Critical,
          BtnSize::Small,
@@ -442,7 +434,7 @@ fn accounts(b: &Builder, mut root: RawDiv, routes: &servers::Routes) -> RawDiv {
       root,
       b.text_block(
          "Accounts",
-         "Accounts link themselves to the server they log in to. An unlinked Spacebar account uses Spacebar.",
+         "Accounts link themselves to the server they log in to. An unlinked account can't connect until you log in to it again.",
       ),
    );
    if routes.linked().is_empty() {

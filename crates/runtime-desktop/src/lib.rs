@@ -11,7 +11,6 @@ mod account_pings;
 mod account_servers;
 mod app_switch;
 mod account_switch;
-mod attachment_links;
 mod audio;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod autoscroll;
@@ -575,7 +574,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       front:          account_servers::front_identity,
       history_loaded: account_switch::history_loaded,
       changed:        upload_limit::refresh,
-      links:          attachment_links::remember,
+      send_as:        discord::send_as,
       channel:        channel_icons::note,
    });
    icon_packs::load(home);

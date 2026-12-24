@@ -4,7 +4,8 @@
 //! that carries the flag. Spacebar servers never set it, so their webp
 //! attachments and linked webp images get it here before Phoenix reads the
 //! message. Spacebar has no spoiler flag either, only the `SPOILER_` file
-//! name, so sent spoilers get the name and received ones get the flag back.
+//! name, so received spoilers get the flag back, and [`crate::spoilers`] sees
+//! to sent ones.
 //! Spacebar also answers an attachment link refresh with bare links
 //! where Discord pairs each with the one asked for, and Phoenix drops the
 //! whole answer.
@@ -12,9 +13,10 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::spoilers::{self, PREFIX as SPOILER_PREFIX};
+
 const IS_SPOILER: u64 = 1 << 3;
 const IS_ANIMATED: u64 = 1 << 5;
-const SPOILER_PREFIX: &str = "SPOILER_";
 
 /// A Spacebar request whose answer needs reshaping.
 pub enum Fix {
@@ -28,6 +30,8 @@ pub enum Fix {
    Me,
    /// A server, shown boosted.
    Guild,
+   /// Uploads opened by a request to an address, and the files it named.
+   Uploads(String, Vec<Value>),
 }
 
 impl Fix {
@@ -55,6 +59,9 @@ impl Fix {
          let refresh = serde_json::from_slice::<Refresh>(body).ok()?;
          return Some(Self::RefreshUrls(refresh.attachment_urls));
       }
+      if method == "POST" && path.contains("/channels/") && path.ends_with("/attachments") {
+         return Some(Self::Uploads(url.to_owned(), spoilers::files(body)?));
+      }
       (matches!(method, "GET" | "POST" | "PATCH")
          && (path.contains("/messages") || path.ends_with("/pins")))
       .then_some(Self::Messages)
@@ -62,10 +69,9 @@ impl Fix {
 
    /// The reshaped answer, or `None` when it needs no change.
    pub fn apply(&self, body: &[u8]) -> Option<Vec<u8>> {
-      if matches!(self, Self::Messages | Self::RefreshUrls(_))
-         && let Some(host) = crate::host() {
-            (host.links)(body);
-         }
+      if matches!(self, Self::Messages | Self::RefreshUrls(_)) {
+         crate::links::remember(body);
+      }
       match self {
          Self::Messages => flag_response(body),
          Self::RefreshUrls(asked) => paired_refresh(body, asked),
@@ -76,6 +82,10 @@ impl Fix {
             })
          },
          Self::Guild => reshaped(body, crate::tweaks::boost),
+         Self::Uploads(opened, files) => {
+            spoilers::note(opened, files, body);
+            None
+         },
       }
    }
 }

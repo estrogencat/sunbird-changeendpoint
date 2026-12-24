@@ -49,7 +49,8 @@ pub trait Stream: Send {
 
 pub enum Heard {
    Text(Vec<u8>),
-   Closed(u16),
+   /// The code and what the server wrote with it.
+   Closed(u16, Vec<u8>),
    /// Nothing in the time given.
    Silence,
 }
@@ -177,7 +178,7 @@ impl Line {
                PONG => {},
                CLOSE => {
                   let code = body.get(..2).map_or(1005, |code| u16::from_be_bytes([code[0], code[1]]));
-                  return Ok(Heard::Closed(code));
+                  return Ok(Heard::Closed(code, body.get(2..).unwrap_or_default().to_vec()));
                },
                TEXT | BINARY | CONTINUATION => {
                   let (kind, mut all) = match self.partial.take() {
@@ -325,7 +326,7 @@ pub mod tests {
    fn text(heard: Heard) -> String {
       match heard {
          Heard::Text(text) => String::from_utf8(text).unwrap(),
-         Heard::Closed(code) => format!("closed {code}"),
+         Heard::Closed(code, _) => format!("closed {code}"),
          Heard::Silence => "silence".to_owned(),
       }
    }

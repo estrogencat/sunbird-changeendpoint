@@ -241,8 +241,7 @@ fn post(user: u64, credential: &str, body: Vec<u8>) -> Result<i32, String> {
       Identity::Jwt(id) if id == user => {
          let routes = servers::routes();
          let server = routes
-            .of_user(user)
-            .or_else(servers::legacy)
+            .home(user)
             .ok_or("no known server holds it")?;
          crate::fetch::send(&Request {
             url: format!("{}{PATH}", server.api),

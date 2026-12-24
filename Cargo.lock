@@ -1916,6 +1916,7 @@ dependencies = [
  "aes-gcm 0.10.3",
  "flate2",
  "log",
+ "memchr",
  "phoenix-runtime",
  "serde",
  "serde_json",

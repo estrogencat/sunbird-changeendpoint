@@ -27,10 +27,11 @@ pub enum Method {
    StorageGet,
    PushShow,
    PushRequestToken,
+   BackgroundUploadsForget,
 }
 
 impl Method {
-   pub const ALL: [Self; 22] = [
+   pub const ALL: [Self; 23] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -53,6 +54,7 @@ impl Method {
       Self::StorageGet,
       Self::PushShow,
       Self::PushRequestToken,
+      Self::BackgroundUploadsForget,
    ];
 
    #[must_use]
@@ -80,6 +82,7 @@ impl Method {
          Self::StorageGet => "Storage.get",
          Self::PushShow => "Push.show",
          Self::PushRequestToken => "Push.requestToken",
+         Self::BackgroundUploadsForget => "BackgroundUploads.forget",
       }
    }
 
@@ -159,10 +162,12 @@ pub enum Field {
    Code,
    Key,
    Secure,
+   Reason,
+   File,
 }
 
 impl Field {
-   pub const ALL: [Self; 32] = [
+   pub const ALL: [Self; 34] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -195,6 +200,8 @@ impl Field {
       Self::Code,
       Self::Key,
       Self::Secure,
+      Self::Reason,
+      Self::File,
    ];
 
    #[must_use]
@@ -232,6 +239,8 @@ impl Field {
          Self::Code => "code",
          Self::Key => "key",
          Self::Secure => "secure",
+         Self::Reason => "reason",
+         Self::File => "file",
       }
    }
 }

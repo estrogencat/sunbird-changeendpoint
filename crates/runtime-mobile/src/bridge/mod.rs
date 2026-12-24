@@ -143,7 +143,7 @@ fn haptics_locks(change: impl FnOnce(&mut Vec<(u64, String)>)) {
 
 /// A guest-to-host call that is not a UI batch. `frame` reads the whole frame,
 /// which only Discord's requests and theme need.
-fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
+fn host_call(head: &[u8], frame: impl Fn() -> Vec<u8>) -> Action {
    #[cfg(target_os = "android")]
    crate::natives::settled();
    if phoenix_runtime::remote::enabled()
@@ -177,6 +177,20 @@ fn host_call(head: &[u8], frame: impl FnOnce() -> Vec<u8>) -> Action {
       && !phoenix_spacebar::servers::routes().linked().is_empty()
    {
       // Nothing can tell whose request this is, so none may leave.
+      return Action::Drop;
+   }
+   let awaited = phoenix_spacebar::spoilers::awaited();
+   if !awaited.is_empty() {
+      let sent = frame();
+      crate::uploads::sees(&sent, &awaited);
+      return named_call(head, || sent.clone());
+   }
+   named_call(head, frame)
+}
+
+/// A call whose module and method have to be known.
+fn named_call(head: &[u8], frame: impl Fn() -> Vec<u8>) -> Action {
+   if crate::uploads::holds(head, &frame) {
       return Action::Drop;
    }
    if crate::spacebar::saves(head) {

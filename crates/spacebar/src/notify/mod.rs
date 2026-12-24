@@ -40,7 +40,10 @@ pub use world::{
    World,
 };
 
-use crate::servers::Server;
+use crate::{
+   sanitise,
+   servers::Server,
+};
 
 const DISPATCH: u8 = 0;
 const HEARTBEAT: u8 = 1;
@@ -318,8 +321,11 @@ fn follow(account: &Account, stay: bool, platform: &dyn Platform) -> io::Result<
       }
       let text = match line.hear(next.saturating_duration_since(Instant::now()))? {
          Heard::Text(text) => text,
-         Heard::Closed(UNKNOWN_ACCOUNT) => return Ok(End::SignedOut),
-         Heard::Closed(code) => return Ok(End::Lost(format!("closed with {code}"))),
+         Heard::Closed(UNKNOWN_ACCOUNT, _) => return Ok(End::SignedOut),
+         Heard::Closed(code, reason) if !ready && sanitise::refuses_token(code.into(), &reason) => {
+            return Ok(End::SignedOut);
+         },
+         Heard::Closed(code, _) => return Ok(End::Lost(format!("closed with {code}"))),
          Heard::Silence if !ready => return Ok(End::Lost("no READY".to_owned())),
          Heard::Silence => {
             line.say(&format!(r#"{{"op":{HEARTBEAT},"d":{}}}"#, last.map_or_else(|| "null".to_owned(), |last: u64| last.to_string())))?;

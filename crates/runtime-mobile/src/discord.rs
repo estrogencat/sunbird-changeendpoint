@@ -65,7 +65,10 @@ use phoenix_runtime::{
       track_response,
       watch_response,
    },
-   fetch::Response,
+   fetch::{
+      Request,
+      Response,
+   },
 };
 use phoenix_wire::{
    DispatchEvent,
@@ -261,6 +264,7 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
       .to_owned();
    let headers = headers(&call.args, keys.headers);
    let routed = spacebar::outgoing(&method, target.as_deref().unwrap_or(url), &headers, &call.body);
+   let spoilers = routed.spoilers.then(|| call.body.clone());
    if let Some(body) = routed.body {
       replace_body(&mut call, keys, body);
       changed = true;
@@ -275,19 +279,53 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
       spacebar::expect(id, answer);
    }
    if let Some(target) = routed.url.or(target) {
-      if let Value::Obj(ref mut fields) = call.args {
-         for (key, value) in fields.iter_mut() {
-            if *key == keys.url {
-               *value = Value::Str(target.clone());
-            }
-         }
-      }
+      point_at(&mut call, keys, &target);
       changed = true;
+   }
+   if let Some(message) = spoilers {
+      cover(call, keys, method, message);
+      return Action::Drop;
    }
    if changed {
       Action::Replace(call.encode())
    } else {
       Action::Pass
+   }
+}
+
+/// Sends `call` with the `message` it was made of once its spoilers are
+/// covered, or to nowhere when they can't be, so Phoenix shows it as failed.
+fn cover(mut call: HostCall, keys: Numbers, method: String, message: Vec<u8>) {
+   let text = |call: &HostCall, key| {
+      call.args.field(key).and_then(Value::as_str).unwrap_or_default().to_owned()
+   };
+   let url = text(&call, keys.url);
+   let authorization = headers(&call.args, keys.headers)
+      .into_iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .map_or_else(String::new, |(_, value)| value);
+   thread::spawn(move || {
+      if let Some(body) = phoenix_spacebar::spoilers::covered(&authorization, &message) {
+         let body = phoenix_spacebar::attachments::rewrite_request(&method, &url, &body).unwrap_or(body);
+         replace_body(&mut call, keys, body);
+      } else {
+         point_at(&mut call, keys, spacebar::NOWHERE);
+         replace_authorization(&mut call, keys, "");
+      }
+      if !bridge::invoke(&call.encode()) {
+         log::warn!("spoilers: a message could not be sent");
+      }
+   });
+}
+
+/// Sends `call` to `url` instead.
+fn point_at(call: &mut HostCall, keys: Numbers, url: &str) {
+   if let Value::Obj(ref mut fields) = call.args {
+      for (key, value) in fields.iter_mut() {
+         if *key == keys.url {
+            *value = Value::Str(url.to_owned());
+         }
+      }
    }
 }
 
@@ -594,6 +632,40 @@ fn redispatch(in_flight: InFlight, status: i32, frame: Vec<u8>, body: Vec<u8>) {
    bridge::dispatch_deferred(out);
 }
 
+/// Sends `method url` to any API with the login of an account `holds` names,
+/// past Phoenix's own requests.
+pub fn send_as(
+   holds: &dyn Fn(&str) -> bool,
+   method: &str,
+   url: &str,
+   mut headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   let (_, session) = session_request(Account::Holding(holds), "/", Vec::new())?;
+   headers.extend(session.into_iter().filter_map(|(name, value)| {
+      if name.eq_ignore_ascii_case("authorization") {
+         let real = phoenix_spacebar::servers::undisguised(&value).unwrap_or(value);
+         return Some((name, real));
+      }
+      name.eq_ignore_ascii_case("user-agent").then_some((name, value))
+   }));
+   #[cfg(target_os = "android")]
+   let send = crate::fetch::send;
+   #[cfg(target_os = "ios")]
+   let send = crate::foundation::send;
+   send(&Request {
+      url: url.to_owned(),
+      method: method.to_owned(),
+      headers,
+      body: Some(body),
+      follow_redirects: false,
+   })
+   .map_err(|err| DiscordError::Network {
+      path:    url.to_owned(),
+      message: err.to_string(),
+   })
+}
+
 /// Sends `method path` with Phoenix's session headers, any of them replaced
 /// by `headers`, and waits for the answer. Runs on a worker thread.
 pub fn send(
@@ -612,7 +684,6 @@ pub fn send(
       merged.push(("authorization".to_owned(), authorization));
    }
    let keys = Numbers::get().ok_or(DiscordError::NoHostNames)?;
-   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
    let pairs = merged
       .into_iter()
       .map(|(name, value)| Value::Arr(vec![Value::Str(name), Value::Str(value)]))
@@ -621,14 +692,26 @@ pub fn send(
       module: keys.module,
       method: keys.request,
       args: Value::Obj(vec![
-         (keys.id, Value::I32(id)),
+         (keys.id, Value::I32(0)),
          (keys.method, Value::Str(method.to_owned())),
          (keys.url, Value::Str(url)),
          (keys.headers, Value::Arr(pairs)),
       ]),
       body,
    };
+   exchange(call, path, TIMEOUT)
+}
 
+/// Sends `call`, one the host answers with an `@http` event, under an id of
+/// its own and waits for the answer.
+pub fn exchange(mut call: HostCall, path: &str, timeout: Duration) -> Result<Response, DiscordError> {
+   let keys = Numbers::get().ok_or(DiscordError::NoHostNames)?;
+   let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+   if let Value::Obj(fields) = &mut call.args
+      && let Some((_, own)) = fields.iter_mut().find(|(key, _)| *key == keys.id)
+   {
+      *own = Value::I32(id);
+   }
    let (sender, receiver) = mpsc::channel();
    PENDING
       .lock()
@@ -644,7 +727,7 @@ pub fn send(
       forget();
       return Err(DiscordError::NoBridge);
    }
-   let Ok(reply) = receiver.recv_timeout(TIMEOUT) else {
+   let Ok(reply) = receiver.recv_timeout(timeout) else {
       forget();
       return Err(DiscordError::Timeout {
          path: path.to_owned(),

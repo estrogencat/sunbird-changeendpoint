@@ -9,6 +9,7 @@
 use std::{
    collections::HashMap,
    sync::{
+      Arc,
       Mutex,
       MutexGuard,
       PoisonError,
@@ -20,9 +21,11 @@ use std::{
 };
 
 use phoenix_spacebar::{
+   leave::Leave,
    sanitise,
    servers::{
       self,
+      Takes,
       Tweaks,
    },
 };
@@ -62,15 +65,18 @@ enum Socket {
    Connected {
       /// Whether Phoenix already took this one as open.
       opened: bool,
+      /// Whether the server sent anything of the session.
+      signed_in: bool,
       /// Set for a Spacebar server, whose payloads need fixing.
       fixes:  Option<Fixes>,
    },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Fixes {
-   activities: bool,
-   tweaks:     Tweaks,
+   takes:  Takes,
+   tweaks: Tweaks,
+   leave:  Arc<Leave>,
 }
 
 static SOCKETS: Mutex<Option<HashMap<i32, Socket>>> = Mutex::new(None);
@@ -162,11 +168,16 @@ fn send(id: i32, mut call: HostCall) -> Action {
    match socket {
       Socket::Closing => Action::Drop,
       Socket::Connected { fixes, .. } => {
-         let Some(fixes) = *fixes else {
+         let Some(fixes) = fixes.clone() else {
             return Action::Pass;
          };
          drop(held);
-         outgoing(&mut call, fixes)
+         let changed = outgoing(&mut call, &fixes);
+         if fixes.leave.up(&call.body, || call.encode()) {
+            changed
+         } else {
+            Action::Drop
+         }
       },
       Socket::Held { sent, .. } => {
          let Some(token) = session_token(&call.body) else {
@@ -234,8 +245,13 @@ fn connect(
       return Action::Drop;
    };
    let fixes = gateway.spacebar.then(|| Fixes {
-      activities: gateway.activities,
-      tweaks:     servers::routes().tweaks(),
+      takes:  gateway.takes,
+      tweaks: servers::routes().tweaks(),
+      leave:  Leave::new(|update| {
+         if !bridge::invoke(&update) {
+            log::warn!("gateway: leaving a call could not be sent");
+         }
+      }),
    });
    if fixes.is_some() && !point_at(&mut open, &gateway.url) {
       tell(id, "close", Some(RESUME));
@@ -249,7 +265,8 @@ fn connect(
    }
    sockets().get_or_insert_default().insert(id, Socket::Connected {
       opened: false,
-      fixes,
+      signed_in: false,
+      fixes: fixes.clone(),
    });
    #[cfg(target_os = "android")]
    if let servers::Identity::Jwt(user) = servers::identity(token) {
@@ -264,7 +281,7 @@ fn connect(
    for frame in sent {
       bridge::invoke_ahead(&frame);
    }
-   fixes.map_or(Action::Pass, |fixes| outgoing(&mut identify, fixes))
+   fixes.map_or(Action::Pass, |fixes| outgoing(&mut identify, &fixes))
 }
 
 /// Makes `open` a plain, uncompressed connection to `gateway`, whose payloads
@@ -309,10 +326,10 @@ pub fn connect_to(open: &mut HostCall, to: &str) -> bool {
 }
 
 /// A payload for a Spacebar server, with the real token back in it.
-fn outgoing(call: &mut HostCall, fixes: Fixes) -> Action {
+fn outgoing(call: &mut HostCall, fixes: &Fixes) -> Action {
    let bare = servers::undisguised_payload(&call.body);
    let body = bare.as_deref().unwrap_or(&call.body);
-   match sanitise::sanitise(body, fixes.activities, fixes.tweaks).or(bare) {
+   match sanitise::sanitise(body, fixes.takes, fixes.tweaks).or(bare) {
       Some(body) => {
          call.body = body;
          Action::Replace(call.encode())
@@ -410,8 +427,8 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
    }
    let mut held = sockets();
    let sockets = held.as_mut()?;
-   let (opened, fixes) = match sockets.get_mut(&id)? {
-      Socket::Connected { opened, fixes } => (opened, fixes),
+   let (opened, signed_in, fixes) = match sockets.get_mut(&id)? {
+      Socket::Connected { opened, signed_in, fixes } => (opened, signed_in, fixes),
       // The host knows nothing of a held one, so this is about an older one.
       Socket::Held { .. } => return Some(Edit::Take),
       Socket::Closing => {
@@ -421,21 +438,24 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
          return Some(Edit::Take);
       },
    };
-   let fixes = *fixes;
+   let fixes = fixes.clone();
    match kind {
       "open" if !*opened => {
          *opened = true;
          Some(Edit::Take)
       },
       "text" => {
+         *signed_in = *signed_in || sanitise::is_ready(body);
          drop(held);
-         let tweaks = fixes?.tweaks;
+         let fixes = fixes?;
+         fixes.leave.down(body);
          voice::note_server(body);
          #[cfg(target_os = "android")]
          crate::notify::heard(id, body);
-         sanitise::dispatch(body, tweaks).map(Edit::Body)
+         sanitise::dispatch(body, fixes.tweaks).map(Edit::Body)
       },
       "close" | "error" => {
+         let signed_in = *signed_in;
          sockets.remove(&id);
          drop(held);
          #[cfg(target_os = "android")]
@@ -443,6 +463,11 @@ fn received(id: i32, kind: &str, args: &Value, body: &[u8]) -> Option<Edit> {
          fixes?;
          let code = host::field(args, Field::Code).and_then(Value::as_i32);
          log::info!("gateway: server ended the connection ({kind} {code:?})");
+         let reason = host::field(args, Field::Reason).and_then(Value::as_str).unwrap_or_default();
+         if !signed_in && code.is_some_and(|code| sanitise::refuses_token(code, reason.as_bytes())) {
+            log::warn!("gateway: the server no longer takes this login");
+            return socket_event(id, "close", Some(UNKNOWN_ACCOUNT), &[]).map(Edit::Frame);
+         }
          // Any other code makes Phoenix drop the session.
          if kind == "error" || code.is_some_and(|code| (4000..5000).contains(&code)) {
             return None;

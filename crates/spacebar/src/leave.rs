@@ -1,7 +1,8 @@
-//! Leaving voice while streaming. Phoenix ends the stream and leaves right
-//! after, and Spacebar's stream delete saves the voice state it read before the
-//! leave, putting the user back in the channel. So the leave waits for the
-//! server's `STREAM_DELETE`.
+//! Leaving voice while streaming.
+//!
+//! Phoenix ends the stream and leaves right after, and Spacebar's stream delete
+//! saves the voice state it read before the leave, putting the user back in the
+//! channel. So the leave waits for the server's `STREAM_DELETE`.
 
 use std::{
    sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -11,13 +12,13 @@ use std::{
 
 use serde_json::Value;
 
-use super::{upstream::Socket, wire::Message};
+use crate::sanitise;
 
 const WAIT: Duration = Duration::from_secs(3);
 
 struct Held {
    key: String,
-   update: Message,
+   update: Vec<u8>,
    generation: u64,
 }
 
@@ -30,8 +31,10 @@ struct State {
    generation: u64,
 }
 
+/// One connection's stream and leave.
 pub struct Leave {
-   socket: Arc<Socket>,
+   /// Sends a frame that was held.
+   send: Box<dyn Fn(Vec<u8>) + Send + Sync>,
    state: Mutex<State>,
 }
 
@@ -43,9 +46,9 @@ struct Frame {
 }
 
 impl Leave {
-   pub fn new(socket: Arc<Socket>) -> Arc<Self> {
+   pub fn new(send: impl Fn(Vec<u8>) + Send + Sync + 'static) -> Arc<Self> {
       Arc::new(Self {
-         socket,
+         send: Box::new(send),
          state: Mutex::new(State::default()),
       })
    }
@@ -54,64 +57,61 @@ impl Leave {
       self.state.lock().unwrap_or_else(PoisonError::into_inner)
    }
 
-   /// Phoenix to the server: the frame to send now, if any.
-   pub fn up(self: &Arc<Self>, message: Message) -> Option<Message> {
-      let Message::Text(bytes) = &message else {
-         return Some(message);
-      };
-      let Ok(frame) = serde_json::from_slice::<Frame>(bytes) else {
-         return Some(message);
+   /// Phoenix to the server: whether `payload` goes now. Otherwise `update`,
+   /// what it is sent as, goes later.
+   pub fn up(self: &Arc<Self>, payload: &[u8], update: impl FnOnce() -> Vec<u8>) -> bool {
+      let Ok(frame) = serde_json::from_slice::<Frame>(payload) else {
+         return true;
       };
       let mut state = self.state();
       match frame.op {
          18 => {
             state.creating = stream_prefix(&frame.d);
-            Some(message)
+            true
          },
          19 => {
             let key = frame.d.get("stream_key").and_then(Value::as_str);
             if key.is_some() && key == state.own.as_deref() {
                state.deleting = state.own.take();
             }
-            Some(message)
+            true
          },
          4 => {
             if let Some(held) = state.held.as_mut() {
-               held.update = message;
-               return None;
+               held.update = update();
+               return false;
             }
             let Some(key) = state.deleting.clone() else {
-               return Some(message);
+               return true;
             };
             let channel = frame.d.get("channel_id").and_then(Value::as_str);
             if channel.is_some() && channel == stream_channel(&key) {
-               return Some(message);
+               return true;
             }
             state.generation += 1;
             let generation = state.generation;
             state.held = Some(Held {
                key,
-               update: message,
+               update: update(),
                generation,
             });
             drop(state);
             let leave = self.clone();
-            let _ = thread::Builder::new().name("sunbird-relay-leave".to_owned()).spawn(move || {
+            let _ = thread::Builder::new().name("sunbird-leave".to_owned()).spawn(move || {
                thread::sleep(WAIT);
                leave.release(|held| held.generation == generation);
             });
-            None
+            false
          },
-         _ => Some(message),
+         _ => true,
       }
    }
 
    /// Server to Phoenix: follows our own stream and lets a held update go
    /// once the stream is gone.
    pub fn down(&self, frame: &[u8]) {
-      let head = &frame[..frame.len().min(64)];
-      let created = contains(head, b"\"t\":\"STREAM_CREATE\"");
-      if !created && !contains(head, b"\"t\":\"STREAM_DELETE\"") {
+      let created = sanitise::is(frame, b"\"t\":\"STREAM_CREATE\"");
+      if !created && !sanitise::is(frame, b"\"t\":\"STREAM_DELETE\"") {
          return;
       }
       let Ok(payload) = serde_json::from_slice::<Value>(frame) else {
@@ -152,16 +152,10 @@ impl Leave {
          }
          state.held.take()
       };
-      if let Some(held) = held
-         && let Err(err) = self.socket.send(&held.update)
-      {
-         log::warn!("relay: send upstream: {err}");
+      if let Some(held) = held {
+         (self.send)(held.update);
       }
    }
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-   haystack.windows(needle.len()).any(|window| window == needle)
 }
 
 /// The start of the stream key a Go Live request (op 18) will get.
@@ -184,6 +178,30 @@ mod tests {
    use serde_json::json;
 
    use super::*;
+
+   #[test]
+   fn leaves_once_the_stream_is_gone() {
+      let sent = Arc::new(Mutex::new(Vec::new()));
+      let leave = Leave::new({
+         let sent = sent.clone();
+         move |frame| sent.lock().unwrap().push(frame)
+      });
+      let up = |payload: &str, name: &str| leave.up(payload.as_bytes(), || name.as_bytes().to_vec());
+      let away = r#"{"op":4,"d":{"guild_id":null,"channel_id":null}}"#;
+      assert!(up(away, "without a stream"));
+      assert!(up(r#"{"op":18,"d":{"type":"guild","guild_id":"1","channel_id":"2"}}"#, "start"));
+      leave.down(br#"{"t":"STREAM_CREATE","s":1,"op":0,"d":{"stream_key":"guild:1:2:3"}}"#);
+      assert!(up(r#"{"op":19,"d":{"stream_key":"guild:1:2:3"}}"#, "stop"));
+      // staying in the channel is no leave.
+      assert!(up(r#"{"op":4,"d":{"guild_id":"1","channel_id":"2"}}"#, "mute"));
+      assert!(!up(away, "leave"));
+      assert!(!up(r#"{"op":4,"d":{"guild_id":"1","channel_id":"9"}}"#, "switch"));
+      leave.down(br#"{"t":"STREAM_DELETE","s":2,"op":0,"d":{"stream_key":"guild:1:2:4"}}"#);
+      assert!(sent.lock().unwrap().is_empty());
+      leave.down(br#"{"op":0,"d":{"stream_key":"guild:1:2:3"},"s":3,"t":"STREAM_DELETE"}"#);
+      assert_eq!(*sent.lock().unwrap(), [b"switch".to_vec()]);
+      assert!(up(away, "after it"));
+   }
 
    #[test]
    fn reads_stream_keys() {

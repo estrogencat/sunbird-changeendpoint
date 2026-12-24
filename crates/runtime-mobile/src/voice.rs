@@ -13,10 +13,13 @@ use std::{
    },
 };
 
-use phoenix_spacebar::voice::{
-   self,
-   Call,
-   Sockets,
+use phoenix_spacebar::{
+   sanitise,
+   voice::{
+      self,
+      Call,
+      Sockets,
+   },
 };
 use phoenix_wire::{
    HostCall,
@@ -65,9 +68,8 @@ pub fn note_server(frame: &[u8]) {
    struct Server {
       endpoint: Option<String>,
    }
-   let ends = [&frame[..frame.len().min(64)], &frame[frame.len().saturating_sub(64)..]];
    let names: [&[u8]; 2] = [b"\"t\":\"VOICE_SERVER_UPDATE\"", b"\"t\":\"STREAM_SERVER_UPDATE\""];
-   if !names.iter().any(|name| ends.iter().any(|end| memchr::memmem::find(end, name).is_some())) {
+   if !names.into_iter().any(|name| sanitise::is(frame, name)) {
       return;
    }
    let Some(endpoint) = serde_json::from_slice::<Payload>(frame)

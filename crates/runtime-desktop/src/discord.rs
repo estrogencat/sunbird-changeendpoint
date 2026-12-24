@@ -59,10 +59,15 @@ use phoenix_runtime::{
    },
    fetch::Response,
 };
+use phoenix_spacebar::spoilers::{
+   self,
+   Covering,
+};
 use phoenix_sigs::locate::http;
 use serde::Deserialize;
 
 mod outgoing;
+mod uploads;
 
 use crate::{
    clients,
@@ -753,7 +758,7 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
             return Err(check);
          }
          let stale = (fields.method == "GET")
-            .then(|| crate::attachment_links::wait_for(&fields.url))
+            .then(|| phoenix_spacebar::links::wait_for(&fields.url))
             .flatten();
          Ok((observe(&fields.method, &fields.url, &fields.headers, fields.body), stale))
       }))
@@ -776,6 +781,17 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       None => RequestAction::Pass,
       Some(((Observed::Now(action), sent), stale)) => {
          let action = with_sent(action, sent);
+         // SAFETY: `req` is the live request `send` was handed to own.
+         let action = match unsafe { covering(req, installed, &action) } {
+            // SAFETY: as above.
+            Some(covering) => match unsafe {
+               deferred::wrap(self_ptr, req, deferred::Waiting::Spoilers(covering))
+            } {
+               Ok(future) => return future,
+               Err(action) => action,
+            },
+            None => action,
+         };
          match stale {
             Some(file) if !matches!(action, RequestAction::Drop) => {
                // SAFETY: `req` is the live request `send` was handed to own.
@@ -799,6 +815,38 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
    unsafe { finish(self_ptr, req, action) }
 }
 
+/// What the message in `req` waits for when a file in it has to be covered as
+/// a spoiler first.
+///
+/// # Safety
+///
+/// `req` is a live request.
+unsafe fn covering(
+   req: *mut c_void,
+   installed: &Installed,
+   action: &RequestAction,
+) -> Option<Arc<Covering>> {
+   // SAFETY: forwarded from the caller.
+   let fields = unsafe { fields(req, installed.request) };
+   if fields.method != "POST" || !(fields.url.contains("/messages") || fields.url.contains("/threads")) {
+      return None;
+   }
+   let body = match action {
+      RequestAction::Pass => fields.body,
+      RequestAction::Replace(body) => body,
+      _ => return None,
+   };
+   let (_, authorization) =
+      fields.headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("authorization"))?;
+   let to = match crate::servers::route(&fields.method, &fields.url, Some(authorization)) {
+      crate::servers::Route::Keep => fields.url,
+      crate::servers::Route::Rewrite(to) => to,
+      crate::servers::Route::Block => return None,
+   };
+   (crate::servers::is_spacebar(&to) && spoilers::needs(&fields.method, &to, body))
+      .then(|| Covering::start(authorization, body))
+}
+
 /// Applies the hooks' `action` to `req` and hands it to Discord's `send`.
 ///
 /// # Safety
@@ -819,6 +867,7 @@ unsafe fn finish(
       && panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: forwarded from the caller.
          let mut req_ref = unsafe { HostRequest::at(req, installed.request) };
+         uploads::keep(&mut req_ref);
          let action = match action {
             RequestAction::Drop => RequestAction::Drop,
             // SAFETY: as above.
@@ -945,7 +994,7 @@ unsafe fn reroute(
 ) -> Option<Rerouted> {
    // SAFETY: forwarded from the caller.
    let original = unsafe { fields(req, installed.request) };
-   if let Some(fresh) = crate::attachment_links::fresh(&original.url) {
+   if let Some(fresh) = phoenix_spacebar::links::fresh(&original.url) {
       set_url(req_ref, &fresh);
    }
    let authorization = original
@@ -1025,6 +1074,8 @@ mod deferred {
       RequestAction,
    };
 
+   use phoenix_spacebar::spoilers::Covering;
+
    use crate::bot_login::Check;
 
    /// What a held request waits for.
@@ -1036,6 +1087,8 @@ mod deferred {
       Link(String, RequestAction),
       /// The server saying whose token a bot login has.
       Bot(Arc<Check>),
+      /// A message whose spoilers are being covered.
+      Spoilers(Arc<Covering>),
    }
 
    impl Waiting {
@@ -1045,6 +1098,7 @@ mod deferred {
             Self::Hooks(_, sent) => with_sent(RequestAction::Pass, sent),
             Self::Link(_, action) => action,
             Self::Bot(_) => crate::bot_login::unavailable(),
+            Self::Spoilers(_) => RequestAction::Drop,
          }
       }
    }
@@ -1058,6 +1112,7 @@ mod deferred {
       RawVec,
       StreamedPollFn,
       StreamedResult,
+      covering,
       finish,
       with_sent,
    };
@@ -1144,18 +1199,32 @@ mod deferred {
       // SAFETY: `poll` gets Discord's `&mut Context`. Discord's std declares
       // `Context` and `Waker` as ours does, so they're laid out alike.
       let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
-      let verdict = match deferred.waiting.as_ref()? {
-         Waiting::Hooks(later, _) => later.poll(waker)?,
-         Waiting::Link(file, _) => crate::attachment_links::ready(file, waker)
-            .then_some(RequestAction::Pass)?,
-         Waiting::Bot(check) => check.poll(waker)?,
-      };
-      let action = match deferred.waiting.take()? {
-         Waiting::Hooks(_, sent) => with_sent(verdict, sent),
-         Waiting::Link(_, action) => action,
-         Waiting::Bot(_) => verdict,
-      };
       let req = deferred.request.as_mut_ptr().cast();
+      let action = loop {
+         let verdict = match deferred.waiting.as_ref()? {
+            Waiting::Hooks(later, _) => later.poll(waker)?,
+            Waiting::Link(file, _) => phoenix_spacebar::links::ready(file, waker)
+               .then_some(RequestAction::Pass)?,
+            Waiting::Bot(check) => check.poll(waker)?,
+            Waiting::Spoilers(covering) => {
+               covering.poll(waker)?.map_or(RequestAction::Drop, RequestAction::Replace)
+            },
+         };
+         match deferred.waiting.take()? {
+            Waiting::Hooks(_, sent) => {
+               let action = with_sent(verdict, sent);
+               // SAFETY: `req` is the request `wrap` moved here, not sent yet.
+               let covering =
+                  INSTALLED.get().and_then(|inst| unsafe { covering(req, inst, &action) });
+               match covering {
+                  Some(covering) => deferred.waiting = Some(Waiting::Spoilers(covering)),
+                  None => break action,
+               }
+            },
+            Waiting::Link(_, action) => break action,
+            Waiting::Bot(_) | Waiting::Spoilers(_) => break verdict,
+         }
+      };
       // SAFETY: `req` is the request `wrap` moved here, sent once.
       let inner = unsafe { finish(deferred.transport, req, action) };
       deferred.inner = Some(inner);
@@ -1403,22 +1472,22 @@ mod body_stream {
 
    /// `Poll<Option<Result<Bytes, Error>>>`.
    #[repr(C)]
-   struct Item {
-      tag:   u64,
-      bytes: RawBytes,
+   pub struct Item {
+      pub tag:   u64,
+      pub bytes: RawBytes,
    }
-   const CHUNK: u64 = 0;
-   const END: u64 = 2;
+   pub const CHUNK: u64 = 0;
+   pub const END: u64 = 2;
    const PENDING: u64 = u64::MAX;
 
    /// A `dyn Stream` vtable, whose methods are Rust ABI like `poll`.
    #[repr(C)]
-   struct Vtable {
-      drop:      unsafe fn(*mut c_void),
-      size:      usize,
-      align:     usize,
-      poll_next: unsafe fn(*mut c_void, *mut c_void) -> Item,
-      size_hint: unsafe fn(*const c_void) -> (usize, Option<usize>),
+   pub struct Vtable {
+      pub drop:      unsafe fn(*mut c_void),
+      pub size:      usize,
+      pub align:     usize,
+      pub poll_next: unsafe fn(*mut c_void, *mut c_void) -> Item,
+      pub size_hint: unsafe fn(*const c_void) -> (usize, Option<usize>),
    }
 
    struct Wrapped {

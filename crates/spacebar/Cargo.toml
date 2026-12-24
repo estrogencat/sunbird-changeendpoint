@@ -9,6 +9,7 @@ version.workspace = true
 aes-gcm           = { workspace = true }
 flate2            = { default-features = false, features = [ "zlib-rs" ], version = "1" }
 log               = { workspace = true }
+memchr            = { workspace = true }
 phoenix-runtime   = { workspace = true }
 serde             = { workspace = true }
 serde_json        = { workspace = true }

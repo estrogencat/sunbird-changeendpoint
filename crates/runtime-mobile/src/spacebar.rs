@@ -46,7 +46,7 @@ use crate::{
 
 /// Where a request that must not leave goes instead, so Phoenix still gets an
 /// answer.
-const NOWHERE: &str = "https://blocked.invalid/";
+pub const NOWHERE: &str = "https://blocked.invalid/";
 
 pub fn start() {
    phoenix_spacebar::start(Host {
@@ -61,7 +61,7 @@ pub fn start() {
       front,
       history_loaded: |_| {},
       changed:        || {},
-      links:          |_| {},
+      send_as:        crate::discord::send_as,
       channel:        |_| {},
    });
 }
@@ -202,6 +202,8 @@ pub struct Outgoing {
    pub authorization: Option<String>,
    pub body:          Option<Vec<u8>>,
    pub answer:        Option<Answer>,
+   /// Whether it is a message that has to wait for its spoilers.
+   pub spoilers:      bool,
 }
 
 /// Logs each server the first time a request goes to it, signed in or not.
@@ -264,6 +266,7 @@ pub fn outgoing(
       login,
    };
    Outgoing {
+      spoilers: authorization.is_some() && phoenix_spacebar::spoilers::needs(method, to, body),
       body: attachments::rewrite_request(method, to, body),
       answer: answer.needed(),
       url: next,

@@ -5,7 +5,6 @@
 //! presence payloads are trimmed to their schemas, and their gateway is read
 //! uncompressed so READY can be fixed up for Phoenix.
 
-mod leave;
 mod media;
 #[cfg(windows)]
 mod upstream;
@@ -29,7 +28,7 @@ use std::{
 use upstream_curl as upstream;
 
 use upstream::Socket;
-use phoenix_spacebar::sanitise;
+use phoenix_spacebar::{leave::Leave, sanitise};
 use wire::Message;
 
 use crate::servers::{self, Identity};
@@ -273,14 +272,22 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
       },
    };
    let tweaks = servers::routes().tweaks();
-   let leave = gateway.spacebar.then(|| leave::Leave::new(socket.clone()));
+   let leave = gateway.spacebar.then(|| {
+      let socket = socket.clone();
+      Leave::new(move |update| {
+         if let Err(err) = socket.send(&Message::Text(update)) {
+            log::warn!("relay: send upstream: {err}");
+         }
+      })
+   });
    let send = |message: Message| {
       let Some(leave) = &leave else {
          return socket.send(&message);
       };
-      leave
-         .up(trimmed(message, gateway.activities, tweaks))
-         .map_or(Ok(()), |message| socket.send(&message))
+      match trimmed(message, gateway.takes, tweaks) {
+         Message::Text(text) if !leave.up(&text, || text.clone()) => Ok(()),
+         message => socket.send(&message),
+      }
    };
    for message in pending {
       send(message)?;
@@ -324,17 +331,24 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
 
 /// Server to Phoenix, until the server closes. A close outside the 4000s
 /// becomes 4000 so Phoenix resumes instead of dropping the session. Spacebar
-/// servers come with their tweaks.
+/// servers come with their tweaks, and refusing the token becomes what Discord
+/// closes with then, or Phoenix would never stop trying.
 fn pump_down(
    socket: &Socket,
    writer: &Writer,
-   spacebar: Option<&(servers::Tweaks, Arc<leave::Leave>, Arc<Line>)>,
+   spacebar: Option<&(servers::Tweaks, Arc<Leave>, Arc<Line>)>,
 ) {
+   let mut signed_in = false;
    loop {
       match socket.receive() {
          Ok(Message::Close(code, reason)) => {
             log::info!("relay: server closed {code}");
-            let code = if (4000..5000).contains(&code) {
+            let refused =
+               spacebar.is_some() && !signed_in && sanitise::refuses_token(code.into(), &reason);
+            let code = if refused {
+               log::warn!("relay: the server no longer takes this login");
+               4004
+            } else if (4000..5000).contains(&code) {
                code
             } else {
                4000
@@ -348,6 +362,7 @@ fn pump_down(
                   let fixed = spacebar.and_then(|(tweaks, leave, line)| {
                      leave.down(&bytes);
                      if let Some(seq) = sequence(&bytes) {
+                        signed_in = true;
                         line.seq.store(seq, Ordering::Release);
                      }
                      voice_server(&bytes).or_else(|| sanitise::dispatch(&bytes, *tweaks))
@@ -377,9 +392,8 @@ fn pump_down(
 /// Sends Phoenix's voice and Go Live connections through the relay, which
 /// speaks WebRTC to Spacebar's voice server for it.
 fn voice_server(frame: &[u8]) -> Option<Vec<u8>> {
-   let head = &frame[..frame.len().min(64)];
    let names: [&[u8]; 2] = [b"\"t\":\"VOICE_SERVER_UPDATE\"", b"\"t\":\"STREAM_SERVER_UPDATE\""];
-   if !names.iter().any(|name| head.windows(name.len()).any(|window| window == *name)) {
+   if !names.into_iter().any(|name| sanitise::is(frame, name)) {
       return None;
    }
    let relay = gateway()?;
@@ -390,10 +404,10 @@ fn voice_server(frame: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A Spacebar-safe copy of a text frame from Phoenix.
-fn trimmed(message: Message, activities: bool, tweaks: servers::Tweaks) -> Message {
+fn trimmed(message: Message, takes: servers::Takes, tweaks: servers::Tweaks) -> Message {
    match message {
       Message::Text(bytes) => {
-         Message::Text(sanitise::sanitise(&bytes, activities, tweaks).unwrap_or(bytes))
+         Message::Text(sanitise::sanitise(&bytes, takes, tweaks).unwrap_or(bytes))
       },
       other => other,
    }

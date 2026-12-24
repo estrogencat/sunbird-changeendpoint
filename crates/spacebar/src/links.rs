@@ -119,7 +119,6 @@ fn server_of(host: &str) -> Option<Server> {
    routes
       .servers()
       .map(|(_, server)| server)
-      .chain(servers::legacy())
       .find(|server| cdn_hosts(server).any(|cdn| cdn == host))
       .cloned()
 }
@@ -196,6 +195,7 @@ pub fn remember(body: &[u8]) {
 
 /// A working link in place of an expired `url`, keeping the options Phoenix
 /// added to it.
+#[must_use]
 pub fn fresh(url: &str) -> Option<String> {
    let (file, query) = expired(url)?;
    let extra = query
@@ -208,6 +208,7 @@ pub fn fresh(url: &str) -> Option<String> {
 /// The file a request for an expired `url` waits for, once its server is
 /// asked to sign it again. `None` when a working link is kept, or the server
 /// was asked lately and didn't sign it.
+#[must_use]
 pub fn wait_for(url: &str) -> Option<String> {
    let (file, _) = expired(url)?;
    if kept(file).is_some() {
@@ -246,6 +247,7 @@ pub fn wait_for(url: &str) -> Option<String> {
 
 /// Whether a request waiting for `file` can go, else `waker` wakes it once
 /// it can.
+#[must_use]
 pub fn ready(file: &str, waker: &Waker) -> bool {
    if kept(file).is_some() {
       return true;
@@ -262,6 +264,17 @@ pub fn ready(file: &str, waker: &Waker) -> bool {
    }
    drop(asked);
    false
+}
+
+/// Whether a server is being asked to sign `url` again.
+#[must_use]
+pub fn asking(url: &str) -> bool {
+   let file = url.split('?').next().unwrap_or(url);
+   ASKED
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .get(file)
+      .is_some_and(|ask| !ask.done)
 }
 
 /// Marks `files` as answered and wakes the requests waiting for them.
@@ -297,6 +310,9 @@ fn refresh(files: &[String]) {
          by_host.entry(host).or_default().push(file.clone());
       }
    }
+   let Some(platform) = crate::host() else {
+      return;
+   };
    let routes = servers::routes();
    for (host, files) in by_host {
       let Some(server) = server_of(host) else {
@@ -304,7 +320,7 @@ fn refresh(files: &[String]) {
       };
       let holds = |credential: &str| {
          matches!(servers::identity(credential), Identity::Jwt(id)
-            if routes.of_user(id).or_else(servers::legacy).is_some_and(|own| own.api == server.api))
+            if routes.home(id).is_some_and(|own| own.api == server.api))
       };
       for chunk in files.chunks(50) {
          let Ok(body) = serde_json::to_vec(&RefreshRequest {
@@ -314,7 +330,7 @@ fn refresh(files: &[String]) {
          };
          let url = format!("{}/attachments/refresh-urls", server.api);
          let headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-         match crate::discord::send_as(&holds, "POST", &url, headers, body) {
+         match (platform.send_as)(&holds, "POST", &url, headers, body) {
             Ok(answer) if (200..300).contains(&answer.status) => {
                remember(&answer.body);
             },

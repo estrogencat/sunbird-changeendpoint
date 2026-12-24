@@ -99,7 +99,7 @@ pub fn refresh() {
    let routes = servers::routes();
    let server = match servers::viewing() {
       Some(Identity::Jwt(id)) if routes.tweaks().upload_limit => {
-         routes.of_user(id).cloned().or_else(|| servers::legacy().cloned())
+         routes.home(id).cloned()
       },
       _ => None,
    };

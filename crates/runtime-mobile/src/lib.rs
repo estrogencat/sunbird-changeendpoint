@@ -39,6 +39,7 @@ mod spacebar;
 #[cfg(target_os = "android")] mod staff;
 #[cfg(target_os = "android")] mod store;
 mod themes;
+mod uploads;
 #[cfg(target_os = "android")] mod tls;
 #[cfg(target_os = "android")] mod trust;
 
