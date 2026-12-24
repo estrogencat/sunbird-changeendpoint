@@ -1144,7 +1144,7 @@ mod deferred {
       /// The action when the request can't be held.
       fn give_up(self) -> RequestAction {
          match self {
-            Self::Hooks(_, sent) => with_sent(RequestAction::Pass, sent),
+            Self::Hooks(later, sent) => with_sent(later.ended(), sent),
             Self::Link(_, action) => action,
             Self::Own(_) | Self::Spoilers(_) => RequestAction::Drop,
          }

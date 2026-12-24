@@ -366,6 +366,7 @@ impl Settings {
             press @ (Press::Toggle(_)
             | Press::Setting(..)
             | Press::Choose(..)
+            | Press::ToggleExpandComposer
             | Press::ToggleStaff
             | Press::ToggleRemoteShell
             | Press::ToggleChannel

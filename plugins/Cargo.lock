@@ -104,6 +104,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "client-theme"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "clip-upload"
 version = "0.1.0"
 dependencies = [
@@ -859,6 +866,13 @@ name = "voice-indicator"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "voice-message-button"
+version = "1.0.0"
+dependencies = [
  "sunbird-sdk",
 ]
 

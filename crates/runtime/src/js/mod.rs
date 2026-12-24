@@ -58,6 +58,7 @@ use rquickjs::{
    JsLifetime,
    Object,
    Runtime,
+   TypedArray,
    Value,
    function::{
       Opt,
@@ -272,30 +273,37 @@ pub(super) const RETIRED: [(&str, &str); 2] = [
    (PLAIN_ICONS, "better-folders"),
 ];
 
+const fn default_true() -> bool {
+   true
+}
+
 /// Which plugins the user turned off or on against their default and how
 /// they set each plugin's settings, kept in `home/plugins.json`.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Choices<'a> {
    #[serde(default)]
-   disabled:     BTreeSet<String>,
+   disabled:        BTreeSet<String>,
    #[serde(default)]
-   enabled:      BTreeSet<String>,
+   enabled:         BTreeSet<String>,
    #[serde(default)]
-   settings:     Cow<'a, ChosenMap>,
+   settings:        Cow<'a, ChosenMap>,
    #[serde(default)]
-   staff:        bool,
+   staff:           bool,
    #[serde(default)]
-   remote_shell: bool,
+   remote_shell:    bool,
+   #[serde(default = "default_true")]
+   expand_composer: bool,
 }
 
 impl Default for Choices<'_> {
    fn default() -> Self {
       Self {
-         disabled:     BTreeSet::new(),
-         enabled:      BTreeSet::new(),
-         settings:     Cow::Owned(BTreeMap::new()),
-         staff:        false,
-         remote_shell: false,
+         disabled:        BTreeSet::new(),
+         enabled:         BTreeSet::new(),
+         settings:        Cow::Owned(BTreeMap::new()),
+         staff:           false,
+         remote_shell:    false,
+         expand_composer: true,
       }
    }
 }
@@ -376,8 +384,9 @@ pub struct Registry<'js> {
    /// The plugin, resolve and reject of each promise a worker thread will
    /// settle, by id.
    pending:            RefCell<HashMap<u64, (String, Function<'js>, Function<'js>)>>,
-   /// `phoenix.discord.onRequest` interceptors, by id.
-   request_hooks:      RefCell<HashMap<u64, (String, Function<'js>)>>,
+   /// `phoenix.discord.onRequest` interceptors, by id, and whether the request
+   /// is dropped when the interceptor fails.
+   request_hooks:      RefCell<HashMap<u64, (String, Function<'js>, bool)>>,
    /// `phoenix.discord.onResponse` interceptors, by id.
    response_hooks:     RefCell<HashMap<u64, (String, Function<'js>)>>,
    gateway_send_hooks: RefCell<HashMap<u64, (String, Function<'js>)>>,
@@ -385,8 +394,9 @@ pub struct Registry<'js> {
    /// plugin name.
    granted:            RefCell<HashMap<String, Arc<Permissions>>>,
    seen:               RefCell<SeenUrls>,
-   /// `phoenix.messages.onSend` interceptors in registration order, by id.
-   pub interceptors:   RefCell<Vec<(u64, String, Function<'js>)>>,
+   /// `phoenix.messages.onSend` interceptors in registration order, by id, and
+   /// whether the message is cancelled when the interceptor fails.
+   pub interceptors:   RefCell<Vec<(u64, String, Function<'js>, bool)>>,
 }
 
 // SAFETY: every field is bound to 'js, and Changed swaps exactly that lifetime.
@@ -704,7 +714,7 @@ impl Engine {
          registry
             .request_hooks
             .borrow_mut()
-            .retain(|_, (plugin, _)| plugin != name);
+            .retain(|_, (plugin, ..)| plugin != name);
          discord::forget_request_hooks(name);
          crate::native::unload(name);
          registry
@@ -720,7 +730,7 @@ impl Engine {
          registry
             .interceptors
             .borrow_mut()
-            .retain(|(_, plugin, _)| plugin != name);
+            .retain(|(_, plugin, ..)| plugin != name);
          if let Some(platform) = crate::platform() {
             platform.unload(&ctx, name);
          }
@@ -901,6 +911,7 @@ impl Engine {
             settings,
             staff: crate::staff_enabled(),
             remote_shell,
+            expand_composer: crate::expand_composer_enabled(),
          })
       });
       let path = state().choices_path();
@@ -1198,6 +1209,7 @@ fn api<'js>(
          },
       )?,
    )?;
+   api.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
    let owner = plugin.to_owned();
    api.set(
       "sleep",
@@ -1209,6 +1221,23 @@ fn api<'js>(
       })?,
    )?;
    Ok(api)
+}
+
+/// `phoenix.randomBytes`, from the operating system's secure source.
+fn random_bytes(ctx: Ctx<'_>, length: usize) -> rquickjs::Result<TypedArray<'_, u8>> {
+   /// As much as `crypto.getRandomValues` gives in one call.
+   const MAX: usize = 65_536;
+   if length > MAX {
+      return Err(Exception::throw_range(
+         &ctx,
+         &format!("randomBytes gives at most {MAX} bytes"),
+      ));
+   }
+   let mut bytes = vec![0; length];
+   getrandom::fill(&mut bytes)
+      .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+   // Copied so that the bytes count toward the engine's heap limit.
+   TypedArray::new_copy(ctx, &bytes)
 }
 
 /// `phoenix.log`, whose lines carry the plugin's name.
@@ -1285,6 +1314,7 @@ pub fn load_plugins(
    let dir = state.plugins_dir();
    let choices = Choices::read(&state.choices_path(), &dir)?;
    crate::STAFF.store(choices.staff, std::sync::atomic::Ordering::Release);
+   crate::EXPAND_COMPOSER.store(choices.expand_composer, std::sync::atomic::Ordering::Release);
    crate::set_remote_shell_flag(choices.remote_shell);
    if let Some(platform) = crate::platform() {
       platform.staff(&state.image);
@@ -1357,6 +1387,37 @@ pub fn load_plugins(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn random_bytes_differ_and_are_bounded() {
+      let engine = Engine::new(&GatewayRegistry::default()).unwrap();
+      engine.with(|ctx| {
+         let bytes = Function::new(ctx.clone(), random_bytes).unwrap();
+         let holds = |code: &str| {
+            let check = ctx.eval::<Function<'_>, _>(code).unwrap();
+            check.call::<_, bool>((bytes.clone(),)).unwrap()
+         };
+         assert!(holds("(bytes) => bytes(32) instanceof Uint8Array && bytes(32).length === 32"));
+         assert!(holds("(bytes) => bytes(32).join() !== bytes(32).join()"));
+         assert!(holds("(bytes) => bytes(0).length === 0"));
+         assert!(holds(
+            "(bytes) => [65537, -1].every((n) => { try { bytes(n); } catch { return true; } })"
+         ));
+      });
+   }
+
+   #[test]
+   fn expand_composer_defaults_on_and_round_trips() {
+      let legacy: Choices<'_> = serde_json::from_str("{}").unwrap();
+      assert!(legacy.expand_composer);
+      let off = Choices {
+         expand_composer: false,
+         ..Choices::default()
+      };
+      let saved = serde_json::to_vec(&off).unwrap();
+      let reloaded: Choices<'_> = serde_json::from_slice(&saved).unwrap();
+      assert!(!reloaded.expand_composer);
+   }
 
    #[test]
    fn folder_icons_move_into_better_folders_once() {

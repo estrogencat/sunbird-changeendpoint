@@ -1844,6 +1844,7 @@ dependencies = [
  "crc32fast",
  "flub",
  "futures",
+ "getrandom 0.4.3",
  "libc",
  "log",
  "phoenix-hook",
