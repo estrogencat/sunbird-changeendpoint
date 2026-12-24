@@ -4,8 +4,10 @@ name: check
 # that breaks one shows up here before users hit it. Patch sets check the
 # pinned builds in circus (the flake's locators-* checks).
 on:
-  schedule:
-    - cron: '17 6 * * *'
+#  schedule:
+#    - cron: '17 6 * * *' # DO NOT UNCOMMENT THIS CRON, IT WILL
+                          # CAUSE GITHUB TO DISABLE WORKFLOWS 
+                          # AFTER A FEW WEEKS OF USE. DON'T ENABLE.
   workflow_dispatch:
 permissions:
   contents: read
