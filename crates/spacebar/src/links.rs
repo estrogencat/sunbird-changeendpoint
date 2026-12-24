@@ -33,6 +33,7 @@ use std::{
 use crate::servers::{
    self,
    Identity,
+   Kind,
    Server,
 };
 
@@ -114,7 +115,7 @@ fn cdn_hosts(server: &Server) -> impl Iterator<Item = &str> {
 }
 
 /// The server whose CDN is `host`.
-fn server_of(host: &str) -> Option<Server> {
+pub(crate) fn server_of(host: &str) -> Option<Server> {
    let routes = servers::routes();
    routes
       .servers()
@@ -358,6 +359,12 @@ fn refresh(files: &[String]) {
             if routes.home(id).is_some_and(|own| own.api == server.api))
       };
       for chunk in files.chunks(50) {
+         if server.kind == Kind::Fluxer {
+            if let Some(answer) = crate::fluxer::signed_again(&server, chunk) {
+               remember(&answer);
+            }
+            continue;
+         }
          let Ok(body) = serde_json::to_vec(&RefreshRequest {
             attachment_urls: chunk,
          }) else {

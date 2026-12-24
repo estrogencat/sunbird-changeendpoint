@@ -31,6 +31,10 @@ use serde_json::{
 
 use crate::{
    bots,
+   fluxer::{
+      self,
+      Claim,
+   },
    servers::{
       self,
       DISCORD_API,
@@ -61,6 +65,7 @@ impl Answer {
 
 /// A request to answer here.
 pub enum Own {
+   Fluxer(Box<Claim>),
    Bot {
       server: String,
       bot:    Result<bots::Bot, String>,
@@ -73,6 +78,8 @@ pub enum Own {
    Lookup(String),
    /// Several apps by id, in one list.
    Apps(Vec<String>),
+   /// A login that must not go out, and why, for people.
+   Refused(&'static str),
 }
 
 /// What tells a sign-up token from the email before it.
@@ -145,6 +152,9 @@ pub fn asked(method: &str, url: &str, headers: &[(String, String)], body: &[u8])
       .iter()
       .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
       .map(|(_, value)| value.as_str());
+   if method == "POST" && path.ends_with("/auth/login") && !fluxer::chosen() && fluxer::is_pasted(body) {
+      return Some(Own::Refused("This is a Fluxer token. Pick Fluxer above first, then log in."));
+   }
    if method == "POST" && path.ends_with("/auth/login") && bots::on() {
       return Some(Own::Bot {
          server: servers::login_target(method, url, authorization)?,
@@ -158,10 +168,13 @@ pub fn asked(method: &str, url: &str, headers: &[(String, String)], body: &[u8])
       return None;
    }
    let authorization = authorization?;
-   if !matches!(servers::identity(authorization), Identity::Jwt(_)) {
+   if !matches!(servers::identity(authorization), Identity::Jwt(_) | Identity::Fluxer(_)) {
       return None;
    }
    let own = lookup(&servers::rest_of(url)?)?;
+   if matches!(servers::identity(authorization), Identity::Fluxer(_)) {
+      return Some(own);
+   }
    // An account that can't go anywhere asks nobody.
    (!matches!(servers::route(method, url, Some(authorization)), Route::Block)).then_some(own)
 }
@@ -207,6 +220,8 @@ impl Own {
    #[must_use]
    pub fn answer(self) -> Answer {
       match self {
+         Self::Fluxer(claim) => claim.serve(),
+         Self::Refused(why) => Answer::of(400, &phoenix_fluxer::errors::login(why)),
          Self::Bot { server, bot } => {
             let (status, body) = bots::answer(bot.and_then(|bot| bots::ask(bot, &server)));
             logged_in(&body, &server);

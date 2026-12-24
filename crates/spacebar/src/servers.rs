@@ -19,7 +19,16 @@ const DISCORD_APIS: [&str; 6] = [
    "https://discord.com/api",
 ];
 
-#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, PartialEq, Eq)]
+/// What a server runs.
+#[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+   #[default]
+   Spacebar,
+   Fluxer,
+}
+
+#[derive(serde::Deserialize, serde::Serialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct Server {
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub name: Option<String>,
@@ -31,6 +40,19 @@ pub struct Server {
    pub cdn: Option<String>,
    #[serde(default, skip_serializing_if = "Option::is_none")]
    pub media: Option<String>,
+   #[serde(default, skip_serializing_if = "is_spacebars")]
+   pub kind: Kind,
+   /// Where Fluxer keeps default avatars.
+   #[serde(default, skip_serializing_if = "Option::is_none")]
+   pub statics: Option<String>,
+   /// Its addresses were typed in, so they stay as they are.
+   #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+   pub edited: bool,
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde hands it over so")]
+fn is_spacebars(kind: &Kind) -> bool {
+   *kind == Kind::Spacebar
 }
 
 /// What the Servers page edits, kept in `sunbird/servers.json`.
@@ -51,6 +73,9 @@ pub struct Config {
    /// in again.
    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
    pub unlinked: BTreeSet<String>,
+   /// Where built-in servers say they are now.
+   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+   pub moved: BTreeMap<String, Server>,
    /// Set once the links were lost, when an account without one could be on
    /// any server.
    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -125,7 +150,7 @@ fn builtin() -> BTreeMap<String, Server> {
       gateway: gateway.to_owned(),
       origin: Some(origin.to_owned()),
       cdn: Some(cdn.to_owned()),
-      media: None,
+      ..Server::default()
    };
    BTreeMap::from([
       (
@@ -167,6 +192,20 @@ fn builtin() -> BTreeMap<String, Server> {
             "https://share.it-voip.4siwi.net:8099",
             "https://muc.it-voip.4siwi.net:8097",
          ),
+      ),
+      (
+         "fluxer".to_owned(),
+         Server {
+            kind: Kind::Fluxer,
+            statics: Some("https://fluxerstatic.com".to_owned()),
+            ..server(
+               "Fluxer",
+               "https://fluxer.com/api/v1",
+               "wss://gateway.fluxer.com",
+               "https://fluxerusercontent.com",
+               "https://fluxer.com",
+            )
+         },
       ),
    ])
 }
@@ -230,6 +269,13 @@ pub struct Routes {
 impl Routes {
    fn of(config: Config) -> Self {
       let mut servers = builtin();
+      for (key, server) in config.moved {
+         if let (Some(held), Some(server)) = (servers.get_mut(&key), usable(server))
+            && held.kind == server.kind
+         {
+            *held = server;
+         }
+      }
       for (key, server) in config.custom {
          if let (false, Some(server)) = (servers.contains_key(&key), usable(server)) {
             servers.insert(key, server);
@@ -326,14 +372,27 @@ impl Routes {
       self.servers.get(self.accounts.get(&id)?)
    }
 
-   /// The server account `id` is on, or `None` when that isn't known and its
-   /// token must stay here. Accounts from before there were links are on the
-   /// built-in Spacebar server.
+   /// The Spacebar server account `id` is on, or `None` when that isn't known
+   /// and its token must stay here. Accounts from before there were links are
+   /// on the built-in one.
    #[must_use]
    pub fn home(&self, id: u64) -> Option<&Server> {
-      self
-         .of_user(id)
-         .or_else(|| (!self.lost && !self.homeless.contains(&id)).then(legacy).flatten())
+      self.of_user(id).map_or_else(
+         || (!self.lost && !self.homeless.contains(&id)).then(legacy).flatten(),
+         |server| (server.kind == Kind::Spacebar).then_some(server),
+      )
+   }
+
+   /// The Fluxer server account `id` is on.
+   #[must_use]
+   pub fn fluxer_home(&self, id: u64) -> Option<&Server> {
+      self.of_user(id).filter(|server| server.kind == Kind::Fluxer)
+   }
+
+   /// The accounts on Fluxer servers.
+   #[must_use]
+   pub fn on_fluxer(&self) -> Vec<u64> {
+      self.accounts.keys().copied().filter(|&id| self.fluxer_home(id).is_some()).collect()
    }
 
    fn apis(&self) -> impl Iterator<Item = &str> {
@@ -341,10 +400,12 @@ impl Routes {
    }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Identity {
    Discord,
+   /// An account on a Spacebar server.
    Jwt(u64),
+   Fluxer(u64),
    Unreadable,
 }
 
@@ -366,6 +427,7 @@ fn home() -> PathBuf {
 }
 
 fn notify() {
+   crate::theme_perk::refresh();
    if let Some(host) = crate::host() {
       (host.changed)();
    }
@@ -384,7 +446,7 @@ fn viewer() -> Option<Identity> {
          .ok()
          .and_then(|text| match text.trim() {
             "discord" => Some(Identity::Discord),
-            id => id.parse().ok().map(Identity::Jwt),
+            id => id.parse().ok().map(linked_as),
          });
    }
    *current
@@ -494,7 +556,7 @@ pub fn routes() -> Arc<Routes> {
 
 /// Links the account a login answered with to the server it logged in to.
 pub fn record_login(token: &str, server: &str) {
-   let Identity::Jwt(id) = identity(token) else {
+   let (Identity::Jwt(id) | Identity::Fluxer(id)) = identity(token) else {
       return;
    };
    match update(|config| {
@@ -507,8 +569,18 @@ pub fn record_login(token: &str, server: &str) {
    }
 }
 
-/// The server key a login request goes to, when `url` is one. `None` for
-/// requests that carry a token.
+/// The other server where an account with this id is linked already. Accounts are
+/// told apart by their ids, so a second one would get the first one's token.
+#[must_use]
+pub fn linked_elsewhere(user: u64, key: &str) -> Option<String> {
+   let routes = routes();
+   let other = routes.accounts.get(&user).filter(|other| *other != key)?;
+   let there = routes.server(other)?;
+   (routes.server(key)?.api != there.api).then(|| there.name.clone().unwrap_or_else(|| other.clone()))
+}
+
+/// The key of the Spacebar server a login request goes to, when `url` is one.
+/// `None` for requests that carry a token.
 #[must_use]
 pub fn login_target(method: &str, url: &str, authorization: Option<&str>) -> Option<String> {
    let routes = routes();
@@ -520,7 +592,7 @@ pub fn login_target(method: &str, url: &str, authorization: Option<&str>) -> Opt
       return None;
    }
    let key = routes.login_key();
-   (key != "discord" && routes.server(&key).is_some()).then_some(key)
+   routes.server(&key).is_some_and(|server| server.kind == Kind::Spacebar).then_some(key)
 }
 
 /// The account the platform says is on screen.
@@ -573,7 +645,7 @@ pub fn bare_token(authorization: &str) -> &str {
 /// its image server before it loads anything.
 fn remember(authorization: &str, who: Identity) {
    let user = match who {
-      Identity::Jwt(id) => Some(id),
+      Identity::Jwt(id) | Identity::Fluxer(id) => Some(id),
       Identity::Discord => discord_user_id(bare_token(authorization)),
       Identity::Unreadable => None,
    };
@@ -589,16 +661,30 @@ pub fn discord_user_id(token: &str) -> Option<u64> {
    std::str::from_utf8(&base64url(first.as_bytes())?).ok()?.parse().ok()
 }
 
+/// The account `user`, by what its server runs.
+fn linked_as(user: u64) -> Identity {
+   if routes().fluxer_home(user).is_some() {
+      Identity::Fluxer(user)
+   } else {
+      Identity::Jwt(user)
+   }
+}
+
 /// Whose account `user` is, once it is linked or has made a request.
 pub fn identity_of_user(user: u64) -> Option<Identity> {
    if routes().accounts.contains_key(&user) {
-      return Some(Identity::Jwt(user));
+      return Some(linked_as(user));
    }
    SEEN.lock().unwrap_or_else(PoisonError::into_inner).get(&user).copied()
 }
 
 /// The middle of a [`disguise`]d token, which no Discord token has.
 const DISGUISE: &str = "sunbird";
+/// The same for a Fluxer token, which on every platform is only ever kept
+/// with it: the token alone tells nobody whose it is.
+const FLUXER_DISGUISE: &str = "sunbird-fluxer";
+/// What Fluxer's own tokens start with.
+const FLUXER_TOKEN: &str = "flx_";
 
 fn to_base64url(bytes: &[u8]) -> String {
    const LETTERS: &[u8; 64] =
@@ -630,6 +716,33 @@ pub fn disguise(token: &str) -> Option<String> {
    Some(format!("{user}.{DISGUISE}.{}", token.replace('.', "~")))
 }
 
+/// Fluxer account `user`'s `token`, as Phoenix keeps it.
+#[must_use]
+pub fn disguise_fluxer(user: u64, token: &str) -> String {
+   let user = to_base64url(user.to_string().as_bytes());
+   format!("{user}.{FLUXER_DISGUISE}.{}", token.replace('.', "~"))
+}
+
+/// The account and token inside a [`disguise_fluxer`]d one.
+#[must_use]
+pub fn fluxer_token(authorization: &str) -> Option<(u64, String)> {
+   let token = bare_token(authorization);
+   let mut parts = token.splitn(3, '.');
+   let (_, middle, inner) = (parts.next()?, parts.next()?, parts.next()?);
+   (middle == FLUXER_DISGUISE)
+      .then(|| Some((discord_user_id(token)?, inner.replace('~', "."))))
+      .flatten()
+}
+
+/// Whether `token` is one of Fluxer's without its disguise, which must not go
+/// anywhere: people's start with `flx_`, bots' with their id in plain digits.
+fn bare_fluxer(token: &str) -> bool {
+   token.starts_with(FLUXER_TOKEN)
+      || token
+         .split_once('.')
+         .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// The token inside a [`disguise`]d one.
 #[must_use]
 pub fn undisguised(token: &str) -> Option<String> {
@@ -655,9 +768,12 @@ pub fn undisguised_payload(payload: &[u8]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn is_spacebar(url: &str) -> bool {
    routes()
-      .apis()
-      .any(|api| {
-         url.strip_prefix(api).is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
+      .servers
+      .values()
+      .filter(|server| server.kind == Kind::Spacebar)
+      .any(|server| {
+         url.strip_prefix(&server.api)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?']))
       })
 }
 
@@ -666,6 +782,12 @@ pub fn identity(authorization: &str) -> Identity {
       return identity(&token);
    }
    let token = bare_token(authorization);
+   if token.contains(FLUXER_DISGUISE) {
+      return fluxer_token(token).map_or(Identity::Unreadable, |(user, _)| Identity::Fluxer(user));
+   }
+   if bare_fluxer(token) {
+      return Identity::Unreadable;
+   }
    let mut parts = token.split('.');
    let header = parts.next().unwrap_or_default();
    let is_jwt = base64url(header.as_bytes())
@@ -763,7 +885,7 @@ pub fn set_viewer(viewer: Identity) {
       .replace(viewer)
       != Some(viewer);
    if changed {
-      let text = if let Identity::Jwt(id) = viewer {
+      let text = if let Identity::Jwt(id) | Identity::Fluxer(id) = viewer {
          log::info!("servers: viewing account {id}");
          id.to_string()
       } else {
@@ -787,16 +909,13 @@ fn loads_history(method: &str, rest: &str) -> bool {
          .is_some_and(|id| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
-   let routes = routes();
-   let Some(rest) = api_rest(url, &routes) else {
-      return Route::Keep;
-   };
-   let who = authorization.map(identity);
-   if let (Some(authorization), Some(who)) = (authorization, who) {
-      remember(authorization, who);
-   }
-   if let Some(viewer @ (Identity::Discord | Identity::Jwt(_))) = who
+/// Notes whose request this is, and whose account is on screen when it is
+/// one for message history.
+fn follow(method: &str, rest: &str, authorization: Option<&str>) -> Option<Identity> {
+   let authorization = authorization?;
+   let who = identity(authorization);
+   remember(authorization, who);
+   if let viewer @ (Identity::Discord | Identity::Jwt(_) | Identity::Fluxer(_)) = who
       && loads_history(method, rest)
    {
       if let Some(host) = crate::host() {
@@ -807,11 +926,60 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
          set_viewer(viewer);
       }
    }
+   Some(who)
+}
+
+/// Who asks Fluxer for something.
+pub struct FluxerAsk {
+   pub key:     String,
+   pub server:  Server,
+   /// The account and its real token, `None` for a login.
+   pub account: Option<(u64, String)>,
+   /// What is asked for, past the API's address.
+   pub rest:    String,
+}
+
+/// The request to `url` as one for Fluxer: an account's on it, or one of
+/// nobody while logins go there. Those never leave as Phoenix made them.
+#[must_use]
+pub fn fluxer_ask(method: &str, url: &str, authorization: Option<&str>) -> Option<FluxerAsk> {
+   let routes = routes();
+   let rest = api_rest(url, &routes)?;
+   let (key, account) = match authorization {
+      Some(authorization) => {
+         let (user, token) = fluxer_token(authorization)?;
+         (routes.accounts.get(&user)?.clone(), Some((user, token)))
+      },
+      None => (routes.login_key(), None),
+   };
+   let server = routes.server(&key).filter(|server| server.kind == Kind::Fluxer)?;
+   follow(method, rest, authorization);
+   Some(FluxerAsk {
+      server: server.clone(),
+      rest: rest.to_owned(),
+      key,
+      account,
+   })
+}
+
+#[must_use]
+pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
+   let routes = routes();
+   let Some(rest) = api_rest(url, &routes) else {
+      return Route::Keep;
+   };
+   let who = follow(method, rest, authorization);
    let base = match who {
       // a login nobody picked a server for is Discord's, never sent elsewhere.
-      None => routes
-         .login()
-         .map_or(DISCORD_API, |server| server.api.as_str()),
+      None => match routes.login() {
+         Some(server) if server.kind == Kind::Fluxer => return Route::Block,
+         server => server.map_or(DISCORD_API, |server| server.api.as_str()),
+      },
+      // Fluxer is asked in its own way, so nothing goes there from here.
+      Some(Identity::Fluxer(_)) => {
+         log::warn!("servers: a Fluxer account's request wasn't translated, blocked");
+         return Route::Block;
+      },
       Some(Identity::Discord) => DISCORD_API,
       Some(Identity::Jwt(id)) => {
          let Some(server) = routes.home(id) else {
@@ -841,6 +1009,8 @@ pub struct Gateway {
    pub url: String,
    /// Spacebar servers get payloads trimmed to their schemas.
    pub spacebar: bool,
+   /// The Fluxer account and its real token, whose payloads are translated.
+   pub fluxer: Option<(u64, String)>,
    pub takes: Takes,
 }
 
@@ -860,6 +1030,7 @@ pub fn gateway_for(token: &str) -> Option<Gateway> {
       Identity::Discord => Some(Gateway {
          url: DISCORD_GATEWAY.to_owned(),
          spacebar: false,
+         fluxer: None,
          takes: Takes {
             activities: true,
             dates: false,
@@ -871,12 +1042,22 @@ pub fn gateway_for(token: &str) -> Option<Gateway> {
          Some(Gateway {
             url: routes.home(id)?.gateway.clone(),
             spacebar: true,
+            fluxer: None,
             takes: Takes {
                activities: key.is_none_or(|key| routes.shows_activity(key)),
                dates: key.is_some_and(|key| key == "harmony"),
             },
          })
       },
+      Identity::Fluxer(id) => Some(Gateway {
+         url: routes().fluxer_home(id)?.gateway.clone(),
+         spacebar: false,
+         fluxer: fluxer_token(token),
+         takes: Takes {
+            activities: false,
+            dates: false,
+         },
+      }),
       Identity::Unreadable => None,
    }
 }
@@ -886,6 +1067,7 @@ pub fn gateway_for(token: &str) -> Option<Gateway> {
 pub fn media_server_of(identity: Identity) -> Option<Server> {
    match identity {
       Identity::Jwt(id) => routes().home(id).cloned(),
+      Identity::Fluxer(id) => routes().fluxer_home(id).cloned(),
       Identity::Discord | Identity::Unreadable => None,
    }
 }
@@ -902,11 +1084,11 @@ pub fn media_server() -> Option<Server> {
    }
    let routes = routes();
    match viewer() {
-      Some(identity @ (Identity::Jwt(_) | Identity::Discord)) => return media_server_of(identity),
+      Some(identity @ (Identity::Jwt(_) | Identity::Fluxer(_) | Identity::Discord)) => return media_server_of(identity),
       Some(Identity::Unreadable) | None => {},
    }
    active_user()
-      .map_or_else(|| routes.login(), |id| routes.home(id))
+      .map_or_else(|| routes.login(), |id| routes.of_user(id).or_else(|| routes.home(id)))
       .cloned()
 }
 
@@ -957,9 +1139,7 @@ mod tests {
          name: None,
          api: "https://api.example.test/api/v9".to_owned(),
          gateway: "wss://gateway.example.test".to_owned(),
-         origin: None,
-         cdn: None,
-         media: None,
+         ..Server::default()
       });
       for (account, server) in [("1", "mine"), ("2", "hazletbar"), ("3", "gone")] {
          config.accounts.insert(account.to_owned(), server.to_owned());
@@ -976,6 +1156,33 @@ mod tests {
       let config = parse(&saved);
       assert_eq!(api(&config, 1), None);
       assert_eq!(api(&config, 2), None);
+   }
+
+   #[test]
+   fn fluxer_tokens_go_nowhere_else() {
+      let token = format!("flx_{}", "aB3".repeat(12));
+      assert!(identity(&token) == Identity::Unreadable);
+      assert!(identity("1234567890123456789.a-secret") == Identity::Unreadable);
+      let kept = disguise_fluxer(1_234_567_890_123_456_789, &token);
+      assert_eq!(discord_user_id(&kept), Some(1_234_567_890_123_456_789));
+      assert_eq!(fluxer_token(&kept), Some((1_234_567_890_123_456_789, token)));
+      assert!(identity(&kept) == Identity::Fluxer(1_234_567_890_123_456_789));
+      // the way for Spacebar's tokens has no part in it.
+      assert_eq!((undisguised(&kept), disguise(&kept)), (None, None));
+      // nobody is on Fluxer here, so there is nowhere to go.
+      assert!(gateway_for(&kept).is_none());
+      assert!(matches!(route("GET", "https://discord.com/api/v9/users/@me", Some(&kept)), Route::Block));
+   }
+
+   #[test]
+   fn fluxer_accounts_have_no_spacebar_home() {
+      let mut config = Config::default();
+      config.accounts.insert("5".to_owned(), "fluxer".to_owned());
+      let routes = Routes::of(config);
+      assert!(routes.home(5).is_none());
+      assert_eq!(routes.fluxer_home(5).map(|server| server.kind), Some(Kind::Fluxer));
+      assert!(routes.fluxer_home(6).is_none());
+      assert_eq!(routes.on_fluxer(), [5]);
    }
 
    #[test]

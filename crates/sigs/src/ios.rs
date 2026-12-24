@@ -1,6 +1,8 @@
 //! Locators for iOS Phoenix, `PhoenixFatClient.framework`, where the Swift host
 //! and the Rust guest share one image.
 
+pub mod detour;
+
 use std::borrow::Cow;
 
 use phoenix_hook::{

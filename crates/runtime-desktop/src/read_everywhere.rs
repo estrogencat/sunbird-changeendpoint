@@ -253,7 +253,13 @@ fn post(user: u64, credential: &str, body: Vec<u8>) -> Result<i32, String> {
          .map(|answer| answer.status)
          .map_err(|err| err.to_string())
       },
-      Identity::Jwt(_) | Identity::Unreadable => Err("its session is unreadable".to_owned()),
+      Identity::Fluxer(id) if id == user => {
+         let headers = [json, ("Authorization".to_owned(), credential.to_owned())];
+         phoenix_spacebar::fluxer::claim("POST", &format!("{}{PATH}", servers::DISCORD_API), &headers, &body)
+            .map(|claim| claim.respond().status)
+            .ok_or_else(|| "no known server holds it".to_owned())
+      },
+      Identity::Jwt(_) | Identity::Fluxer(_) | Identity::Unreadable => Err("its session is unreadable".to_owned()),
    }
 }
 

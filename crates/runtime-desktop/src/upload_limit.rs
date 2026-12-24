@@ -1,4 +1,4 @@
-//! Holds the account on screen to its Spacebar server's limits, for the size of
+//! Holds the account on screen to its own server's limits, for the size of
 //! a file and the length of a message. Phoenix picks both by Nitro tier.
 
 use std::{
@@ -15,6 +15,7 @@ use std::{
 use phoenix_hook::image::Image;
 use phoenix_runtime::fetch::Request;
 use phoenix_sigs::{index::Index, locate::sunbird};
+use phoenix_spacebar::{fluxer, theme_perk};
 
 use crate::servers::{self, Identity};
 
@@ -35,7 +36,8 @@ const LENGTHS: [u32; 2] = [2000, 4000];
 /// How far into the perks those can be.
 const PERKS: usize = 0x50;
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// Each server's limit by API, `None` while it is being asked.
+/// Each server's limit by API, for Fluxer also by who pays, `None` while it is
+/// being asked.
 static LIMITS: Mutex<Option<HashMap<String, Option<Limits>>>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
@@ -75,6 +77,15 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
    log::info!("upload limit: hooked @ {:#x}", found.func);
 }
 
+/// Unlocks color themes on Fluxer in the perks that this or [`crate::stream`]
+/// sees built.
+pub fn themes(ix: &crate::located::LazyIndex<'_>) {
+   match crate::located::THEME_PERK.get(ix) {
+      Ok(found) => theme_perk::start(found.field.into(), found.user),
+      Err(err) => log::warn!("color themes: {err}, they need Nitro on Fluxer too"),
+   }
+}
+
 /// The perks function this hooked, which [`crate::stream`] then shares.
 pub fn hooked() -> Option<usize> {
    Some(FUNC.load(Ordering::Acquire)).filter(|&func| func != 0)
@@ -86,6 +97,8 @@ unsafe extern "C" fn detour(out: *mut u8, state: *mut c_void) -> *mut u8 {
    let out = unsafe { original(out, state) };
    // SAFETY: `out` is what the original just returned.
    unsafe { crate::stream::mark(out) };
+   // SAFETY: `state` is what it was built from.
+   unsafe { theme_perk::mark(out, state.cast()) };
    if !STARTED.swap(true, Ordering::AcqRel) {
       let _ = std::thread::Builder::new()
          .name("sunbird-upload-limit".to_owned())
@@ -143,20 +156,24 @@ pub fn refresh() {
       return;
    }
    let routes = servers::routes();
-   let server = match servers::viewing() {
-      Some(Identity::Jwt(id)) if routes.tweaks().upload_limit => {
-         routes.home(id).cloned()
-      },
+   let limits = match servers::viewing().filter(|_| routes.tweaks().upload_limit) {
+      Some(Identity::Jwt(id)) => routes.home(id).cloned().and_then(|server| known(&server.api.clone(), move || ask(&server.api))),
+      Some(Identity::Fluxer(id)) => routes.fluxer_home(id).cloned().and_then(|server| {
+         let paid = fluxer::paid(id);
+         let who = if paid { "#paid" } else { "" };
+         known(&format!("{}{who}", server.api), move || {
+            fluxer::limits(&server, paid).map(|(file, length)| Limits { file, length })
+         })
+      }),
       _ => None,
    };
-   let limits = server.and_then(|server| known(&server.api));
    LIMIT.store(limits.map_or(0, |limits| limits.file), Ordering::Release);
    LENGTH.store(limits.map_or(0, |limits| limits.length), Ordering::Release);
 }
 
-/// The server's limits, or `None` while it is asked in the background, which
-/// refreshes once it answers.
-fn known(api: &str) -> Option<Limits> {
+/// The server's limits, or `None` while `ask` finds them in the background,
+/// which refreshes once it has.
+fn known(api: &str, ask: impl FnOnce() -> Option<Limits> + Send + 'static) -> Option<Limits> {
    let mut guard = LIMITS.lock().unwrap_or_else(PoisonError::into_inner);
    let limits = guard.get_or_insert_default();
    if let Some(limit) = limits.get(api) {
@@ -168,7 +185,7 @@ fn known(api: &str) -> Option<Limits> {
    let asked = std::thread::Builder::new()
       .name("sunbird-upload-limit".to_owned())
       .spawn(move || {
-         let limits = ask(&api);
+         let limits = ask();
          let host = crate::discover::host_of(&api).to_owned();
          let mut guard = LIMITS.lock().unwrap_or_else(PoisonError::into_inner);
          let known = guard.get_or_insert_default();

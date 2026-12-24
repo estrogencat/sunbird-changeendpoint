@@ -1,7 +1,12 @@
 //! The server side of the relay through `WinHTTP`'s websockets, so TLS,
 //! certificates and the proxy are the system's.
 
-use std::{ffi::c_void, io, ptr};
+use std::{
+   ffi::c_void,
+   io,
+   ptr,
+   sync::{Mutex, PoisonError},
+};
 
 use super::wire::Message;
 
@@ -149,9 +154,10 @@ fn len_u32(len: usize) -> io::Result<u32> {
 }
 
 /// One websocket to a gateway. `WinHTTP` allows one send and one receive at
-/// a time from different threads, which is how the relay uses it.
+/// a time from different threads, and refuses any more.
 pub struct Socket {
    handle: Handle,
+   sending: Mutex<()>,
    _connection: Handle,
    _session: Handle,
 }
@@ -160,8 +166,8 @@ pub struct Socket {
    clippy::non_send_fields_in_send_ty,
    reason = "WinHTTP handles are thread-safe"
 )]
-// SAFETY: WinHTTP handles may be used from any thread, and the relay keeps to
-// one sender and one receiver.
+// SAFETY: WinHTTP handles may be used from any thread. `sending` keeps it to one
+// sender, and the relay has one receiver.
 unsafe impl Send for Socket {}
 // SAFETY: as above.
 unsafe impl Sync for Socket {}
@@ -327,6 +333,7 @@ impl Socket {
       )?;
       Ok(Self {
          handle: socket,
+         sending: Mutex::new(()),
          _connection: connection,
          _session: session,
       })
@@ -341,6 +348,7 @@ impl Socket {
             return Ok(());
          },
       };
+      let _sending = self.sending.lock().unwrap_or_else(PoisonError::into_inner);
       // SAFETY: `data` is valid for its length.
       let code = unsafe {
          WinHttpWebSocketSend(
@@ -419,6 +427,7 @@ impl Socket {
       let reason = &reason[..reason.len().min(123)];
       // WinHTTP refuses an empty reason unless its pointer is null.
       let text = if reason.is_empty() { ptr::null() } else { reason.as_ptr() };
+      let _sending = self.sending.lock().unwrap_or_else(PoisonError::into_inner);
       // SAFETY: `text` is null or valid for the reason's length.
       let result = unsafe {
          WinHttpWebSocketShutdown(

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use phoenix_runtime::fetch::Request;
 use serde_json::{Value, json};
 
-use crate::servers::{self, Identity};
+use crate::servers::{self, Identity, Kind};
 
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -26,7 +26,7 @@ pub fn on() -> bool {
 pub fn offered() -> bool {
    let routes = servers::routes();
    let key = routes.login_key();
-   key != "discord" && routes.server(&key).is_some()
+   key != "discord" && routes.server(&key).is_some_and(|server| server.kind == Kind::Spacebar)
 }
 
 pub fn set(on: bool) {
@@ -60,7 +60,7 @@ pub fn typed(body: &[u8]) -> Result<Bot, String> {
       Identity::Discord if servers::discord_user_id(token).is_some() => {
          Err("Discord bots can't log in here. Use a bot from this server.".to_owned())
       },
-      Identity::Discord | Identity::Unreadable => {
+      Identity::Discord | Identity::Fluxer(_) | Identity::Unreadable => {
          Err("This isn't a bot token. Copy it from your bot's page and paste it here.".to_owned())
       },
    }

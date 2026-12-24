@@ -103,7 +103,7 @@ fn notify_section() -> Option<Tree> {
       settings::rows::select_row,
    };
 
-   if phoenix_spacebar::servers::routes().linked().is_empty() {
+   if crate::notify::accounts().is_empty() {
       return None;
    }
    let chosen = crate::notify::mode();

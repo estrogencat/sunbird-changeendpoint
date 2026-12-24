@@ -2483,6 +2483,8 @@ pub fn wrap_with_login_servers(
    bot: Option<bool>,
 ) -> bool {
    const LABEL: [f32; 4] = [0.0, 0.0, 0.95, 1.0];
+   // Discord's rows don't wrap, and a wider one pushes the form into the QR code
+   const WIDTH: usize = 370;
 
    let Some(sym) = SYMBOLS.get() else {
       return false;
@@ -2496,7 +2498,14 @@ pub fn wrap_with_login_servers(
       field = b.push_div(field, text);
    }
    let mut row = b.h_row(8.0, false);
+   let mut used = 0;
    for (value, text) in choices {
+      let width = 24 + 7 * text.chars().count() + 8;
+      if used > 0 && used + width > WIDTH {
+         field = b.push_div(field, std::mem::replace(&mut row, b.h_row(8.0, false)));
+         used = 0;
+      }
+      used += width;
       row = b.push_button(
          row,
          &format!("sunbird-login-server-{value}"),
@@ -2531,6 +2540,18 @@ pub fn wrap_with_login_servers(
             Action::BotLogin,
          ),
       );
+   }
+   if phoenix_spacebar::fluxer::chosen() {
+      let (title, text) = phoenix_spacebar::fluxer::code().map_or_else(
+         || {
+            (
+               "Log in with your browser".to_owned(),
+               "Leave both fields empty. Fluxer's own page opens.",
+            )
+         },
+         |code| (format!("Your code is {code}"), "Check that your browser shows the same one, then sign in."),
+      );
+      field = b.push_div(field, b.text_block(&title, text));
    }
    let mut outer = b.v_stack(20.0);
    outer = b.push_div(outer, field);

@@ -1,4 +1,5 @@
-//! Go Live quality gates for `phoenix.ui.unlockStreamQuality`.
+//! Go Live quality gates for `phoenix.ui.unlockStreamQuality`, and the perk
+//! for color themes.
 
 use std::collections::BTreeSet;
 
@@ -9,9 +10,15 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
+      flow,
+   },
+   locate::{
+      arg_offset,
+      seeded_steps,
    },
 };
 
@@ -63,6 +70,121 @@ pub fn stream_quality(ix: &Index<'_>) -> Found<StreamQuality> {
       stream_mid,
       stream_high,
    })
+}
+
+/// The error saving a color theme without its perk ends in.
+const NEEDS_NITRO: &[u8] = b"client themes need Nitro";
+/// How far the store's fields of its user can be from the first one that
+/// `perks` reads.
+const USER_BEFORE: usize = 0x100;
+const USER_AFTER: usize = 0x300;
+
+/// The color theme perk.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ThemePerk {
+   /// `perks(out, store) -> out`, as in [`StreamQuality`].
+   pub perks: usize,
+   /// Byte offset of the perk's boolean in `Perks`.
+   pub field: u8,
+   /// Where in `store` the user it belongs to is, with their id.
+   pub user:  (usize, usize),
+}
+
+pub fn theme_perk(ix: &Index<'_>) -> Found<ThemePerk> {
+   let (perks, ..) = locate_perks(ix)?;
+   let fields: BTreeSet<u8> = ix
+      .literal(NEEDS_NITRO)
+      .iter()
+      .flat_map(|func| guarding_perks(ix, func, perks))
+      .collect();
+   Ok(ThemePerk {
+      perks,
+      field: crate::one("color theme perk", &fields.into_iter().collect::<Vec<_>>())?,
+      user: store_user(ix, perks)?,
+   })
+}
+
+/// The perks that `func` builds, tests and then says [`NEEDS_NITRO`] for.
+fn guarding_perks(ix: &Index<'_>, func: &Func<'_>, perks: usize) -> Vec<u8> {
+   /// The steps from the perks' address to the call, and from there on.
+   const NEAR: usize = 10;
+   /// The steps the error is made in, before it is written out.
+   const ERROR: usize = 40;
+   let steps = func.steps();
+   let words: BTreeSet<usize> = ix
+      .text(NEEDS_NITRO)
+      .into_iter()
+      .flat_map(|at| ix.loads_of(at..at + 1))
+      .map(|(site, _)| site)
+      .collect();
+   let refuses = |at: usize| {
+      let Ok(from) = steps.binary_search_by_key(&at, |step| step.at) else {
+         return false;
+      };
+      steps[from..]
+         .iter()
+         .take(ERROR)
+         .take_while(|step| !matches!(step.op, Op::Jump(_) | Op::Ret))
+         .any(|step| words.contains(&step.at))
+   };
+   let builds = |target: usize| target == perks || ix.func(target).is_ok_and(|func| func.calls().contains(&perks));
+   let mut found = Vec::new();
+   for (index, step) in steps.iter().enumerate() {
+      let Op::Call(target) = step.op else {
+         continue;
+      };
+      let after = &steps[index + 1..steps.len().min(index + 1 + NEAR)];
+      let Some((tested, slot)) = after.iter().enumerate().find_map(|(at, step)| {
+         match step.op {
+            Op::Load { base, offset, size: 1, .. }
+            | Op::CmpMem { base, offset, size: 1, .. }
+            | Op::TestMem { base, offset, size: 1, .. } => Some((at, (base, offset))),
+            _ => None,
+         }
+      }) else {
+         continue;
+      };
+      let turns = after[tested..].iter().any(|step| {
+         matches!(step.op, Op::Branch(to) if refuses(to) || refuses(step.at + usize::from(step.len)))
+      });
+      if !turns || !builds(target) {
+         continue;
+      }
+      // the perks are the nearest thing on the stack below what is tested
+      let start = steps[index.saturating_sub(NEAR)..index]
+         .iter()
+         .filter_map(|step| match step.op {
+            Op::Offset { base, offset, .. } if base == slot.0 && offset <= slot.1 => Some(offset),
+            _ => None,
+         })
+         .max();
+      found.extend(start.and_then(|start| u8::try_from(slot.1 - start).ok()));
+   }
+   found
+}
+
+/// Where the store that `perks` reads has its user. Nitro and staff show in
+/// their fields, which lie together and before any other `perks` reads.
+fn store_user(ix: &Index<'_>, perks: usize) -> Found<(usize, usize)> {
+   // arm64 has a register of its own for where the answer goes.
+   let entry = ix.isa.arg(usize::from(ix.isa != Isa::Aarch64)).ok_or("no store register")?;
+   let steps = seeded_steps(ix, ix.func(perks)?.steps(), &[(entry, 0)]);
+   let mut read = BTreeSet::new();
+   flow::walk(ix.isa, &steps, |_, step, regs| {
+      if let Op::Load { base, offset, .. }
+      | Op::LoadPair { base, offset, .. }
+      | Op::CmpMem { base, offset, .. }
+      | Op::TestMem { base, offset, .. } = step.op
+         && let Some(store) = regs.get(usize::from(base)).copied().and_then(arg_offset)
+         && let Ok(at) = usize::try_from(store + offset)
+      {
+         read.insert(at);
+      }
+   });
+   let (Some(&first), Some(&last)) = (read.first(), read.last()) else {
+      return Err("perks read nothing off their store".into());
+   };
+   Ok((first.saturating_sub(USER_BEFORE).next_multiple_of(8), last.min(first + USER_AFTER)))
 }
 
 /// Whether `func` holds the 10 MiB and 1 GiB upload limits, itself or in

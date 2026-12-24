@@ -1789,6 +1789,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "phoenix-fluxer"
+version = "0.8.7"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "phoenix-hook"
 version = "0.8.7"
 dependencies = [
@@ -1917,6 +1926,7 @@ dependencies = [
  "flate2",
  "log",
  "memchr",
+ "phoenix-fluxer",
  "phoenix-runtime",
  "serde",
  "serde_json",

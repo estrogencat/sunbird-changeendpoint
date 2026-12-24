@@ -127,7 +127,7 @@ pub mod sticker;
 pub mod sunbird;
 #[cfg(desktop_locators)]
 pub mod svg;
-#[cfg(desktop_locators)]
+#[cfg(perk_locators)]
 pub mod stream;
 #[cfg(desktop_locators)]
 pub mod stream_source;
@@ -173,8 +173,9 @@ use phoenix_hook::{
 use crate::index::flow::{
    self,
    Regs,
-   Val,
 };
+#[cfg(perk_locators)]
+use crate::index::flow::Val;
 use crate::{
    Found,
    index::{
@@ -401,15 +402,15 @@ pub(crate) fn off_stack(ix: &Index<'_>, regs: &Regs, base: Reg) -> bool {
 }
 
 /// A frame address far above any real one, which [`seeded_steps`] points an
-/// entry argument at.
-#[cfg(desktop_locators)]
-pub(crate) const ARG: isize = 1 << 40;
+/// entry argument at. The site's patcher is a 32-bit program.
+#[cfg(perk_locators)]
+pub(crate) const ARG: isize = 1 << (isize::BITS / 2 + 8);
 
 /// `steps` behind synthetic first steps pointing each seeded register at
 /// [`ARG`] plus its offset, so that [`Val::Stack`] values past `ARG / 2` are
 /// offsets into what the seeds point into. An x86 `inc` and an arm64
 /// pre- or post-indexed access, which `Op` leaves out, move their register.
-#[cfg(desktop_locators)]
+#[cfg(perk_locators)]
 pub(crate) fn seeded_steps(
    ix: &Index<'_>,
    mut steps: Vec<Step>,
@@ -418,6 +419,7 @@ pub(crate) fn seeded_steps(
    for step in &mut steps {
       match step.native {
          Native::Arm64(Insn::Writeback { rn, imm, .. }) => step.writeback = Some((rn, imm)),
+         #[cfg(desktop_locators)]
          _ => {
             if let Some(reg) = incremented(ix, step) {
                step.op = Op::Offset {
@@ -427,6 +429,8 @@ pub(crate) fn seeded_steps(
                };
             }
          },
+         #[cfg(not(desktop_locators))]
+         _ => {},
       }
    }
    let sp = ix.isa.sp();
@@ -452,7 +456,7 @@ pub(crate) fn seeded_steps(
 }
 
 /// The offset a value [`seeded_steps`] walked stands for.
-#[cfg(desktop_locators)]
+#[cfg(perk_locators)]
 pub(crate) const fn arg_offset(value: Val) -> Option<isize> {
    match value {
       Val::Stack(at) if at >= ARG / 2 => Some(at - ARG),
@@ -1091,6 +1095,17 @@ pub const LOCATORS: &[Locator] = &[
                found.stream_mid, found.stream_high
             ))
          })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "color theme perk",
+      families: ALL,
+      run:      |ix| {
+         if ix.isa == crate::index::Isa::Thumb2 {
+            return Ok("not on armeabi-v7a".to_owned());
+         }
+         stream::theme_perk(ix).map(|found| format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]

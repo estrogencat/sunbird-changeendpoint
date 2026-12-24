@@ -22,6 +22,7 @@ use std::{
       atomic::{AtomicU64, Ordering},
    },
    thread,
+   time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -114,6 +115,11 @@ pub fn media(url: &str) -> Option<String> {
    media::route(url)
 }
 
+/// Where Phoenix puts files that Fluxer wants in parts.
+pub fn uploads() -> Option<String> {
+   media::uploads()
+}
+
 /// The relay's `ws://` URL, started on first use.
 pub fn gateway() -> Option<String> {
    GATEWAY
@@ -157,15 +163,20 @@ enum Incoming {
    Upgrade(Upgrade),
    /// An image fetched without Phoenix's Discord referer.
    Media(String),
+   /// A file that goes on in parts: its name and length.
+   Upload(String, usize),
 }
 
 fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::Result<Incoming> {
    let mut line = String::new();
    reader.read_line(&mut line)?;
+   let puts = line.starts_with("PUT ");
    let target = line.split(' ').nth(1).unwrap_or("/").to_owned();
    let query = target.find('?').map_or("", |at| &target[at..]).to_owned();
    let path = target.split('?').next().unwrap_or(&target).to_owned();
    let mut key = None;
+   let mut length = None;
+   let mut asks = false;
    let mut headers = Vec::new();
    loop {
       line.clear();
@@ -183,6 +194,10 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
       let value = value.trim().to_owned();
       if name == "sec-websocket-key" {
          key = Some(value);
+      } else if name == "content-length" {
+         length = value.parse().ok();
+      } else if name == "expect" {
+         asks = value.eq_ignore_ascii_case("100-continue");
       } else if FORWARDED.contains(&name.as_str()) {
          headers.push((name, value));
       }
@@ -191,6 +206,15 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
       && let Some(url) = target.strip_prefix(media::PREFIX)
    {
       return Ok(Incoming::Media(url.to_owned()));
+   }
+   if puts
+      && let Some(name) = path.strip_prefix(media::UPLOADS)
+      && let Some(length) = length
+   {
+      if asks {
+         stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
+      }
+      return Ok(Incoming::Upload(name.to_owned(), length));
    }
    let key =
       key.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "not a websocket upgrade"))?;
@@ -229,34 +253,83 @@ fn session_token(message: &Message) -> Option<String> {
 
 type Writer = Arc<Mutex<TcpStream>>;
 
+/// Ends both sides once the server no longer takes anything, so that Phoenix
+/// connects again.
+fn lost(socket: &Socket, writer: &Writer) {
+   socket.shutdown(4000, b"");
+   wire::close(writer, 4000, b"relay lost the server");
+   let _ = writer
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .shutdown(Shutdown::Both);
+}
+
+/// Waits before a connection, unless Phoenix leaves meanwhile.
+fn waited(stream: &TcpStream, wait: Duration) -> bool {
+   let until = Instant::now() + wait;
+   loop {
+      let left = until.saturating_duration_since(Instant::now());
+      if left.is_zero() {
+         return true;
+      }
+      thread::sleep(left.min(Duration::from_millis(250)));
+      let mut first = [0u8];
+      let _ = stream.set_nonblocking(true);
+      let seen = stream.peek(&mut first);
+      let _ = stream.set_nonblocking(false);
+      match seen {
+         // it says nothing before a server's first frame but that it leaves
+         Ok(0) => return false,
+         Ok(_) if first[0] & 0x0F == 8 => return false,
+         Err(err) if err.kind() != io::ErrorKind::WouldBlock => return false,
+         _ => {},
+      }
+   }
+}
+
+/// Reads until Phoenix says whose connection this is. Gives the token and all
+/// that was read, or `None` when Phoenix left first.
+fn signs_in(
+   reader: &mut BufReader<TcpStream>,
+   writer: &Writer,
+) -> io::Result<Option<(String, Vec<Message>)>> {
+   let mut pending = Vec::new();
+   loop {
+      let message = wire::read_message(reader, writer)?;
+      if matches!(message, Message::Close(..)) {
+         return Ok(None);
+      }
+      let token = session_token(&message);
+      pending.push(message);
+      if let Some(token) = token {
+         return Ok(Some((token, pending)));
+      }
+   }
+}
+
 fn relay(mut stream: TcpStream) -> io::Result<()> {
    stream.set_nodelay(true)?;
    let mut reader = BufReader::new(stream.try_clone()?);
    let upgrade = match handshake(&mut stream, &mut reader)? {
       Incoming::Upgrade(upgrade) => upgrade,
       Incoming::Media(url) => return media::serve(&mut stream, &url),
+      Incoming::Upload(name, length) => return media::upload(&mut stream, &mut reader, &name, length),
    };
    let writer: Writer = Arc::new(Mutex::new(stream));
    if let Some(host) = upgrade.path.strip_prefix("/r/") {
       return voice::bridge(&mut reader, &writer, host, &upgrade.headers);
    }
-   let mut pending = Vec::new();
-   let token = loop {
-      let message = wire::read_message(&mut reader, &writer)?;
-      if matches!(message, Message::Close(..)) {
-         return Ok(());
-      }
-      let token = session_token(&message);
-      pending.push(message);
-      if let Some(token) = token {
-         break token;
-      }
+   let Some((token, pending)) = signs_in(&mut reader, &writer)? else {
+      return Ok(());
    };
    let Some(gateway) = servers::gateway_for(&token) else {
       log::warn!("relay: the token belongs to no known server, refusing");
       wire::close(&writer, 4004, b"unknown account");
       return Ok(());
    };
+   if let Some((user, token)) = &gateway.fluxer {
+      return fluxer(reader, &writer, &gateway.url, &upgrade.headers, pending, (*user, token));
+   }
    let query = if gateway.spacebar {
       uncompressed(&upgrade.query)
    } else {
@@ -316,6 +389,7 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
          Ok(message) => {
             if let Err(err) = send(message) {
                log::warn!("relay: send upstream: {err}");
+               lost(&socket, &writer);
                break;
             }
          },
@@ -330,6 +404,129 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
       line.close(user);
    }
    Ok(())
+}
+
+/// Carries a Fluxer account's connection, whose every frame is translated.
+fn fluxer(
+   mut reader: BufReader<TcpStream>,
+   writer: &Writer,
+   gateway: &str,
+   headers: &[(String, String)],
+   pending: Vec<Message>,
+   (user, token): (u64, &str),
+) -> io::Result<()> {
+   log::info!("relay: relaying to {} for Fluxer", host_of(gateway));
+   let url = format!("{}/{}", gateway.trim_end_matches('/'), phoenix_spacebar::fluxer::QUERY);
+   let headers: Vec<_> = headers
+      .iter()
+      .filter(|(name, _)| name != "user-agent")
+      .cloned()
+      .chain([("user-agent".to_owned(), phoenix_spacebar::fluxer::agent())])
+      .collect();
+   let wait = phoenix_spacebar::fluxer::rests(user);
+   if !wait.is_zero() {
+      log::info!("relay: Fluxer wants {} seconds of peace first", wait.as_secs());
+      if !waited(reader.get_ref(), wait) {
+         return Ok(());
+      }
+   }
+   let socket = match Socket::connect(&url, &headers) {
+      Ok(socket) => Arc::new(socket),
+      Err(err) => {
+         wire::close(writer, 4000, b"relay failed");
+         return Err(err);
+      },
+   };
+   let say = {
+      let socket = socket.clone();
+      move |frame| {
+         if let Err(err) = socket.send(&Message::Text(frame)) {
+            log::warn!("relay: send upstream: {err}");
+         }
+      }
+   };
+   let link = Arc::new(phoenix_spacebar::fluxer::link(user, &self::gateway().unwrap_or_default(), say));
+   let send = |message: Message| -> io::Result<()> {
+      let (Message::Text(payload) | Message::Binary(payload)) = message else {
+         return socket.send(&message);
+      };
+      let payload = phoenix_spacebar::fluxer::with_token(&payload, token).unwrap_or(payload);
+      link.up(&payload).into_iter().try_for_each(|frame| socket.send(&Message::Text(frame)))
+   };
+   for message in pending {
+      send(message)?;
+   }
+   let down = {
+      let (socket, writer, link) = (socket.clone(), writer.clone(), link.clone());
+      thread::Builder::new()
+         .name("sunbird-relay-down".to_owned())
+         .spawn(move || fluxer_down(&socket, &writer, &link, user))?
+   };
+   loop {
+      match wire::read_message(&mut reader, writer) {
+         Ok(Message::Close(code, reason)) => {
+            socket.shutdown(phoenix_spacebar::fluxer::Link::left(code), &reason);
+            break;
+         },
+         Ok(message) => {
+            if let Err(err) = send(message) {
+               log::warn!("relay: send upstream: {err}");
+               lost(&socket, writer);
+               break;
+            }
+         },
+         Err(_) => {
+            socket.shutdown(4000, b"");
+            break;
+         },
+      }
+   }
+   let _ = down.join();
+   Ok(())
+}
+
+fn fluxer_down(socket: &Socket, writer: &Writer, link: &phoenix_spacebar::fluxer::Link, user: u64) {
+   loop {
+      match socket.receive() {
+         Ok(Message::Close(code, reason)) => {
+            log::info!("relay: Fluxer closed {code}");
+            let closed = link.closed_over(code, &String::from_utf8_lossy(&reason));
+            if let Some(wait) = closed.wait {
+               phoenix_spacebar::fluxer::rest_for(user, wait);
+            }
+            for frame in closed.first {
+               let _ = wire::write_message(writer, &Message::Text(frame));
+            }
+            wire::close(writer, closed.code, &reason);
+            break;
+         },
+         Ok(Message::Text(frame)) => {
+            let sent = link
+               .down(&frame)
+               .into_iter()
+               .try_for_each(|frame| wire::write_message(writer, &Message::Text(frame)));
+            if sent.is_err() {
+               socket.shutdown(4000, b"");
+               break;
+            }
+         },
+         Ok(other) => {
+            if wire::write_message(writer, &other).is_err() {
+               socket.shutdown(4000, b"");
+               break;
+            }
+         },
+         Err(err) => {
+            log::info!("relay: Fluxer's connection ended: {err}");
+            wire::close(writer, 4000, b"relay lost the server");
+            break;
+         },
+      }
+   }
+   let _ = writer
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .shutdown(Shutdown::Both);
 }
 
 /// Server to Phoenix, until the server closes. A close outside the 4000s

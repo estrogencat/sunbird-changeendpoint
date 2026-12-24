@@ -1,0 +1,14 @@
+[package]
+name              = "phoenix-fluxer"
+description       = "Translates between Fluxer's API and the one Phoenix speaks"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+log        = { workspace = true }
+serde      = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

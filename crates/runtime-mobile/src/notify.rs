@@ -46,7 +46,10 @@ use phoenix_spacebar::{
       Push,
       Stream,
    },
-   servers,
+   servers::{
+      self,
+      Kind,
+   },
 };
 use phoenix_wire::Value;
 use serde::{
@@ -216,7 +219,7 @@ pub fn start() {
          }
          recall();
          thread::sleep(SETTLE);
-         if mode() != Mode::Off && !servers::routes().linked().is_empty() && alive::visible() {
+         if mode() != Mode::Off && !accounts().is_empty() && alive::visible() {
             ask();
          }
          loop {
@@ -384,9 +387,21 @@ impl Platform for Watch {
    }
 }
 
+/// Every account this can look after. It speaks Spacebar's protocol, so none
+/// on Fluxer.
+pub fn accounts() -> Vec<u64> {
+   let routes = servers::routes();
+   routes
+      .linked()
+      .iter()
+      .map(|(user, _)| *user)
+      .filter(|user| routes.fluxer_home(*user).is_none())
+      .collect()
+}
+
 /// `user` with its login, or `None` when Phoenix isn't signed in to it.
 fn account(user: u64) -> Option<Account> {
-   let server = servers::routes().of_user(user)?.clone();
+   let server = servers::routes().of_user(user).filter(|server| server.kind == Kind::Spacebar)?.clone();
    if let Some(token) = with(|state| state.tokens.get(&user).cloned()) {
       return Some(Account {
          user,
@@ -415,10 +430,8 @@ fn account(user: u64) -> Option<Account> {
 /// Accounts to look after: every Spacebar one Phoenix isn't connected to.
 fn alone(state: &State) -> Vec<u64> {
    let connected = state.phoenix.values().map(|(user, _)| *user).collect::<HashSet<_>>();
-   servers::routes()
-      .linked()
-      .iter()
-      .map(|(user, _)| *user)
+   accounts()
+      .into_iter()
       .filter(|user| !connected.contains(user) && !state.ended.contains(user))
       .collect()
 }
@@ -470,7 +483,7 @@ fn decide() -> Duration {
          with(|state| state.watched.remove(&user));
       }
    }
-   let any = with(|state| !servers::routes().linked().is_empty() && !state.alive);
+   let any = with(|state| !accounts().is_empty() && !state.alive);
    if any {
       match alive::stay() {
          Ok(()) => {
@@ -536,7 +549,7 @@ fn pause(watch: &Watch, time: Duration) {
 /// connection which ended along with the app.
 fn schedule(mode: Mode) {
    static ASKED: Mutex<Option<bool>> = Mutex::new(None);
-   let on = mode != Mode::Off && !servers::routes().linked().is_empty();
+   let on = mode != Mode::Off && !accounts().is_empty();
    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
    if *asked == Some(on) {
       return;

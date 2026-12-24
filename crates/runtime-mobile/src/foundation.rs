@@ -28,6 +28,12 @@ use crate::objc::{
 };
 
 const UTF8: usize = 4;
+/// `NSURLRequestReloadIgnoringLocalCacheData`.
+const IGNORES_CACHE: usize = 1;
+/// What a 401 can end in instead of an answer:
+/// `NSURLErrorUserCancelledAuthentication` and
+/// `NSURLErrorUserAuthenticationRequired`.
+const UNAUTHORIZED: [isize; 2] = [-1012, -1013];
 
 #[link(name = "Foundation", kind = "framework")]
 unsafe extern "C" {}
@@ -140,6 +146,8 @@ fn exchange(request: &Request) -> Result<Response, FetchError> {
    }
    let call = send!(class(c"NSMutableURLRequest"), "requestWithURL:", url => Id; Id);
    send!(call, "setHTTPMethod:", string(&request.method) => Id; ());
+   // as on the other platforms, where nothing is answered from a cache
+   send!(call, "setCachePolicy:", IGNORES_CACHE => usize; ());
    send!(call, "setTimeoutInterval:", f64::from(TIMEOUT_MS) / 1000.0 => f64; ());
    for (name, value) in &request.headers {
       send!(
@@ -171,6 +179,13 @@ fn exchange(request: &Request) -> Result<Response, FetchError> {
       &raw mut error => *mut Id;
       Id
    );
+   if data.is_null() && !error.is_null() && UNAUTHORIZED.contains(&send!(error, "code"; isize)) {
+      return Ok(Response {
+         status:  401,
+         headers: Vec::new(),
+         body:    Vec::new(),
+      });
+   }
    if data.is_null() || response.is_null() {
       let message = if error.is_null() {
          "no response".to_owned()

@@ -174,6 +174,7 @@ pub fn edit_server(spec: &str, text: &str) -> Result<(), String> {
          return;
       };
       let value = text.to_owned();
+      server.edited |= field != "name";
       match field {
          "name" => server.name = Some(value),
          "api" => server.api = value,
@@ -190,13 +191,13 @@ pub fn edit_server(spec: &str, text: &str) -> Result<(), String> {
 
 fn status(b: &Builder, routes: &servers::Routes) -> RawDiv {
    let (title, subtitle) = match servers::viewing() {
-      Some(Identity::Jwt(id)) => {
+      Some(Identity::Jwt(id) | Identity::Fluxer(id)) => {
          let key = routes
             .linked()
             .iter()
             .find(|(user, _)| *user == id)
             .map_or("spacebar", |(_, key)| key.as_str());
-         routes.home(id).map_or_else(
+         routes.of_user(id).or_else(|| routes.home(id)).map_or_else(
             || {
                (
                   "Not connected".to_owned(),

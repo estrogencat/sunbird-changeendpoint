@@ -312,9 +312,10 @@ fn offer_switch(data: &mut [u8]) {
 /// check report a valid build in a thin arm64 `PhoenixFatClient`. Both
 /// evaluators are patched because they share a lock and patching one crashes
 /// the client. A canary build otherwise disconnects and shows "Build expired"
-/// 14 days after it was built. The media viewer's favorite star patches and
-/// the one that lets voice go without DAVE go in too, since signed iOS code
-/// cannot be patched at runtime, and a build they miss on is left without them.
+/// 14 days after it was built. The media viewer's favorite star patches, the
+/// one that lets voice go without DAVE and the detour for color themes go in
+/// too, since signed iOS code cannot be patched at runtime, and a build they
+/// miss on is left without them.
 fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    let writes = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
@@ -341,6 +342,7 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
             .map(|at| (what, at, code.to_vec()))
             .ok_or_else(|| Error::Host(format!("{path}: {what} {vaddr:#x} has no file backing")))
       })
+      .chain(theme_detour(&file, &ix, data).into_iter().flatten().map(Ok))
       .collect::<Vec<_>>()
    };
 
@@ -352,6 +354,26 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
          .copy_from_slice(&code);
    }
    Ok(())
+}
+
+/// A piece of code, where it goes in the file and what it is for.
+type Write = (&'static str, usize, Vec<u8>);
+
+/// The detour the runtime unlocks color themes through, see [`ios::detour`].
+fn theme_detour(file: &MachOFile<'_>, ix: &Index<'_>, data: &[u8]) -> Option<[Write; 2]> {
+   const WHAT: &str = "color theme perk";
+   let perk = locate::stream::theme_perk(ix).ok()?;
+   let room = ios::detour::Room::of(data)?;
+   let start = file.file_offset(perk.perks)?;
+   let first = u32::from_le_bytes(*data.get(start..)?.first_chunk()?);
+   let (from, to) = (u32::try_from(perk.user.0).ok()?, u32::try_from(perk.user.1).ok()?);
+   let facts = [perk.field.into(), from, to, 0];
+   let (detour, jump) = room.detour(&ios::detour::THEME_PERK, facts, perk.perks, first)?;
+   data
+      .get(room.file..room.file + detour.len())?
+      .iter()
+      .all(|&byte| byte == 0)
+      .then(|| [(WHAT, room.file, detour.to_vec()), (WHAT, start, jump.to_vec())])
 }
 
 /// Removes `UISupportedDevices` from an XML `Info.plist` so thinned iPad IPAs

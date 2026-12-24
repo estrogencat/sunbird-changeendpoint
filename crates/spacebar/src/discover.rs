@@ -1,8 +1,8 @@
-//! Finds a Spacebar server's endpoints from its address.
+//! Finds a server's endpoints from its address.
 //!
-//! Servers publish them
-//! in `.well-known` documents and `/policies/instance/domains`, with fields
-//! that differ between versions, so every API candidate is pinged.
+//! Spacebar servers publish them in `.well-known` documents and
+//! `/policies/instance/domains`, with fields that differ between versions, so
+//! every API candidate is pinged. Fluxer ones have one list of them.
 
 use phoenix_runtime::fetch::Request;
 use serde::de::DeserializeOwned;
@@ -100,6 +100,7 @@ fn normalize(url: Option<&str>) -> Option<String> {
    Some(format!("{scheme}://{authority}{path}"))
 }
 
+/// The server at `address`, whatever it runs. `Err` says why there is none.
 pub fn discover(address: &str) -> Result<Discovered, String> {
    let host = host_of(address);
    if host.is_empty() {
@@ -107,7 +108,19 @@ pub fn discover(address: &str) -> Result<Discovered, String> {
    }
    let secure = !address.trim().to_ascii_lowercase().starts_with("http://");
    let http = if secure { "https" } else { "http" };
+   crate::fluxer::discover(&format!("{http}://{host}"))
+      .map(|server| {
+         Discovered {
+            name: server.name.clone(),
+            server,
+         }
+      })
+      .or_else(|| spacebar(host, http))
+      .ok_or_else(|| format!("Couldn't find a Spacebar or Fluxer server at {host}."))
+}
 
+fn spacebar(host: &str, http: &str) -> Option<Discovered> {
+   let secure = http == "https";
    let client = get::<Client>(&format!("{http}://{host}/.well-known/spacebar/client"));
    let known = if client.is_none() {
       get::<WellKnown>(&format!("{http}://{host}/.well-known/spacebar"))
@@ -188,7 +201,7 @@ pub fn discover(address: &str) -> Result<Discovered, String> {
                .and_then(|domains| normalize(domains.gateway.as_deref()))
          })
          .unwrap_or_else(|| format!("{}://gateway.{host}", if secure { "wss" } else { "ws" }));
-      return Ok(Discovered {
+      return Some(Discovered {
          name,
          server: Server {
             name: None,
@@ -196,11 +209,11 @@ pub fn discover(address: &str) -> Result<Discovered, String> {
             gateway,
             origin: Some(format!("{http}://{host}")),
             cdn: Some(cdn),
-            media: None,
+            ..Server::default()
          },
       });
    }
-   Err(format!("Couldn't find a Spacebar server at {host}."))
+   None
 }
 
 #[cfg(test)]

@@ -576,7 +576,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       changed:        upload_limit::refresh,
       send_as:        discord::send_as,
       channel:        channel_icons::note,
+      // Off the caller's thread, since opening a page can pump window messages.
+      open:           |page| {
+         let page = page.to_owned();
+         std::thread::spawn(move || open_url(&page));
+      },
    });
+   phoenix_spacebar::fluxer::takes_uploads(relay::uploads);
    icon_packs::load(home);
    let image = phoenix_runtime::target()?;
    located::load(&image, home);
@@ -641,6 +647,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    critical("modal", modal);
    if X86_CODE {
       feature("upload_limit", || upload_limit::install(&image, &ix));
+      feature("theme_perk", || upload_limit::themes(&ix));
       feature("channel_icons", || channel_icons::install(&image, &ix));
    }
    feature("context_menu", || context_menu::install(&image, &ix));

@@ -39,6 +39,8 @@ mod spacebar;
 #[cfg(target_os = "android")] mod staff;
 #[cfg(target_os = "android")] mod store;
 mod themes;
+#[cfg(target_arch = "aarch64")]
+mod theme_perk;
 mod uploads;
 #[cfg(target_os = "android")] mod tls;
 #[cfg(target_os = "android")] mod trust;
@@ -238,6 +240,8 @@ impl Platform for Mobile {
       #[cfg(target_os = "android")]
       natives::start();
       spacebar::start();
+      #[cfg(target_arch = "aarch64")]
+      theme_perk::start();
       match host::load() {
          Ok(()) => {
             std::thread::spawn(themes::names_loaded);

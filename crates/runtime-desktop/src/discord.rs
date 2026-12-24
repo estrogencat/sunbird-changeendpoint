@@ -783,6 +783,15 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
       Some(((Observed::Now(action), sent), stale)) => {
          let action = with_sent(action, sent);
          // SAFETY: `req` is the live request `send` was handed to own.
+         let action = match unsafe { claiming(req, installed, &action) } {
+            // SAFETY: as above.
+            Some(claim) => match unsafe { deferred::wrap(self_ptr, req, deferred::Waiting::Own(claim)) } {
+               Ok(future) => return future,
+               Err(action) => action,
+            },
+            None => action,
+         };
+         // SAFETY: as above.
          let action = match unsafe { covering(req, installed, &action) } {
             // SAFETY: as above.
             Some(covering) => match unsafe {
@@ -814,6 +823,31 @@ unsafe fn send_detour(self_ptr: *const c_void, req: *mut c_void) -> RawPinnedFut
    };
    // SAFETY: as above.
    unsafe { finish(self_ptr, req, action) }
+}
+
+/// The answer on its way to `req` when it is one for Fluxer, as the hooks'
+/// `action` left it.
+///
+/// # Safety
+///
+/// `req` is a live request.
+unsafe fn claiming(
+   req: *mut c_void,
+   installed: &Installed,
+   action: &RequestAction,
+) -> Option<Arc<Coming>> {
+   // SAFETY: forwarded from the caller.
+   let fields = unsafe { fields(req, installed.request) };
+   let (url, body) = match action {
+      RequestAction::Pass => (Cow::Borrowed(fields.url.as_str()), fields.body),
+      RequestAction::Replace(body) => (Cow::Borrowed(fields.url.as_str()), body.as_slice()),
+      RequestAction::Rewrite { path, body } => {
+         (Cow::Owned(phoenix_runtime::discord::rewritten_url(&fields.url, path)?), body.as_slice())
+      },
+      RequestAction::Drop | RequestAction::Respond { .. } => return None,
+   };
+   let claim = phoenix_spacebar::fluxer::claim(&fields.method, &url, &fields.headers, body)?;
+   Some(Coming::start(answers::Own::Fluxer(Box::new(claim))))
 }
 
 /// What the message in `req` waits for when a file in it has to be covered as
@@ -1003,6 +1037,16 @@ unsafe fn reroute(
       .iter()
       .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
       .map(|(_, value)| value.as_str());
+   // What Fluxer said is already here, and nothing goes out.
+   if matches!(action, RequestAction::Respond { .. })
+      && crate::servers::fluxer_ask(&original.method, &original.url, authorization).is_some()
+   {
+      return Some(Rerouted {
+         action,
+         login: None,
+         fix: None,
+      });
+   }
    let login = crate::servers::login_target(&original.method, &original.url, authorization);
    let url = match crate::servers::route(&original.method, &original.url, authorization) {
       crate::servers::Route::Keep => original.url,
@@ -1116,6 +1160,7 @@ mod deferred {
       RawVec,
       StreamedPollFn,
       StreamedResult,
+      claiming,
       covering,
       finish,
       with_sent,
@@ -1221,6 +1266,12 @@ mod deferred {
             Waiting::Hooks(_, sent) => {
                let action = with_sent(verdict, sent);
                // SAFETY: `req` is the request `wrap` moved here, not sent yet.
+               let claim = INSTALLED.get().and_then(|inst| unsafe { claiming(req, inst, &action) });
+               if let Some(claim) = claim {
+                  deferred.waiting = Some(Waiting::Own(claim));
+                  continue;
+               }
+               // SAFETY: as above.
                let covering =
                   INSTALLED.get().and_then(|inst| unsafe { covering(req, inst, &action) });
                match covering {
@@ -2085,6 +2136,9 @@ pub fn send(
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
    // This goes past the hook that sends each account's requests to its server.
+   if let Some(claim) = phoenix_spacebar::fluxer::claim(method, &url, &merged, &body) {
+      return Ok(claim.respond());
+   }
    let authorization = merged
       .iter()
       .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
@@ -2107,6 +2161,17 @@ pub fn send_as(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (_, merged) = session_request(Account::Holding(holds), "/", headers)?;
+   if let Some(claim) = phoenix_spacebar::fluxer::claim(method, url, &merged, &body) {
+      return Ok(claim.respond());
+   }
+   // a Fluxer login holds the real token, so it goes nowhere else
+   let fluxers = merged.iter().any(|(name, value)| {
+      name.eq_ignore_ascii_case("authorization")
+         && matches!(crate::servers::identity(value), crate::servers::Identity::Fluxer(_))
+   });
+   if fluxers {
+      return Err(DiscordError::NoSession);
+   }
    outgoing::send(method, url, merged, body)
 }
 

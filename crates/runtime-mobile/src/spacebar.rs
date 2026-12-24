@@ -1,5 +1,6 @@
-//! Spacebar accounts on mobile: every request goes to its account's server,
-//! and answers are fixed up for Phoenix.
+//! Accounts on other servers on mobile: every request goes to its account's
+//! server, and answers are fixed up for Phoenix. Fluxer's are answered before
+//! they get here ([`crate::discord`]).
 //!
 //! Phoenix reads an account's id out of its token, which only works for
 //! Discord's. So it gets a Spacebar token dressed up as one of those, and the
@@ -60,16 +61,24 @@ pub fn start() {
       fetch:          crate::foundation::send,
       front,
       history_loaded: |_| {},
-      changed:        || {},
+      changed:        || {
+         #[cfg(target_arch = "aarch64")]
+         crate::theme_perk::changed();
+      },
       send_as:        crate::discord::send_as,
       channel:        |_| {},
+      open:           |page| {
+         if let Err(err) = crate::picker::open(page) {
+            log::warn!("servers: could not open the browser: {err}");
+         }
+      },
    });
 }
 
 /// Where Phoenix saves the id of the account on screen.
 const ACCOUNT: &str = "account";
 /// The gateway the host connects to at the next start, ahead of Phoenix. It is
-/// always Discord's, which a Spacebar account has no use for.
+/// always Discord's, which an account elsewhere has no use for.
 const EARLY_GATEWAY: &str = "early_gateway";
 
 /// The account on screen, once Phoenix saved one since it started, or 0.
@@ -77,8 +86,13 @@ static FRONT: AtomicU64 = AtomicU64::new(0);
 
 fn front() -> Option<Identity> {
    let user = FRONT.load(Ordering::Acquire);
-   // Spacebar accounts are linked as they log in, so any other is Discord's.
+   // Accounts elsewhere are linked as they log in, so any other is Discord's.
    (user != 0).then(|| servers::identity_of_user(user).unwrap_or(Identity::Discord))
+}
+
+/// Whether `who` is on a server other than Discord's.
+const fn elsewhere(who: Identity) -> bool {
+   matches!(who, Identity::Jwt(_) | Identity::Fluxer(_))
 }
 
 /// Whether an `invoke` frame starting with `head` saves a setting.
@@ -89,7 +103,7 @@ pub fn saves(head: &[u8]) -> bool {
 }
 
 /// Follows the account on screen, which Phoenix saves on each switch, and
-/// keeps the host from connecting ahead for a Spacebar one.
+/// keeps the host from connecting ahead for one that isn't Discord's.
 pub fn saved(frame: &[u8]) -> Action {
    let Ok(mut call) = HostCall::decode(frame) else {
       return Action::Pass;
@@ -97,7 +111,7 @@ pub fn saved(frame: &[u8]) -> Action {
    match host::field(&call.args, Field::Key).and_then(Value::as_str) {
       Some(ACCOUNT) => {},
       Some(EARLY_GATEWAY)
-         if matches!(front().or_else(servers::viewing), Some(Identity::Jwt(_))) =>
+         if front().or_else(servers::viewing).is_some_and(elsewhere) =>
       {
          let Some((module, method)) = host::table().and_then(|host| host.call(Method::StorageRemove))
          else {
@@ -113,7 +127,7 @@ pub fn saved(frame: &[u8]) -> Action {
    FRONT.store(user.unwrap_or(0), Ordering::Release);
    if let Some(front) = front() {
       servers::set_viewer(front);
-      if matches!(front, Identity::Jwt(_)) {
+      if elsewhere(front) {
          forget_early_gateway();
       }
    }
@@ -224,6 +238,11 @@ fn note(url: &str, signed_in: bool) {
    }
 }
 
+/// Whether `authorization` is a Fluxer account's.
+pub fn of_fluxer(authorization: &str) -> bool {
+   matches!(servers::identity(authorization), Identity::Fluxer(_))
+}
+
 /// Where Phoenix's request goes and what changes about it.
 pub fn outgoing(
    method: &str,
@@ -252,9 +271,11 @@ pub fn outgoing(
    let to = next.as_deref().unwrap_or(url);
    note(to, authorization.is_some());
    if !servers::is_spacebar(to) {
+      // A Fluxer login has no business at any other address.
+      let kept = !given.is_some_and(of_fluxer);
       return Outgoing {
          url: next,
-         authorization: real,
+         authorization: if kept { real } else { Some(String::new()) },
          ..Outgoing::default()
       };
    }
@@ -279,6 +300,11 @@ static ANSWERS: LazyLock<Mutex<HashMap<i32, Answer>>> = LazyLock::new(Mutex::def
 /// Keeps what the answer to Phoenix's request `id` needs.
 pub fn expect(id: i32, answer: Answer) {
    ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).insert(id, answer);
+}
+
+/// Forgets that, for an answer that is Phoenix's already.
+pub fn forget(id: i32) {
+   ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
 }
 
 /// Whether any request waits for an answer that needs something.

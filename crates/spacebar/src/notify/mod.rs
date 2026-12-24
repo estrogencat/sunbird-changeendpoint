@@ -414,8 +414,6 @@ mod tests {
       made,
       watch,
    };
-   use crate::servers::Server;
-
    struct Phone {
       script: Script,
       shown:  Mutex<Vec<Push>>,

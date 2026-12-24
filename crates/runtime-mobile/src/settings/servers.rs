@@ -9,6 +9,7 @@ use phoenix_spacebar::{
    servers::{
       self,
       Config,
+      Kind,
    },
 };
 
@@ -61,17 +62,17 @@ pub fn sections(status: Option<&(String, i64)>, removing: Option<&str>) -> Vec<T
    for (index, (key, server)) in routes.servers().enumerate() {
       let own = !servers::is_builtin(key);
       let host = page::host(&server.api);
-      let mut rows = vec![
-         value_row("Address", host),
-         switch_row(
+      let mut rows = vec![value_row("Address", host)];
+      if server.kind == Kind::Spacebar {
+         rows.push(switch_row(
             None,
             "Show activity",
             Some("Shares your custom status and what you're playing. Turn it off if this server keeps disconnecting you."),
             routes.shows_activity(key),
             Press::ServerActivity(index),
             None,
-         ),
-      ];
+         ));
+      }
       if own {
          let sure = removing == Some(key);
          rows.push(danger(button_row(
@@ -93,7 +94,7 @@ pub fn sections(status: Option<&(String, i64)>, removing: Option<&str>) -> Vec<T
    let mut add = vec![
       label("Add a server", 16.0, 700, Color::Text.argb()),
       text_field(Field::Server, Some(ICON_LINK), "rory.server.spacebar.chat", "", InputKind::Text),
-      line("Enter its address. Everything else is found for you.", Color::Muted.argb()),
+      line("Enter the address of a Spacebar or Fluxer server. Everything else is found for you.", Color::Muted.argb()),
       button("Add server", Press::Submit(Field::Server)),
    ];
    if let Some((message, color)) = status {

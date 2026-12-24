@@ -81,6 +81,8 @@ const HOLD: Duration = Duration::from_secs(8);
 static RELEASED: AtomicBool = AtomicBool::new(false);
 static STARTING: Mutex<()> = Mutex::new(());
 static STARTED: Condvar = Condvar::new();
+/// The header of `PhoenixFatClient` and how far dyld slid it.
+static LOADED: OnceLock<(usize, isize)> = OnceLock::new();
 static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
 static HOST_CALL: OnceLock<HostCall> = OnceLock::new();
 /// The host callbacks' `data`, the first argument of every host call.
@@ -114,6 +116,7 @@ enum BridgeError {
 /// with `slide` and whose code has not run yet.
 pub unsafe fn start(header: *const c_void, slide: isize) {
    let began = Instant::now();
+   let _ = LOADED.set((header as usize, slide));
    // SAFETY: forwarded from the caller. The app never unloads its framework.
    let hooked = unsafe { Image::at(header, slide, String::new()) }
       .ok_or(BridgeError::Header)
@@ -192,6 +195,11 @@ fn hold() {
    if waited.is_ok_and(|(_, result)| result.timed_out()) && !RELEASED.swap(true, Ordering::AcqRel) {
       log::warn!("bridge: phoenix took too long to start, going on without it");
    }
+}
+
+/// Where `PhoenixFatClient` starts and how far it was slid.
+pub fn loaded() -> Option<(usize, isize)> {
+   LOADED.get().copied()
 }
 
 pub fn ready() -> bool {

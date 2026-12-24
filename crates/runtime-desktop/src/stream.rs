@@ -92,6 +92,8 @@ extern "C" fn perks(out: *mut u8, store: *const u8) -> *mut u8 {
    let built = unsafe { original(out, store) };
    // SAFETY: `built` is what the original builder just returned.
    unsafe { mark(built) };
+   // SAFETY: `store` is what it was built from.
+   unsafe { phoenix_spacebar::theme_perk::mark(built, store) };
    built
 }
 

@@ -248,6 +248,7 @@ fn ops(batch: &[u8]) -> (Action, MutexGuard<'static, ()>) {
 /// the sinks.
 fn dispatched(payload: &[u8]) -> Action {
    crate::themes::observe(payload);
+   crate::patches::images::failed(payload);
    let mut replaced = match discord::filter(payload) {
       Action::Drop => return Action::Drop,
       Action::Pass => None,

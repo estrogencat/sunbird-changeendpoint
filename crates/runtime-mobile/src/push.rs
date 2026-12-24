@@ -26,7 +26,7 @@ use jni_sys::{
 };
 use phoenix_spacebar::{
    media,
-   servers::Identity,
+   servers,
 };
 use phoenix_wire::{
    HostCall,
@@ -198,7 +198,7 @@ unsafe extern "system" fn content(
    }
 }
 
-/// `answer` with the pictures of Spacebar servers at their own addresses, or
+/// `answer` with the pictures of other servers at their own addresses, or
 /// `None` when it has none.
 fn on_servers(answer: &[u8]) -> Option<Vec<u8>> {
    memchr::memmem::find(answer, DISCORD_CDN.as_bytes())?;
@@ -243,7 +243,7 @@ fn relocate(value: &mut Value) -> usize {
             let held = PICTURES.lock().unwrap_or_else(PoisonError::into_inner);
             held.as_ref().and_then(|pictures| {
                let (_, user) = pictures.iter().find(|(hash, _)| url.contains(hash.as_str()))?;
-               Some(Identity::Jwt(*user))
+               servers::identity_of_user(*user)
             })
          };
          let Some(moved) = owner.and_then(|owner| media::on_server(url, Some(owner))) else {

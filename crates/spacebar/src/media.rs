@@ -13,6 +13,7 @@ use std::{
 use crate::servers::{
    self,
    Identity,
+   Kind,
 };
 
 /// Discord's image options, which only its media proxy and Spacebar's CDNs
@@ -87,6 +88,9 @@ pub fn on_server(url: &str, owner: Option<Identity>) -> Option<String> {
       return None;
    }
    let server = owner.map_or_else(servers::media_server, servers::media_server_of)?;
+   if server.kind == Kind::Fluxer {
+      return phoenix_fluxer::media::on_server(url, &crate::fluxer::instance(&server));
+   }
    let cdn = server.cdn.as_deref();
    if let Some(decoration) = decoration_url(url, cdn?) {
       return Some(decoration);

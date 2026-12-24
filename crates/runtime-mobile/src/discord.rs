@@ -13,6 +13,10 @@
 
 use std::{
    collections::HashMap,
+   panic::{
+      self,
+      AssertUnwindSafe,
+   },
    sync::{
       Arc,
       LazyLock,
@@ -70,9 +74,14 @@ use phoenix_runtime::{
       Response,
    },
 };
-use phoenix_spacebar::answers::{
-   self,
-   Answer,
+use phoenix_spacebar::{
+   answers::{
+      self,
+      Answer,
+      Own,
+   },
+   fluxer,
+   page,
 };
 use phoenix_wire::{
    DispatchEvent,
@@ -200,6 +209,13 @@ fn headers(args: &Value, key: Key) -> Vec<(String, String)> {
       .collect()
 }
 
+fn authorization(headers: &[(String, String)]) -> Option<&str> {
+   headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .map(|(_, value)| value.as_str())
+}
+
 /// Whether an `invoke` frame starting with `head` is one [`observe_call`]
 /// reads.
 pub fn wants(head: &[u8]) -> bool {
@@ -269,8 +285,25 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
       .to_owned();
    let headers = headers(&call.args, keys.headers);
    let id = call.args.field(keys.id).and_then(Value::as_i32);
-   let own = answers::asked(&method, target.as_deref().unwrap_or(url), &headers, &call.body);
-   let routed = spacebar::outgoing(&method, target.as_deref().unwrap_or(url), &headers, &call.body);
+   let asks = target.as_deref().unwrap_or(url);
+   let mut own = answers::asked(&method, asks, &headers, &call.body).or_else(|| {
+      fluxer::claim(&method, asks, &headers, &call.body).map(|claim| Own::Fluxer(Box::new(claim)))
+   });
+   if let Some(own) = own.take_if(|own| {
+      matches!(own, Own::Fluxer(_)) || authorization(&headers).is_some_and(spacebar::of_fluxer)
+   }) {
+      if let Some(id) = id {
+         let signs_in = method == "POST" && asks.split('?').next().is_some_and(|path| path.ends_with("/auth/login"));
+         thread::spawn(move || fluxers(keys, id, own, signs_in));
+      }
+      return Action::Drop;
+   }
+   if method == "GET" && fluxer::has_media(page::host(asks)) {
+      // Phoenix says it comes from discord.com, which Fluxer's files refuse.
+      drop_headers(&mut call, keys, &["referer", "origin"]);
+      changed = true;
+   }
+   let routed = spacebar::outgoing(&method, asks, &headers, &call.body);
    let spoilers = routed.spoilers.then(|| call.body.clone());
    if let Some(body) = routed.body {
       replace_body(&mut call, keys, body);
@@ -283,8 +316,10 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
    if let Some((answer, id)) = routed.answer.zip(id) {
       spacebar::expect(id, answer);
    }
-   if let Some((own, id)) = own.zip(id) {
-      thread::spawn(move || reply(keys, id, own.answer()));
+   if let Some(own) = own {
+      if let Some(id) = id {
+         thread::spawn(move || reply(keys, id, own.answer()));
+      }
       return Action::Drop;
    }
    if let Some(target) = routed.url.or(target) {
@@ -302,10 +337,35 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
    }
 }
 
+/// Gives Phoenix what Fluxer says to its request `id`, as `own` translates it.
+fn fluxers(keys: Numbers, id: i32, own: Own, signs_in: bool) {
+   // An id can come up again once Phoenix starts over.
+   spacebar::forget(id);
+   let serve = AssertUnwindSafe(|| {
+      if signs_in {
+         crate::patches::login::showing_code(|| own.answer())
+      } else {
+         own.answer()
+      }
+   });
+   // Phoenix waits for this one, so it always gets something.
+   let answer = panic::catch_unwind(serve).unwrap_or_else(|_| {
+      Answer {
+         status: 500,
+         body:   b"{}".to_vec(),
+      }
+   });
+   deliver(keys, id, i32::from(answer.status), answer.body);
+}
+
 /// Gives Phoenix the `answer` to its request `id`, which never went out.
 fn reply(keys: Numbers, id: i32, answer: Answer) {
    let status = i32::from(answer.status);
    let body = spacebar::answered(id, status, &answer.body).unwrap_or(answer.body);
+   deliver(keys, id, status, body);
+}
+
+fn deliver(keys: Numbers, id: i32, status: i32, body: Vec<u8>) {
    let args = Value::Obj(vec![(keys.id, Value::I32(id)), (keys.status, Value::I32(status))]);
    let frame = encode_host_event(keys.http, &args, &body);
    if let Some(in_flight) = take_response(key(id)) {
@@ -510,14 +570,20 @@ fn replace_body(call: &mut HostCall, keys: Numbers, body: Vec<u8>) {
    call.body = body;
    // Drop any stale content-length header so `OkHttp` uses the new body
    // length.
+   drop_headers(call, keys, &["content-length"]);
+}
+
+/// Takes the headers named in `gone` out of `call`.
+fn drop_headers(call: &mut HostCall, keys: Numbers, gone: &[&str]) {
+   let matches = |pair: &Value| {
+      matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if gone.iter().any(|gone| name.eq_ignore_ascii_case(gone))))
+   };
    if let Value::Obj(ref mut fields) = call.args {
       for (key, value) in fields.iter_mut() {
          if *key == keys.headers
             && let Value::Arr(pairs) = value
          {
-            pairs.retain(|pair| {
-               !matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if name.eq_ignore_ascii_case("content-length")))
-            });
+            pairs.retain(|pair| !matches(pair));
          }
       }
    }
@@ -664,6 +730,14 @@ pub fn send_as(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (_, session) = session_request(Account::Holding(holds), "/", Vec::new())?;
+   if authorization(&session).is_some_and(spacebar::of_fluxer) {
+      return fluxer::claim(method, url, &session, &body).map(fluxer::Claim::respond).ok_or_else(|| {
+         DiscordError::Network {
+            path:    url.to_owned(),
+            message: "a Fluxer login only goes to Fluxer".to_owned(),
+         }
+      });
+   }
    headers.extend(session.into_iter().filter_map(|(name, value)| {
       if name.eq_ignore_ascii_case("authorization") {
          let real = phoenix_spacebar::servers::undisguised(&value).unwrap_or(value);
@@ -697,6 +771,9 @@ pub fn send(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (url, mut merged) = session_request(Account::Latest, path, headers)?;
+   if let Some(claim) = fluxer::claim(method, &url, &merged, &body) {
+      return Ok(claim.respond());
+   }
    // This goes past the filter that sends each account's requests to its
    // server.
    let routed = spacebar::outgoing(method, &url, &merged, &body);

@@ -3,39 +3,61 @@
 //! fetch, so only the URL can be changed on its side.
 
 use std::{
-   io::{self, Write},
+   io::{self, BufReader, Read, Write},
    net::TcpStream,
 };
 
 use phoenix_runtime::fetch::Request;
 
 pub const PREFIX: &str = "/m/";
+/// Where Phoenix puts files that Fluxer wants in parts.
+pub const UPLOADS: &str = "/u/";
 
-/// Fluxer answers 401 to Discord's referer.
-const HOSTS: [&str; 1] = ["fluxerusercontent.com"];
+/// The relay's own `http://` address.
+fn base() -> Option<String> {
+   let relay = super::gateway()?;
+   Some(format!("http://{}", relay.strip_prefix("ws://")?.strip_suffix("/g")?))
+}
+
+pub fn uploads() -> Option<String> {
+   Some(format!("{}{}", base()?, UPLOADS.trim_end_matches('/')))
+}
+
+/// Takes in the file `name` and sends it on.
+pub fn upload(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, name: &str, length: usize) -> io::Result<()> {
+   let status = phoenix_spacebar::fluxer::upload(name, length, |wanted| {
+      let mut part = vec![0; wanted];
+      reader.read_exact(&mut part).ok().map(|()| part)
+   });
+   answer(stream, status, "text/plain", b"")
+}
+
+/// Whether `host` refuses Discord's referer, like Fluxer's do with a 401.
+fn refuses(host: &str) -> bool {
+   // Links to it come up on other servers too.
+   host == "fluxerusercontent.com" || phoenix_spacebar::fluxer::has_media(host)
+}
 
 /// `url` through the relay, when its host needs it.
 pub fn route(url: &str) -> Option<String> {
    let rest = url.strip_prefix("https://")?;
    let host = rest.split(['/', '?']).next()?;
-   if !HOSTS.contains(&host) {
+   if !refuses(host) {
       return None;
    }
-   let relay = super::gateway()?;
-   let base = relay.strip_prefix("ws://")?.strip_suffix("/g")?;
-   Some(format!("http://{base}{PREFIX}{rest}"))
+   Some(format!("{}{PREFIX}{rest}", base()?))
 }
 
 /// Answers Phoenix with the image at `https://<target>`.
 pub fn serve(stream: &mut TcpStream, target: &str) -> io::Result<()> {
    let host = target.split(['/', '?']).next().unwrap_or_default();
-   if !HOSTS.contains(&host) {
+   if !refuses(host) {
       return answer(stream, 403, "text/plain", b"");
    }
    let response = crate::fetch::send(&Request {
       url: format!("https://{target}"),
       method: "GET".to_owned(),
-      headers: vec![("User-Agent".to_owned(), super::FALLBACK_AGENT.to_owned())],
+      headers: vec![("User-Agent".to_owned(), phoenix_spacebar::fluxer::agent())],
       body: None,
       follow_redirects: true,
    });

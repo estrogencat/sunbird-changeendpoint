@@ -117,6 +117,9 @@ pub fn media_url(url: &str, fetcher: usize) -> Option<String> {
             .unwrap_or(external),
       );
    }
+   if let Some(own) = phoenix_spacebar::fluxer::own_media(url) {
+      return Some(relayed_media(&own).unwrap_or(own));
+   }
    if let Some(relayed) = relayed_media(url) {
       return Some(relayed);
    }
@@ -124,7 +127,8 @@ pub fn media_url(url: &str, fetcher: usize) -> Option<String> {
       return Some(direct);
    }
    INSTALLED.get()?;
-   on_server(url, signed_in_owner(url).or_else(|| crate::media_owner::owner(url, fetcher)))
+   let moved = on_server(url, signed_in_owner(url).or_else(|| crate::media_owner::owner(url, fetcher)))?;
+   Some(relayed_media(&moved).unwrap_or(moved))
 }
 
 /// The signed-in account a user image belongs to. The account switcher shows
@@ -171,7 +175,9 @@ const fn relayed_media(_: &str) -> Option<String> {
 /// never checks it.
 fn relayed() -> Target {
    let routes = servers::routes();
-   let login = routes.login().map(|server| Target {
+   // Fluxer's requests are taken from Discord's address.
+   let spacebar = routes.login().filter(|server| server.kind == servers::Kind::Spacebar);
+   let login = spacebar.map(|server| Target {
       api: server.api.clone(),
       origin: String::new(),
       gateway: String::new(),

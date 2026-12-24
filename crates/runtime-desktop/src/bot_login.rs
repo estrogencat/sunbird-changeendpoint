@@ -1,4 +1,5 @@
-//! Lets the login form go without a password while it takes a bot's token.
+//! Lets the login form go without a password while it takes a bot's token, and
+//! without anything while logins go to Fluxer, which has its own page.
 
 use std::{panic, sync::OnceLock};
 
@@ -41,6 +42,9 @@ unsafe extern "C" fn detour(
    password: *const u8,
    password_len: usize,
 ) -> u8 {
+   if panic::catch_unwind(phoenix_spacebar::fluxer::chosen).unwrap_or(false) {
+      return FILLED;
+   }
    if panic::catch_unwind(on).unwrap_or(false) {
       return if login_len == 0 { LOGIN_EMPTY } else { FILLED };
    }

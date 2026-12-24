@@ -1,13 +1,23 @@
 //! The server picker on the log in page, above Discord's own button, and the
-//! switch that has the page take a bot's token.
+//! switch that has the page take a bot's token. For Fluxer it says how to log
+//! in there, which happens in the browser.
 
 use std::{
-   sync::OnceLock,
+   sync::{
+      Arc,
+      OnceLock,
+      atomic::{
+         AtomicBool,
+         Ordering,
+      },
+   },
    thread,
+   time::Duration,
 };
 
 use phoenix_spacebar::{
    bots,
+   fluxer,
    servers,
 };
 use phoenix_ui_mobile::{
@@ -224,6 +234,10 @@ fn picker(contribution: ContributionId) -> Draft {
       place: Place::Screen,
       dismiss: false,
    });
+   let mut kids = vec![title, field];
+   if fluxer::chosen() {
+      kids.push(browser());
+   }
    draft(
       ViewKind::View,
       vec![
@@ -231,8 +245,72 @@ fn picker(contribution: ContributionId) -> Draft {
          (prop!("width"), Value::Str("fill".to_owned())),
          (Prop::MARGIN, Value::Rect([0.0, 16.0, 0.0, 0.0])),
       ],
-      vec![title, field],
+      kids,
    )
+}
+
+/// How to log in to Fluxer, and the code of a sign-in that waits.
+fn browser() -> Draft {
+   let (title, text) = fluxer::code().map_or_else(
+      || {
+         (
+            "Log in with your browser".to_owned(),
+            "Leave both fields empty and press Log In. Fluxer's own page opens in your browser.",
+         )
+      },
+      |code| {
+         (
+            format!("Your code is {code}"),
+            "Check that your browser shows the same code, then sign in there and come back.",
+         )
+      },
+   );
+   let mut how = label(text, Color::Muted, 14.0, 400);
+   how.set(prop!("maxLines"), None);
+   draft(
+      ViewKind::View,
+      vec![
+         (prop!("direction"), Value::Str("column".to_owned())),
+         (prop!("width"), Value::Str("fill".to_owned())),
+         (Prop::GAP, Value::F64(4.0)),
+         (Prop::MARGIN, Value::Rect([0.0, 12.0, 0.0, 0.0])),
+      ],
+      vec![label(&title, Color::Text, 16.0, 600), how],
+   )
+}
+
+/// Runs `waits`, which signs in to Fluxer, and meanwhile keeps the code on the
+/// page up to date.
+pub fn showing_code<T>(waits: impl FnOnce() -> T) -> T {
+   /// Ends the watching even when `waits` panics.
+   struct Done(Arc<AtomicBool>);
+   impl Drop for Done {
+      fn drop(&mut self) {
+         self.0.store(true, Ordering::Release);
+      }
+   }
+
+   let done = Done(Arc::default());
+   let over = Arc::clone(&done.0);
+   let started = thread::Builder::new().name("sunbird-login-code".to_owned()).spawn(move || {
+      let mut shown = None;
+      loop {
+         let ends = over.load(Ordering::Acquire);
+         let code = fluxer::code();
+         if code != shown {
+            shown = code;
+            queue(Job::Refresh(Target::Login));
+         }
+         if ends {
+            return;
+         }
+         thread::sleep(Duration::from_millis(250));
+      }
+   });
+   if let Err(err) = started {
+      log::warn!("login: the code can't be shown: {err}");
+   }
+   waits()
 }
 
 /// Opens the list of servers if `contribution` is the picker, or turns the

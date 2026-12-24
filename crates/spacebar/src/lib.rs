@@ -1,7 +1,7 @@
-//! Spacebar servers, for every platform: which server each account is on,
-//! where its requests go, and the fixes between what Spacebar and Phoenix
-//! expect of each other. The platform says where it keeps things and what it
-//! does about changes through [`Host`].
+//! Other servers, for every platform: which server each account is on, where
+//! its requests go, and the fixes between what Spacebar and Phoenix expect of
+//! each other. Fluxer accounts go through [`fluxer`] instead. The platform
+//! says where it keeps things and what it does about changes through [`Host`].
 
 pub mod answers;
 pub mod attachments;
@@ -9,6 +9,7 @@ pub mod bots;
 pub mod calls;
 pub mod channel_order;
 pub mod discover;
+pub mod fluxer;
 pub mod gifs;
 pub mod invites;
 pub mod leave;
@@ -22,6 +23,7 @@ pub mod sanitise;
 pub mod servers;
 pub mod session;
 pub mod spoilers;
+pub mod theme_perk;
 pub mod tweaks;
 pub mod voice;
 
@@ -68,12 +70,15 @@ pub struct Host {
    pub send_as:        SendAs,
    /// A server described a channel.
    pub channel:        fn(&Value),
+   /// Opens a page in the person's browser.
+   pub open:           fn(&str),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
 
 /// Sets the platform, before anything else here is used.
 pub fn start(host: Host) {
+   phoenix_fluxer::kept::keep_in(host.home);
    let _ = HOST.set(host);
 }
 
