@@ -6,7 +6,14 @@ set -euo pipefail
 
 out=$1
 base="$GITHUB_SERVER_URL/$GH_REPO/releases/download/latest"
-mapfile -t assets < <(gh release view latest --json assets --jq '.assets[].name' | sort)
+# read on its own, as a request that fails in <( ) goes unnoticed and the notes
+# would lose their links.
+names=$(gh release view latest --json assets --jq '.assets[].name' | sort)
+if [ -z "$names" ]; then
+   echo "GitHub lists no files for the latest release, so its notes stay as they are" >&2
+   exit 1
+fi
+mapfile -t assets <<< "$names"
 
 link() {
    echo "- [$1]($base/$1)"
