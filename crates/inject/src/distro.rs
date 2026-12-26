@@ -20,6 +20,54 @@ use std::{
 /// disk.
 pub const MAX_SIZE: u64 = 1 << 30;
 
+/// Phoenix's executable names before `discord-packaging.json` named it.
+/// Package 2.0.2 renamed build 2498's `Discord.exe` to
+/// `DiscordDevelopment.exe`.
+#[cfg(windows)]
+pub const CLIENTS: [&str; 4] = [
+   "Discord.exe",
+   "DiscordDevelopment.exe",
+   "DiscordCanary.exe",
+   "DiscordPTB.exe",
+];
+
+/// The executable `discord-packaging.json` names, when it is a file in `app`.
+#[cfg(windows)]
+pub fn packaged(app: &Path) -> Option<std::path::PathBuf> {
+   let json = fs::read_to_string(app.join("discord-packaging.json")).ok()?;
+   let (_, rest) = json.split_once("\"runtime_executable\"")?;
+   let name = rest
+      .trim_start()
+      .strip_prefix(':')?
+      .trim_start()
+      .strip_prefix('"')?;
+   let name = &name[..name.find('"')?];
+   // A bare file name, so the packaging file can't point outside `app`.
+   let exe = app.join(name);
+   (Path::new(name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
+}
+
+/// A directory alone can survive an interrupted install.
+pub fn staged_ready(dir: &Path) -> bool {
+   #[cfg(windows)]
+   {
+      packaged(dir).is_some() || CLIENTS.iter().any(|name| dir.join(name).is_file())
+   }
+   #[cfg(target_os = "linux")]
+   {
+      [
+         "bin/discord-phoenix",
+         "bin/DiscordDevelopment",
+         "Discord",
+         "DiscordDevelopment",
+         "DiscordCanary",
+         "DiscordPTB",
+      ]
+      .iter()
+      .any(|name| dir.join(name).is_file())
+   }
+}
+
 /// Whether `url` is a package on Discord's own updater host.
 pub fn allowed_url(url: &str) -> bool {
    let Some(rest) = url.strip_prefix("https://") else {
@@ -78,6 +126,20 @@ pub fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn staged_build_needs_a_client() {
+      let root = std::env::temp_dir().join(format!("sunbird-ready-{}", std::process::id()));
+      fs::create_dir_all(root.join("bin")).unwrap();
+      assert!(!staged_ready(&root));
+      #[cfg(windows)]
+      let name = "DiscordDevelopment.exe";
+      #[cfg(target_os = "linux")]
+      let name = "bin/DiscordDevelopment";
+      fs::write(root.join(name), "").unwrap();
+      assert!(staged_ready(&root));
+      fs::remove_dir_all(root).unwrap();
+   }
 
    #[test]
    fn allows_only_discords_package_host() {

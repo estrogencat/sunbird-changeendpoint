@@ -17,15 +17,10 @@ use std::{
    slice,
 };
 
-/// Phoenix's executable names before `discord-packaging.json` named it.
-/// Package 2.0.2 renamed build 2498's `Discord.exe` to
-/// `DiscordDevelopment.exe`.
-const CLIENTS: [&str; 4] = [
-   "Discord.exe",
-   "DiscordDevelopment.exe",
-   "DiscordCanary.exe",
-   "DiscordPTB.exe",
-];
+use crate::distro::{
+   CLIENTS,
+   packaged,
+};
 
 /// Whether `path` is Phoenix's executable in `app`, by any of its names.
 pub fn is_client(app: &Path, path: &Path) -> bool {
@@ -149,65 +144,56 @@ pub fn version(exe: &Path) -> Option<String> {
    Some(parts.iter().map(ToString::to_string).collect::<Vec<_>>().join("."))
 }
 
-/// The executable `discord-packaging.json` names, when it is a file in `app`.
-fn packaged(app: &Path) -> Option<PathBuf> {
-   let json = fs::read_to_string(app.join("discord-packaging.json")).ok()?;
-   let (_, rest) = json.split_once("\"runtime_executable\"")?;
-   let name = rest
-      .trim_start()
-      .strip_prefix(':')?
-      .trim_start()
-      .strip_prefix('"')?;
-   let name = &name[..name.find('"')?];
-   // A bare file name, so the packaging file can't point outside `app`.
-   let exe = app.join(name);
-   (Path::new(name).file_name() == Some(name.as_ref()) && exe.is_file()).then_some(exe)
-}
-
 /// Moves the newest staged build into `app` when it is newer than the
 /// installed Discord, which must be closed. An explicit developer-staged
 /// `manual` directory swaps in regardless of version or channel. A failed move
 /// puts every file back.
 pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
+   if apply_files(home, app)? {
+      carry_login()?;
+   }
+   Ok(())
+}
+
+fn apply_files(home: &Path, app: &Path) -> misstep::Result<bool> {
    // Discord's own updater owns a channel install's builds.
    if crate::channel::root(app).is_some() {
-      return Ok(());
+      return Ok(false);
    }
    let dir = home.join("discord");
    let manual = dir.join(MANUAL);
-   if manual.is_dir() {
-      let old = client(app);
-      swap(&manual, app)?;
-      if let Some(old) = old
-         && client(app).is_some_and(|new| new != old)
-      {
-         let _ = fs::remove_file(old);
-      }
-      let _ = fs::remove_dir_all(&manual);
-      let _ = fs::remove_file(dir.join(MANUAL_LABEL));
-      return carry_login();
-   }
-   let Some((version, staged)) = newest_staged(&dir) else {
-      return Ok(());
+   let (version, staged) = if crate::distro::staged_ready(&manual) {
+      (None, manual)
+   } else if let Some((version, staged)) = newest_staged(&dir) {
+      (Some(version), staged)
+   } else {
+      return Ok(false);
    };
    let old = client(app);
-   // An unreadable version could be a newer Discord, so it is never replaced.
-   if old
-      .as_ref()
-      .is_none_or(|exe| installed(exe).is_some_and(|installed| installed < version))
-   {
-      swap(&staged, app)?;
-      // A renamed executable leaves the old one, which nothing updates.
-      if let Some(old) = old
-         && client(app).is_some_and(|new| new != old)
-      {
-         let _ = fs::remove_file(old);
+   if let (Some(version), Some(exe)) = (&version, &old) {
+      let Some(current) = installed(exe) else {
+         misstep::bail!(
+            "Sunbird couldn't read the version of {}. The staged update was kept.",
+            exe.display()
+         );
+      };
+      if current >= *version {
+         let _ = fs::remove_dir_all(&staged);
+         return Ok(false);
       }
-      let _ = fs::remove_dir_all(&staged);
-      return carry_login();
+   }
+   swap(&staged, app)?;
+   // A renamed executable leaves the old one, which nothing updates.
+   if let Some(old) = old
+      && client(app).is_some_and(|new| new != old)
+   {
+      let _ = fs::remove_file(old);
    }
    let _ = fs::remove_dir_all(&staged);
-   Ok(())
+   if version.is_none() {
+      let _ = fs::remove_file(dir.join(MANUAL_LABEL));
+   }
+   Ok(true)
 }
 
 /// `CREDENTIALW`.
@@ -318,8 +304,8 @@ fn newest_staged(dir: &Path) -> Option<(Vec<u32>, PathBuf)> {
    fs::read_dir(dir)
       .ok()?
       .flatten()
-      .filter(|entry| entry.path().is_dir())
       .filter_map(|entry| Some((parts(entry.file_name().to_str()?)?, entry.path())))
+      .filter(|(_, path)| crate::distro::staged_ready(path))
       .max_by(|a, b| a.0.cmp(&b.0))
 }
 
@@ -327,13 +313,16 @@ fn newest_staged(dir: &Path) -> Option<(Vec<u32>, PathBuf)> {
 /// build, else the installed one. `None` for a developer-picked `manual`
 /// build, or when neither version reads, which the newest loader gets.
 pub fn effective(home: &Path, app: &Path) -> Option<String> {
-   let installed = client(app).and_then(|exe| installed(&exe));
+   let installed = match client(app) {
+      Some(exe) => Some(installed(&exe)?),
+      None => None,
+   };
    // `apply` never swaps a staged build into a channel install.
    if crate::channel::root(app).is_some() {
       return installed.map(|version| crate::version_info::display(&version));
    }
    let dir = home.join("discord");
-   if dir.join(MANUAL).is_dir() {
+   if crate::distro::staged_ready(&dir.join(MANUAL)) {
       return None;
    }
    let staged = newest_staged(&dir).map(|(version, _)| version);
@@ -345,37 +334,50 @@ pub fn effective(home: &Path, app: &Path) -> Option<String> {
 }
 
 fn swap(staged: &Path, app: &Path) -> misstep::Result<()> {
+   // Commit the executable last, in one rename. An interruption leaves
+   // the old version discoverable and the staged client ready to retry.
+   let Some(exe) = client(staged) else {
+      misstep::bail!("The staged Discord has no executable.");
+   };
+   let name = exe.strip_prefix(staged)?;
    let mut files = Vec::new();
    walk(staged, Path::new(""), &mut files)?;
+   files.retain(|path| !path.as_os_str().eq_ignore_ascii_case(name.as_os_str()));
    // Each moved file, where it went, and the copy it moved aside.
    let mut moved = Vec::<(PathBuf, PathBuf, Option<PathBuf>)>::new();
+   let mut stuck = Vec::new();
    let result = files.iter().try_for_each(|rel| -> io::Result<()> {
       let from = staged.join(rel);
       let dest = app.join(rel);
       if let Some(parent) = dest.parent() {
          fs::create_dir_all(parent)?;
       }
-      let old = if dest.is_file() {
-         let mut old = dest.clone().into_os_string();
-         old.push(".sunbird-old");
-         let old = PathBuf::from(old);
-         let _ = fs::remove_file(&old);
-         fs::rename(&dest, &old)?;
-         Some(old)
-      } else {
-         None
+      let mut backup = dest.as_os_str().to_owned();
+      backup.push(".sunbird-old");
+      let backup = PathBuf::from(backup);
+      let old = match fs::metadata(&dest) {
+         Ok(meta) if meta.is_file() => {
+            fs::rename(&dest, &backup)?;
+            Some(backup)
+         },
+         Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+         Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            backup.try_exists()?.then_some(backup)
+         },
+         Err(err) => return Err(err),
       };
       if let Err(err) = fs::rename(&from, &dest) {
-         if let Some(old) = &old {
-            let _ = fs::rename(old, &dest);
+         if let Some(old) = &old
+            && fs::rename(old, &dest).is_err()
+         {
+            stuck.push(dest.display().to_string());
          }
          return Err(err);
       }
       moved.push((from, dest, old));
       Ok(())
    });
-   if let Err(err) = result {
-      let mut stuck = Vec::new();
+   if let Err(err) = result.and_then(|()| fs::rename(&exe, app.join(name))) {
       for (from, dest, old) in moved.into_iter().rev() {
          let restored = fs::rename(&dest, &from)
             .and_then(|()| old.map_or(Ok(()), |old| fs::rename(old, &dest)));
@@ -579,6 +581,34 @@ mod tests {
    }
 
    #[test]
+   fn failed_last_rename_restores_an_interrupted_swap() {
+      use std::os::windows::fs::OpenOptionsExt as _;
+
+      let root = std::env::temp_dir().join(format!("sunbird-rollback-{}", std::process::id()));
+      let (staged, app) = (root.join("staged"), root.join("app"));
+      fs::create_dir_all(&staged).unwrap();
+      fs::create_dir_all(&app).unwrap();
+      fs::write(staged.join("Discord.exe"), "new").unwrap();
+      fs::write(staged.join("a.dll"), "new").unwrap();
+      fs::write(app.join("a.dll.sunbird-old"), "old").unwrap();
+      let exe = app.join("Discord.exe");
+      fs::write(&exe, "old").unwrap();
+      let lock = fs::OpenOptions::new()
+         .read(true)
+         .share_mode(0)
+         .open(&exe)
+         .unwrap();
+      assert!(swap(&staged, &app).is_err());
+      drop(lock);
+      assert_eq!(fs::read_to_string(&exe).unwrap(), "old");
+      assert_eq!(fs::read_to_string(app.join("a.dll")).unwrap(), "old");
+      assert!(staged.join("Discord.exe").is_file());
+      swap(&staged, &app).unwrap();
+      assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
    fn replaces_a_renamed_client() {
       let root = std::env::temp_dir().join(format!("sunbird-rename-{}", std::process::id()));
       let (home, app) = (root.join("home"), root.join("app"));
@@ -591,7 +621,7 @@ mod tests {
          .join("kernel32.dll");
       fs::copy(&stand_in, staged.join("DiscordDevelopment.exe")).unwrap();
       fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
-      apply(&home, &app).unwrap();
+      assert!(apply_files(&home, &app).unwrap());
       assert!(!app.join("Discord.exe").exists());
       assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
       // A later build names its executable.
@@ -608,6 +638,21 @@ mod tests {
       )
       .unwrap();
       assert_eq!(client(&app), Some(app.join("DiscordDevelopment.exe")));
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn keeps_a_staged_build_when_the_installed_version_is_unknown() {
+      let root = std::env::temp_dir().join(format!("sunbird-unknown-{}", std::process::id()));
+      let app = root.join("app");
+      let staged = root.join("discord/2.0.1");
+      fs::create_dir_all(&app).unwrap();
+      fs::create_dir_all(&staged).unwrap();
+      fs::write(app.join("Discord.exe"), "unknown").unwrap();
+      fs::write(staged.join("Discord.exe"), "new").unwrap();
+      assert_eq!(effective(&root, &app), None);
+      assert!(apply_files(&root, &app).is_err());
+      assert!(staged.join("Discord.exe").is_file());
       fs::remove_dir_all(root).unwrap();
    }
 
@@ -633,7 +678,7 @@ mod tests {
       .unwrap();
       fs::write(home.join("discord").join(MANUAL_LABEL), "canary 2.0.100809").unwrap();
 
-      apply(&home, &app).unwrap();
+      assert!(apply_files(&home, &app).unwrap());
 
       assert!(!app.join("DiscordDevelopment.exe").exists());
       assert_eq!(client(&app), Some(app.join("DiscordCanary.exe")));

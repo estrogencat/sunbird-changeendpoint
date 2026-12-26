@@ -181,8 +181,12 @@ pub struct ReadState {
    pub ack_message_id:  Option<String>,
    /// Often newer than the channel row's own `last_message_id`.
    pub last_message_id: Option<String>,
+   // Windows 2.0.101989 omits these fields when they are zero.
+   #[serde(default)]
    pub mention_count:   u32,
+   #[serde(default)]
    pub badge_count:     u32,
+   #[serde(default)]
    pub flags:           u64,
 }
 
@@ -295,5 +299,22 @@ impl Drift {
          what,
          column: err.column(),
       }
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{ReadState, Table};
+
+   #[test]
+   fn read_states_can_omit_zero_counters_and_flags() {
+      let row = r#"{"ack_message_id":"10","last_message_id":"20"}"#;
+      Table::ReadStates.check(row).unwrap();
+      let state: ReadState = serde_json::from_str(row).unwrap();
+      assert_eq!((state.mention_count, state.badge_count, state.flags), (0, 0, 0));
+      let full = r#"{"mention_count":2,"badge_count":1,"flags":4}"#;
+      let state: ReadState = serde_json::from_str(full).unwrap();
+      assert_eq!((state.mention_count, state.badge_count, state.flags), (2, 1, 4));
+      assert!(Table::ReadStates.check(r#"{"mention_count":"bad"}"#).is_err());
    }
 }

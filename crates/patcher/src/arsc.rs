@@ -22,6 +22,7 @@ const RES_TABLE_PACKAGE: u16 = 0x0200;
 const RES_TABLE_TYPE: u16 = 0x0201;
 const RES_TABLE_TYPE_SPEC: u16 = 0x0202;
 
+const TYPE_REFERENCE: u8 = 0x01;
 const TYPE_STRING: u8 = 0x03;
 const FLAG_COMPLEX: u16 = 0x01;
 const FLAG_COMPACT: u16 = 0x08;
@@ -409,6 +410,116 @@ fn pad(chunk: &[u8], count: usize) -> Result<Vec<u8>, Error> {
    Ok(out)
 }
 
+/// What a resource holds in one configuration.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Value {
+   /// From the table's string pool, where a file resource keeps its path in
+   /// the APK.
+   String(String),
+   Reference(u32),
+}
+
+/// A table parsed for lookups by resource id.
+pub struct Resources<'a> {
+   pool:    Pool<'a>,
+   package: Package<'a>,
+}
+
+impl<'a> Resources<'a> {
+   pub fn parse(table: &'a [u8]) -> Result<Self, Error> {
+      let table = parse_table(table)?;
+      Ok(Self {
+         pool:    Pool::parse(table.pool)?,
+         package: table.package,
+      })
+   }
+
+   /// What resource `id` holds in each configuration, with its density. Bags
+   /// and other kinds of value are left out.
+   pub fn values(&self, id: u32) -> Result<Vec<(u16, Value)>, Error> {
+      let [package, resource_type, high, low] = id.to_be_bytes();
+      if u32::from(package) != self.package.id {
+         return Ok(Vec::new());
+      }
+      let index = u16::from_be_bytes([high, low]);
+      let mut values = Vec::new();
+      for chunk in self
+         .package
+         .chunks
+         .iter()
+         .filter(|chunk| is(chunk, &[RES_TABLE_TYPE], resource_type))
+      {
+         let Some(entry) = entry_at(chunk, index)? else {
+            continue;
+         };
+         let bytes = Bytes(chunk);
+         let flags = bytes.u16(entry + 2)?;
+         let (data_type, data) = if flags & FLAG_COMPACT != 0 {
+            ((flags >> 8) as u8, bytes.u32(entry + 4)?)
+         } else if flags & FLAG_COMPLEX != 0 {
+            continue;
+         } else {
+            let value = entry + usize::from(bytes.u16(entry)?);
+            (bytes.u8(value + 3)?, bytes.u32(value + 4)?)
+         };
+         let value = match data_type {
+            TYPE_STRING => Value::String(self.pool.string(data as usize)?),
+            TYPE_REFERENCE => Value::Reference(data),
+            _ => continue,
+         };
+         values.push((density(chunk)?, value));
+      }
+      Ok(values)
+   }
+}
+
+/// Where entry `index` of type chunk `chunk` starts, if the chunk has one.
+fn entry_at(chunk: &[u8], index: u16) -> Result<Option<usize>, Error> {
+   let bytes = Bytes(chunk);
+   let header = usize::from(bytes.u16(2)?);
+   let flags = bytes.u8(9)?;
+   let count = bytes.u32(12)? as usize;
+   let entries = bytes.u32(16)? as usize;
+   let slot = usize::from(index);
+   let offset = if flags & TYPE_SPARSE != 0 {
+      let mut found = None;
+      for at in (0..count).map(|sparse| header + 4 * sparse) {
+         if bytes.u16(at)? == index {
+            found = Some(usize::from(bytes.u16(at + 2)?) * 4);
+            break;
+         }
+      }
+      found
+   } else if slot >= count {
+      None
+   } else if flags & TYPE_OFFSET16 != 0 {
+      let offset = bytes.u16(header + 2 * slot)?;
+      (offset != 0xFFFF).then(|| usize::from(offset) * 4)
+   } else {
+      let offset = bytes.u32(header + 4 * slot)?;
+      (offset != 0xFFFF_FFFF).then_some(offset as usize)
+   };
+   offset
+      .map(|offset| {
+         entries
+            .checked_add(offset)
+            .filter(|&at| at < chunk.len())
+            .ok_or(Error::Truncated)
+      })
+      .transpose()
+}
+
+/// The screen density a type chunk's configuration names, 0 for none.
+fn density(chunk: &[u8]) -> Result<u16, Error> {
+   // The configuration follows the 20-byte type header and opens with its
+   // own size, and density sits 14 bytes into it.
+   let bytes = Bytes(chunk);
+   if bytes.u32(20)? < 16 {
+      return Ok(0);
+   }
+   bytes.u16(34)
+}
+
 /// Merges the split tables into base's and, with `package`, renames the
 /// package, which `getIdentifier` looks resources up by.
 pub fn merge<'a>(
@@ -630,8 +741,135 @@ impl<'a> Merged<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
    use super::*;
+
+   pub fn pool(strings: &[&str]) -> Vec<u8> {
+      Pool {
+         flags:         POOL_UTF8,
+         raws:          strings
+            .iter()
+            .map(|string| Cow::Owned(encode(string, true).unwrap()))
+            .collect(),
+         styles:        0,
+         style_offsets: &[],
+         style_data:    &[],
+      }
+      .build()
+      .unwrap()
+   }
+
+   /// A table of package 0x7F whose type chunks hold `strings` in its pool.
+   pub fn table(strings: &[&str], chunks: &[Vec<u8>]) -> Vec<u8> {
+      let types = pool(&["mipmap"]);
+      let keys = pool(&["icon"]);
+      let mut header = vec![0; 288];
+      header[..2].copy_from_slice(&RES_TABLE_PACKAGE.to_le_bytes());
+      header[2..4].copy_from_slice(&288u16.to_le_bytes());
+      header[8..12].copy_from_slice(&0x7Fu32.to_le_bytes());
+      header[268..272].copy_from_slice(&288u32.to_le_bytes());
+      header[276..280].copy_from_slice(&le32(288 + types.len()).unwrap());
+      let mut package = [header, types, keys, chunks.concat()].concat();
+      let size = le32(package.len()).unwrap();
+      package[4..8].copy_from_slice(&size);
+      let global = pool(strings);
+      let total = le32(12 + global.len() + package.len()).unwrap();
+      [
+         &RES_TABLE.to_le_bytes()[..],
+         &12u16.to_le_bytes(),
+         &total,
+         &1u32.to_le_bytes(),
+         &global,
+         &package,
+      ]
+      .concat()
+   }
+
+   pub fn type_chunk(
+      density: u16,
+      flags: u8,
+      count: u32,
+      offsets: &[u8],
+      entries: &[u8],
+   ) -> Vec<u8> {
+      let mut config = vec![0; 64];
+      config[..4].copy_from_slice(&64u32.to_le_bytes());
+      config[14..16].copy_from_slice(&density.to_le_bytes());
+      let header = 20 + config.len();
+      let start = header + offsets.len();
+      [
+         &RES_TABLE_TYPE.to_le_bytes()[..],
+         &u16::try_from(header).unwrap().to_le_bytes(),
+         &le32(start + entries.len()).unwrap(),
+         &[1, flags, 0, 0],
+         &count.to_le_bytes(),
+         &le32(start).unwrap(),
+         &config,
+         offsets,
+         entries,
+      ]
+      .concat()
+   }
+
+   pub fn entry(string: u32) -> Vec<u8> {
+      [
+         &8u16.to_le_bytes()[..],
+         &0u16.to_le_bytes(),
+         &0u32.to_le_bytes(),
+         &8u16.to_le_bytes(),
+         &[0, TYPE_STRING],
+         &string.to_le_bytes(),
+      ]
+      .concat()
+   }
+
+   fn compact(string: u32) -> Vec<u8> {
+      let flags = u16::from(TYPE_STRING) << 8 | FLAG_COMPACT;
+      [
+         &0u16.to_le_bytes()[..],
+         &flags.to_le_bytes(),
+         &string.to_le_bytes(),
+      ]
+      .concat()
+   }
+
+   #[test]
+   fn finds_a_resource_in_every_type_chunk_encoding() {
+      let words = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect();
+      let halves = |halves: &[u16]| halves.iter().flat_map(|half| half.to_le_bytes()).collect();
+      let plain: Vec<u8> = words(&[0, 0xFFFF_FFFF, 16]);
+      let sparse: Vec<u8> = halves(&[2, 0]);
+      let offset16: Vec<u8> = halves(&[0xFFFF, 0xFFFF, 0]);
+      let data = table(
+         &[
+            "res/a-xx.png",
+            "res/c-xx.png",
+            "res/c-xxx.png",
+            "res/c-x.png",
+         ],
+         &[
+            type_chunk(480, 0, 3, &plain, &[entry(0), entry(1)].concat()),
+            type_chunk(640, TYPE_SPARSE, 1, &sparse, &entry(2)),
+            type_chunk(320, TYPE_OFFSET16, 3, &offset16, &compact(3)),
+         ],
+      );
+      let resources = Resources::parse(&data).unwrap();
+      let path = |path: &str| Value::String(path.to_owned());
+      let none: [(u16, Value); 0] = [];
+
+      assert_eq!(resources.values(0x7F01_0000).unwrap(), [(
+         480,
+         path("res/a-xx.png")
+      )]);
+      assert_eq!(resources.values(0x7F01_0001).unwrap(), none);
+      assert_eq!(resources.values(0x7F01_0002).unwrap(), [
+         (480, path("res/c-xx.png")),
+         (640, path("res/c-xxx.png")),
+         (320, path("res/c-x.png")),
+      ]);
+      assert_eq!(resources.values(0x7F02_0000).unwrap(), none);
+      assert_eq!(resources.values(0x0101_0002).unwrap(), none);
+   }
 
    #[test]
    fn padded_type_keeps_its_entries() {

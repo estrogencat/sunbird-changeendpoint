@@ -23,7 +23,7 @@ use rusqlite::{
    limits::Limit,
    params_from_iter,
    types::{
-      ToSqlOutput,
+      Assign,
       ValueRef,
    },
 };
@@ -48,14 +48,15 @@ use super::{
 const MAX_RESULT: usize = 8 << 20;
 
 impl ToSql for Value {
-   fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
-      Ok(ToSqlOutput::Borrowed(match self {
+   fn to_sql(&self, a: Assign<'_>) -> rusqlite::Result<()> {
+      match self {
          Self::Null => ValueRef::Null,
          Self::Integer(n) => ValueRef::Integer(*n),
          Self::Real(n) => ValueRef::Real(*n),
          Self::Text(s) => ValueRef::Text(s.as_bytes()),
          Self::Blob(b) => ValueRef::Blob(b),
-      }))
+      }
+      .to_sql(a)
    }
 }
 

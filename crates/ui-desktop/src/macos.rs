@@ -11,7 +11,10 @@ use std::{
       c_void,
    },
    io::Write as _,
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    process::{
       Command,
       Stdio,
@@ -197,6 +200,34 @@ impl DesktopHost for Host {
 
    fn open(target: &str) -> Result<(), Error> {
       spawn_reaped(Command::new("/usr/bin/open").arg("--").arg(target))
+   }
+
+   fn set_app_icon(icon: Option<&Path>) -> Result<(), Error> {
+      let path = icon.map(|path| path.to_string_lossy().into_owned());
+      on_main(move || {
+         // SAFETY: on the main thread, inside the run loop's autorelease
+         // pool. A nil image puts the bundle's own icon back.
+         unsafe {
+            let image = match &path {
+               Some(path) => {
+                  let image = send_id(
+                     send(class(c"NSImage"), sel(c"alloc")),
+                     sel(c"initWithContentsOfFile:"),
+                     ns_string(path),
+                  );
+                  if image.is_null() {
+                     log::warn!("app icon: AppKit could not read {path}");
+                     return;
+                  }
+                  send(image, sel(c"autorelease"))
+               },
+               None => ptr::null_mut(),
+            };
+            let app = send(class(c"NSApplication"), sel(c"sharedApplication"));
+            send_id_unit(app, sel(c"setApplicationIconImage:"), image);
+         }
+      });
+      Ok(())
    }
 
    fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
@@ -445,6 +476,7 @@ msg_send!(send() -> Id);
 msg_send!(send_unit() -> ());
 msg_send!(send_id(arg: Id) -> Id);
 msg_send!(send_id_unit(arg: Id) -> ());
+msg_send!(send_id_bool(arg: Id) -> bool);
 msg_send!(send_id2_bool(a: Id, b: Id) -> bool);
 msg_send!(send_bool(arg: bool) -> ());
 msg_send!(send_get_bool() -> bool);
@@ -480,6 +512,30 @@ unsafe fn ns_string(text: &str) -> Id {
          sel(c"stringWithUTF8String:"),
          cstr.as_ptr(),
       )
+   }
+}
+
+/// A string from the running bundle's `Info.plist`, like `CFBundleIconFile`.
+#[must_use]
+pub fn bundle_info(key: &str) -> Option<String> {
+   let key = CString::new(key).ok()?;
+   // SAFETY: `NSBundle` reads are thread-safe, the key is copied into an
+   // `NSString`, and the UTF-8 view is copied before the pool can drain. A
+   // value that is no string answers nil to no selector we send: the class
+   // check comes first.
+   unsafe {
+      let bundle = send(class(c"NSBundle"), sel(c"mainBundle"));
+      let key = send_str(
+         class(c"NSString"),
+         sel(c"stringWithUTF8String:"),
+         key.as_ptr(),
+      );
+      let value = send_id(bundle, sel(c"objectForInfoDictionaryKey:"), key);
+      if value.is_null() || !send_id_bool(value, sel(c"isKindOfClass:"), class(c"NSString")) {
+         return None;
+      }
+      let utf8 = send_cstr(value, sel(c"UTF8String"));
+      (!utf8.is_null()).then(|| CStr::from_ptr(utf8).to_string_lossy().into_owned())
    }
 }
 

@@ -65,7 +65,7 @@ pub fn start() {
          #[cfg(target_arch = "aarch64")]
          crate::theme_perk::changed();
       },
-      send_as:        crate::discord::send_as,
+      send_as:        crate::discord::send_holding,
       channel:        |_| {},
       open:           |page| {
          if let Err(err) = crate::picker::open(page) {

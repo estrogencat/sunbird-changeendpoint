@@ -33,6 +33,7 @@ use std::{
 };
 
 use phoenix_runtime::{
+   DecorationHit,
    plugin_list::matches_query,
    update::{
       self,
@@ -693,6 +694,8 @@ enum Action {
    ToggleDeveloperMode,
    SetStartupSetting(fn(&mut crate::config::LauncherConfig, bool)),
    SetTrayIcon,
+   SetWideComposer,
+   SetThemeUpdates,
    /// The Prerelease Channel switch, which `channel_gate` may hold back.
    SetPrerelease,
    ChannelStep(ChannelStep),
@@ -704,6 +707,10 @@ enum Action {
    ApplyUpdates,
    RestartSunbird,
    RestartWithoutPlugins,
+   /// Asks for a PNG to show as the app's icon.
+   ChooseAppIcon,
+   /// Goes back to the install's own icon, or to Discord's.
+   ResetAppIcon(crate::config::AppIcon),
    #[cfg(any(windows, target_os = "linux"))]
    DiscordUpdate(DiscordStep),
    RefreshCatalog,
@@ -822,6 +829,17 @@ unsafe fn switch_callback(
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
             // The channel switch shows a restart row once it differs.
+            crate::settings::refresh();
+         },
+         Action::SetThemeUpdates => {
+            crate::config::update(|config| config.update_themes = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::settings::refresh();
+         },
+         Action::SetWideComposer => {
+            crate::config::update(|config| config.wide_composer = on);
+            std::thread::spawn(crate::config::save_switch_or_report);
+            crate::composer::room::refresh();
             crate::settings::refresh();
          },
          Action::SetTrayIcon => {
@@ -951,6 +969,8 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::RestartWithoutPlugins => {
             std::thread::spawn(crate::safe_mode::restart_without_plugins);
          },
+         Action::ChooseAppIcon => crate::app_icon::choose(),
+         Action::ResetAppIcon(to) => crate::app_icon::reset(to),
          #[cfg(any(windows, target_os = "linux"))]
          Action::DiscordUpdate(step) => general::run_discord_step(step),
          Action::RefreshCatalog => {
@@ -1000,7 +1020,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ImportThemeFile => themes::import_file(),
          Action::ImportThemeUrl => themes::import_url(),
          Action::DeleteTheme(file) => themes::confirm_delete(&file),
-         Action::EditTheme(file) => themes::edit(file),
+         Action::EditTheme(file) => themes::edit(&file),
          Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenIconPack(folder) => themes::open_icon_pack(&folder),
          Action::DeleteIconPack(folder) => themes::confirm_delete_icon_pack(&folder),
@@ -1569,7 +1589,15 @@ impl Builder {
       d
    }
 
-   fn push_decoration(&self, parent: RawDiv, mut child: RawDiv, owner: Option<u64>) -> RawDiv {
+   fn push_decoration(
+      &self,
+      parent: RawDiv,
+      mut child: RawDiv,
+      owner: Option<DecorationHit>,
+   ) -> RawDiv {
+      if owner.is_some_and(|hit| phoenix_runtime::wasm_decorator_clicks(hit.decorator)) {
+         self.style_div(&mut child, |s| s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND));
+      }
       crate::double_click::listen_decoration(&mut child, owner);
       self.push_div(parent, child)
    }
@@ -2344,15 +2372,6 @@ pub fn supports_accessories() -> bool {
       .is_some_and(|s| s.div_push_any.is_some() && s.str_into_any.is_some())
 }
 
-/// One accessory line under a message: plain `text`, or its `markup`.
-pub struct Line {
-   pub text:   String,
-   pub color:  Option<u32>,
-   pub markup: Option<Arc<crate::markup::Prepared>>,
-   /// The decorator that drew it, told of a click on it.
-   pub owner:  Option<u64>,
-}
-
 /// Wraps a rendered message row `RawAnyElement` in place with native GPUI
 /// accessory lines underneath, its `marks` beside its text and an optional
 /// tinted left accent bar.
@@ -2361,7 +2380,7 @@ pub fn wrap_with_accessories(
    header: &[Piece],
    marks: &[Piece],
    message: u64,
-   lines: &[Line],
+   lines: &[crate::accessories::RenderedAccessory],
    tint: Option<u32>,
    row: Option<u32>,
 ) -> bool {
@@ -2419,7 +2438,9 @@ pub fn wrap_with_accessories(
       // 4.5rem into the row: 72px at 100% zoom and 79px at 110%, as Discord's
       // zoom sets the rem size.
       b.style_div(&mut acc_box, |s| {
+         const ALIGN_START: u8 = 2;
          let [_, right, bottom, left] = s.at.padding;
+         s.set(s.at.align_items, ALIGN_START);
          s.length(right, gpui_rems(1.0));
          s.length(bottom, gpui_rems(0.25));
          s.length(left, gpui_rems(4.5));
@@ -2427,25 +2448,30 @@ pub fn wrap_with_accessories(
       if !under.is_empty() {
          acc_box = b.push_div(acc_box, inline_row(&b, &under, 12.0));
       }
-      for Line {
-         text,
-         color,
-         markup,
-         owner,
-      } in lines
-      {
-         if let Some(markup) = markup {
-            let drawn = markup::draw(&b, markup, message, color.map(argb_to_hsla));
-            acc_box = b.push_decoration(acc_box, drawn, *owner);
-            continue;
-         }
-         let hsla = color.map_or(muted, argb_to_hsla);
-         for subline in text.lines() {
-            if subline.is_empty() {
-               continue;
+      for line in lines {
+         let hsla = line.color.map_or(muted, argb_to_hsla);
+         let markup = line
+            .markup
+            .as_ref()
+            .map(|markup| markup::draw(&b, markup, message, line.color.map(argb_to_hsla)));
+         if line.owner.is_some()
+            && let Some(icons) = icon_row(&b, &line.icons, hsla, 12.0)
+         {
+            let mut row = b.h_row_gap(zoomed(4.0), false);
+            row = b.push_div(row, icons);
+            if !line.text.is_empty()
+               && let Some(text) = markup.or_else(|| b.text_line(&line.text, hsla, 12.0))
+            {
+               row = b.push_div(row, text);
             }
-            if let Some(line_div) = b.text_line(subline, hsla, 12.0) {
-               acc_box = b.push_decoration(acc_box, line_div, *owner);
+            acc_box = b.push_decoration(acc_box, row, line.owner);
+         } else if let Some(drawn) = markup {
+            acc_box = b.push_decoration(acc_box, drawn, line.owner);
+         } else {
+            for subline in line.text.lines().filter(|line| !line.is_empty()) {
+               if let Some(div) = b.text_line(subline, hsla, 12.0) {
+                  acc_box = b.push_decoration(acc_box, div, line.owner);
+               }
             }
          }
       }
@@ -2676,7 +2702,7 @@ pub struct Piece {
    pub color: Option<u32>,
    pub icons: Vec<Icon>,
    /// The decorator that drew it on a message, told of a click on it.
-   pub owner: Option<u64>,
+   pub owner: Option<DecorationHit>,
 }
 
 /// An icon a plugin rendered: asset paths from [`crate::icons::register`], one
@@ -3139,36 +3165,41 @@ pub const fn icon_px(font_px: f32) -> f32 {
    font_px + 3.0
 }
 
+fn icon_row(b: &Builder, glyphs: &[Icon], hsla: [f32; 4], font_px: f32) -> Option<RawDiv> {
+   let svg = SVG.get().filter(|_| !glyphs.is_empty())?;
+   let size = icon_px(font_px);
+   let icon_size = zoomed(size);
+   let mut icons = b.h_row_gap(zoomed(2.0), false);
+   for icon in glyphs {
+      let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
+      let image = icon
+         .uri
+         .as_deref()
+         .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
+      let mut element = image.unwrap_or_else(|| {
+         if icon.frames.len() > 1 {
+            DREW_ANIMATED.set(true);
+         }
+         svg_icon(
+            b,
+            svg,
+            icon.path(),
+            icon_size,
+            icon.color.map_or(hsla, argb_to_hsla),
+         )
+      });
+      b.push_any(&mut icons, &mut element);
+   }
+   Some(icons)
+}
+
 /// [`inline_row`] with its text at `weight`, sized in rems so icons, text and
 /// gaps follow Discord's zoom.
 fn inline_row_weighted(b: &Builder, pieces: &[Piece], font_px: f32, weight: Option<f32>) -> RawDiv {
-   let size = icon_px(font_px);
-   let icon_size = zoomed(size);
    let mut row = b.h_row_gap(zoomed(4.0), false);
    for piece in pieces {
       let hsla = piece.color.map_or_else(accessory_muted, argb_to_hsla);
-      if let Some(svg) = SVG.get().filter(|_| !piece.icons.is_empty()) {
-         let mut icons = b.h_row_gap(zoomed(2.0), false);
-         for icon in &piece.icons {
-            let radius = zoomed(f32::from(icon.radius).min(size / 2.0));
-            let image = icon
-               .uri
-               .as_deref()
-               .and_then(|uri| image_sized(uri, icon_size, icon_size, radius));
-            let mut element = image.unwrap_or_else(|| {
-               if icon.frames.len() > 1 {
-                  DREW_ANIMATED.set(true);
-               }
-               svg_icon(
-                  b,
-                  svg,
-                  icon.path(),
-                  icon_size,
-                  icon.color.map_or(hsla, argb_to_hsla),
-               )
-            });
-            b.push_any(&mut icons, &mut element);
-         }
+      if let Some(icons) = icon_row(b, &piece.icons, hsla, font_px) {
          row = b.push_decoration(row, icons, piece.owner);
       } else if !piece.text.is_empty()
          && let Some(line) = b.text_line_sized(

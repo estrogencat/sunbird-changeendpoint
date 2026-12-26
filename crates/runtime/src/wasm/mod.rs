@@ -22,7 +22,7 @@ pub mod decorations;
 pub mod endpoint;
 pub mod entities;
 mod database;
-mod files;
+pub mod files;
 pub mod imports;
 pub mod json;
 pub mod pages;
@@ -222,7 +222,8 @@ pub struct Guest {
    /// plugin asked to hold it under, if it did.
    hold:     imports::HoldAsk,
    /// While `message-clicked` runs: where the click landed.
-   clicked:  bindings::sunbird::plugin::ui::ClickSpot,
+   clicked:       bindings::sunbird::plugin::ui::ClickSpot,
+   clicked_piece: Option<bindings::sunbird::plugin::ui::ClickedPiece>,
 }
 
 /// A plugin's state that outlives its store across restarts.
@@ -883,6 +884,7 @@ impl Host {
       let previous = lock(&self.plugins).insert(name.to_owned(), Arc::clone(&plugin));
       if let Some(previous) = previous {
          previous.stop(Lifecycle::Off);
+         crate::native::cancel_questions(name);
       }
       let Some(pre) = pre else {
          return false;
@@ -911,7 +913,8 @@ impl Host {
          allowed:  Duration::ZERO,
          refused:  None,
          hold:     imports::HoldAsk::Closed,
-         clicked:  bindings::sunbird::plugin::ui::ClickSpot::Message,
+         clicked:       bindings::sunbird::plugin::ui::ClickSpot::Message,
+         clicked_piece: None,
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);

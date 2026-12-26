@@ -130,7 +130,9 @@ enum Press {
    Uninstall(usize),
    /// A plugin's switch or button, by its index in [`PluginInfo::settings`].
    Setting(usize, usize),
-   /// Option `option` of a plugin's select setting.
+   /// A plugin's select setting, which opens the sheet of its options.
+   OpenSelect(usize, usize),
+   /// Option `option` of a plugin's multi-select setting.
    Choose(usize, usize, usize),
    /// Asks the site for Sunbird and plugin updates, and on Android for a
    /// newer Discord.
@@ -142,6 +144,10 @@ enum Press {
    /// The page that updates Discord itself, and starting that update.
    OpenDiscordUpdate,
    StartDiscordUpdate,
+   #[cfg(target_os = "android")]
+   InstallDiscord(u32),
+   #[cfg(target_os = "android")]
+   ToggleDeveloperMode,
    /// A progress bar's track, which reports its width for its fill's spring.
    Measure,
    OpenThemes,
@@ -164,6 +170,10 @@ enum Press {
    ThemeParam(usize, usize, usize),
    PickTheme,
    ToggleExpandComposer,
+   /// Picks the image to show as Discord's launcher icon, and goes back to
+   /// Discord's own. Both rebuild the installed APK, on Android only.
+   PickAppIcon,
+   RestoreAppIcon,
    ToggleStaff,
    ToggleRemoteShell,
    /// Switches between the stable and prerelease update channels.
@@ -219,6 +229,9 @@ enum Job {
    Picked(crate::picker::Picked),
    PickedTheme(crate::picker::Picked),
    PickedIcon(crate::picker::Picked),
+   /// The value picked for a plugin's select setting, by its name and the
+   /// setting's key: the settings can change while the sheet is open.
+   Chosen(String, String, String),
    /// Something the open pages show changed.
    Refresh,
    /// Phoenix redrawn Settings for another light/dark theme.
@@ -243,6 +256,8 @@ enum Search {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Field {
    Eval,
+   #[cfg(target_os = "android")]
+   DiscordVersion,
    Install,
    ThemeUrl,
    IconUrl,
@@ -409,6 +424,7 @@ pub fn start() {
             | Job::Picked(_)
             | Job::PickedTheme(_)
             | Job::PickedIcon(_)
+            | Job::Chosen(..)
             | Job::Refresh
          )
          .then(phoenix_runtime::plugins);
@@ -428,6 +444,8 @@ pub fn start() {
                   .collect::<Vec<_>>();
                state.drafts.retain(|field, _| {
                   match *field {
+                     #[cfg(target_os = "android")]
+                     Field::DiscordVersion => true,
                      Field::Eval
                      | Field::Install
                      | Field::Repository
@@ -458,6 +476,8 @@ pub fn start() {
    });
    #[cfg(target_os = "android")]
    thread::spawn(|| {
+      // Reads the APK here, so the General page finds it read.
+      crate::app_icon::installed();
       // Sunbird's banner first, since a banner replaces the one showing.
       phoenix_runtime::update::check_and_notify();
       crate::discord_update::check();
@@ -530,6 +550,12 @@ fn plugin_entries() -> Vec<(u64, String, String)> {
 /// A new paint or base changes the entry and navigator shell too.
 pub fn repaint() {
    send(Job::ThemeChanged);
+}
+
+/// Sets select setting `key` of `plugin` to `value`, from the sheet of its
+/// options.
+pub fn choose(plugin: String, key: String, value: String) {
+   send(Job::Chosen(plugin, key, value));
 }
 
 /// Rebuilds the open pages, for state that changed outside them.

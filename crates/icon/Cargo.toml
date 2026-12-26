@@ -1,0 +1,13 @@
+[package]
+name              = "phoenix-icon"
+description       = "Draws a chosen PNG as the app icon files each platform reads"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+flub = { workspace = true }
+png  = { workspace = true }
+
+[lints]
+workspace = true

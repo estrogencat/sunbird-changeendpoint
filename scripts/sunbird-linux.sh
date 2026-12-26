@@ -26,7 +26,8 @@ home=$data/sunbird
 terminal_entry=$HOME/.local/bin/sunbird
 # Discord rewrites this entry on every start while it has X-Discord-AppImage.
 # Hidden: desktops match Discord's window to it by name, so it gives the
-# taskbar Discord's icon while the menu lists Sunbird's own entry.
+# taskbar Discord's icon, where one is installed, while the menu lists
+# Sunbird's own entry.
 entry=$data/applications/com.discord.libdiscord.desktop
 menu_entry=$data/applications/sunbird.desktop
 gate_entry=$data/applications/sunbird-gate-only.desktop
@@ -541,42 +542,81 @@ then
 else
    echo "Couldn't write Sunbird's icon to $icon, so the menu shows a generic one." >&2
 fi
+# An image chosen in Sunbird's settings (icon=custom in launcher.conf, drawn
+# beside it as icon-<crc>.png) stays on the entries a refresh rewrites. Each
+# keeps its own icon's name beside it, which is what the settings go back to.
+custom_icon=
+runtime_home=${LIBDISCORD_DATA_DIR:-$data/discord-phoenix}/sunbird
+if [ "$(sed -n 's/^ *icon *= *//p' "$runtime_home/launcher.conf" 2>/dev/null | tail -n 1 | tr -d ' \r')" = custom ]; then
+   for found in "$runtime_home"/icon-*.png; do
+      [ -f "$found" ] && custom_icon=$found
+   done
+fi
+# The icon lines of an entry whose own icon is $1.
+icon_lines() {
+   if [ -n "$custom_icon" ]; then
+      printf 'Icon=%s\nX-Sunbird-Icon=%s\n' "$custom_icon" "$1"
+   else
+      printf 'Icon=%s\n' "$1"
+   fi
+}
 cat >"$menu_entry" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Sunbird
 Comment=Discord with Sunbird
 Exec="$home/sunbird"$exec_args %U
-Icon=tools.sunbird.Sunbird
+$(icon_lines tools.sunbird.Sunbird)
 Terminal=false
 Categories=Network;InstantMessaging;
 MimeType=x-scheme-handler/discord;
 EOF
-# Whether an icon named $1 resolves under every theme: in hicolor, which all
-# themes inherit, or in pixmaps, on any folder of the icon search path.
+# The desktop's icon theme, which KDE keeps here too for GTK apps.
+theme=$(gsettings get org.gnome.desktop.interface icon-theme 2>/dev/null | tr -d "'")
+# Whether an icon named $1 resolves: in pixmaps, in the desktop's theme or one
+# it inherits from, or in hicolor, which all themes fall back to, on any folder
+# of the icon search path. The first index.theme found names a theme's parents.
 has_icon() (
+   icon=$1
    IFS=:
+   set -- "$HOME/.icons"
    for share in "$data" ${XDG_DATA_DIRS:-/usr/local/share:/usr/share}; do
-      for found in "$share"/icons/hicolor/*/apps/"$1".* "$share"/pixmaps/"$1".*; do
+      set -- "$@" "$share/icons"
+      for found in "$share/pixmaps/$icon".*; do
          [ -e "$found" ] && return 0
       done
    done
-   for found in "$HOME"/.icons/hicolor/*/apps/"$1".*; do
-      [ -e "$found" ] && return 0
+   # Comma lists, as in Inherits=. Each theme is looked at once, since themes
+   # may inherit each other.
+   todo=$theme,hicolor, seen=,,
+   while [ -n "$todo" ]; do
+      name=${todo%%,*} todo=${todo#*,} index=
+      case $seen in (*",$name,"*) continue ;; esac
+      seen=$seen$name,
+      for icons; do
+         for found in "$icons/$name"/*/*/"$icon".*; do
+            [ -e "$found" ] && return 0
+         done
+         [ -n "$index" ] || [ ! -f "$icons/$name/index.theme" ] || index=$icons/$name/index.theme
+      done
+      [ -z "$index" ] || todo=$todo$(sed -n 's/^Inherits *= *//p' "$index" | tr '\n' ,),
    done
    return 1
 )
 # Discord's packages carry no icon, so outside an AppImage, which installs
-# com.discord.libdiscord, the theme's discord icon stands in.
-discord_icon=discord
-has_icon com.discord.libdiscord && discord_icon=com.discord.libdiscord
+# com.discord.libdiscord, the theme's discord icon stands in. Adwaita and
+# Breeze have none, and a name nothing resolves shows a blank or generic icon.
+discord_icon=tools.sunbird.Sunbird
+for name in discord com.discord.libdiscord; do
+   if has_icon "$name"; then discord_icon=$name; fi
+done
 cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Discord
 Comment=Discord with Sunbird
 Exec="$home/sunbird"$exec_args %U
-Icon=$discord_icon
+$(icon_lines "$discord_icon")
 StartupWMClass=com.discord.libdiscord
 NoDisplay=true
 Terminal=false
@@ -591,7 +631,7 @@ Type=Application
 Name=Sunbird (access gate only)
 Comment=Discord past the access gate, without plugins
 Exec="$home/sunbird" --no-runtime %U
-Icon=tools.sunbird.Sunbird
+$(icon_lines tools.sunbird.Sunbird)
 Terminal=false
 Categories=Network;InstantMessaging;
 EOF

@@ -250,6 +250,9 @@ fn showing<'a>(held: Option<&'a Held>, config: &'a ThemeConfig) -> Option<&'a st
 
 /// Checks `bytes` imported as `name` and saves them into the themes folder.
 pub fn import(name: &str, bytes: &[u8]) -> Result<String, String> {
+   if phoenix_themes::archive::is_zip(name, bytes) {
+      return phoenix_themes::archive::install(&themes_dir(), name, bytes);
+   }
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
    let replaced = import::save(&themes_dir(), &theme).map_err(|err| err.to_string())?;
    if !replaced {

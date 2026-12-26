@@ -7,6 +7,30 @@
 //! pins, which its newest loader waits for, and the newest builds Discord's
 //! manifests list, which the launcher installs.
 
+/// The checksum maps are siblings of plugin metadata, which may repeat
+/// both the file name and the map name.
+#[cfg(windows)]
+pub fn listed_crc(manifest: &str, file: &str) -> Option<u32> {
+   let map = if std::path::Path::new(file)
+      .extension()
+      .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+   {
+      "\"launcher_crcs\""
+   } else {
+      "\"loader_crcs\""
+   };
+   let root = object(manifest.trim_start())?;
+   let crcs = object(own_value(root, map)?)?;
+   let value = own_value(crcs, &format!("\"{file}\""))?;
+   let crc = value.split(',').next()?.trim().parse::<u32>().ok()?;
+   (crc != 0).then_some(crc)
+}
+
+#[cfg(windows)]
+pub fn loader_version(manifest: &str) -> Option<&str> {
+   own_string(object(manifest.trim_start())?, "\"loader\"").filter(|s| !s.is_empty())
+}
+
 /// The loader the site keeps for one Discord build on one platform.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Mapped<'a> {
@@ -184,7 +208,11 @@ fn string_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 
 /// The inside of the object `key` names, up to its matching brace.
 fn object_after<'a>(text: &'a str, key: &str) -> Option<&'a str> {
-   let body = value_after(text, key)?.strip_prefix('{')?;
+   object(value_after(text, key)?)
+}
+
+fn object(text: &str) -> Option<&str> {
+   let body = text.strip_prefix('{')?;
    let mut depth = 0u32;
    let mut quoted = false;
    let mut escaped = false;

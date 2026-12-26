@@ -348,6 +348,22 @@ case \${SUNBIRD_CHANNEL:-} in
    *) echo "Ignoring SUNBIRD_CHANNEL=\$SUNBIRD_CHANNEL, which is neither stable nor prerelease." >&2 ;;
 esac
 unset SUNBIRD_CHANNEL
+# The icon Sunbird's settings chose: an image they drew beside the config as
+# icon-<crc>.icns, Discord's own, or Sunbird's mark.
+icon=\$(sed -n 's/^ *icon *= *//p' "\$conf" 2>/dev/null | tail -n 1 | tr -d ' \\r')
+icns=
+case \$icon in
+   custom)
+      for found in "\${conf%/*}"/icon-*.icns; do
+         [ -f "\$found" ] && icns=\$found
+      done
+      [ -n "\$icns" ] || icon=
+      ;;
+   discord) ;;
+   *) icon= ;;
+esac
+# Empty for Sunbird's mark, so copies from before the setting need no rebuild.
+icon_stamp=\$icon\${icns:+ \${icns##*/}}
 base=\$site
 [ "\$channel" = prerelease ] && base=\$site/prerelease
 # Prerelease loaders carry -pre. in their version, so a loader from the other
@@ -432,8 +448,14 @@ needs_rebuild() {
    [ "\$stamp" != "\$(cat "\$home/stamp" 2>/dev/null)" ] ||
       ! /usr/bin/codesign -dv "\$copy" 2>&1 | grep -q 'Signature=adhoc'
 }
+# A new icon alone waits for Discord to quit: it runs from the copy, which a
+# rebuild replaces, and Sunbird shows the icon in the Dock meanwhile.
+needs_icon() {
+   [ "\$icon_stamp" != "\$(cat "\$home/icon.stamp" 2>/dev/null)" ] &&
+      ! /bin/ps -axo comm= | grep -qxF "\$copy/Contents/MacOS/\$exe"
+}
 stamp="\$(/usr/bin/stat -f '%m %z' "\$discord/Contents/MacOS/\$exe") brand \$brand data \$data"
-if needs_rebuild; then
+if needs_rebuild || needs_icon; then
    lock="\$home/rebuild.lock"
    locked=
    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
@@ -449,7 +471,7 @@ if needs_rebuild; then
       fi
       sleep 0.5
    done
-   if [ -n "\$locked" ] && needs_rebuild; then
+   if [ -n "\$locked" ] && { needs_rebuild || needs_icon; }; then
       source=\$discord
       if newer_copy; then
          source=\$copy
@@ -478,10 +500,23 @@ if needs_rebuild; then
             /usr/bin/plutil -remove LSEnvironment.LIBDISCORD_DATA_DIR "\$plist" 2>/dev/null || :
          fi ||
          { rm -rf "\$tmp"; fail "Couldn't configure Sunbird's Info.plist."; }
-      if [ -f "\$home/Sunbird.icns" ]; then
-         cp "\$home/Sunbird.icns" "\$new/Contents/Resources/Sunbird.icns"
+      # Sunbird's settings tell the three apart by these names. Discord's own
+      # icon is put back by name, since a copy rebuilt from itself lost them.
+      case \$icon in
+         custom) drawn=Custom from=\$icns ;;
+         discord)
+            drawn= from=
+            for key in CFBundleIconName CFBundleIconFile; do
+               value=\$(/usr/bin/plutil -extract \$key raw "\$discord/Contents/Info.plist" 2>/dev/null) &&
+                  /usr/bin/plutil -replace \$key -string "\$value" "\$plist"
+            done
+            ;;
+         *) drawn=Sunbird from=\$home/Sunbird.icns ;;
+      esac
+      if [ -n "\$drawn" ] && [ -f "\$from" ]; then
+         cp "\$from" "\$new/Contents/Resources/\$drawn.icns"
          /usr/bin/plutil -remove CFBundleIconName "\$plist" 2>/dev/null || true
-         /usr/bin/plutil -replace CFBundleIconFile -string Sunbird "\$plist"
+         /usr/bin/plutil -replace CFBundleIconFile -string "\$drawn" "\$plist"
       fi
       # Ad hoc, without the hardened runtime or Discord's entitlements; the
       # helpers and frameworks inside keep Discord's own signatures.
@@ -493,6 +528,7 @@ if needs_rebuild; then
       mv "\$new" "\$copy"
       rmdir "\$tmp"
       echo "\$stamp" >"\$home/stamp"
+      echo "\$icon_stamp" >"\$home/icon.stamp"
       # The Dock and Finder cache icons by path until told the bundle changed.
       /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "\$copy" 2>/dev/null || true
    fi
@@ -500,6 +536,23 @@ if needs_rebuild; then
       rm -rf "\$lock"
       trap - EXIT INT TERM
    fi
+fi
+
+# This launcher is what Finder, Launchpad and Spotlight list, so it wears the
+# same icon. Signing it again is what the installer does on every refresh.
+case \$icon in
+   custom) from=\$icns ;;
+   discord)
+      from=\$(/usr/bin/plutil -extract CFBundleIconFile raw "\$discord/Contents/Info.plist" 2>/dev/null)
+      from=\$discord/Contents/Resources/\${from%.icns}.icns
+      ;;
+   *) from=\$home/Sunbird.icns ;;
+esac
+worn=\$app/Contents/Resources/Sunbird.icns
+if [ -f "\$from" ] && [ -w "\$app/Contents/Resources" ] && ! cmp -s "\$from" "\$worn"; then
+   cp "\$from" "\$worn.\$\$" && mv -f "\$worn.\$\$" "\$worn" &&
+      /usr/bin/codesign --force --sign - "\$app" >/dev/null 2>&1
+   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "\$app" 2>/dev/null || true
 fi
 
 [ -f "\$home/libphoenix.dylib" ] ||

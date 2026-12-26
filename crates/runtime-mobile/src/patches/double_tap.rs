@@ -68,6 +68,7 @@ pub fn set_clicks(on: bool) {
    }
    CLICKS.store(on, Ordering::Release);
    queue(Job::Refresh(Target::Mark));
+   queue(Job::Refresh(Target::Content));
 }
 
 /// Whether `event` may be a click on a message that a wasm plugin takes.

@@ -229,7 +229,11 @@ pub fn sync(app: &Path, launcher: &Path, remove: bool) -> misstep::Result<()> {
    let icon = crate::discord::client(app).unwrap_or_else(|| app.join("Discord.exe"));
    if remove {
       for (lnk, ..) in &links {
-         let _ = fs::remove_file(lnk);
+         if let Err(err) = fs::remove_file(lnk)
+            && err.kind() != std::io::ErrorKind::NotFound
+         {
+            return Err(err.into());
+         }
       }
       init_com()?;
       // Back to Discord, since the launcher they start is about to go.

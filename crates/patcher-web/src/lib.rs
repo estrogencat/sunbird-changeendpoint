@@ -23,6 +23,7 @@ use patcher::{
    Error,
    Frida,
    Gate,
+   Icon,
    Library,
    MergePart,
    PackageName,
@@ -63,6 +64,7 @@ pub struct Build {
    scripts:   Vec<(String, String)>,
    frida:     Option<Frida>,
    gate:      Gate,
+   icon:      Option<Icon>,
    prepared:  Option<Prepared>,
 }
 
@@ -135,6 +137,13 @@ impl Build {
       Ok(())
    }
 
+   /// A PNG to show as the launcher icon instead of Discord's.
+   #[wasm_bindgen(js_name = setIcon)]
+   pub fn set_icon(&mut self, png: Vec<u8>) -> Result<(), JsError> {
+      self.icon = Some(Icon::from_png(png)?);
+      Ok(())
+   }
+
    /// Patches and merges the splits into one signed APK. `log` gets each
    /// step. The returned views stay valid until the next call into wasm.
    #[expect(
@@ -157,6 +166,7 @@ impl Build {
          prepared,
          &package,
          label.as_deref(),
+         self.icon.as_ref(),
          &mut log,
       )?;
       Ok(apk
@@ -206,6 +216,7 @@ impl Build {
          &prepared,
          &package,
          label.as_deref(),
+         self.icon.as_ref(),
          &mut log,
          |part| {
             match part {
@@ -257,6 +268,7 @@ impl Build {
 pub struct IpaBuild {
    loader:  Vec<u8>,
    plugins: BTreeMap<String, Bundled>,
+   icon:    Option<Icon>,
 }
 
 #[wasm_bindgen]
@@ -282,6 +294,13 @@ impl IpaBuild {
       self.plugins.insert(name, Bundled::Wasm(bytes));
    }
 
+   /// A PNG to show as the app's icon instead of Discord's.
+   #[wasm_bindgen(js_name = setIcon)]
+   pub fn set_icon(&mut self, png: Vec<u8>) -> Result<(), JsError> {
+      self.icon = Some(Icon::from_png(png)?);
+      Ok(())
+   }
+
    /// Opens the access gate, offers the Phoenix switch and adds the loader and
    /// plugins. Reads `ipa` in pieces with `FileReaderSync`, so it runs only in
    /// a worker, and the returned `Blob` reuses `ipa`'s unchanged slices.
@@ -293,18 +312,24 @@ impl IpaBuild {
       let source = PageBlob::new(ipa, reader)?;
 
       let parts = Array::new();
-      patcher::ios::build_patched_ipa(&source, &self.loader, &self.plugins, |part| {
-         match part {
-            Part::Copy(range) => {
-               let slice = source.slice(range)?;
-               parts.push(&slice);
-            },
-            Part::Bytes(bytes) => {
-               push_bytes(&parts, &bytes, "building the IPA")?;
-            },
-         }
-         Ok(())
-      })?;
+      patcher::ios::build_patched_ipa(
+         &source,
+         &self.loader,
+         &self.plugins,
+         self.icon.as_ref(),
+         |part| {
+            match part {
+               Part::Copy(range) => {
+                  let slice = source.slice(range)?;
+                  parts.push(&slice);
+               },
+               Part::Bytes(bytes) => {
+                  push_bytes(&parts, &bytes, "building the IPA")?;
+               },
+            }
+            Ok(())
+         },
+      )?;
 
       let options = BlobPropertyBag::new();
       options.set_type("application/octet-stream");

@@ -1,13 +1,5 @@
-//! Updates Discord itself to a build CI checked against the release the site
-//! serves (`.github/workflows/discord.yml`), which lists it in
-//! `web/discord.json` with each split's SHA-256. Prerelease phones read their
-//! channel's copy instead (`Channel::android_builds`).
-//!
-//! The splits this phone needs come from the tracker the file names, each
-//! checked against its hash, and merge with the site's loader and the
-//! installed APK's native libraries into one APK, signed like the site's, under
-//! the installed package and label, so it installs over this one and keeps the
-//! login.
+//! Merges the phone's Discord splits with the site's loader under the installed
+//! package and label. Only Developer Mode can pick a build outside the pin.
 
 use std::{
    collections::{
@@ -18,6 +10,7 @@ use std::{
    sync::{
       Mutex,
       MutexGuard,
+      OnceLock,
       PoisonError,
    },
    thread,
@@ -26,6 +19,7 @@ use std::{
 
 use patcher::{
    Gate,
+   Icon,
    LOADER,
    Library,
    PackageName,
@@ -35,7 +29,16 @@ use patcher::{
    manifest::Info,
    zip,
 };
-use phoenix_runtime::fetch;
+pub use phoenix_runtime::update::android::Build;
+use phoenix_runtime::{
+   developer_mode,
+   fetch,
+   update::android::{
+      self,
+      DENSITIES,
+      Download,
+   },
+};
 use phoenix_sigs::PLUGIN_BUNDLE;
 use sha2::{
    Digest,
@@ -56,39 +59,6 @@ const ABI: (&str, &str) = if cfg!(target_arch = "x86_64") {
 } else {
    ("config.arm64_v8a", "arm64-v8a")
 };
-/// Android's density buckets, by split name.
-const DENSITIES: [(&str, u32); 7] = [
-   ("ldpi", 120),
-   ("mdpi", 160),
-   ("tvdpi", 213),
-   ("hdpi", 240),
-   ("xhdpi", 320),
-   ("xxhdpi", 480),
-   ("xxxhdpi", 640),
-];
-
-/// `web/discord.json`: the Android build CI checked, if any, beside the
-/// desktop builds kept by hand.
-#[derive(serde::Deserialize)]
-struct Builds {
-   android: Option<Build>,
-}
-
-/// The Android build `web/discord.json` lists.
-#[derive(Clone, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Build {
-   pub version_code: u32,
-   pub version_name: String,
-   url:              String,
-   splits:           BTreeMap<String, Split>,
-}
-
-#[derive(Clone, serde::Deserialize)]
-struct Split {
-   sha256: String,
-   size:   usize,
-}
 
 /// A running update: its steps in order, the one under way, and the bytes
 /// downloaded of all its splits.
@@ -192,8 +162,7 @@ pub enum State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State::Current);
-/// The installed version's name, from the check.
-static INSTALLED: Mutex<String> = Mutex::new(String::new());
+static INSTALLED: OnceLock<Info> = OnceLock::new();
 /// Set by the banner, so the update page opens once Settings shows.
 static OPEN_PAGE: Mutex<Option<Instant>> = Mutex::new(None);
 
@@ -213,19 +182,20 @@ pub fn state() -> State {
 
 /// The installed Discord's version name, once checked.
 #[must_use]
-pub fn installed_name() -> String {
+pub fn installed_name() -> &'static str {
+   INSTALLED.get().map_or("", |info| &info.version_name)
+}
+
+pub fn downgrade(build: &Build) -> bool {
    INSTALLED
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone()
+      .get()
+      .is_some_and(|info| build.version_code < info.version_code)
 }
 
 /// The bytes this phone downloads for `build`.
 #[must_use]
 pub fn download_size(build: &Build) -> usize {
-   wanted(build).map_or(0, |names| {
-      names.iter().map(|name| build.splits[name].size).sum()
-   })
+   wanted(build).map_or(0, |splits| splits.iter().map(|split| split.size).sum())
 }
 
 /// Whether Settings should open the update page, once.
@@ -254,13 +224,19 @@ pub fn check() {
       Ok(Some(build)) => {
          log::info!("discord update: {} is ready", build.version_code);
          let name = build.version_name.clone();
-         let first = phoenix_runtime::first_time(
-            "discord-build-notice",
-            &build.version_code.to_string(),
-         );
-         set(State::Available(build));
+         let code = build.version_code;
+         {
+            let mut state = state_mut();
+            if matches!(*state, State::Running(..))
+               || matches!(&*state, State::Failed { build, .. } | State::Handed(build) if build.manual)
+            {
+               return;
+            }
+            *state = State::Available(build);
+         }
+         phoenix_runtime::refresh_settings();
          // The Updater page keeps offering it after the banner's one showing.
-         if !first {
+         if !phoenix_runtime::first_time("discord-build-notice", &code.to_string()) {
             return;
          }
          // A banner replaces the one showing, so this waits its turn.
@@ -286,31 +262,23 @@ pub fn check() {
 }
 
 fn newer() -> Result<Option<Build>, String> {
-   /// Discord's largest split is a few hundred MB.
-   const LARGEST: usize = 1 << 30;
-   // The site ships no x86_64 loader, so such a phone could not finish.
+   let code = installed()?.version_code;
+   Ok(checked_build()?.filter(|build| build.version_code > code))
+}
+
+fn can_replace() -> Result<(), String> {
    if cfg!(target_arch = "x86_64") {
-      return Ok(None);
+      return Err("No Sunbird loader is available for x86_64.".to_owned());
    }
    if !crate::loader::sunbird_signed() {
-      return Err("signed with another key, so an update signed here cannot replace it".to_owned());
+      return Err("Signed with another key, so this update cannot replace Discord.".to_owned());
    }
-   let url = phoenix_runtime::update::channel().android_builds();
-   let body = fetch::get(&url).map_err(|err| err.to_string())?;
-   let builds =
-      serde_json::from_slice::<Builds>(&body).map_err(|err| format!("discord.json: {err}"))?;
-   let Some(build) = builds.android else {
-      return Ok(None);
-   };
-   if !build.url.starts_with("https://") {
-      return Err(format!("discord.json: {} is not https", build.url));
-   }
-   if let Some((name, _)) = build.splits.iter().find(|(_, split)| split.size > LARGEST) {
-      return Err(format!("discord.json: {name} is too large"));
-   }
-   let installed = installed()?;
-   *INSTALLED.lock().unwrap_or_else(PoisonError::into_inner) = installed.version_name;
-   Ok((build.version_code > installed.version_code).then_some(build))
+   Ok(())
+}
+
+fn checked_build() -> Result<Option<Build>, String> {
+   can_replace()?;
+   android::pinned()
 }
 
 /// The running Discord's version name and code, as its manifest says.
@@ -321,19 +289,64 @@ pub fn running() -> Option<String> {
 }
 
 /// What the running APK's manifest says.
-fn installed() -> Result<Info, String> {
+fn installed() -> Result<&'static Info, String> {
+   if let Some(info) = INSTALLED.get() {
+      return Ok(info);
+   }
    let base = crate::host::base_apk().map_err(|err| err.to_string())?;
    let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
-   patcher::manifest_info(map.bytes()).map_err(|err| err.to_string())
+   let info = patcher::manifest_info(map.bytes()).map_err(|err| err.to_string())?;
+   Ok(INSTALLED.get_or_init(|| info))
+}
+
+pub fn disable_developer_mode() {
+   {
+      let mut state = state_mut();
+      match &*state {
+         State::Running(build, _) if build.manual => {
+            drop(state);
+            let _ = crate::picker::toast("Wait for the Discord download to finish.");
+            return;
+         },
+         State::Failed { build, .. } | State::Handed(build) if build.manual => {
+            *state = State::Current;
+         },
+         _ => {},
+      }
+   }
+   phoenix_runtime::set_developer_mode(false);
+   thread::spawn(check);
+}
+
+/// The icon the installed APK was patched with. One that can't be read leaves
+/// the update with Discord's own icon rather than stopping it.
+fn installed_icon() -> Option<Icon> {
+   let icon = crate::host::base_apk()
+      .map_err(|err| err.to_string())
+      .and_then(|base| {
+         let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
+         patcher::icon(map.bytes()).map_err(|err| err.to_string())
+      });
+   icon.unwrap_or_else(|err| {
+      log::warn!("discord update: the installed icon is unreadable, so Discord's stays: {err}");
+      None
+   })
 }
 
 /// Starts the update the page offers, unless one runs. One already handed to
 /// the installer opens it again.
-pub fn start() {
+pub fn start(selected: Option<u32>) {
    let build = {
       let mut state = state_mut();
-      let build = match &*state {
-         State::Handed(build) => {
+      let build = match (&*state, selected) {
+         (State::Running(..), _) | (State::Current, None) => return,
+         (_, Some(code)) => {
+            if !developer_mode() {
+               return;
+            }
+            Build::selected(code)
+         },
+         (State::Handed(build), None) => {
             if let Ok(path) = crate::loader::update_path(crate::loader::DISCORD_UPDATE_APK)
                && path.exists()
             {
@@ -350,8 +363,7 @@ pub fn start() {
             }
             build.clone()
          },
-         State::Available(build) | State::Failed { build, .. } => build.clone(),
-         State::Current | State::Running(..) => return,
+         (State::Available(build) | State::Failed { build, .. }, None) => build.clone(),
       };
       *state = State::Running(build.clone(), Progress {
          steps:   vec![Step {
@@ -367,9 +379,18 @@ pub fn start() {
    };
    phoenix_runtime::refresh_settings();
    thread::spawn(move || {
-      // A retry takes a build CI listed since, if any.
-      let build = newer().ok().flatten().unwrap_or(build);
-      match update(&build) {
+      let mut build = build;
+      let result = if build.manual {
+         can_replace().and_then(|()| {
+            build.apply_pin(android::pinned().ok().flatten());
+            update(&build)
+         })
+      } else {
+         // Automatic updates follow the newest pin even on retry.
+         build = newer().ok().flatten().unwrap_or(build);
+         update(&build)
+      };
+      match result {
          Ok(()) => set(State::Handed(build)),
          Err(error) => {
             log::error!("discord update: {error}");
@@ -403,18 +424,19 @@ fn label(name: &str) -> String {
 
 fn update(build: &Build) -> Result<(), String> {
    let installed = installed()?;
-   let names = wanted(build)?;
+   let splits = wanted(build)?;
    let mut progress = Progress {
-      steps:   names
+      steps:   splits
          .iter()
-         .map(|name| {
+         .map(|split| {
+            let name = split.name.as_str();
             Step {
                label: if name == "base" {
                   "Download Discord".to_owned()
                } else {
                   format!("Download {}", label(name).to_lowercase())
                },
-               size:  Some(build.splits[name].size),
+               size:  Some(split.size),
             }
          })
          .chain(
@@ -433,17 +455,28 @@ fn update(build: &Build) -> Result<(), String> {
          .collect(),
       at:      0,
       done:    0,
-      total:   names.iter().map(|name| build.splits[name].size).sum(),
+      total:   splits.iter().map(|split| split.size).sum(),
       started: Some(Instant::now()),
    };
-   let mut apks = Vec::with_capacity(names.len());
-   for (at, name) in names.iter().enumerate() {
+   let mut apks = Vec::with_capacity(splits.len());
+   for (at, split) in splits.iter().enumerate() {
       progress.at = at;
       set(State::Running(build.clone(), progress.clone()));
-      apks.push(download(build, name, &mut progress)?);
+      let apk = download(build, split, &mut progress)?;
+      if split.sha256.is_none() {
+         let info = patcher::manifest_info(&apk).map_err(|err| format!("{}: {err}", split.name))?;
+         let wrong_version = split.name == "base" && info.version_code != build.version_code;
+         if wrong_version || info.package != "com.discord" {
+            return Err(format!(
+               "{} is not Discord {}",
+               split.name, build.version_code
+            ));
+         }
+      }
+      apks.push(apk);
    }
 
-   progress.at = names.len();
+   progress.at = splits.len();
    set(State::Running(build.clone(), progress.clone()));
    let loader = crate::loader::download()?;
    // `wanted` puts the ABI split second.
@@ -461,6 +494,8 @@ fn update(build: &Build) -> Result<(), String> {
       .parse::<PackageName>()
       .map_err(|err| err.to_string())?;
 
+   let icon = installed_icon();
+
    progress.at += 1;
    set(State::Running(build.clone(), progress.clone()));
    let apk = patcher::merge(
@@ -468,6 +503,7 @@ fn update(build: &Build) -> Result<(), String> {
       &prepared,
       &package,
       installed.label.as_deref(),
+      icon.as_ref(),
       &mut |line| log::info!("discord update: {line}"),
    )
    .map_err(|err| err.to_string())?;
@@ -527,48 +563,12 @@ fn carried(abi: &[u8]) -> Result<Vec<Library>, String> {
    Ok(libraries)
 }
 
-/// The base, this phone's ABI and nearest density, and its language plus
-/// English, as far as the build has them.
-fn wanted(build: &Build) -> Result<Vec<String>, String> {
-   let mut names = Vec::new();
-   for need in ["base", ABI.0] {
-      if !build.splits.contains_key(need) {
-         return Err(format!(
-            "Discord {} has no {need} split",
-            build.version_code
-         ));
-      }
-      names.push(need.to_owned());
-   }
+fn wanted(build: &Build) -> Result<Vec<Download<'_>>, String> {
    let dpi = property(c"ro.sf.lcd_density")
       .and_then(|value| value.parse::<u32>().ok())
       .unwrap_or(480);
-   if let Some((density, _)) = DENSITIES
-      .iter()
-      .filter(|(name, _)| build.splits.contains_key(&format!("config.{name}")))
-      .min_by_key(|(_, bucket)| (bucket.abs_diff(dpi), u32::MAX - bucket))
-   {
-      names.push(format!("config.{density}"));
-   }
    let locale = property(c"persist.sys.locale").or_else(|| property(c"ro.product.locale"));
-   let language = locale
-      .as_deref()
-      .and_then(|locale| locale.split(['-', '_']).next())
-      .unwrap_or("en");
-   // Android names some language splits by their legacy codes.
-   let legacy = match language {
-      "he" => "iw",
-      "id" => "in",
-      "yi" => "ji",
-      other => other,
-   };
-   for language in [language, legacy, "en"] {
-      let name = format!("config.{language}");
-      if build.splits.contains_key(&name) && !names.contains(&name) {
-         names.push(name);
-      }
-   }
-   Ok(names)
+   build.wanted(ABI.0, dpi, locale.as_deref().unwrap_or("en"))
 }
 
 /// A system property, or `None` when unset.
@@ -587,13 +587,19 @@ pub fn property(name: &CStr) -> Option<String> {
       .map(str::to_owned)
 }
 
-/// Downloads split `name` in ranges, each within one response's limit, and
-/// checks it against the build's hash.
-fn download(build: &Build, name: &str, progress: &mut Progress) -> Result<Vec<u8>, String> {
-   let split = &build.splits[name];
+/// Downloads one split in ranges and checks its hash when pinned.
+fn download(
+   build: &Build,
+   split: &Download<'_>,
+   progress: &mut Progress,
+) -> Result<Vec<u8>, String> {
+   let name = &split.name;
    let url = format!("{}{name}", build.url);
-   let mut bytes = Vec::with_capacity(split.size);
-   let mut hash = Sha256::new();
+   let mut bytes = Vec::new();
+   bytes
+      .try_reserve_exact(split.size)
+      .map_err(|_| format!("Not enough memory for {name}"))?;
+   let mut hash = split.sha256.map(|expected| (expected, Sha256::new()));
    while bytes.len() < split.size {
       let end = (bytes.len() + CHUNK).min(split.size) - 1;
       let range = format!("bytes={}-{end}", bytes.len());
@@ -624,13 +630,16 @@ fn download(build: &Build, name: &str, progress: &mut Progress) -> Result<Vec<u8
       if chunk.is_empty() || bytes.len() + chunk.len() > split.size {
          return Err(format!("{name}: the server sent {} bytes", chunk.len()));
       }
-      hash.update(&chunk);
+      if let Some((_, hash)) = &mut hash {
+         hash.update(&chunk);
+      }
       bytes.extend_from_slice(&chunk);
       progress.done += chunk.len();
       set(State::Running(build.clone(), progress.clone()));
    }
-   let found = phoenix_runtime::hex(&hash.finalize());
-   if found != split.sha256 {
+   if let Some((expected, hash)) = hash
+      && phoenix_runtime::hex(&hash.finalize()) != expected
+   {
       return Err(format!(
          "{} differs from the build Sunbird checked",
          label(name)

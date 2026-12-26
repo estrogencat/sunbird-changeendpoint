@@ -1,5 +1,23 @@
 # Element rules
 
+## Theme folders and ZIPs
+
+In **Themes**, open the themes folder and put a folder such as `Dawn` inside it.
+Use `Dawn/theme.css` or `Dawn/theme.json`. The picker also lists `main.css`,
+`index.css`, `*.theme.css` and `*.theme.json` in that folder. Standalone
+`*.theme.css` and `*.theme.json` files still work at the top level.
+On desktop, `url("fonts/Display.ttf")` in `Dawn/theme.css` loads
+`Dawn/fonts/Display.ttf`.
+
+On desktop and mobile, import a ZIP from a file or link. Put the theme files
+together at the archive root or inside one folder. Sunbird copies them and
+their TTF, OTF and TTC fonts and PNG and JPEG images into a new folder.
+Importing again keeps both copies. ZIP imports receive no automatic updates.
+The limits
+are 256 entries, 32 MiB compressed, 64 MiB extracted and 1 MiB per theme file.
+
+## Styling elements
+
 A `.theme.css` can style Discord's elements as well as set its color tokens. Rules whose selectors name elements sit in the same file as the `:root` tokens:
 
 ```css
@@ -10,7 +28,7 @@ A `.theme.css` can style Discord's elements as well as set its color tokens. Rul
 #user-panels > div:nth-child(1) { display: none; }
 ```
 
-The token reader takes `:root`, `.theme-dark`, `.theme-light` and `@media (prefers-color-scheme)` as before; everything else is an element rule. Element rules inside those blocks apply in their mode as the tokens do (`.theme-light { #sidebar-nav { background: #f2f3f5; } }`), and `var()` reads that mode's variables, with CSS's fallback. Quick CSS is read after the theme as if it were the theme's last lines: its variables reach the theme's rules, the theme's reach its own, and its rules come last. `@shader background` is left to shader-background. A variable whose name is no Mana token (`--panel`) is the theme's own; a palette alias such as `--bg-4` expands into tokens, so a theme keeps its own names apart from those.
+The token reader takes `:root`, `.theme-dark`, `.theme-light` and `@media (prefers-color-scheme)` as before, one inside another too, and a variable outside every block as `:root`'s; everything else is an element rule. Element rules inside those blocks apply in their mode as the tokens do (`.theme-light { #sidebar-nav { background: #f2f3f5; } }`), and `var()` reads that mode's variables, with CSS's fallback. Quick CSS is read after the theme as if it were the theme's last lines: its variables reach the theme's rules, the theme's reach its own, and its rules come last. `@shader background` is left to shader-background. A variable whose name is no Mana token (`--panel`) is the theme's own; a palette alias such as `--bg-4` expands into tokens, so a theme keeps its own names apart from those.
 
 Phoenix has no DOM. While Discord lays out an element, its window holds the stack of element IDs from the root down to it; that stack, with a level for each container without an ID, is the element's path, and selectors match it as CSS matches a DOM path. IDs (`#dm-list`) are strings Discord's engineers wrote and work like classes; component type names (`Avatar`) work like tag names. A rule is written into the element's style each frame, before Discord lays it out. Rules apply in file order and a later one wins; there is no specificity.
 
@@ -85,6 +103,8 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `width: calc(100%)` | no | |
 | `width: 12` | no | a length has a unit; `0` alone does not need one |
 | `border-width: 1dpx` | yes | a pixel at any zoom, for hairlines |
+| `app-region: drag`, `-webkit-app-region: no-drag` | yes | on a container: a press on it moves Discord's window and a double click maximizes or restores it, as on a title bar, unless the press is on a container inside it that is `no-drag`. Discord's buttons are not `no-drag` by themselves: `#channel-header Clickable > div { app-region: no-drag; }`. Windows only; read and without effect elsewhere |
+| `app-region: none` | no | |
 | `colour: #fff` | no | unknown property |
 
 Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which Discord's zoom scales as it scales its own sizes; `dpx` are not.
@@ -114,3 +134,9 @@ Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which 
 | `@font-face` | its file is read when the theme is applied and handed to GPUI's text system on Discord's UI thread; Discord's family is mapped as fonts are looked up | `TextSystem::add_fonts`, the font lookup |
 
 What the hooks need is located as Discord starts, but a hook goes in only while a rule in effect needs it, put in and taken out as the theme is applied, on Discord's UI thread: a theme without element rules hooks nothing, and one with only `::text` rules hooks only `paint_glyph`. If a locator misses, a hook does not go in or one panics, element rules are off for the rest of the run: every hook comes out, the log and a banner say why, and the theme's tokens apply as before. Element rules run on macOS on Apple silicon, Linux on x86-64 and Windows on x86-64 only. macOS on Intel is not supported: there, as anywhere else, they stay off with a warning, and `@font-face`, which needs none of their hooks, still applies. An `svg` rule with a position in its selector reaches only GPUI's `Svg`, not Mana's own icon element or a Lottie icon.
+
+## Updates
+
+On desktop, turn on **Auto-update themes** in **Sunbird → Themes** to check HTTPS links when Discord starts. This switch is off by default and works independently of **Auto-update Sunbird on launch**. Reinstall older themes from their links once so Sunbird can remember the source.
+
+Raise `@version` with each release. Sunbird replaces a theme only when the link serves a newer version and the local file is unchanged. It keeps the user's `@param` choices and leaves separate fonts and images alone.

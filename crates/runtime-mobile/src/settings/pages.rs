@@ -81,24 +81,92 @@ pub fn main_sections(plugins: &[PluginInfo]) -> Vec<Tree> {
    )])];
    #[cfg(target_os = "android")]
    sections.extend(notify_section());
-   sections.extend([
-      debug_section(),
-      section("About", vec![
-         value_row("Version", phoenix_runtime::update::VERSION),
-         value_row("Runtime", "rquickjs"),
-         value_row("Gateway hooks", "registry pointer swap"),
-         // iOS hooks nothing inline: it swaps the bridge's vtable slots.
-         value_row(
-            "Hook library",
-            if cfg!(target_os = "ios") {
-               "vtable slot swap"
-            } else {
-               "ShadowHook"
-            },
-         ),
-         value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
-      ]),
-   ]);
+   sections.push(debug_section());
+   #[cfg(target_os = "android")]
+   sections.extend(app_icon_sections());
+   sections.push(section("About", vec![
+      value_row("Version", phoenix_runtime::update::VERSION),
+      value_row("Runtime", "rquickjs"),
+      value_row("Gateway hooks", "registry pointer swap"),
+      // iOS hooks nothing inline: it swaps the bridge's vtable slots.
+      value_row(
+         "Hook library",
+         if cfg!(target_os = "ios") {
+            "vtable slot swap"
+         } else {
+            "ShadowHook"
+         },
+      ),
+      value_row("Enabled", &format!("{enabled} of {}", plugins.len())),
+   ]));
+   sections
+}
+
+/// Which launcher icon is on and the rows that change it, with how the change
+/// under way stands below them.
+#[cfg(target_os = "android")]
+fn app_icon_sections() -> Vec<Tree> {
+   use patcher::LauncherIcon;
+
+   use crate::app_icon::{
+      self,
+      Installed,
+      State,
+   };
+   let shown = match app_icon::installed() {
+      Installed::Ready(shown) => shown,
+      Installed::Unavailable(reason) => {
+         return vec![
+            section("App icon", Vec::new()),
+            line(reason, Color::Muted.argb()),
+         ];
+      },
+   };
+   let state = app_icon::state();
+   let press = |press| (state != State::Preparing).then_some(press);
+   let mut rows = vec![
+      value_row(
+         "Icon",
+         if shown == LauncherIcon::Discord {
+            "Discord's"
+         } else {
+            "Custom image"
+         },
+      ),
+      button_row("Choose image", ICON_FILE, press(Press::PickAppIcon), false),
+   ];
+   if shown == LauncherIcon::Custom {
+      rows.push(button_row(
+         "Use Discord's icon",
+         ICON_RELOAD,
+         press(Press::RestoreAppIcon),
+         false,
+      ));
+   }
+   let note = match &state {
+      State::Preparing => {
+         Some((
+            "Changing the icon, Android's installer opens when it is ready.",
+            Color::Muted.argb(),
+         ))
+      },
+      State::Handed => {
+         Some((
+            "Android's installer has it. Tap Update there, then open Discord again.",
+            Color::Muted.argb(),
+         ))
+      },
+      State::Failed(error) => Some((error.as_str(), Color::Error.argb())),
+      State::Idle if shown == LauncherIcon::CustomUnkept => {
+         Some((
+            "To go back to Discord's icon, patch Discord again without one.",
+            Color::Muted.argb(),
+         ))
+      },
+      State::Idle => None,
+   };
+   let mut sections = vec![section("App icon", rows)];
+   sections.extend(note.map(|(text, color)| line(text, color)));
    sections
 }
 
@@ -177,13 +245,13 @@ impl Import {
       form.push(button(action, Press::Submit(field)));
       let mut sections = vec![column(12.0, form)];
       if matches!(self, Self::Theme | Self::Icons) {
-         let press = if self == Self::Theme {
-            Press::PickTheme
+         let (label, press) = if self == Self::Theme {
+            ("Import a file or ZIP", Press::PickTheme)
          } else {
-            Press::PickIcon
+            ("Import a file", Press::PickIcon)
          };
          sections.push(section("", vec![button_row(
-            "Import a file",
+            label,
             ICON_FILE,
             Some(press),
             false,
@@ -511,6 +579,14 @@ fn discord_item() -> Option<Tree> {
    {
       use crate::discord_update::State;
       let (title, subtitle, progress, pill_text) = match crate::discord_update::state() {
+         State::Current if phoenix_runtime::developer_mode() => {
+            (
+               "Discord".to_owned(),
+               "Choose any Android version".to_owned(),
+               None,
+               "Choose",
+            )
+         },
          State::Current => return None,
          State::Available(build) => {
             (
@@ -682,6 +758,15 @@ fn plugin_row(
 
 fn debug_section() -> Tree {
    let debug_rows = vec![
+      #[cfg(target_os = "android")]
+      switch_row(
+         None,
+         "Developer Mode",
+         Some("Choose unverified or older Discord builds in Updater"),
+         phoenix_runtime::developer_mode(),
+         Press::ToggleDeveloperMode,
+         None,
+      ),
       switch_row(
          None,
          "Staff unlock",

@@ -66,6 +66,87 @@ pub struct MessageToolbar {
    pub inlined: bool,
 }
 
+/// The Windows x64 builder of the two hover bar layouts.
+///
+/// The first argument is the result slot, then the row, Shift, Copy ID, and
+/// one stack argument for bookmarks. The expanded branch collects eight
+/// (kind, visible) pairs. The result has six flags after the button Vec.
+pub fn expanded_layout(ix: &Index<'_>) -> Found<usize> {
+   // mov word ptr [rdx+18], 0x101: the always-visible second entry.
+   let candidates = ix
+      .image
+      .find_bytes(&[0x66, 0xC7, 0x42, 0x12, 1, 1])
+      .into_iter()
+      .filter_map(|at| ix.function(at))
+      .filter(|func| is_layout(&func.steps()) && super::stack_arity(ix, func) == Some(5))
+      .map(|func| func.start)
+      .collect();
+   only(candidates, "expanded message toolbar")
+}
+
+fn is_layout(steps: &[Step]) -> bool {
+   let Some(test) = steps.windows(2).take(24).position(|pair| {
+      matches!(pair[0].op, Op::Test {
+         lhs:  8,
+         rhs:  Value::Reg(8),
+         size: 1,
+      }) && matches!(pair[1].native, crate::index::Native::X86(iced_x86::Mnemonic::Je))
+   }) else {
+      return false;
+   };
+   let Op::Branch(skip) = steps[test + 1].op else {
+      return false;
+   };
+   let Some(out) = steps[..test].iter().find_map(|step| {
+      match step.op {
+         Op::Move { dst, src: 1 } => Some(dst),
+         _ => None,
+      }
+   }) else {
+      return false;
+   };
+   let mut kinds = 0_u8;
+   let mut flags = 0_u8;
+   for step in &steps[test + 2..] {
+      match step.op {
+         Op::Store {
+            base: 2,
+            offset: 17,
+            value: Value::Reg(9),
+            size: 1,
+         } if step.at < skip => {
+            kinds |= 1;
+         },
+         Op::Store {
+            base: 2,
+            offset: 18,
+            value: Value::Imm(257),
+            size: 2,
+         } if step.at < skip => {
+            kinds |= 2;
+         },
+         Op::Store {
+            base: 2,
+            offset,
+            value: Value::Imm(kind @ 2..=7),
+            size: 1,
+         } if step.at < skip && u64::try_from(offset) == Ok(16 + 2 * kind) => {
+            kinds |= 1 << kind;
+         },
+         Op::Store {
+            base,
+            offset: at @ 24..=29,
+            size: 1,
+            ..
+         } if base == out && step.at >= skip => {
+            flags |= 1 << (at - 24);
+         },
+         _ => {},
+      }
+   }
+   kinds == u8::MAX && flags == 0b11_1111
+}
+
 pub fn message_toolbar(ix: &Index<'_>, child_node: usize) -> Found<MessageToolbar> {
    let quick = ix.literal(QUICK_REACTION).one("quick reaction")?;
    let toolbar = quick.callers().one("message toolbar")?;

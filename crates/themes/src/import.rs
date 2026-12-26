@@ -67,7 +67,7 @@ pub fn source_name(source: &str) -> &str {
 
 /// Keeps letters, digits, `-` and `_`, turns spaces and dots into single
 /// dashes, and drops everything else.
-fn slug(text: &str) -> String {
+pub(crate) fn slug(text: &str) -> String {
    let mut out = String::new();
    for c in text.chars() {
       if c.is_alphanumeric() || c == '_' {
@@ -168,12 +168,14 @@ pub fn save(dir: &Path, theme: &Imported) -> Result<bool, ImportError> {
 
 /// Removes theme `file` from `dir`.
 pub fn delete(dir: &Path, file: &str) -> Result<(), ImportError> {
-   if !valid_theme_file(file) {
-      return Err(ImportError::BadName {
+   let path = if valid_theme_file(file) {
+      dir.join(file)
+   } else {
+      crate::theme_path(dir, file).ok_or_else(|| ImportError::BadName {
          file: file.to_owned(),
-      });
-   }
-   fs::remove_file(dir.join(file)).map_err(|source| {
+      })?
+   };
+   fs::remove_file(path).map_err(|source| {
       ImportError::Delete {
          file: file.to_owned(),
          source,

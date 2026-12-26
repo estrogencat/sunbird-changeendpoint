@@ -48,6 +48,10 @@ use std::{
    },
 };
 
+use base64::{
+   Engine as _,
+   engine::general_purpose::URL_SAFE_NO_PAD,
+};
 use phoenix_runtime::{
    console::url_encoded,
    discord::{
@@ -99,6 +103,7 @@ use crate::{
       self,
       Action,
    },
+   history,
    spacebar,
    host::{
       Event,
@@ -240,13 +245,16 @@ pub fn intercept_call(frame: &[u8]) -> Action {
    let (method, url) = (method.to_owned(), url.to_owned());
    observe_call(&call, keys, &method, &url);
    let headers = headers(&call.args, keys.headers);
+   // Before the hooks, which can hold the request past an account switch.
+   let asker = history::asker(&method, &url);
    match observe_request(&method, &url, &headers, &call.body) {
-      Observed::Now(action) => acted(call, keys, &url, action),
+      Observed::Now(action) => acted(call, keys, asker, &url, action),
       Observed::Later(later) => {
          hold(Held {
             frame: frame.to_vec(),
             call,
             keys,
+            asker,
             url,
             later,
          })
@@ -256,7 +264,13 @@ pub fn intercept_call(frame: &[u8]) -> Action {
 
 /// What becomes of the frame `call` was read from for the hooks' `action`
 /// on it, on its way to the server of its account.
-fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) -> Action {
+fn acted(
+   mut call: HostCall,
+   keys: Numbers,
+   asker: Option<history::Asker>,
+   url: &str,
+   action: RequestAction,
+) -> Action {
    let mut target = None;
    let mut changed = false;
    match action {
@@ -286,6 +300,10 @@ fn acted(mut call: HostCall, keys: Numbers, url: &str, action: RequestAction) ->
    let headers = headers(&call.args, keys.headers);
    let id = call.args.field(keys.id).and_then(Value::as_i32);
    let asks = target.as_deref().unwrap_or(url);
+   // Noted as it leaves, since a hook can drop it or send it elsewhere.
+   if let Some((id, asker)) = id.zip(asker) {
+      history::asked(id, asker, &method, asks);
+   }
    let mut own = answers::asked(&method, asks, &headers, &call.body).or_else(|| {
       fluxer::claim(&method, asks, &headers, &call.body).map(|claim| Own::Fluxer(Box::new(claim)))
    });
@@ -355,22 +373,24 @@ fn fluxers(keys: Numbers, id: i32, own: Own, signs_in: bool) {
          body:   b"{}".to_vec(),
       }
    });
-   deliver(keys, id, i32::from(answer.status), answer.body);
+   hand_over(keys, id, i32::from(answer.status), answer.body);
 }
 
 /// Gives Phoenix the `answer` to its request `id`, which never went out.
 fn reply(keys: Numbers, id: i32, answer: Answer) {
    let status = i32::from(answer.status);
    let body = spacebar::answered(id, status, &answer.body).unwrap_or(answer.body);
-   deliver(keys, id, status, body);
+   hand_over(keys, id, status, body);
 }
 
-fn deliver(keys: Numbers, id: i32, status: i32, body: Vec<u8>) {
+fn hand_over(keys: Numbers, id: i32, status: i32, body: Vec<u8>) {
    let args = Value::Obj(vec![(keys.id, Value::I32(id)), (keys.status, Value::I32(status))]);
    let frame = encode_host_event(keys.http, &args, &body);
+   history::arrived(id);
    if let Some(in_flight) = take_response(key(id)) {
-      redispatch(in_flight, status, frame, body);
+      redispatch(id, in_flight, status, frame, body);
    } else {
+      history::answered(id, &body);
       bridge::dispatch_deferred(frame);
    }
 }
@@ -439,11 +459,13 @@ fn replace_authorization(call: &mut HostCall, keys: Numbers, authorization: &str
 
 /// A request its hooks hold back, and what it takes to send it.
 struct Held {
-   frame: Vec<u8>,
-   call:  HostCall,
-   keys:  Numbers,
-   url:   String,
-   later: Later,
+   frame:   Vec<u8>,
+   call:    HostCall,
+   keys:    Numbers,
+   /// Who asks for a page of history with it, if it may leave as one.
+   asker:   Option<history::Asker>,
+   url:     String,
+   later:   Later,
 }
 
 /// How long a held request waits at most, longer than the hooks may take to
@@ -496,7 +518,13 @@ impl Drop for Place {
 fn hold(held: Held) -> Action {
    let Some(place) = Place::take(&WAITING, MOST_WAITING) else {
       log::warn!("discord onRequest: too many requests held, sending one now");
-      return acted(held.call, held.keys, &held.url, held.later.ended());
+      return acted(
+         held.call,
+         held.keys,
+         held.asker,
+         &held.url,
+         held.later.ended(),
+      );
    };
    let (sender, receiver) = mpsc::channel::<Held>();
    let waits = thread::Builder::new()
@@ -509,7 +537,13 @@ fn hold(held: Held) -> Action {
    if waits.is_err() {
       // Nothing can wait for the hooks, so it goes as they leave it now.
       log::warn!("discord onRequest: no thread to hold a request on, sending it now");
-      return acted(held.call, held.keys, &held.url, held.later.ended());
+      return acted(
+         held.call,
+         held.keys,
+         held.asker,
+         &held.url,
+         held.later.ended(),
+      );
    }
    let _ = sender.send(held);
    Action::Drop
@@ -520,9 +554,9 @@ impl Held {
    /// on the guest's calls, which [`bridge::invoke`] does not run. Runs off
    /// the guest's thread.
    fn send(self, place: &Arc<Place>) {
-      let action = settled(&self.later, place);
+      let action = settled(self.later, place);
       place.leave();
-      let sent = match acted(self.call, self.keys, &self.url, action) {
+      let sent = match acted(self.call, self.keys, self.asker, &self.url, action) {
          Action::Pass => bridge::invoke(&self.frame),
          Action::Replace(frame) => bridge::invoke(&frame),
          Action::Drop => return,
@@ -546,9 +580,9 @@ impl Wake for Unpark {
    }
 }
 
-/// The hooks' action on a held request once they settle, or as the client
-/// wrote it when they never do.
-fn settled(later: &Later, place: &Arc<Place>) -> RequestAction {
+/// The hooks' action on a held request once they settle, or what it goes out
+/// as at its deadline when they never do.
+fn settled(later: Later, place: &Arc<Place>) -> RequestAction {
    let waker = Waker::from(Arc::new(Unpark {
       thread: thread::current(),
       place:  Arc::clone(place),
@@ -559,7 +593,7 @@ fn settled(later: &Later, place: &Arc<Place>) -> RequestAction {
          return action;
       }
       if Instant::now() >= deadline {
-         return RequestAction::Pass;
+         return later.ended();
       }
       thread::park_timeout(Duration::from_secs(1));
    }
@@ -630,6 +664,7 @@ pub fn filter(bytes: &[u8]) -> Action {
    if !watching
       && !responses_pending()
       && !spacebar::expecting()
+      && !history::waiting()
       && PENDING
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -669,13 +704,15 @@ pub fn filter(bytes: &[u8]) -> Action {
                .as_ref()
                .map_or((frame, body), |(frame, body)| (frame.as_slice(), body.as_slice()));
             if let Some(in_flight) = take_response(key(id)) {
+               history::arrived(id);
                let owned_frame = frame.to_vec();
                let owned_body = body.to_vec();
                std::thread::spawn(move || {
-                  redispatch(in_flight, status, owned_frame, owned_body);
+                  redispatch(id, in_flight, status, owned_frame, owned_body);
                });
                return Some((item.offset, None));
             }
+            history::answered(id, body);
             return fixed.map(|(frame, _)| (item.offset, Some(frame)));
          }
          let waiter = PENDING
@@ -710,10 +747,12 @@ pub fn filter(bytes: &[u8]) -> Action {
 
 /// Runs matched `phoenix.discord.onResponse` hooks off the `wasm-guest` thread,
 /// then re-dispatches the `@http` frame with the body they return.
-fn redispatch(in_flight: InFlight, status: i32, frame: Vec<u8>, body: Vec<u8>) {
+fn redispatch(id: i32, in_flight: InFlight, status: i32, frame: Vec<u8>, body: Vec<u8>) {
    let head = frame.len().saturating_sub(body.len());
    // The status stays whatever the host frame says: mobile rewrites bodies only.
    let (_, body) = run_response_hooks(in_flight, status, body);
+   // As Phoenix gets it, past what the hooks took out.
+   history::answered(id, &body);
    let mut out = frame;
    out.truncate(head);
    out.extend_from_slice(&body);
@@ -722,7 +761,7 @@ fn redispatch(in_flight: InFlight, status: i32, frame: Vec<u8>, body: Vec<u8>) {
 
 /// Sends `method url` to any API with the login of an account `holds` names,
 /// past Phoenix's own requests.
-pub fn send_as(
+pub fn send_holding(
    holds: &dyn Fn(&str) -> bool,
    method: &str,
    url: &str,
@@ -762,6 +801,45 @@ pub fn send_as(
    })
 }
 
+/// The user a `credential` belongs to, read off the id a user's token starts
+/// with, which is no secret. `None` for anything else.
+fn user_of(credential: &str) -> Option<u64> {
+   let mut parts = credential.trim().splitn(3, '.');
+   let (id, _issued, _secret) = (parts.next()?, parts.next()?, parts.next()?);
+   let id = URL_SAFE_NO_PAD.decode(id.trim_end_matches('=')).ok()?;
+   std::str::from_utf8(&id).ok()?.parse().ok()
+}
+
+/// Sends `method path` as `user`, refusing if Phoenix's latest observed
+/// session is not `user`'s, as while the account is being switched. Goes to the
+/// server of that account.
+pub fn send_as(
+   user: u64,
+   method: &str,
+   path: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   if phoenix_runtime::account::current_user() != Some(user) {
+      return Err(DiscordError::NoSession);
+   }
+   let request = session_request(Account::Latest, path, headers)?;
+   // Read off the request itself, since the latest session can change between
+   // a look at it and the request built from it.
+   if credential_user(&request.1) != Some(user) {
+      return Err(DiscordError::NoSession);
+   }
+   deliver(method, path, request, body)
+}
+
+/// Whose credential `headers` carry.
+fn credential_user(headers: &[(String, String)]) -> Option<u64> {
+   headers
+      .iter()
+      .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+      .and_then(|(_, credential)| user_of(credential))
+}
+
 /// Sends `method path` with Phoenix's session headers, any of them replaced
 /// by `headers`, and waits for the answer. Runs on a worker thread.
 pub fn send(
@@ -770,7 +848,22 @@ pub fn send(
    headers: Vec<(String, String)>,
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
-   let (url, mut merged) = session_request(Account::Latest, path, headers)?;
+   deliver(
+      method,
+      path,
+      session_request(Account::Latest, path, headers)?,
+      body,
+   )
+}
+
+/// Sends the request [`session_request`] built for `method path` and waits
+/// for its reply.
+fn deliver(
+   method: &str,
+   path: &str,
+   (url, mut merged): (String, Vec<(String, String)>),
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
    if let Some(claim) = fluxer::claim(method, &url, &merged, &body) {
       return Ok(claim.respond());
    }
@@ -923,10 +1016,35 @@ mod tests {
       thread,
    };
 
+   use base64::Engine as _;
+
    use super::{
       Place,
+      URL_SAFE_NO_PAD,
       Unpark,
+      credential_user,
+      user_of,
    };
+
+   #[test]
+   fn a_request_is_its_credentials_users() {
+      let id = URL_SAFE_NO_PAD.encode("80351110224678912");
+      let header = |name: &str| (name.to_owned(), format!("{id}.Zm9v.secret"));
+      assert_eq!(
+         credential_user(&[header("X-Other"), header("authorization")]),
+         Some(80_351_110_224_678_912),
+      );
+      assert_eq!(credential_user(&[header("X-Other")]), None);
+   }
+
+   #[test]
+   fn a_credential_names_its_user() {
+      let id = URL_SAFE_NO_PAD.encode("80351110224678912");
+      assert_eq!(user_of(&format!("{id}.Zm9v.secret")), Some(80_351_110_224_678_912));
+      for other in ["", "mfa.secret", "Bot a.b.c", &format!("{id}.only"), "bm90.an.id"] {
+         assert_eq!(user_of(other), None, "{other}");
+      }
+   }
 
    #[test]
    fn a_request_let_go_of_makes_room_before_it_is_sent() {

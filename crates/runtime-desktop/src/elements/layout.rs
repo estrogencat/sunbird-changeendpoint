@@ -17,7 +17,11 @@ use std::{
    },
    ptr,
    rc::Rc,
-   sync::Once,
+   sync::{
+      Once,
+      PoisonError,
+      atomic::Ordering,
+   },
 };
 
 use phoenix_sigs::locate::{
@@ -62,6 +66,7 @@ use crate::{
          Frame,
          Stack,
       },
+      region,
       seen,
       sheet,
       tint,
@@ -105,19 +110,22 @@ fn adding() -> bool {
    ADDING.try_with(Cell::get).is_ok_and(|count| count > 0)
 }
 
-/// `(engine, &mut Style, rem, scale, children, count)`, the rem size and
+/// `(engine, [key,] &mut Style, rem, scale, children, count)`, the rem size and
 /// scale floats.
 ///
 /// # Safety
 /// `call` is Discord's, of the layout engine's entry.
 unsafe fn request_layout(call: Call) -> usize {
-   let rem = call.float(0, 2);
+   let style = 1 + usize::from(FOUND.get().is_some_and(|found| found.nodes.keyed));
+   let rem = call.float(0, style + 1);
    if (4.0..=256.0).contains(&rem) {
       let _ = REM.try_with(|cell| cell.set(rem));
    }
    // SAFETY: the style the engine is handed, `&mut Style`, and the number of
    // children.
-   guard("styling a layout node", || unsafe { style_node(call.x[1], call.int(3, 2)) });
+   guard("styling a layout node", || unsafe {
+      style_node(call.x[style], call.int(style + 2, 2));
+   });
    // SAFETY: the caller's call.
    unsafe { NODE.pass(&call) }
 }
@@ -481,16 +489,52 @@ unsafe fn mark_edited(window: usize, div: *mut u8) {
    unsafe { crate::modal::listen_mouse_down_at(interactivity, message as *mut u8, &crate::edits::PRESS) };
 }
 
-/// Counts the ID path of `div`, if it has an ID, for the debug shell, and
-/// whether it is the path painted over.
+/// Adds voice status lines and records named containers for the debug shell.
+/// Returns whether the container needs highlighting.
 ///
 /// # Safety
 /// `window` is the live window laying out `div`, which is null or live.
 unsafe fn inspect(window: usize, div: *mut u8) -> bool {
    // SAFETY: the caller's live window and nullable Div.
-   let Some((_, _, stack)) = (unsafe { own_name(window, div) }) else {
+   let Some((interactivity, name, stack)) = (unsafe { own_name(window, div) }) else {
       return false;
    };
+   if name == b"rtc-channel"
+      && super::VOICE_ACTIVE.load(Ordering::Acquire)
+      && stack.names(0).any(|id| id == b"rtc-panel")
+   {
+      let lines = super::VOICE_LINES
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .values()
+         .cloned()
+         .collect::<Vec<_>>();
+      let color = crate::mana_theme::color_to_hsla(
+         crate::mana_theme::read_token("text-voice-connected")
+            .unwrap_or_else(|| crate::mana_theme::sunbird_palette().positive),
+         None,
+      );
+      let size = crate::headers::chrome_px(12.0);
+      let after = lines
+         .iter()
+         .filter_map(|text| gpui::div_any(gpui::text_line(text, color, size, None)?))
+         .collect::<Vec<_>>();
+      if !after.is_empty() {
+         // The channel link holds the label; stack extra lines below it.
+         const COLUMN: u8 = 1;
+         const START: u8 = 0;
+         // SAFETY: the named div owns the interactivity checked above.
+         if let Some(style) = unsafe { base_style(interactivity) } {
+            style.set(style.at.flex_direction, COLUMN);
+            style.set(style.at.align_items, START);
+         }
+         // SAFETY: the live div has yet to lay out its children.
+         unsafe { crate::views::fill(div, Vec::new(), after, false) };
+      }
+   }
+   if !super::debugging() {
+      return false;
+   }
    let mut path = [&[][..]; DEEPEST];
    let mut len = 0;
    for name in stack.names(0) {
@@ -564,7 +608,15 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    // SAFETY: the `Div`'s base style, as `interactivity` has it.
    let base = LazyCell::new(|| unsafe { Boxed::open(base, found) });
    let mut hover = None;
+   let mut pressed = None;
    let styled = container(stack, depth, has_id, |rule| {
+      let region = rule.props.iter().rev().find_map(|prop| {
+         match prop {
+            Prop::Region(region) => Some(*region),
+            _ => None,
+         }
+      });
+      pressed = region.or(pressed);
       let boxed = match rule.block {
          Block::Set => base.as_ref(),
          Block::Hover if has_id => {
@@ -580,6 +632,10 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
          write(&boxed.style, boxed.under, rule.props.iter());
       }
    });
+   if let Some(pressed) = pressed {
+      // SAFETY: the live `Interactivity` of the `Div` being laid out.
+      unsafe { region::listen(interactivity, pressed) };
+   }
    let Some((sheet, since)) = styled else {
       return;
    };

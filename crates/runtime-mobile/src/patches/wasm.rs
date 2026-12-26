@@ -2,10 +2,7 @@
 //! drawn where JS plugins' are. Their callbacks run in the wasm host.
 
 use std::{
-   collections::{
-      HashMap,
-      HashSet,
-   },
+   collections::HashMap,
    sync::{
       LazyLock,
       Mutex,
@@ -22,6 +19,7 @@ use phoenix_runtime::{
    ButtonSpec,
    ChoiceSpec,
    Decoration,
+   DecorationHit,
    IconSpec,
    MenuTarget,
    MountSlot,
@@ -36,6 +34,7 @@ use crate::patches::{
    Contribution,
    ContributionId,
    Outcome,
+   Piece,
    Place,
    Rendered,
    TintChange,
@@ -43,7 +42,7 @@ use crate::patches::{
    menu::{
       Answer,
       MenuItem,
-      show,
+      open,
    },
    remove,
    retarget,
@@ -63,7 +62,7 @@ const ACTIVE: i64 = 0xFF58_65F2;
 /// What a contribution stands in for, by the wasm host's id for it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Owned {
-   Decorator(u64),
+   Decorator(u64, Decoration),
    Action(u64),
    /// A row in the sheet where you set your status.
    Status(u64),
@@ -132,13 +131,6 @@ fn submenus() -> MutexGuard<'static, HashMap<u64, Submenu>> {
    SUBMENUS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Decorators whose text is Discord markup, which phones show as plain text.
-static MARKUP: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
-
-fn markup() -> MutexGuard<'static, HashSet<u64>> {
-   MARKUP.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// `text` as plain text under message `id`, names and dates filled in.
 fn plain_markup(text: &str, id: u64) -> String {
    use phoenix_runtime::markup;
@@ -151,7 +143,8 @@ fn plain_markup(text: &str, id: u64) -> String {
 }
 
 pub fn takes_taps(contribution: ContributionId) -> bool {
-   matches!(owner(contribution), Some(Owned::Decorator(id)) if phoenix_runtime::wasm_decorator_clicks(id))
+   matches!(owner(contribution), Some(Owned::Decorator(id, _))
+      if phoenix_runtime::wasm_decorator_clicks(id))
 }
 
 fn owner(contribution: ContributionId) -> Option<Owned> {
@@ -204,6 +197,7 @@ const fn decorated(decoration: Decoration) -> Option<Target> {
       | Decoration::ChannelEnd
       | Decoration::ServerTooltip
       | Decoration::MessageText
+      | Decoration::TimeoutTooltip
       | Decoration::MessageEdits
       | Decoration::MessageRow
       | Decoration::MessageMedia
@@ -216,30 +210,29 @@ pub fn decorator_added(decorator: &WasmDecorator) {
    let Some(target) = decorated(decorator.decoration) else {
       return;
    };
-   if decorator.decoration == Decoration::MessageContentMarkup {
-      markup().insert(decorator.id);
-   }
-   stand_in(Owned::Decorator(decorator.id), Contribution {
-      id: ContributionId::next(),
-      plugin: decorator.plugin.clone(),
-      target,
-      label: decorator.title.clone(),
-      icon: None,
-      tint: None,
-      danger: false,
-      priority: decorator.priority,
-      conditional: false,
-   });
+   stand_in(
+      Owned::Decorator(decorator.id, decorator.decoration),
+      Contribution {
+         id: ContributionId::next(),
+         plugin: decorator.plugin.clone(),
+         target,
+         label: decorator.title.clone(),
+         icon: None,
+         tint: None,
+         danger: false,
+         priority: decorator.priority,
+         conditional: false,
+      },
+   );
 }
 
 pub fn decorator_removed(decorator: &WasmDecorator) {
-   markup().remove(&decorator.id);
-   take_down(Owned::Decorator(decorator.id));
+   take_down(Owned::Decorator(decorator.id, decorator.decoration));
 }
 
 pub fn redecorate(decorator: &WasmDecorator, item: Option<u64>) {
    let Some(id) = contributions()
-      .get(&Owned::Decorator(decorator.id))
+      .get(&Owned::Decorator(decorator.id, decorator.decoration))
       .copied()
    else {
       return;
@@ -408,11 +401,11 @@ fn items(options: &[ChoiceSpec]) -> Vec<MenuItem> {
       .collect()
 }
 
-pub fn choose(
+pub fn open_choice(
    title: Option<&str>,
    message: Option<&str>,
    options: &[ChoiceSpec],
-) -> Result<Option<u32>, UiRefusal> {
+) -> Result<phoenix_runtime::OpenChoice, UiRefusal> {
    let body = message.map(|text| {
       crate::patches::menu::SheetBody {
          text:      text.to_owned(),
@@ -420,17 +413,23 @@ pub fn choose(
          highlight: false,
       }
    });
-   let picked = show(title.map(str::to_owned), body, items(options)).ok_or(UiRefusal::Failed)?;
-   Ok(u32::try_from(picked).ok())
+   let (answer, dismiss) =
+      open(title.map(str::to_owned), body, items(options)).ok_or(UiRefusal::Failed)?;
+   Ok(phoenix_runtime::OpenChoice {
+      wait:    Box::new(move || {
+         let picked = answer.recv().map_err(|_| UiRefusal::Failed)?;
+         Ok(u32::try_from(picked).ok())
+      }),
+      dismiss: Box::new(dismiss),
+   })
 }
 
 /// What the wasm decorator behind `contribution` draws for item `id`, or
 /// `None` when a wasm decorator does not own it.
 pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
-   let Some(Owned::Decorator(decorator)) = owner(contribution) else {
+   let Some(Owned::Decorator(decorator, place)) = owner(contribution) else {
       return None;
    };
-   let is_markup = markup().contains(&decorator);
    let Ok(id) = id.parse() else {
       return Some(Outcome::Text(None));
    };
@@ -438,23 +437,47 @@ pub fn render(contribution: ContributionId, id: &str) -> Option<Outcome> {
       return Some(Outcome::Busy);
    };
    let rendered = rendered.map(|rendered| {
-      Rendered {
-         text:  if is_markup {
-            plain_markup(&rendered.text(), id)
-         } else {
-            rendered.text()
+      let pieces = match place {
+         Decoration::MessageContent
+         | Decoration::MessageContentMarkup
+         | Decoration::MessageHeader
+         | Decoration::MessageMark => {
+            rendered
+               .pieces
+               .into_iter()
+               .map(|piece| {
+                  Piece {
+                     index: piece.index,
+                     text:  if place == Decoration::MessageContentMarkup {
+                        plain_markup(&piece.text, id)
+                     } else {
+                        piece.text
+                     },
+                     color: piece.color.map(i64::from),
+                     icons: piece
+                        .icons
+                        .into_iter()
+                        .filter_map(|icon| Some((icon.uri?, icon.color.map(i64::from))))
+                        .collect(),
+                  }
+               })
+               .collect()
          },
-         color: rendered.color().map(i64::from),
-         tint:  rendered.tint.map(i64::from),
-         icons: rendered
-            .icons()
-            .filter_map(|icon| icon.uri.clone())
-            .collect(),
-         icon_tint: rendered
-            .icons()
-            .next()
-            .and_then(|icon| icon.color)
-            .map(i64::from),
+         _ => {
+            vec![Piece {
+               text: rendered.text(),
+               color: rendered.color().map(i64::from),
+               icons: rendered
+                  .icons()
+                  .filter_map(|icon| Some((icon.uri.clone()?, None)))
+                  .collect(),
+               ..Piece::default()
+            }]
+         },
+      };
+      Rendered {
+         pieces,
+         tint: rendered.tint.map(i64::from),
       }
    });
    Some(Outcome::Text(rendered))
@@ -468,7 +491,7 @@ pub fn visible(contribution: ContributionId, on: Option<Subject>) -> Option<Outc
    let (action, on) = match owner(contribution)? {
       Owned::Action(action) => (action, on),
       Owned::Status(action) => (action, Subject::status()),
-      Owned::Decorator(_) | Owned::Button(_) | Owned::Tab(_) => return None,
+      Owned::Decorator(..) | Owned::Button(_) | Owned::Tab(_) => return None,
    };
    let shown = on.map_or(Some(false), |on| on.asked(action));
    Some(shown.map_or(Outcome::Busy, Outcome::Shown))
@@ -476,17 +499,17 @@ pub fn visible(contribution: ContributionId, on: Option<Subject>) -> Option<Outc
 
 /// Sends a press of `contribution` to its wasm owner. `false` when it has
 /// none.
-pub fn press(contribution: ContributionId, on: Option<Subject>) -> bool {
+pub fn press(contribution: ContributionId, piece: Option<u32>, on: Option<Subject>) -> bool {
    match owner(contribution) {
       Some(Owned::Button(id)) => phoenix_runtime::wasm_button_pressed(id),
       Some(Owned::Action(action)) => press_action(action, on),
       Some(Owned::Status(action)) => press_action(action, Subject::status()),
-      Some(Owned::Decorator(decorator)) => {
-         let Some(Subject::Message(message)) = on else {
+      Some(Owned::Decorator(decorator, _)) => {
+         let (Some(piece), Some(Subject::Message(message))) = (piece, on) else {
             return false;
          };
-         // The tap was on the mark, so Discord has no use for one nobody took.
-         let _ = phoenix_runtime::wasm_message_click(&message, Some(decorator));
+         let hit = DecorationHit { decorator, piece };
+         let _ = phoenix_runtime::wasm_message_click(&message, Some(hit));
       },
       Some(Owned::Tab(_)) | None => return false,
    }

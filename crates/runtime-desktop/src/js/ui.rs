@@ -98,6 +98,7 @@ use crate::{
    counts::Count,
    double_click,
    emoji,
+   folder_icons,
    forward,
    gpui::BtnSize,
    holds::{
@@ -250,6 +251,7 @@ fn parse_rendered(
          icons: Vec::new(),
          side: Side::Start,
          header: accessories::Header::No,
+         timeout: None,
          markup: None,
          edits: Vec::new(),
          row: None,
@@ -295,6 +297,7 @@ fn parse_rendered(
          icons,
          side: Side::Start,
          header: accessories::Header::No,
+         timeout: None,
          markup,
          edits: Vec::new(),
          row: None,
@@ -2584,10 +2587,6 @@ fn profile_sections<'js>(
 /// `phoenix.ui.hide`. `dm.call` hides the voice and video buttons together,
 /// since one function builds both.
 fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Function<'js>> {
-   // A promise job of an unloaded plugin can still get here.
-   if granted(ctx, plugin).is_none() {
-      return noop_handle(ctx);
-   }
    match id {
       "composer.gift" => hold_handle(ctx, plugin, Hold::HiddenGift),
       "dm.call" => hold_handle(ctx, plugin, Hold::HiddenCalls),
@@ -2602,10 +2601,14 @@ fn hide<'js>(ctx: &Ctx<'js>, plugin: &str, id: &str) -> rquickjs::Result<Functio
 
 /// A remover for `hold`, or one that does nothing where this build lacks it.
 fn hold_handle<'js>(ctx: &Ctx<'js>, plugin: &str, hold: Hold) -> rquickjs::Result<Function<'js>> {
+   // A promise job of an unloaded plugin can still get here.
+   if granted(ctx, plugin).is_none() {
+      return noop_handle(ctx);
+   }
    let Some(id) = holds::take(plugin, hold) else {
       return noop_handle(ctx);
    };
-   Function::new(ctx.clone(), move || holds::release(id))
+   Function::new(ctx.clone(), move || holds::release(id)).inspect_err(|_| holds::release(id))
 }
 
 /// `phoenix.ui.collapseChannels`: the channel sidebar stays collapsed while
@@ -2745,9 +2748,23 @@ pub fn press_header_button(engine: &Engine, id: u64) {
    });
 }
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+use crate::gpui_shortcuts::ready as picker_shortcuts_ready;
+
+#[cfg(not(any(x86_desktop, target_os = "macos")))]
+const fn picker_shortcuts_ready() -> bool {
+   false
+}
+
 /// `phoenix.ui.addComposerButton`: a button ahead of the chat bar's own, or
 /// `phoenix.ui.addAccountButton`, ahead of Mute in the account row, by
 /// `place`. `update` changes its label, tint or icon until it is removed.
+enum ButtonTint {
+   Keep,
+   Clear,
+   Set(u32),
+}
+
 /// Where the account row isn't hooked, and for a plugin no longer loaded, it
 /// returns a handle that does nothing.
 fn add_composer_button<'js>(
@@ -2755,17 +2772,12 @@ fn add_composer_button<'js>(
    plugin: &str,
    options: &Object<'js>,
    place: composer::buttons::Place,
+   picker: Option<composer::buttons::Picker>,
 ) -> rquickjs::Result<Function<'js>> {
    use composer::buttons::{
       self,
       Button,
    };
-
-   enum Tint {
-      Keep,
-      Clear,
-      Set(u32),
-   }
 
    static NEXT_BUTTON: AtomicU64 = AtomicU64::new(1);
 
@@ -2792,6 +2804,7 @@ fn add_composer_button<'js>(
    drop(registry);
    let state = Rc::new(RefCell::new((label.clone(), tint, icon)));
    buttons::set(place, Button {
+      picker,
       id,
       label,
       tint,
@@ -2821,9 +2834,9 @@ fn add_composer_button<'js>(
             let tint = if patch.contains_key("tint")? {
                patch
                   .get::<_, Option<u32>>("tint")?
-                  .map_or(Tint::Clear, Tint::Set)
+                  .map_or(ButtonTint::Clear, ButtonTint::Set)
             } else {
-               Tint::Keep
+               ButtonTint::Keep
             };
             let icon = patch.get::<_, Option<String>>("icon")?;
             // A removed button stays removed, so an update can't draw it back
@@ -2846,14 +2859,15 @@ fn add_composer_button<'js>(
                   state.0 = label;
                }
                match tint {
-                  Tint::Keep => {},
-                  Tint::Clear => state.1 = None,
-                  Tint::Set(tint) => state.1 = Some(tint),
+                  ButtonTint::Keep => {},
+                  ButtonTint::Clear => state.1 = None,
+                  ButtonTint::Set(tint) => state.1 = Some(tint),
                }
                if let Some(icon) = icon {
                   state.2 = composer_icon(Some(icon));
                }
                Button {
+                  picker,
                   id,
                   label: state.0.clone(),
                   tint: state.1,
@@ -3136,7 +3150,7 @@ pub fn unload_composer_buttons(registry: &Desktop<'_>, plugin: &str) {
 }
 
 /// Runs the `onPress` of composer or account button `id`.
-pub fn press_composer_button(engine: &Engine, id: u64) {
+pub fn press_composer_button(engine: &Engine, id: u64, side: Option<&str>) {
    engine.with(|ctx| {
       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
          return;
@@ -3154,7 +3168,11 @@ pub fn press_composer_button(engine: &Engine, id: u64) {
       let Ok(arg) = build_message_context(&ctx, 0, 0, false) else {
          return;
       };
-      if let Err(err) = press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+      let result = match side {
+         Some(side) => press.call::<_, Value<'_>>((arg, side)),
+         None => press.call::<_, Value<'_>>((arg,)),
+      };
+      if let Err(err) = result.catch(&ctx) {
          log::error!("[{plugin}] button onPress: {err}");
       }
    });
@@ -3266,6 +3284,64 @@ pub fn press_server_list_button(engine: &Engine, id: u64) {
          log::error!("[{plugin}] addServerListButton onPress: {err}");
       }
    });
+}
+
+/// `phoenix.ui.setFolderIcon`: a picture in place of a collapsed server
+/// folder's grid of server icons. Where the grid was not hooked, it returns a
+/// handle that does nothing.
+fn set_folder_icon<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   folder: &str,
+   url: &str,
+) -> rquickjs::Result<Function<'js>> {
+   static NEXT_ICON: AtomicU64 = AtomicU64::new(1);
+
+   let folder = folder
+      .parse::<u64>()
+      .map_err(|_| Exception::throw_type(ctx, "setFolderIcon needs a folder id"))?;
+   if !web_image(ctx, plugin, url) {
+      return Err(Exception::throw_type(
+         ctx,
+         "setFolderIcon needs an http(s) picture this plugin may load",
+      ));
+   }
+   let id = NEXT_ICON.fetch_add(1, Ordering::Relaxed);
+   // The handle is whole before the picture shows, so a failure leaves none.
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+      if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+         registry
+            .folder_icons
+            .borrow_mut()
+            .retain(|&(held, _)| held != id);
+      }
+      folder_icons::remove(id);
+   })?;
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return noop_handle(ctx);
+   };
+   if !folder_icons::set(id, folder, url) {
+      return noop_handle(ctx);
+   }
+   registry
+      .folder_icons
+      .borrow_mut()
+      .push((id, plugin.to_owned()));
+   Ok(remove)
+}
+
+/// Drops the folder pictures `plugin` set.
+pub fn unload_folder_icons(registry: &Desktop<'_>, plugin: &str) {
+   registry
+      .folder_icons
+      .borrow_mut()
+      .retain(|&(id, ref owner)| {
+         let held = owner == plugin;
+         if held {
+            folder_icons::remove(id);
+         }
+         !held
+      });
 }
 
 fn global_access(ctx: &Ctx<'_>, plugin: &str) -> rquickjs::Result<bool> {
@@ -3803,6 +3879,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
    )?;
 
    for (name, hold) in [
+      ("plainFolderIcons", Hold::PlainFolders),
       ("unlockAvatarViewer", Hold::AvatarViewer),
       ("unlockStreamQuality", Hold::StreamQuality),
    ] {
@@ -3844,6 +3921,16 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          add_server_list_button(&ctx, &rail_owner, &options)
       })?,
+   )?;
+   let folder_owner = plugin.to_owned();
+   ui.set(
+      "setFolderIcon",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, folder: String, url: String| {
+            set_folder_icon(&ctx, &folder_owner, &folder, &url)
+         },
+      )?,
    )?;
 
    let action_owner = plugin.to_owned();
@@ -3976,9 +4063,30 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             &composer_owner,
             &options,
             composer::buttons::Place::Composer,
+            None,
          )
       })?,
    )?;
+   if cfg!(all(windows, x86_desktop))
+      && composer::buttons::hooked()
+      && composer::buttons::ids_hooked()
+      && picker_shortcuts_ready()
+   {
+      let owner = plugin.to_owned();
+      ui.set(
+         "addComposerPickerButton",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            use composer::buttons::{
+               Picker,
+               Place,
+            };
+            let name = options.get::<_, String>("picker")?;
+            let picker = Picker::named(&name)
+               .ok_or_else(|| Exception::throw_type(&ctx, "unknown composer picker"))?;
+            add_composer_button(&ctx, &owner, &options, Place::Composer, Some(picker))
+         })?,
+      )?;
+   }
    let account_owner = plugin.to_owned();
    ui.set(
       "addAccountButton",
@@ -3988,6 +4096,7 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             &account_owner,
             &options,
             composer::buttons::Place::Account,
+            None,
          )
       })?,
    )?;

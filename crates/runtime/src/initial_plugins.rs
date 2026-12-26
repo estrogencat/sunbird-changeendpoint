@@ -216,9 +216,9 @@ fn download_pending(home: &Path) -> Result<(), String> {
                   let enabled = choices
                      .enabled
                      .unwrap_or_else(|| !crate::Header::from(source.as_str()).default_off);
-                  crate::save_source_locked(&name, source, enabled)
+                  crate::save_source_locked(&name, source, enabled, false)
                },
-               Code::Wasm(bytes) => crate::save_wasm_locked(&name, &bytes),
+               Code::Wasm(bytes) => crate::save_wasm_locked(&name, &bytes, false),
             }
          })
          .map_err(|err| err.to_string())

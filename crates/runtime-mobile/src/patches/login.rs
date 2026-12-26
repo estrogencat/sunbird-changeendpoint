@@ -184,6 +184,7 @@ fn switch(contribution: ContributionId) -> Draft {
    row.press = Some(Handler::Press {
       contribution,
       place: Place::Screen,
+      piece: None,
       dismiss: false,
    });
    row
@@ -232,6 +233,7 @@ fn picker(contribution: ContributionId) -> Draft {
    field.press = Some(Handler::Press {
       contribution,
       place: Place::Screen,
+      piece: None,
       dismiss: false,
    });
    let mut kids = vec![title, field];

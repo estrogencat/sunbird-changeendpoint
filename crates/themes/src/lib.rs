@@ -4,6 +4,7 @@
 //! mobile, and the theme catalog / Settings UI.
 
 pub mod aliases;
+pub mod archive;
 pub mod color;
 pub mod css;
 pub mod elements;
@@ -45,5 +46,6 @@ pub use store::{
    load_config,
    read_contained_theme,
    save_config,
+   theme_path,
    valid_theme_file,
 };

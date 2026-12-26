@@ -119,6 +119,7 @@ impl Place {
          | Decoration::MessageContentMarkup
          | Decoration::MessageHeader
          | Decoration::MessageMark
+         | Decoration::TimeoutTooltip
          | Decoration::MessageText
          | Decoration::ServerTooltip
          | Decoration::MessageEdits
@@ -537,6 +538,17 @@ pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
       // original stack, which holds the caller's argument.
       unsafe { entry.wrapping_add(offset).cast::<u64>().read_unaligned() }
    })
+}
+
+/// Integer argument `slot` of the call an observer sees, out of the eight in
+/// registers.
+///
+/// # Safety
+///
+/// `regs` are the observer's own, and the observed function takes `slot`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub unsafe fn entry_arg(regs: &member_hook::Regs, slot: usize) -> u64 {
+   regs.x.get(slot).copied().unwrap_or(0)
 }
 
 /// The callee of the call at `site`, before it is hooked: `call rel32`, or

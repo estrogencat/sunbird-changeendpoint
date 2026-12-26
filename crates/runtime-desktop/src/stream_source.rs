@@ -72,6 +72,9 @@ pub fn share(source: &str, sound: Option<bool>) -> Result<(), DiscordError> {
       return Err(DiscordError::NotSent { path: "Go Live" });
    }
    crate::gpui_actions::with_window(move |window, app| {
+      if phoenix_runtime::account::current_user() != Some(user) {
+         return Err(DiscordError::NoSession);
+      }
       // SAFETY: located open with the live Window and App in an overlay render.
       unsafe {
          if found.action {
@@ -271,7 +274,10 @@ mod sound {
    }
 }
 
-pub use sources::sources;
+pub use sources::{
+   cursor_screen,
+   sources,
+};
 
 mod sources {
    //! What Go Live can share, from Windows itself: Discord lists displays as
@@ -298,14 +304,20 @@ mod sources {
             DEVPROP_TYPE_STRING,
          },
       },
-      Foundation::RECT,
+      Foundation::{
+         POINT,
+         RECT,
+      },
       Graphics::Gdi::{
          EnumDisplayMonitors,
          HDC,
          HMONITOR,
+         MONITOR_DEFAULTTONEAREST,
+         MonitorFromPoint,
       },
       Media::KernelStreaming::KSCATEGORY_VIDEO_CAMERA,
       UI::WindowsAndMessaging::{
+         GetCursorPos,
          GetForegroundWindow,
          GetWindowTextW,
          GetWindowThreadProcessId,
@@ -320,12 +332,28 @@ mod sources {
       }
    }
 
+   fn screen_id(monitor: HMONITOR) -> String {
+      format!("screen-handle:{}", monitor as usize)
+   }
+
+   pub fn cursor_screen() -> Option<String> {
+      let mut point = POINT::default();
+      // SAFETY: point is writable and passed by value only after a successful read.
+      let monitor = unsafe {
+         if GetCursorPos(&raw mut point) == 0 {
+            return None;
+         }
+         MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+      };
+      (!monitor.is_null()).then(|| screen_id(monitor))
+   }
+
    fn screens() -> Vec<ShareSource> {
       unsafe extern "system" fn each(monitor: HMONITOR, _: HDC, _: *mut RECT, data: isize) -> i32 {
          // SAFETY: the caller lends the vector to this synchronous enumeration.
          let screens = unsafe { &mut *(data as *mut Vec<ShareSource>) };
          screens.push(ShareSource {
-            id:   format!("screen-handle:{}", monitor as usize),
+            id:   screen_id(monitor),
             name: format!("Screen {}", screens.len() + 1),
          });
          1

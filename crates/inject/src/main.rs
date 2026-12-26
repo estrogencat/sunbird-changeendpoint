@@ -89,6 +89,11 @@ mod windows {
       ResultExt,
    };
 
+   use crate::loaders::{
+      listed_crc,
+      loader_version,
+   };
+
    type Handle = *mut c_void;
 
    #[repr(C)]
@@ -161,6 +166,8 @@ mod windows {
       fn LoadLibraryW(name: *const u16) -> Handle;
       fn QueueUserAPC(function: *mut c_void, thread: Handle, data: usize) -> u32;
       fn ResumeThread(thread: Handle) -> u32;
+      fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+      fn ReleaseMutex(mutex: Handle) -> i32;
       fn TerminateProcess(process: Handle, code: u32) -> i32;
       fn CloseHandle(handle: Handle) -> i32;
       fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
@@ -351,25 +358,38 @@ mod windows {
       ) || name.starts_with("discord") && name.ends_with(" helper (crash handler).exe")
    }
 
-   fn finish_processes(open: Vec<(Handle, u32)>, terminate: bool) -> misstep::Result<()> {
-      if terminate {
-         for &(process, _) in &open {
-            // SAFETY: opened with TERMINATE by `running`.
-            unsafe { TerminateProcess(process, 0) };
-         }
+   const WAIT_TIMEOUT: u32 = 258;
+
+   fn wait_process(process: Handle, millis: u32) -> io::Result<()> {
+      // SAFETY: the caller keeps a process handle with SYNCHRONIZE open.
+      match unsafe { WaitForSingleObject(process, millis) } {
+         0 => Ok(()),
+         WAIT_TIMEOUT => Err(io::ErrorKind::TimedOut.into()),
+         _ => Err(io::Error::last_os_error()),
       }
-      let mut stopped = true;
+   }
+
+   fn stop_process(process: Handle, code: u32) -> io::Result<()> {
+      // SAFETY: the launcher owns a process handle with TERMINATE and SYNCHRONIZE.
+      if unsafe { TerminateProcess(process, code) } == 0 {
+         // A helper can exit between the snapshot and TerminateProcess.
+         let err = io::Error::last_os_error();
+         return wait_process(process, 0).map_err(|_| err);
+      }
+      wait_process(process, 5000)
+   }
+
+   fn finish_processes(open: Vec<(Handle, u32)>, terminate: bool) -> misstep::Result<()> {
+      let mut result = Ok(());
       for (process, _) in open {
          if terminate {
-            // SAFETY: opened with SYNCHRONIZE by `running`.
-            stopped &= unsafe { WaitForSingleObject(process, 5000) } == 0;
+            let stopped = stop_process(process, 0);
+            result = result.and(stopped);
          }
          // SAFETY: opened by `running`, closed once.
          unsafe { CloseHandle(process) };
       }
-      if !stopped {
-         misstep::bail!("Sunbird couldn't close Discord. Quit Discord and try again.");
-      }
+      result.context("Sunbird couldn't close Discord. Quit Discord and try again.")?;
       Ok(())
    }
 
@@ -437,35 +457,62 @@ mod windows {
       }
    }
 
-   /// `--wait-pid <pid>`, which an in-app restart passes so this starts
-   /// Discord only once the old one is gone.
-   fn wait_pid(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-   ) -> misstep::Result<Option<u32>> {
-      if args.next_if(|arg| arg == "--wait-pid").is_none() {
-         return Ok(None);
-      }
-      let pid = args
-         .next()
-         .and_then(|pid| pid.to_str()?.parse::<u32>().ok())
-         .context("--wait-pid needs a process id")?;
-      Ok(Some(pid))
-   }
-
-   /// Waits up to `timeout` for process `pid` to exit. One already gone, or
-   /// one this can't open, doesn't wait.
-   fn wait_for_exit(pid: u32, timeout: Duration) {
+   /// An in-app restart may have exited before the launcher opens its handle.
+   fn wait_for_exit(pid: u32, timeout: Duration) -> io::Result<()> {
       const SYNCHRONIZE: u32 = 0x0010_0000;
+      const ERROR_INVALID_PARAMETER: i32 = 87;
       // SAFETY: opens by pid, checked for null below.
       let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
       if process.is_null() {
-         return;
+         let err = io::Error::last_os_error();
+         return if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+            Ok(())
+         } else {
+            Err(err)
+         };
       }
-      let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
-      // SAFETY: opened with SYNCHRONIZE above, and closed once.
-      unsafe {
-         WaitForSingleObject(process, millis);
-         CloseHandle(process);
+      let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
+      let result = wait_process(process, millis);
+      // SAFETY: OpenProcess returned this handle and we close it once.
+      unsafe { CloseHandle(process) };
+      result
+   }
+
+   /// Only one launcher may replace the files in this session at a time.
+   struct LaunchLock(Handle);
+
+   impl LaunchLock {
+      fn acquire() -> misstep::Result<Self> {
+         // SAFETY: default security and a NUL-terminated session-local name.
+         let mutex =
+            unsafe { CreateMutexW(ptr::null(), 0, wide(r"Local\SunbirdLauncher").as_ptr()) };
+         check(!mutex.is_null())?;
+         // SAFETY: the mutex remains open until the wait completes.
+         match unsafe { WaitForSingleObject(mutex, 30_000) } {
+            // WAIT_ABANDONED also grants ownership.
+            0 | 0x80 => Ok(Self(mutex)),
+            status => {
+               let err = io::Error::last_os_error();
+               // SAFETY: the wait did not take ownership.
+               unsafe { CloseHandle(mutex) };
+               if status == WAIT_TIMEOUT {
+                  misstep::bail!(
+                     "Another Sunbird launch is still running. Try again after it finishes."
+                  );
+               }
+               Err(err.into())
+            },
+         }
+      }
+   }
+
+   impl Drop for LaunchLock {
+      fn drop(&mut self) {
+         // SAFETY: the launcher holds this mutex on the acquiring thread.
+         unsafe {
+            ReleaseMutex(self.0);
+            CloseHandle(self.0);
+         }
       }
    }
 
@@ -535,48 +582,70 @@ mod windows {
       }
    }
 
-   /// `--channel <name>`, which comes before the other arguments.
-   fn channel_arg(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-   ) -> misstep::Result<Option<Channel>> {
-      if args.next_if(|arg| arg == "--channel").is_none() {
-         return Ok(None);
+   #[derive(Default)]
+   struct LaunchArgs {
+      pid:             Option<u32>,
+      channel:         Option<Channel>,
+      app:             Option<PathBuf>,
+      dll:             Option<OsString>,
+      no_runtime:      bool,
+      uninstall:       bool,
+      install_discord: bool,
+      forwarded:       Vec<OsString>,
+   }
+
+   /// The first Discord argument or `--` ends the launcher's options.
+   fn parse_args(mut args: impl Iterator<Item = OsString>) -> misstep::Result<LaunchArgs> {
+      let mut launch = LaunchArgs::default();
+      while let Some(arg) = args.next() {
+         match arg.to_str() {
+            Some("--") => break,
+            Some("--wait-pid") => {
+               let pid = args
+                  .next()
+                  .and_then(|s| s.to_str()?.parse().ok())
+                  .filter(|&pid| pid != 0)
+                  .context("--wait-pid needs a process id")?;
+               launch.pid = Some(pid);
+            },
+            Some("--channel") => {
+               let name = args
+                  .next()
+                  .context("--channel needs stable or prerelease")?;
+               launch.channel = Some(
+                  Channel::parse(&name.to_string_lossy())
+                     .context("Use stable or prerelease for --channel.")?,
+               );
+            },
+            Some("--discord") => {
+               let dir = args
+                  .next()
+                  .filter(|dir| !dir.is_empty())
+                  .context("--discord needs the folder Discord Phoenix is installed in")?;
+               // A restart runs from Discord's folder.
+               launch.app = Some(std::path::absolute(dir)?);
+            },
+            Some("--uninstall") => launch.uninstall = true,
+            Some("--install-discord") => launch.install_discord = true,
+            Some("--no-runtime" | "--gate-only") => launch.no_runtime = true,
+            _ if launch.dll.is_none()
+               && Path::new(&arg)
+                  .extension()
+                  .is_some_and(|ext| ext.eq_ignore_ascii_case("dll")) =>
+            {
+               launch.dll = Some(arg);
+            },
+            _ => {
+               launch.forwarded.push(arg);
+               break;
+            },
+         }
       }
-      let name = args
-         .next()
-         .context("--channel needs stable or prerelease")?;
-      named_channel(&name.to_string_lossy()).map(Some)
-   }
-
-   /// `--discord <dir>`, which comes after `--channel`.
-   fn discord_arg(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-   ) -> misstep::Result<Option<PathBuf>> {
-      if args.next_if(|arg| arg == "--discord").is_none() {
-         return Ok(None);
+      launch.forwarded.extend(args);
+      if launch.uninstall && launch.install_discord {
+         misstep::bail!("Choose either --uninstall or --install-discord.");
       }
-      let dir = args
-         .next()
-         .filter(|dir| !dir.is_empty())
-         .context("--discord needs the folder Discord Phoenix is installed in")?;
-      // Discord runs from its own folder. Keep the install path valid there
-      // on restart and in discord.txt when opened through a shortcut.
-      Ok(Some(std::path::absolute(dir)?))
-   }
-
-   /// Whether `args` hand the launcher a DLL: a dev run, which installs
-   /// nothing, so it starts the saved Discord like the installed launcher.
-   fn dev_run(args: &[OsString]) -> bool {
-      args
-         .iter()
-         .take_while(|arg| *arg != "--")
-         .any(|arg| is_dll(arg))
-   }
-
-   fn is_dll(arg: &OsStr) -> bool {
-      Path::new(arg)
-         .extension()
-         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+      Ok(launch)
    }
 
    /// Where the launcher saves the Discord install it starts.
@@ -1063,23 +1132,6 @@ mod windows {
       (self_updated, channel)
    }
 
-   /// The channel `--channel`, or else `var`, asks for, if any.
-   fn asked_channel(
-      args: &mut std::iter::Peekable<impl Iterator<Item = OsString>>,
-      var: Option<&str>,
-   ) -> misstep::Result<Option<Channel>> {
-      if let Some(channel) = channel_arg(args)? {
-         return Ok(Some(channel));
-      }
-      var.map(named_channel).transpose()
-   }
-
-   fn named_channel(name: &str) -> misstep::Result<Channel> {
-      Channel::parse(name).with_context(|| {
-         format!("There is no Sunbird channel named {name:?}. Use stable or prerelease.")
-      })
-   }
-
    /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
    /// settings write (`crates/runtime-desktop/src/config.rs`).
    fn conf_path(local: &Path, app: &Path) -> PathBuf {
@@ -1140,41 +1192,30 @@ mod windows {
          .context("Windows didn't say where your AppData folder is (LOCALAPPDATA is unset).")?;
       let home = local.join("Sunbird");
       let (self_updated, channel_var) = take_env();
-      let mut args = env::args_os().skip(1).peekable();
-      if let Some(pid) = wait_pid(&mut args)? {
-         wait_for_exit(pid, Duration::from_secs(15));
+      let launch_args = parse_args(env::args_os().skip(1))?;
+      if let Some(pid) = launch_args.pid {
+         wait_for_exit(pid, Duration::from_secs(15))
+            .context("Sunbird couldn't wait for Discord to close. Quit Discord and try again.")?;
       }
-      let asked = asked_channel(&mut args, channel_var.as_deref())?;
-      let asked_app = discord_arg(&mut args)?;
-      if args.peek().is_some_and(|arg| arg == "--uninstall") {
-         uninstall(&local, &home, asked_app.as_deref());
-         return Ok(());
+      let _lock = LaunchLock::acquire()?;
+      let asked = launch_args
+         .channel
+         .or_else(|| channel_var.as_deref().and_then(Channel::parse));
+      if launch_args.uninstall {
+         return uninstall(&local, &home, launch_args.app.as_deref());
       }
-      if args.peek().is_some_and(|arg| arg == "--install-discord") {
+      if launch_args.install_discord {
          return reinstall_discord(&local, &home, asked);
       }
-      let args: Vec<OsString> = args.collect();
+      let explicit = launch_args.dll;
+      let args = launch_args.forwarded;
+      let no_runtime = launch_args.no_runtime;
       let installing =
-         !dev_run(&args) && !same_file(&env::current_exe()?, &home.join("sunbird.exe"));
-      let mut args = args.into_iter().peekable();
-      let Some(app) = discord_app(&local, &home, asked_app, installing, asked)? else {
+         explicit.is_none() && !same_file(&env::current_exe()?, &home.join("sunbird.exe"));
+      let Some(app) = discord_app(&local, &home, launch_args.app, installing, asked)? else {
          return Ok(());
       };
-      let mut no_runtime = false;
-      while args
-         .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
-         .is_some()
-      {
-         no_runtime = true;
-      }
       let exe = phoenix_exe(&app)?;
-      let explicit = args.next_if(|arg| is_dll(arg));
-      while args
-         .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
-         .is_some()
-      {
-         no_runtime = true;
-      }
       let launcher = if explicit.is_some() {
          env::current_exe()?
       } else {
@@ -1190,8 +1231,6 @@ mod windows {
       let dll = dll
          .canonicalize()
          .context("Sunbird couldn't find its phoenix.dll. Open Sunbird again to download it.")?;
-      args.next_if(|arg| arg == "--");
-      let args: Vec<OsString> = args.collect();
 
       // A second Discord hands off to the running one and exits, so Sunbird
       // would never run in the Discord the user sees.
@@ -1435,6 +1474,8 @@ mod windows {
          env::set_var("SUNBIRD_RESTART_ARGS", OsString::from_wide(&restart_args));
          if no_runtime {
             env::set_var("SUNBIRD_GATE_ONLY", "1");
+         } else {
+            env::remove_var("SUNBIRD_GATE_ONLY");
          }
       }
    }
@@ -1479,20 +1520,20 @@ mod windows {
          ) != 0
       })?;
 
-      let queued = queue_load(&info, &wide(dll));
-      if queued.is_err() {
-         // SAFETY: `info.process` is the suspended child created above.
-         unsafe { TerminateProcess(info.process, 1) };
-      } else {
+      let started = queue_load(&info, &wide(dll)).and_then(|()| {
          // SAFETY: `info.thread` is the child's suspended main thread.
-         unsafe { ResumeThread(info.thread) };
-      }
+         check(unsafe { ResumeThread(info.thread) } != u32::MAX)
+      });
+      let cleanup = started.is_err().then(|| stop_process(info.process, 1));
       // SAFETY: both handles came from CreateProcessW and are closed once.
       unsafe {
          CloseHandle(info.thread);
          CloseHandle(info.process);
       }
-      queued?;
+      if let (Err(start), Some(Err(stop))) = (&started, cleanup) {
+         misstep::bail!("Starting Discord failed ({start}) and it couldn't be closed ({stop}).");
+      }
+      started?;
       println!(
          "started Discord (pid {}) with {}",
          info.process_id,
@@ -1558,13 +1599,21 @@ mod windows {
       fs::create_dir_all(home)?;
       let launcher = home.join("sunbird.exe");
       // What the last self-update moved aside, once that launcher exited.
-      let _ = fs::remove_file(home.join("sunbird.exe.old"));
+      if launcher.is_file() {
+         let _ = fs::remove_file(home.join("sunbird.exe.old"));
+      }
       let me = env::current_exe()?;
       let copied = !same_file(&me, &launcher);
       if copied {
-         fs::copy(&me, &launcher).with_context(|| {
-            format!("Sunbird couldn't install itself into {}.", home.display())
-         })?;
+         let fresh = home.join("sunbird.exe.new");
+         let installed = fs::copy(&me, &fresh).and_then(|_| replace(&launcher, &fresh));
+         if let Err(err) = installed {
+            let _ = fs::remove_file(&fresh);
+            misstep::bail!(
+               "Sunbird couldn't install itself into {}: {err}",
+               home.display()
+            );
+         }
          // Missing shortcuts never stop Discord from starting, and a shortcut
          // the user deleted stays deleted until they run the installer again.
          let _ = crate::shortcuts::sync(app, &launcher, false);
@@ -1739,20 +1788,6 @@ mod windows {
       bytes.starts_with(b"MZ") && crc32fast::hash(bytes) == expected
    }
 
-   /// The CRC-32 `version.json` lists for `file`, in `launcher_crcs` or
-   /// `loader_crcs`.
-   fn listed_crc(manifest: &str, file: &str) -> Option<u32> {
-      let key = format!("\"{file}\"");
-      let rest = manifest[manifest.find(&key)? + key.len()..]
-         .trim_start()
-         .strip_prefix(':')?
-         .trim_start();
-      let end = rest
-         .find(|c: char| !c.is_ascii_digit())
-         .unwrap_or(rest.len());
-      rest[..end].parse().ok()
-   }
-
    /// Puts `fresh` in place of `dest`. Windows lets a running launcher or a
    /// mapped DLL be renamed but not overwritten, so `dest` moves aside to
    /// `.old`, and back when `fresh` can't take its place.
@@ -1760,14 +1795,12 @@ mod windows {
       let mut old = dest.as_os_str().to_owned();
       old.push(".old");
       let old = PathBuf::from(old);
-      let _ = fs::remove_file(&old);
-      let moved = dest.is_file();
-      if moved {
+      if dest.is_file() {
          fs::rename(dest, &old)?;
       }
       if let Err(err) = fs::rename(fresh, dest) {
-         if moved {
-            let _ = fs::rename(&old, dest);
+         if old.is_file() && !dest.try_exists()? {
+            fs::rename(&old, dest)?;
          }
          return Err(err);
       }
@@ -1783,11 +1816,18 @@ mod windows {
    }
 
    fn auto_update_in(conf: &str) -> bool {
-      !conf.lines().any(|line| {
-         line
-            .split_once('=')
-            .is_some_and(|(key, value)| key.trim() == "auto_update" && value.trim() == "false")
-      })
+      conf
+         .lines()
+         .rev()
+         .find_map(|line| {
+            let (key, value) = line.split_once('=')?;
+            if key.trim() == "auto_update" {
+               value.trim().parse().ok()
+            } else {
+               None
+            }
+         })
+         .unwrap_or(true)
    }
 
    fn same_file(a: &Path, b: &Path) -> bool {
@@ -1913,44 +1953,81 @@ mod windows {
             .any(|window| window == b"phoenix-version:")
    }
 
-   /// `"loader": "<version>"` from `version.json`.
-   fn loader_version(manifest: &str) -> Option<&str> {
-      let rest = &manifest[manifest.find("\"loader\"")? + 8..];
-      let rest = &rest[rest.find('"')? + 1..];
-      rest.get(..rest.find('"')?)
-   }
-
    /// Removes the shortcuts and `home`. Files a running Discord or launcher
    /// still holds stay until they exit, and the user is told so. Discord's
    /// shortcuts go back to the install `asked` names, else the saved one,
    /// else the official installer's.
-   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>) {
+   fn uninstall(local: &Path, home: &Path, asked: Option<&Path>) -> misstep::Result<()> {
       /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
       const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
       let app = asked
          .and_then(crate::discord::app_in)
          .or_else(|| saved_app(home))
          .unwrap_or_else(|| default_app(local));
-      let _ = crate::shortcuts::sync(&app, &home.join("sunbird.exe"), true);
-      // SAFETY: both strings are NUL-terminated and outlive the call. A
-      // value that isn't there is not an error worth reporting.
-      unsafe {
+      let launcher = home.join("sunbird.exe");
+      let mut failures = Vec::new();
+      if let Err(err) = crate::shortcuts::sync(&app, &launcher, true) {
+         failures.push(format!("Shortcuts: {err:#}"));
+      }
+      // SAFETY: both strings are NUL-terminated and outlive the call.
+      let deleted = unsafe {
          RegDeleteKeyValueW(
             HKEY_CURRENT_USER,
             wide(r"Software\Microsoft\Windows\CurrentVersion\Run").as_ptr(),
             wide("Sunbird").as_ptr(),
+         )
+      };
+      if deleted != 0 && deleted != 2 {
+         failures.push(format!(
+            "Startup entry: {}",
+            io::Error::from_raw_os_error(deleted)
+         ));
+      }
+      let running = env::current_exe().is_ok_and(|me| same_file(&me, &launcher));
+      let removed = if running {
+         remove_except_launcher(home)
+      } else {
+         fs::remove_dir_all(home).or_else(|err| {
+            if err.kind() == io::ErrorKind::NotFound {
+               Ok(())
+            } else {
+               Err(err)
+            }
+         })
+      };
+      if let Err(err) = removed {
+         failures.push(format!("{}: {err}", home.display()));
+      }
+      if !failures.is_empty() {
+         misstep::bail!(
+            "Sunbird couldn't finish uninstalling. Quit Discord and try again.\n\n{}",
+            failures.join("\n")
          );
       }
-      match fs::remove_dir_all(home) {
-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            alert(&format!(
-               "The shortcuts are removed, but {} could not be deleted ({err}). Quit Discord and \
-                delete it.",
-               home.display()
-            ));
-         },
-         _ => inform("Sunbird is uninstalled. Discord itself was not changed."),
+      if running {
+         inform(&format!(
+            "Windows keeps the running launcher open. Delete {} after closing Sunbird.",
+            home.display()
+         ));
+      } else {
+         inform("Sunbird is uninstalled. Discord itself was not changed.");
       }
+      Ok(())
+   }
+
+   fn remove_except_launcher(home: &Path) -> io::Result<()> {
+      for entry in fs::read_dir(home)? {
+         let entry = entry?;
+         if entry.file_name().eq_ignore_ascii_case("sunbird.exe") {
+            continue;
+         }
+         if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+         } else {
+            fs::remove_file(entry.path())?;
+         }
+      }
+      Ok(())
    }
 
    #[cfg(test)]
@@ -1987,6 +2064,14 @@ mod windows {
                          \"phoenix-windows-x86_64.dll\": 169525743\n  },\n  \
                          \"launcher_crcs\": {\n    \"sunbird-linux.sh\": 7,\n    \
                          \"sunbird-windows-x86_64.exe\": 3735928559\n  },\n  \"plugins\": {}\n}";
+         let nested = r#"{
+            "metadata":{"loader":"wrong","loader_crcs":{"phoenix-windows-x86_64.dll":1}},
+            "label":"loader_crcs","loader":"right",
+            "loader_crcs":{"nested":{"phoenix-windows-x86_64.dll":3},"phoenix-windows-x86_64.dll":2}
+         }"#;
+         assert_eq!(super::loader_version(nested), Some("right"));
+         assert_eq!(super::listed_crc(nested, DLL), Some(2));
+         assert_eq!(super::listed_crc(&nested.replace(":2", ":0"), DLL), None);
          assert_eq!(super::listed_crc(manifest, EXE), Some(0xDEAD_BEEF));
          assert_eq!(super::listed_crc(manifest, DLL), Some(169_525_743));
          assert_eq!(super::listed_crc("{\"loader\": \"1\"}", DLL), None);
@@ -2076,6 +2161,10 @@ mod windows {
          // Without a fresh file it fails, and the current one goes back.
          assert!(super::replace(&dest, &fresh).is_err());
          assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
+         // The previous launch stopped after moving the original aside.
+         std::fs::rename(&dest, dir.join("sunbird.exe.old")).unwrap();
+         assert!(super::replace(&dest, &fresh).is_err());
+         assert_eq!(std::fs::read_to_string(&dest).unwrap(), "new");
          std::fs::remove_dir_all(&dir).unwrap();
       }
 
@@ -2111,6 +2200,12 @@ mod windows {
       #[test]
       fn reads_auto_update_from_launcher_conf() {
          assert!(super::auto_update_in(""));
+         assert!(super::auto_update_in(
+            "auto_update=false\nauto_update=true\nauto_update=?"
+         ));
+         assert!(!super::auto_update_in(
+            "auto_update=true\nauto_update=false\nauto_update=?"
+         ));
          assert!(super::auto_update_in("onboarded=true\nauto_update=true\n"));
          assert!(!super::auto_update_in(
             "onboarded=true\nauto_start=true\nauto_update=false\n"
@@ -2145,38 +2240,53 @@ mod windows {
             Channel::of_version("2026.12.07.1200-abc1234"),
             Channel::Stable
          );
-         let args = |list: &[&str]| {
-            list
-               .iter()
-               .map(std::ffi::OsString::from)
-               .collect::<Vec<_>>()
-               .into_iter()
-               .peekable()
-         };
-         let mut given = args(&["--channel", "prerelease", "--uninstall"]);
-         assert_eq!(
-            super::channel_arg(&mut given).unwrap(),
-            Some(Channel::Prerelease)
-         );
-         assert_eq!(given.next().as_deref(), Some("--uninstall".as_ref()));
-         assert_eq!(super::channel_arg(&mut args(&["--", "x"])).unwrap(), None);
-         assert!(super::channel_arg(&mut args(&["--channel", "beta"])).is_err());
-         assert!(super::channel_arg(&mut args(&["--channel"])).is_err());
+      }
 
-         let mut given = args(&["--discord", "C:\\Canary", "--", "x"]);
+      #[test]
+      fn takes_launcher_options_in_any_order_before_discord_arguments() {
+         use super::Channel;
+
+         let parse = |list: &[&str]| super::parse_args(list.iter().map(std::ffi::OsString::from));
+         let args = parse(&[
+            "dev.dll",
+            "--discord",
+            r".\Discord Canary",
+            "--no-runtime",
+            "--wait-pid",
+            "4242",
+            "--channel",
+            "prerelease",
+            "--",
+            "--uninstall",
+            "x.dll",
+         ])
+         .unwrap();
+         assert_eq!(args.dll.as_deref(), Some("dev.dll".as_ref()));
+         assert_eq!(args.pid, Some(4242));
+         assert_eq!(args.channel, Some(Channel::Prerelease));
          assert_eq!(
-            super::discord_arg(&mut given).unwrap(),
-            Some("C:\\Canary".into())
-         );
-         assert_eq!(given.next().as_deref(), Some("--".as_ref()));
-         let mut relative = args(&["--discord", r".\Discord Canary"]);
-         assert_eq!(
-            super::discord_arg(&mut relative).unwrap(),
+            args.app,
             Some(std::env::current_dir().unwrap().join("Discord Canary"))
          );
-         assert_eq!(super::discord_arg(&mut args(&["x.dll"])).unwrap(), None);
-         assert!(super::discord_arg(&mut args(&["--discord"])).is_err());
-         assert!(super::discord_arg(&mut args(&["--discord", ""])).is_err());
+         assert!(args.no_runtime);
+         assert!(!args.uninstall);
+         assert_eq!(args.forwarded, ["--uninstall", "x.dll"]);
+         assert!(
+            parse(&["--uninstall", "--discord", r"C:\Canary"])
+               .unwrap()
+               .uninstall
+         );
+         assert_eq!(parse(&["--url", "--channel"]).unwrap().forwarded, [
+            "--url",
+            "--channel"
+         ]);
+         for flag in ["--wait-pid", "--channel", "--discord"] {
+            assert!(parse(&[flag]).is_err());
+            assert!(parse(&[flag, ""]).is_err());
+         }
+         assert!(parse(&["--wait-pid", "nope"]).is_err());
+         assert!(parse(&["--channel", "beta"]).is_err());
+         assert!(parse(&["--uninstall", "--install-discord"]).is_err());
       }
 
       #[test]
@@ -2211,21 +2321,19 @@ mod windows {
       }
 
       #[test]
-      fn takes_a_wait_pid() {
-         let args = |list: &[&str]| {
-            list
-               .iter()
-               .map(std::ffi::OsString::from)
-               .collect::<Vec<_>>()
-               .into_iter()
-               .peekable()
-         };
-         let mut given = args(&["--wait-pid", "4242", "--uninstall"]);
-         assert_eq!(super::wait_pid(&mut given).unwrap(), Some(4242));
-         assert_eq!(given.next().as_deref(), Some("--uninstall".as_ref()));
-         assert_eq!(super::wait_pid(&mut args(&["--", "x"])).unwrap(), None);
-         assert!(super::wait_pid(&mut args(&["--wait-pid", "nope"])).is_err());
-         assert!(super::wait_pid(&mut args(&["--wait-pid"])).is_err());
+      fn uninstall_leaves_only_the_running_launcher() {
+         use std::fs;
+
+         let home = std::env::temp_dir().join(format!("sunbird-uninstall-{}", std::process::id()));
+         assert!(super::remove_except_launcher(&home).is_err());
+         fs::create_dir_all(home.join("discord")).unwrap();
+         fs::write(home.join("discord/update"), "").unwrap();
+         fs::write(home.join("sunbird.exe"), "").unwrap();
+         fs::write(home.join("phoenix.dll"), "").unwrap();
+         super::remove_except_launcher(&home).unwrap();
+         assert!(home.join("sunbird.exe").is_file());
+         assert_eq!(fs::read_dir(&home).unwrap().count(), 1);
+         fs::remove_dir_all(home).unwrap();
       }
 
       #[test]
@@ -2265,13 +2373,15 @@ mod windows {
       #[test]
       fn waits_for_a_process_to_exit() {
          let started = std::time::Instant::now();
-         super::wait_for_exit(u32::MAX, std::time::Duration::from_secs(15));
+         super::wait_for_exit(u32::MAX, std::time::Duration::from_secs(15)).unwrap();
          assert!(started.elapsed() < std::time::Duration::from_secs(1));
          let mut child = std::process::Command::new("cmd")
             .args(["/c", "ping -n 2 127.0.0.1 >nul"])
             .spawn()
             .unwrap();
-         super::wait_for_exit(child.id(), std::time::Duration::from_secs(15));
+         let err = super::wait_for_exit(std::process::id(), std::time::Duration::ZERO).unwrap_err();
+         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+         super::wait_for_exit(child.id(), std::time::Duration::from_secs(15)).unwrap();
          assert!(child.try_wait().unwrap().is_some());
       }
 

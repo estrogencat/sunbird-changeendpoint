@@ -24,7 +24,7 @@ use serde::{
 use serde_json::Value;
 
 /// How many parameters a theme may give, and options a select may have.
-pub const MAX_PARAMS: usize = 16;
+pub const MAX_PARAMS: usize = 64;
 pub const MAX_OPTIONS: usize = 16;
 /// How long a name may be.
 const MAX_NAME: usize = 32;

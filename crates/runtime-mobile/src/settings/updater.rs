@@ -3,6 +3,12 @@
 //! each with its own bar as on the site's patcher, and the failure or the
 //! hand-off to Android's installer.
 
+use std::sync::{
+   Mutex,
+   PoisonError,
+};
+
+use phoenix_runtime::update::android;
 use phoenix_ui_mobile::{
    Prop,
    ViewKind,
@@ -18,6 +24,7 @@ use crate::{
       State,
    },
    settings::{
+      Field,
       ICON_RELOAD,
       Press,
       cards::{
@@ -32,7 +39,12 @@ use crate::{
          label,
          line,
          node,
+         pill,
          row,
+      },
+      rows::{
+         InputKind,
+         text_field,
       },
       theme::{
          Color,
@@ -43,19 +55,76 @@ use crate::{
    },
 };
 
+static VERSIONS: Mutex<Option<Result<android::Index, String>>> = Mutex::new(None);
+
+pub fn fetch_versions() {
+   *VERSIONS.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   std::thread::spawn(|| {
+      let result = android::latest();
+      *VERSIONS.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+      phoenix_runtime::refresh_settings();
+   });
+}
+
+fn picker() -> Tree {
+   let mut kids = vec![
+      label("Choose a Discord version", 16.0, 700, Color::Text.argb()),
+      line(
+         "Builds outside your channel's verified version can crash Discord. Android may refuse to \
+          install an older version over this one.",
+         Color::Warn.argb(),
+      ),
+   ];
+   match &*VERSIONS.lock().unwrap_or_else(PoisonError::into_inner) {
+      None => kids.push(line("Loading versions...", Color::Muted.argb())),
+      Some(Err(error)) => kids.push(line(error, Color::Error.argb())),
+      Some(Ok(index)) => {
+         for (channel, &code) in &index.latest {
+            kids.push(row(8.0, vec![
+               grow(label(
+                  &format!("{channel} · {code}"),
+                  15.0,
+                  600,
+                  Color::Text.argb(),
+               )),
+               pill("Install", Press::InstallDiscord(code)),
+            ]));
+         }
+      },
+   }
+   kids.push(text_field(
+      Field::DiscordVersion,
+      None,
+      "Android version code",
+      "",
+      InputKind::Number,
+   ));
+   kids.push(button(
+      "Install by version code",
+      Press::Submit(Field::DiscordVersion),
+   ));
+   card(kids)
+}
+
 pub fn sections() -> Vec<Tree> {
    let installed = discord_update::installed_name();
-   let card = match discord_update::state() {
+   let state = discord_update::state();
+   let choose = phoenix_runtime::developer_mode() && !matches!(state, State::Running(..));
+   let card = match state {
       State::Current => {
          card(vec![heading(
             badge(Role::Positive.argb(), 0xFFFF_FFFF, 52.0, "\u{2713}"),
-            "Discord is up to date",
-            &installed,
+            if choose {
+               "Installed Discord"
+            } else {
+               "Discord is up to date"
+            },
+            installed,
             None,
          )])
       },
-      State::Available(build) => offer(&build, &installed),
-      State::Running(build, progress) => running(&build, &progress, &installed),
+      State::Available(build) => offer(&build, installed),
+      State::Running(build, progress) => running(&build, &progress, installed),
       State::Failed {
          build,
          error,
@@ -83,15 +152,24 @@ pub fn sections() -> Vec<Tree> {
                None,
             ),
             line(
-               "Android's installer has the update. Tap Update there, and Discord restarts on the \
-                new version.",
+               if discord_update::downgrade(&build) {
+                  "Android may refuse this downgrade. If installation fails, choose a version at \
+                   least as new as the one installed."
+               } else {
+                  "Android's installer has the update. Tap Update there, and Discord restarts on \
+                   the new version."
+               },
                Color::Muted.argb(),
             ),
             button("Open the installer", Press::StartDiscordUpdate),
          ])
       },
    };
-   vec![card]
+   let mut sections = vec![card];
+   if choose {
+      sections.push(picker());
+   }
+   sections
 }
 
 fn offer(build: &Build, installed: &str) -> Tree {

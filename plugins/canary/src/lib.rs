@@ -3,7 +3,7 @@
 //!
 //! `plugin-harness probe <host:port> canary` reads those lines off a running
 //! client, so a place whose hook no longer lands on a Discord build shows up
-//! by name. It draws nothing itself, and its buttons do nothing.
+//! by name. Only the optional click probe draws anything.
 
 use std::cell::RefCell;
 
@@ -34,15 +34,21 @@ use sunbird::plugin::{
       Button,
       ButtonStyle,
       Choice,
+      ClickSpot,
       Component,
       Decorator,
       MessageAction,
       Mounted,
       Node,
+      Piece,
       Rendered,
       add_message_action,
+      add_message_click,
+      clicked_decoration,
+      clicked_on,
       decorate,
       mount,
+      toast,
    },
 };
 use sunbird_sdk::{
@@ -59,7 +65,7 @@ const SLOTS: [Slot; 5] = [
    Slot::GifPicker,
 ];
 
-const DECORATIONS: [Decoration; 10] = [
+const DECORATIONS: [Decoration; 11] = [
    Decoration::MessageContent,
    Decoration::MessageContentMarkup,
    Decoration::MessageHeader,
@@ -70,6 +76,7 @@ const DECORATIONS: [Decoration; 10] = [
    Decoration::ChannelEnd,
    Decoration::ServerTooltip,
    Decoration::ComposerCount,
+   Decoration::TimeoutTooltip,
 ];
 
 /// Tags below this are an index into [`DECORATIONS`], and from it on into
@@ -77,8 +84,19 @@ const DECORATIONS: [Decoration; 10] = [
 const BUTTONS: u32 = 100;
 const GATEWAY: u32 = 200;
 
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "clicks",
+      title = "Click probe label (empty disables it at startup)",
+      default = ""
+   )]
+   clicks: String,
+}
+
 #[derive(Default)]
 struct Held {
+   clicks:      Option<Mounted>,
    _buttons:    Vec<(Node, Mounted)>,
    _decorators: Vec<Decorator>,
    _action:     Option<Action>,
@@ -137,9 +155,10 @@ fn button(at: usize, slot: Slot) -> Result<(Node, Mounted), String> {
 struct Canary;
 
 #[sunbird_sdk::plugin(
+   settings: Options,
    grants: [gateway],
    description: "Reports which plugin surfaces this Discord build still has, for Sunbird's own checks",
-   version: "0.1.0",
+   version: "0.2.0",
    author: "amaanq",
    enabled: false,
    unlisted: true,
@@ -153,6 +172,9 @@ impl Plugin for Canary {
 
       say(format!("start {client} {}", now()));
       let mut held = Held::default();
+      if !Options::load().clicks.is_empty() {
+         held.clicks = Some(add_message_click(300).map_err(|err| err.name().to_owned())?);
+      }
       for (at, slot) in SLOTS.into_iter().enumerate() {
          held._buttons.extend(asked(slot.name(), button(at, slot)));
       }
@@ -210,8 +232,44 @@ impl Plugin for Canary {
    fn render(tag: u32, _id: u64) -> Option<Rendered> {
       if let Some(decoration) = DECORATIONS.get(tag as usize) {
          say(format!("drew {}", decoration.name()));
+         if HELD.with_borrow(|held| held.clicks.is_some())
+            && matches!(
+               decoration,
+               Decoration::MessageContent | Decoration::MessageContentMarkup
+            )
+         {
+            if clicked_on() != ClickSpot::Message || clicked_decoration().is_some() {
+               toast("click leaked into render");
+            }
+            let pieces = (0..3)
+               .map(|piece| {
+                  Piece {
+                     text:  if *decoration == Decoration::MessageContentMarkup && piece == 0 {
+                        String::new()
+                     } else {
+                        format!("{} {piece}", decoration.name())
+                     },
+                     color: None,
+                     icons: Vec::new(),
+                  }
+               })
+               .collect();
+            return Some(Rendered { pieces, tint: None });
+         }
       }
       None
+   }
+
+   fn message_clicked(_tag: u32, _message: &Message) -> bool {
+      let label = Options::load().clicks;
+      match (clicked_on(), clicked_decoration()) {
+         (ClickSpot::Decoration, Some(hit)) => {
+            toast(&format!("{label} {}:{}", hit.decorator, hit.piece))
+         },
+         (ClickSpot::Message, None) => toast(&format!("{label} message")),
+         _ => toast("inconsistent click"),
+      }
+      true
    }
 
    async fn message_action(_tag: u32, _child: Option<u32>, _message: &Message) {

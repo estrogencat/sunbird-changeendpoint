@@ -125,6 +125,7 @@ use phoenix_sigs::{
          self,
          MarkRead,
          MessageMenu,
+         SearchResultMenu,
          SubmenuLayout,
          TargetMenus,
       },
@@ -331,6 +332,13 @@ pub static SERVER_DROPDOWN: Locator<menu::ServerDropdown> =
          .ok_or("the server menu is made of message menu items")?;
       menu::server_dropdown(ix, items.new)
    });
+pub static SEARCH_RESULT_MENU: Locator<SearchResultMenu> =
+   Locator::new("menu::search_result_menu", |ix| {
+      // The `MenuItem` stride and `Message::channel_id` come from the message
+      // menu, which is located and cached already.
+      let message = MESSAGE_CONTEXT_MENU.get(ix)?;
+      menu::search_result_menu(ix, message.layout.size, message.message_channel_offset)
+   });
 pub static DM_ROW: Locator<DmRow> = Locator::new("rows::dm_row", |ix| rows::dm_row(ix));
 #[cfg(x86_desktop)]
 pub static PROFILE_NAME: Locator<ProfileName> = Locator::new("profiles::profile_name", |ix| {
@@ -533,6 +541,11 @@ pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
 pub static HEADER: Locator<locate::header::MessageHeader> =
    Locator::new("header::message_header", |ix| locate::header::message_header(ix));
+#[cfg(x86_desktop)]
+pub static TIMEOUT_ICON: Locator<locate::header::TimeoutIcon> =
+   Locator::new("header::timeout_icon", |ix| {
+      locate::header::timeout_icon(ix)
+   });
 /// Read before the arm64 header hooks rewrite `child_node` and the producer.
 #[cfg(x86_desktop)]
 pub static MESSAGE_TOOLBAR: Locator<locate::message_toolbar::MessageToolbar> =
@@ -558,6 +571,10 @@ pub static NAME_STYLE: Locator<locate::header::NameStyle> =
    Locator::new("header::name_style", |ix| {
       locate::header::name_style(ix, &HEADER.get(ix)?)
    });
+#[cfg(x86_desktop)]
+pub static ZOOM: Locator<locate::header::Zoom> = Locator::new("header::zoom", |ix| {
+   locate::header::zoom(ix, NAME_STYLE.get(ix)?.scale)
+});
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
 pub static SCALE_FADE: Locator<ScaleFade> =
@@ -642,6 +659,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SERVER_MENU_OPENER,
       #[cfg(x86_desktop)]
       &SERVER_DROPDOWN,
+      &SEARCH_RESULT_MENU,
       &DM_ROW,
       #[cfg(x86_desktop)]
       &PROFILE_NAME,
@@ -716,6 +734,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &HEADER_TEXT,
       #[cfg(x86_desktop)]
       &NAME_STYLE,
+      #[cfg(x86_desktop)]
+      &TIMEOUT_ICON,
+      #[cfg(x86_desktop)]
+      &ZOOM,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
       &FOLDER_OPEN,

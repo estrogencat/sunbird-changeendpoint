@@ -1328,6 +1328,134 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
    only(behind, "the menu rows step")
 }
 
+/// On Windows 2.0.101989 the user menu's named builder returns a list of
+/// row kinds. Its caller passes the same user id through and both its short
+/// and full menus end in the same conversion from `Vec<MenuItem>`.
+#[cfg(desktop_locators)]
+fn wrapped_user_menu(ix: &Index<'_>, kinds: usize, item_size: usize) -> Found<TargetMenu> {
+   let parent = ix.func(kinds)?.callers().one("the user menu wrapper")?;
+   crate::locate::hookable(ix, parent.start)?;
+   crate::locate::passes_on(ix, &parent)?;
+   Abi::sret(&[Scalar]).check(ix, "user menu wrapper", parent.start)?;
+   let id = ix.isa.slot_arg(0).ok_or("no user id argument")?;
+   let out = ix.isa.sret();
+   let steps = parent.flat_steps();
+   let mut forwarded = Vec::new();
+   flow::follow(ix.isa, &steps, id, |step, holds| {
+      if step.op == Op::Call(kinds) && holds(id) {
+         forwarded.push(step.at);
+      }
+   });
+   let call = only(forwarded, "the forwarded user menu id")?;
+   let mut finish = Vec::new();
+   flow::follow(ix.isa, &steps, out, |step, holds| {
+      if let Op::Call(target) = step.op
+         && holds(out)
+      {
+         finish.push((step.at, target));
+      }
+   });
+   let [(before, rows), (after, other)] = finish[..] else {
+      return Err("expected two user menu return paths".to_owned());
+   };
+   if before >= call || after <= call || rows != other {
+      return Err("user menu return paths disagree".to_owned());
+   }
+   let func = ix.func(rows)?;
+   crate::locate::hookable(ix, rows)?;
+   crate::locate::passes_on(ix, &func)?;
+   Abi::sret(&[Ptr]).check(ix, "user menu rows", rows)?;
+   if !consumes_menu_items(ix, &func.head(MENU_HEAD), item_size) {
+      return Err("user menu does not consume the message menu's item type".to_owned());
+   }
+   Ok(TargetMenu {
+      build: parent.start,
+      rows,
+      id_arg: 0,
+      items: None,
+   })
+}
+
+/// The new rows step spills the vector argument, then reads its capacity,
+/// pointer and `len * size_of::<MenuItem>()` when building an owned iterator.
+#[cfg(desktop_locators)]
+fn consumes_menu_items(ix: &Index<'_>, steps: &[Step], item_size: usize) -> bool {
+   let Some(vec) = ix.isa.slot_arg(0) else {
+      return false;
+   };
+   let mut cap = false;
+   let mut ptr = false;
+   let mut stride = false;
+   let mut stores = false;
+   flow::follow(ix.isa, steps, vec, |step, holds| {
+      if let Op::Load {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+         && holds(base)
+      {
+         cap |= offset == 0;
+         ptr |= offset == 8;
+      }
+      stores |= super::selectable::accesses(ix, step)
+         .iter()
+         .any(|a| a.write && holds(a.base));
+      if matches!(
+         step.native,
+         crate::index::Native::X86(iced_x86::Mnemonic::Imul)
+      ) && let Some(insn) = crate::locate::rows::decode(ix, step)
+         && insn.op_count() == 3
+         && insn.op1_kind() == iced_x86::OpKind::Memory
+         && let Some((base, 0x10, 8)) = crate::locate::memory_operand(&insn)
+         && holds(base)
+         && insn.try_immediate(2).ok() == Some(item_size as u64)
+      {
+         stride = true;
+      }
+   });
+   cap && ptr && stride && !stores
+}
+
+#[cfg(desktop_locators)]
+#[test]
+fn user_rows_require_the_menu_vector_and_its_item_stride() {
+   use phoenix_hook::image::Format;
+
+   use crate::index::{
+      Isa,
+      op,
+      test_image::{
+         BASE,
+         image,
+      },
+   };
+
+   let matches = |cap, ptr, len, stride, change: &[u8]| {
+      let isa = Isa::X86_64 { win64: true };
+      let mut code = vec![
+         0x48, 0x89, 0x55, 0, // spill the vector
+         0x31, 0xD2, 0x48, 0x8B, 0x55, 0, // clear and reload it
+         0x48, 0x8B, 0x42, cap, // capacity
+         0x4C, 0x69, 0x42, len, 0x20, 2, 0, 0, // length times 0x220
+         0x4C, 0x8B, 0x4A, ptr, // pointer
+      ];
+      code.extend_from_slice(change);
+      let end = BASE + code.len();
+      let image = image(Format::Pe, code);
+      let ix = Index::new(&image, isa);
+      consumes_menu_items(&ix, &op::decode(&image, isa, BASE, end), stride)
+   };
+   assert!(matches(0, 8, 16, 0x220, &[]));
+   assert!(!matches(8, 8, 16, 0x220, &[]));
+   assert!(!matches(0, 0, 16, 0x220, &[]));
+   assert!(!matches(0, 8, 8, 0x220, &[]));
+   assert!(!matches(0, 8, 16, 0x228, &[]));
+   assert!(!matches(0, 8, 16, 0x220, &[0x48, 0x89, 0x42, 0x10]));
+   assert!(!matches(0, 8, 16, 0x220, &[0x48, 0x83, 0x42, 0x10, 1]));
+}
+
 /// The menus on a person, a channel and a server.
 ///
 /// One builder covers every place a person is right clicked (the member list,
@@ -1353,7 +1481,17 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
                items: None,
             })
          },
-         Err(err) => item_menu(ix, build).map_err(|other| format!("{what} menu: {err}; {other}")),
+         Err(err) => {
+            item_menu(ix, build)
+               .or_else(|other| {
+                  if what == "user" && matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
+                     wrapped_user_menu(ix, build, item_size)
+                  } else {
+                     Err(other)
+                  }
+               })
+               .map_err(|other| format!("{what} menu: {err}; {other}"))
+         },
       }
    };
    let guild = menu("server", &[
@@ -2051,6 +2189,110 @@ fn row_handler(ix: &Index<'_>, boxing: usize) -> Option<usize> {
       level = next;
    }
    None
+}
+
+/// The menu a message search result opens: Discord's own short one (Pin,
+/// Mark Unread, Copy Message Link, Delete), built on the result's message.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct SearchResultMenu {
+   /// `fn(sret, &Message, ..) -> Vec<MenuItem>`, the message in the first
+   /// argument after the return slot.
+   pub build:             usize,
+   /// `Message::id`, next to the `Message::channel_id` the message menu
+   /// located.
+   pub message_id_offset: usize,
+}
+
+/// Callers the search result menu builder may have, so a shared helper is
+/// never hooked.
+#[cfg(desktop_locators)]
+const SEARCH_CALLERS: std::ops::RangeInclusive<usize> = 1..=2;
+
+/// Steps of the search result menu's head that reach its message's ids.
+#[cfg(desktop_locators)]
+const SEARCH_HEAD: usize = 160;
+
+/// [`SearchResultMenu`], from the one function that panics in
+/// `nav/menus/message_search.rs` and loads the Mark Unread and Copy Message
+/// Link label keys.
+///
+/// - Its rows go through a push copying `item_size` bytes, the message menu's
+///   `MenuItem`, and the groups are flattened into the `Vec<MenuItem>` it
+///   returns, so rows append to its return slot as on the message menu.
+/// - It reads `channel_id` off the message in its first argument, and the id is
+///   the one word next to it the head also reads.
+#[cfg(desktop_locators)]
+pub fn search_result_menu(
+   ix: &Index<'_>,
+   item_size: usize,
+   channel_offset: usize,
+) -> Found<SearchResultMenu> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("the search result menu is x86-64 only".to_owned());
+   }
+   let message = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
+   let func = ix
+      .source("nav/menus/message_search.rs")
+      .and(&ix.literal(b"MARK_UNREAD"))
+      .and(&ix.literal(b"COPY_MESSAGE_LINK"))
+      .one("the search result menu builder")?;
+   let build = func.start;
+   let callers = func.callers().len();
+   if !SEARCH_CALLERS.contains(&callers) {
+      return Err(format!(
+         "the search result menu builder has {callers} callers, not {SEARCH_CALLERS:?}"
+      ));
+   }
+   crate::locate::hookable(ix, build)?;
+   if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+      return Err("the search result menu takes more than eight arguments".to_owned());
+   }
+
+   let mut counts = HashMap::<usize, usize>::new();
+   for callee in func.calls() {
+      *counts.entry(callee).or_default() += 1;
+   }
+   let pushes = counts.iter().any(|(&callee, &count)| {
+      count >= 3 && VecPush::decode(ix, callee).is_ok_and(|push| push.size() == item_size)
+   });
+   if !pushes {
+      return Err(format!(
+         "the search result menu {build:#x} pushes no {item_size:#x}-byte MenuItem"
+      ));
+   }
+
+   let steps = func.flat_steps();
+   let head = &steps[..steps.len().min(SEARCH_HEAD)];
+   let mut read = HashSet::new();
+   flow::follow(ix.isa, head, message, |step, holds| {
+      if let Op::Load {
+         base,
+         offset,
+         size: 8,
+         ..
+      } = step.op
+         && holds(base)
+         && let Ok(offset) = usize::try_from(offset)
+      {
+         read.insert(offset);
+      }
+   });
+   if !read.contains(&channel_offset) {
+      return Err(format!(
+         "the search result menu {build:#x} reads no channel id at +{channel_offset:#x}"
+      ));
+   }
+   let ids = [channel_offset.checked_sub(8), Some(channel_offset + 8)]
+      .into_iter()
+      .flatten()
+      .filter(|at| read.contains(at))
+      .collect::<Vec<_>>();
+   let message_id_offset = only(ids, "the search result message id")?;
+   Ok(SearchResultMenu {
+      build,
+      message_id_offset,
+   })
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its

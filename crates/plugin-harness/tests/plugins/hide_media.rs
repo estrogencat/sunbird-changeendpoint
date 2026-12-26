@@ -58,11 +58,13 @@ scenario!(
 scenario!(startup_hides_a_late_cache_row_without_a_draw, |app| {
    app.turn(false);
    app.gateway(Event::MessageCreate, &post());
+   let before = app.message_queries();
+   app.cache_message_late(&post());
    app.turn(true);
-   assert!(app.edited().is_none());
 
-   app.cache_message(&post());
-   app.elapse(Duration::from_secs(4));
+   app.wait_until("a second look at the cache", |app| {
+      app.message_queries() - before >= 2
+   });
    let hidden = app
       .edited()
       .expect("late SQLite row is hidden without a draw");
@@ -81,18 +83,24 @@ scenario!(
       }
       let before = app.message_queries();
       app.turn(true);
-      // One pass for keys, then batches of 64 and 1, which Discord takes
-      // eight messages at a time.
-      for _ in 0..9 {
-         assert!(app.edited().unwrap().files().is_empty());
-      }
-      for id in [1, 2, 65] {
+      // The two scans can overlap. Each reads keys once and up to two
+      // batches of messages (64 + 1). Discord may combine their edits.
+      app.wait_until("both looks hide every photo", |app| {
+         while let Some(hidden) = app.edited() {
+            assert!(hidden.files().is_empty());
+         }
+         app.message_queries() - before >= 4
+      });
+      let queries = app.message_queries() - before;
+      assert!(queries <= 6, "{queries} queries");
+      for id in 1..=65 {
          assert_eq!(app.decorations(Decoration::MessageContent, id).len(), 1);
       }
+
       for id in 66..80 {
          assert!(app.decorations(Decoration::MessageContent, id).is_empty());
       }
-      assert_eq!(app.message_queries() - before, 3);
+      assert_eq!(app.message_queries() - before, queries);
    }
 );
 
@@ -322,15 +330,16 @@ scenario!(a_click_on_a_hidden_message_shows_its_media, |app| {
    let hidden = Message::new(900).in_channel(500).saying("look");
 
    if matches!(app.host(), Host::Android | Host::Ios) {
-      // Phones tell of a tap on the row, not of what in it was tapped.
       assert!(app.click(&hidden, HeldKeys::default()));
+      assert_eq!(app.edited().unwrap().files(), ["photo.png"]);
+      app.action_labeled("Hide media").press(&post());
+      assert!(app.edited().unwrap().files().is_empty());
    } else {
-      // Only its note shows the media: a click on the text is Discord's.
       assert!(!app.click(&hidden, HeldKeys::default()));
       assert!(app.edited().is_none());
-      let note = app.decorations(Decoration::MessageContent, 900);
-      assert!(app.click_on(&hidden, HeldKeys::default(), Some(note[0].decorator)));
    }
+   let note = app.decorations(Decoration::MessageContent, 900);
+   assert!(app.click_on(&hidden, HeldKeys::default(), Some(note[0].decorator)));
 
    let shown = app.edited().expect("the media comes back");
    assert_eq!(shown.files(), ["photo.png"]);

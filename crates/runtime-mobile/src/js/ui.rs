@@ -44,6 +44,7 @@ use crate::{
       Contribution,
       ContributionId,
       Outcome,
+      Piece,
       Place,
       Rendered,
       TintChange,
@@ -231,15 +232,6 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
       if value.is_null() || value.is_undefined() || value.as_bool() == Some(false) {
          return None;
       }
-      if let Some(text) = value.as_string() {
-         return Some(Rendered {
-            text:  text.to_string().ok()?,
-            color: None,
-            tint:  None,
-            icons: Vec::new(),
-            icon_tint: None,
-         });
-      }
       if let Some(object) = value.as_object() {
          let argb = |key: &str| {
             object
@@ -253,32 +245,39 @@ fn outcome_of(ctx: &Ctx<'_>, plugin: &str, target: Target, value: Option<&Value<
                })
          };
          return Some(Rendered {
-            text:  object
-               .get::<_, Option<String>>("text")
-               .ok()
-               .flatten()
-               .unwrap_or_default(),
-            color: argb("color"),
-            tint:  argb("tint"),
-            // Phoenix's images take no SVG, so only icons with a `uri` draw.
-            icons: object
-               .get::<_, Option<Vec<Object<'_>>>>("icons")
-               .ok()
-               .flatten()
-               .unwrap_or_default()
-               .iter()
-               .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
-               .filter(|uri| image_allowed(ctx, plugin, uri))
-               .collect(),
-            icon_tint: None,
+            tint:   argb("tint"),
+            pieces: vec![Piece {
+               text: object
+                  .get::<_, Option<String>>("text")
+                  .ok()
+                  .flatten()
+                  .unwrap_or_default(),
+               color: argb("color"),
+               icons: object
+                  .get::<_, Option<Vec<Object<'_>>>>("icons")
+                  .ok()
+                  .flatten()
+                  .unwrap_or_default()
+                  .iter()
+                  .filter_map(|icon| icon.get::<_, Option<String>>("uri").ok().flatten())
+                  .filter(|uri| image_allowed(ctx, plugin, uri))
+                  .map(|uri| (uri, None))
+                  .collect(),
+               ..Piece::default()
+            }],
          });
       }
+      let text = if let Some(text) = value.as_string() {
+         text.to_string().ok()?
+      } else {
+         value.as_number()?.to_string()
+      };
       Some(Rendered {
-         text:  value.as_number()?.to_string(),
-         color: None,
-         tint:  None,
-         icons: Vec::new(),
-         icon_tint: None,
+         pieces: vec![Piece {
+            text,
+            ..Piece::default()
+         }],
+         tint:   None,
       })
    });
    Outcome::Text(rendered)

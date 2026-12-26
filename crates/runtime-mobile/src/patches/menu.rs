@@ -2,11 +2,14 @@
 
 use std::{
    sync::{
+      Arc,
+      OnceLock,
       atomic::{
          AtomicU64,
          Ordering,
       },
       mpsc::{
+         Receiver,
          Sender,
          channel,
       },
@@ -14,22 +17,29 @@ use std::{
    thread,
 };
 
+use phoenix_runtime::{
+   Choice,
+   PageEvent,
+};
 use phoenix_ui_mobile::Op;
 
-use crate::patches::{
-   Before,
-   Handler,
-   Patches,
-   Place,
-   Slot,
-   SlotKind,
-   targets,
-   wasm::Subject,
-   worker::{
-      Job,
-      WORKER_THREAD,
-      queue,
+use crate::{
+   patches::{
+      Before,
+      Handler,
+      Patches,
+      Place,
+      Slot,
+      SlotKind,
+      targets,
+      wasm::Subject,
+      worker::{
+         Job,
+         WORKER_THREAD,
+         queue,
+      },
    },
+   settings::ICON_CHECK,
 };
 
 /// A menu sheet row a plugin asked for.
@@ -42,16 +52,28 @@ pub struct MenuItem {
 /// Who takes a menu sheet's chosen row.
 pub enum Answer {
    /// A thread waiting in [`show`].
-   Wait(Sender<i32>),
+   Wait(Sender<i32>, Arc<OnceLock<Option<u32>>>),
    /// Wasm action `action`, pressed on `on`, whose child row is chosen.
    Submenu { action: u64, on: Subject },
+   /// Select `key` of wasm page `page`, whose entries have `values`.
+   Select {
+      page:   u32,
+      key:    u32,
+      values: Vec<String>,
+   },
+   /// Select setting `key` of `plugin`, whose options have `values`.
+   Setting {
+      plugin: String,
+      key:    String,
+      values: Vec<String>,
+   },
 }
 
 impl Answer {
    /// Hands over the chosen row, or -1 when the sheet was swiped away.
    pub fn send(self, index: i32) {
       match self {
-         Self::Wait(sender) => {
+         Self::Wait(sender, _) => {
             let _ = sender.send(index);
          },
          Self::Submenu { action, on } => {
@@ -59,8 +81,65 @@ impl Answer {
                queue(Job::ActionChild { action, child, on });
             }
          },
+         Self::Setting {
+            plugin,
+            key,
+            values,
+         } => {
+            if let Some(value) = picked(index, values) {
+               crate::settings::choose(plugin, key, value);
+            }
+         },
+         Self::Select { page, key, values } => {
+            if let Some(value) = picked(index, values) {
+               queue(Job::TreeEvent {
+                  page,
+                  event: PageEvent::Typed(key, value),
+               });
+            }
+         },
       }
    }
+}
+
+/// A row for each of a select's options, given as its label and whether it is
+/// the pick, which has a check.
+pub fn options<'label>(options: impl Iterator<Item = (&'label str, bool)>) -> Vec<MenuItem> {
+   options
+      .map(|(label, picked)| {
+         MenuItem {
+            label:  label.to_owned(),
+            icon:   picked.then(|| ICON_CHECK.to_owned()),
+            danger: false,
+         }
+      })
+      .collect()
+}
+
+/// The value of row `index`, `None` when the sheet was swiped away.
+fn picked(index: i32, values: Vec<String>) -> Option<String> {
+   values.into_iter().nth(usize::try_from(index).ok()?)
+}
+
+/// Opens the sheet of `choices` for select setting `key` of `plugin`.
+pub fn open_setting(plugin: &str, key: &str, choices: &[Choice], chosen: &str) {
+   if choices.is_empty() {
+      return;
+   }
+   queue(Job::Menu {
+      title:  None,
+      body:   None,
+      items:  options(
+         choices
+            .iter()
+            .map(|choice| (choice.label.as_str(), choice.value == chosen)),
+      ),
+      answer: Answer::Setting {
+         plugin: plugin.to_owned(),
+         key:    key.to_owned(),
+         values: choices.iter().map(|choice| choice.value.clone()).collect(),
+      },
+   });
 }
 
 /// Scrollable text content shown inside a plugin sheet.
@@ -75,18 +154,32 @@ pub struct SheetBody {
 /// swiped away, or `None` before Phoenix's view tree is up. Also `None` on
 /// the worker, which can't draw the sheet while it waits here.
 pub fn show(title: Option<String>, body: Option<SheetBody>, items: Vec<MenuItem>) -> Option<i32> {
+   open(title, body, items)?.0.recv().ok()
+}
+
+pub fn open(
+   title: Option<String>,
+   body: Option<SheetBody>,
+   items: Vec<MenuItem>,
+) -> Option<(Receiver<i32>, impl FnOnce() + Send + 'static)> {
    if thread::current().name() == Some(WORKER_THREAD) {
       log::warn!("patches: a menu was asked for from a plugin callback, it can't open there");
       return None;
    }
    let (answer, receiver) = channel();
+   let slot = Arc::new(OnceLock::new());
    queue(Job::Menu {
       title,
       body,
       items,
-      answer: Answer::Wait(answer),
+      answer: Answer::Wait(answer, Arc::clone(&slot)),
    });
-   receiver.recv().ok()
+   // The worker records the menu ID, or cancellation claims the slot first.
+   Some((receiver, move || {
+      if let Some(menu) = *slot.get_or_init(|| None) {
+         queue(Job::CloseMenu { menu, index: -1 });
+      }
+   }))
 }
 
 impl Patches {
@@ -105,6 +198,11 @@ impl Patches {
       let Some(host) = self.mirror.root() else {
          return Vec::new();
       };
+      if let Answer::Wait(_, slot) = &answer
+         && slot.set(Some(menu)).is_err()
+      {
+         return Vec::new();
+      }
       let rows = items
          .into_iter()
          .enumerate()
@@ -166,5 +264,38 @@ impl Patches {
       }
       out.push(Op::Delete { ids: slot.all });
       out
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn a_cancelled_menu_never_reaches_the_screen() {
+      use crate::patches::worker::queued;
+
+      let mut patches = Patches::default();
+      patches.mirror.apply(
+         &[Op::Root { id: 1 }, Op::Children { id: 1, ids: vec![2] }],
+         true,
+      );
+      assert_eq!(patches.mirror.root(), Some(1));
+      let (answer, dismiss) = open(None, None, Vec::new()).unwrap();
+      dismiss();
+      let Some(Job::Menu { items, answer: pending, .. }) = queued().pop() else {
+         panic!("no queued menu");
+      };
+      assert_eq!(patches.open_menu(None, None, items, pending), [] as [Op; 0]);
+      assert!(patches.menus.is_empty());
+      assert!(matches!(answer.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+   }
+
+   #[test]
+   fn a_pick_is_the_value_its_row_was_drawn_for() {
+      let values = || ["a".to_owned(), "b".to_owned()].to_vec();
+      assert_eq!(picked(1, values()).as_deref(), Some("b"));
+      assert_eq!(picked(-1, values()), None, "swiped away");
+      assert_eq!(picked(2, values()), None);
    }
 }

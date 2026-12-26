@@ -83,6 +83,7 @@ pub enum Hold {
    RoleColors(RoleColorPlace),
    CtrlEnterSend,
    GifPaste,
+   ExpandedMessageToolbar,
    PlainFolders,
    Folders(FolderAct),
 }
@@ -133,6 +134,7 @@ impl Hold {
          Self::RoleColors(RoleColorPlace::PollVoters) => "poll voter role colors",
          Self::CtrlEnterSend => "message box keys",
          Self::GifPaste => "GIF picker",
+         Self::ExpandedMessageToolbar => "expanded message toolbar",
          Self::PlainFolders => "server folders",
          Self::Folders(_) => "server folder toggles",
       }
@@ -215,9 +217,9 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::NoMessageFade => crate::message_fade::ready(),
       #[cfg(not(x86_desktop))]
       Hold::NoMessageFade => false,
-      #[cfg(x86_desktop)]
+      #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
       Hold::RoleColors(place) => crate::role_colors::ready(place),
-      #[cfg(not(x86_desktop))]
+      #[cfg(not(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64"))))]
       Hold::RoleColors(_) => false,
       #[cfg(any(x86_desktop, target_os = "macos"))]
       Hold::CtrlEnterSend => crate::ctrl_enter::ready(),
@@ -227,6 +229,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::GifPaste => crate::gif_paste::ready(),
       #[cfg(not(any(x86_desktop, arm64_desktop)))]
       Hold::GifPaste => false,
+      #[cfg(all(x86_desktop, windows))]
+      Hold::ExpandedMessageToolbar => crate::message_toolbar::expanded::ready(),
+      #[cfg(not(all(x86_desktop, windows)))]
+      Hold::ExpandedMessageToolbar => false,
       Hold::PlainFolders => folder_icons::plain_ready(),
       Hold::Folders(_) => crate::folder_toggle::ready(),
       Hold::QuickReactions(_) => reactions::ready(),
@@ -322,6 +328,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::NativeTitlebar
          | Hold::CtrlEnterSend
          | Hold::GifPaste
+         | Hold::ExpandedMessageToolbar
          | Hold::PlainFolders
          | Hold::Folders(_)
          | Hold::StreamQuality
@@ -391,10 +398,16 @@ fn apply(held: &[Held]) {
    crate::ctrl_enter::enable(held.iter().any(|entry| entry.hold == Hold::CtrlEnterSend));
    #[cfg(any(x86_desktop, arm64_desktop))]
    crate::gif_paste::enable(held.iter().any(|entry| entry.hold == Hold::GifPaste));
+   #[cfg(all(x86_desktop, windows))]
+   crate::message_toolbar::expanded::enable(
+      held
+         .iter()
+         .any(|entry| entry.hold == Hold::ExpandedMessageToolbar),
+   );
    crate::folder_toggle::set(held.iter().filter_map(|entry| {
       if let Hold::Folders(act) = entry.hold { Some(act) } else { None }
    }));
-   #[cfg(x86_desktop)]
+   #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
    crate::role_colors::show(held.iter().filter_map(|entry| {
       if let Hold::RoleColors(place) = entry.hold { Some(place) } else { None }
    }));

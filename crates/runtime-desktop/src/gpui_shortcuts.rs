@@ -1,5 +1,7 @@
 //! Intercepts GPUI's translated key-down events for plugin shortcuts.
 
+#[cfg(all(windows, x86_desktop))]
+use std::cell::Cell;
 use std::{
    ffi::c_void,
    mem,
@@ -66,6 +68,16 @@ pub fn original() -> Option<Dispatch> {
 /// `window` and `app` are the live `&mut Window` and `&mut App` of a GPUI
 /// listener running on the UI thread.
 pub unsafe fn press(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]) -> bool {
+   // SAFETY: the caller provides the dispatcher's live window and app.
+   unsafe { press_modified(window, app, key, false) }
+}
+
+unsafe fn press_modified(
+   window: *mut c_void,
+   app: *mut c_void,
+   key: &'static [u8; 1],
+   shift: bool,
+) -> bool {
    /// `Option<String>::None`: a capacity past `isize::MAX`.
    const NONE: usize = 1 << 63;
    let (Some(&original), Some(layout)) = (ORIGINAL.get(), KEY_DOWN.get()) else {
@@ -81,6 +93,7 @@ pub unsafe fn press(window: *mut c_void, app: *mut c_void, key: &'static [u8; 1]
    put(layout.key + 8, key.as_ptr().addr());
    put(layout.key + 16, 1);
    put(layout.key_char, NONE);
+   event[layout.shift] = u8::from(shift);
    event[if cfg!(target_os = "macos") {
       layout.platform
    } else {
@@ -107,6 +120,21 @@ fn alt_gr() -> bool {
 /// GPUI holds that frame's mouse listeners, and the redraw panics.
 pub fn press_after_input(keys: &'static [&'static [u8; 1]]) {
    *AFTER.lock().unwrap_or_else(PoisonError::into_inner) = keys;
+}
+
+#[cfg(all(windows, x86_desktop))]
+thread_local! {
+   static PICKER: Cell<Option<(&'static [u8; 1], bool)>> = const { Cell::new(None) };
+}
+
+/// Queues the picker on this UI thread, including Shift for upload.
+#[cfg(all(windows, x86_desktop))]
+#[expect(
+   clippy::trivially_copy_pass_by_ref,
+   reason = "GPUI stores the static pointer to the key byte"
+)]
+pub fn picker_after_input(key: &'static [u8; 1], shift: bool) {
+   PICKER.set(Some((key, shift)));
 }
 
 unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool, bool) {
@@ -216,6 +244,11 @@ unsafe fn detour(window: *mut c_void, event: *mut u8, app: *mut c_void) -> (bool
    for key in after {
       // SAFETY: this dispatcher's window and app stay live until it returns.
       unsafe { press(window, app, key) };
+   }
+   #[cfg(all(windows, x86_desktop))]
+   if let Some((key, shift)) = PICKER.take() {
+      // SAFETY: the listener returned and both arguments are live.
+      unsafe { press_modified(window, app, key, shift) };
    }
    crate::double_click::pane::run_queued(window, app.cast());
    result

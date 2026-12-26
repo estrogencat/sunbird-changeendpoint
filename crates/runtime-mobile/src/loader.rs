@@ -36,6 +36,8 @@ const UPDATE_APK: &str = "phoenix-update.apk";
 /// Where a Discord update waits, apart from the loader's so neither updater
 /// overwrites what the other handed to the installer.
 pub const DISCORD_UPDATE_APK: &str = "discord-update.apk";
+/// Where the APK with another launcher icon waits, apart for the same reason.
+pub const ICON_UPDATE_APK: &str = "icon-update.apk";
 
 /// Named as `loader_crcs` lists it, without the `plugins/` prefix.
 const LOADER_ASSET: &str = if cfg!(target_arch = "x86_64") {
@@ -154,7 +156,7 @@ pub fn update_path(name: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether the app runs from split APKs, which sit next to `base`.
-fn installed_from_splits(base: &str) -> bool {
+pub fn installed_from_splits(base: &str) -> bool {
    Path::new(base)
       .parent()
       .and_then(|dir| fs::read_dir(dir).ok())
@@ -192,7 +194,7 @@ pub fn write_apk(apk: &patcher::Apk<'_>, path: &Path) -> Result<(), String> {
 pub fn forget_update(files: &Path) {
    let real = crate::install::files_dir().filter(|real| real != files);
    for dir in [Some(files), real.as_deref()].into_iter().flatten() {
-      for name in [UPDATE_APK, DISCORD_UPDATE_APK] {
+      for name in [UPDATE_APK, DISCORD_UPDATE_APK, ICON_UPDATE_APK] {
          let _ = fs::remove_file(dir.join(name));
       }
    }

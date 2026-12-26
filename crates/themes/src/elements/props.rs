@@ -46,6 +46,16 @@ pub enum Prop {
    /// The text of an added `::before` or `::after`, which is added only
    /// with one.
    Content(String),
+   Region(Region),
+}
+
+/// What a press on a container does to the window, CSS's `app-region`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+   /// It moves the window.
+   Drag,
+   /// It is the container's own, inside one that drags.
+   NoDrag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +279,13 @@ pub(crate) fn declaration(name: &str, text: &str) -> Result<Vec<Prop>, String> {
                .to_owned(),
          )
       },
+      "app-region" | "-webkit-app-region" => {
+         match one()? {
+            "drag" => Prop::Region(Region::Drag),
+            "no-drag" => Prop::Region(Region::NoDrag),
+            _ => return Err(format!("{name} is drag or no-drag")),
+         }
+      },
       _ => return Err(format!("unknown property {name:?}")),
    };
    Ok(vec![prop])
@@ -427,7 +444,8 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
    );
    let font = matches!(prop, FontFamily(_) | FontSize(_) | FontWeight(_) | LineHeight(_));
    match (target, block) {
-      (Target::Div, _) => !font && !matches!(prop, Content(_)),
+      (Target::Div, Block::Set) => !font && !matches!(prop, Content(_)),
+      (Target::Div, Block::Hover) => !font && !matches!(prop, Content(_) | Prop::Region(_)),
       (Target::Svg, Block::Set) => {
          matches!(prop, TextColor(_) | Size(Sizes::Size, ..) | Prop::Opacity(_) | Hidden)
       },
@@ -568,9 +586,10 @@ mod tests {
          ('W', "flex-wrap", "wrap"),
          ('R', "row-gap", "1px"),
          ('X', "overflow-x", "hidden"),
+         ('A', "app-region", "drag"),
       ];
       for (target, set, hover) in [
-         (Target::Div, "bTckwrpmigsnoaxvdGWRX", "bTckwrpmigsnoaxvdGWRX"),
+         (Target::Div, "bTckwrpmigsnoaxvdGWRXA", "bTckwrpmigsnoaxvdGWRX"),
          (Target::Svg, "csod", ""),
          (Target::Node, "pmigsnadR", ""),
          (Target::Text, "c", ""),

@@ -7,7 +7,10 @@ use std::{
       self,
       ErrorKind,
    },
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
 };
 
 use serde::{
@@ -50,6 +53,19 @@ impl ThemeConfig {
    #[must_use]
    pub fn picked(&self, file: &str) -> Picked {
       self.settings.get(file).cloned().unwrap_or_default()
+   }
+
+   /// `theme` with the quick CSS over it, or either alone.
+   #[must_use]
+   pub fn with_quick_css(&self, theme: Option<ThemeSpec>) -> Option<ThemeSpec> {
+      if self.quick_css.trim().is_empty() {
+         return theme;
+      }
+      let quick = ThemeSpec::parse_css(&self.quick_css);
+      Some(match theme {
+         Some(theme) => theme.merge(&quick),
+         None => quick,
+      })
    }
 
    /// Sunbird's own settings for `file`.
@@ -96,53 +112,100 @@ pub fn valid_theme_file(file: &str) -> bool {
    strip_theme_ext(file).is_some_and(|stem| !stem.is_empty())
 }
 
-/// Reads a validated theme file inside `dir`, canonicalizing both `dir` and
-/// the target path so symlinks cannot escape the themes directory.
-pub fn read_contained_theme(dir: &Path, file: &str) -> Result<String, String> {
-   if !valid_theme_file(file) {
-      return Err(format!("invalid theme file {file}"));
-   }
-   let canonical_dir =
-      fs::canonicalize(dir).map_err(|err| format!("reading themes dir: {err}"))?;
-   let canonical_file =
-      fs::canonicalize(dir.join(file)).map_err(|_| format!("no theme {file}"))?;
-   if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
-      return Err(format!("no theme {file}"));
-   }
-   fs::read_to_string(&canonical_file).map_err(|err| format!("reading {file}: {err}"))
+pub(crate) fn folder_entry(name: &str) -> bool {
+   valid_theme_file(name)
+      || matches!(
+         name.to_ascii_lowercase().as_str(),
+         "theme.css" | "main.css" | "index.css" | "theme.json"
+      )
 }
 
-/// Lists all valid `*.theme.css` and `*.theme.json` files in `dir`, sorted by
+pub(crate) fn safe_part(part: &str) -> bool {
+   !part.is_empty()
+      && !part.starts_with('.')
+      && !part.ends_with([' ', '.'])
+      && !part.contains(['/', '\\', ':', '\0'])
+}
+
+/// Nested IDs always use '/', even on Windows. Never follow a link when
+/// opening a theme for editing or removing it.
+#[must_use]
+pub fn theme_path(dir: &Path, file: &str) -> Option<PathBuf> {
+   let root = dir.canonicalize().ok()?;
+   let mut path = root.clone();
+   if let Some((folder, name)) = file.split_once('/') {
+      if !safe_part(folder) || !folder_entry(name) {
+         return None;
+      }
+      path.push(folder);
+      if !path.symlink_metadata().ok()?.is_dir() {
+         return None;
+      }
+      path.push(name);
+   } else if valid_theme_file(file) {
+      path.push(file);
+   } else {
+      return None;
+   }
+   (path.symlink_metadata().ok()?.is_file() && path.canonicalize().ok()?.starts_with(root))
+      .then_some(path)
+}
+
+/// Reads the same files the Themes page lists.
+pub fn read_contained_theme(dir: &Path, file: &str) -> Result<String, String> {
+   let path = theme_path(dir, file).ok_or_else(|| format!("no theme {file}"))?;
+   fs::read_to_string(path).map_err(|err| format!("reading {file}: {err}"))
+}
+
+/// Lists standalone themes and the entry files in each theme folder, sorted by
 /// filename.
 #[must_use]
 pub fn list_themes(dir: &Path) -> Vec<InstalledTheme> {
    let Ok(canonical_dir) = fs::canonicalize(dir) else {
       return Vec::new();
    };
-   let mut out: Vec<InstalledTheme> = fs::read_dir(&canonical_dir)
-      .into_iter()
-      .flatten()
-      .flatten()
-      .filter_map(|entry| {
-         let file = entry.file_name().into_string().ok()?;
-         if !valid_theme_file(&file) {
-            return None;
+   let mut out = Vec::new();
+   let mut add = |file: String, stem: &str| {
+      let Some(path) = theme_path(&canonical_dir, &file) else {
+         return;
+      };
+      let mut meta = fs::read_to_string(path)
+         .ok()
+         .and_then(|raw| ThemeSpec::parse_file(&file, &raw).ok())
+         .map_or_default(|spec| spec.meta);
+      if meta.name.is_empty() {
+         stem.clone_into(&mut meta.name);
+      }
+      out.push(InstalledTheme { file, meta });
+   };
+   for entry in fs::read_dir(&canonical_dir).into_iter().flatten().flatten() {
+      let Ok(name) = entry.file_name().into_string() else {
+         continue;
+      };
+      if !safe_part(&name) {
+         continue;
+      }
+      if entry.file_type().is_ok_and(|ty| ty.is_dir())
+         && entry
+            .path()
+            .canonicalize()
+            .is_ok_and(|path| path.starts_with(&canonical_dir))
+      {
+         for child in fs::read_dir(entry.path()).into_iter().flatten().flatten() {
+            let Ok(leaf) = child.file_name().into_string() else {
+               continue;
+            };
+            if folder_entry(&leaf) {
+               add(
+                  format!("{name}/{leaf}"),
+                  strip_theme_ext(&leaf).unwrap_or(&name),
+               );
+            }
          }
-         let canonical_file = fs::canonicalize(entry.path()).ok()?;
-         if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {
-            return None;
-         }
-         let stem = strip_theme_ext(&file)?.to_owned();
-         let mut meta = fs::read_to_string(&canonical_file)
-            .ok()
-            .and_then(|raw| ThemeSpec::parse_file(&file, &raw).ok())
-            .map_or_default(|spec| spec.meta);
-         if meta.name.is_empty() {
-            meta.name = stem;
-         }
-         Some(InstalledTheme { file, meta })
-      })
-      .collect();
+      } else if let Some(stem) = strip_theme_ext(&name) {
+         add(name.clone(), stem);
+      }
+   }
    out.sort_by(|a, b| a.file.cmp(&b.file));
    out
 }
@@ -212,15 +275,9 @@ pub fn load_active_spec(themes_dir: &Path, config: &ThemeConfig) -> Option<Theme
          let spec = ThemeSpec::parse_file(file, &raw).ok()?;
          Some(spec.with_picked(config.picked(file)))
       });
-   let quick = (!config.quick_css.trim().is_empty())
-      .then(|| ThemeSpec::parse_css(&config.quick_css));
-   let combined = match (base, quick) {
-      (Some(base), Some(quick)) => base.merge(&quick),
-      (Some(base), None) => base,
-      (None, Some(quick)) => quick,
-      (None, None) => return None,
-   };
-   combined.is_active().then_some(combined)
+   config
+      .with_quick_css(base)
+      .filter(ThemeSpec::is_active)
 }
 
 #[cfg(test)]
@@ -428,6 +485,42 @@ mod tests {
          resolved.tokens.get("text-brand"),
          Some(&Color::rgb(0xff, 0x79, 0xc6))
       );
+   }
+
+   #[test]
+   fn theme_folders_keep_their_own_files_and_settings() {
+      let dir = temp_dir("folders");
+      let pack = dir.join("Dawn");
+      fs::create_dir_all(pack.join("assets")).unwrap();
+      let css = ":root { --bg-primary: #123456; }";
+      fs::write(pack.join("theme.css"), css).unwrap();
+      fs::write(pack.join("assets/hidden.theme.css"), css).unwrap();
+      fs::write(pack.join("Night.theme.css"), css).unwrap();
+      fs::write(dir.join("theme.css"), css).unwrap();
+      let listed = list_themes(&dir);
+      assert_eq!(listed.len(), 2);
+      assert_eq!(listed[1].meta.name, "Dawn");
+      let file = "Dawn/theme.css";
+      let cfg = ThemeConfig {
+         active: Some(file.into()),
+         ..ThemeConfig::default()
+      };
+      save_config(&dir.join("themes.json"), &cfg).unwrap();
+      assert!(load_active_spec(&dir, &load_config(&dir.join("themes.json"))).is_some());
+      for unsafe_id in [
+         "../theme.css",
+         "Dawn/../theme.css",
+         "Dawn/assets/hidden.theme.css",
+         "Dawn\\theme.css",
+         "/theme.css",
+      ] {
+         assert!(read_contained_theme(&dir, unsafe_id).is_err());
+         assert!(crate::import::delete(&dir, unsafe_id).is_err());
+      }
+      crate::import::delete(&dir, file).unwrap();
+      assert_eq!(list_themes(&dir)[0].file, "Dawn/Night.theme.css");
+      assert!(pack.join("assets/hidden.theme.css").exists());
+      fs::remove_dir_all(dir).unwrap();
    }
 
    #[test]

@@ -80,6 +80,8 @@ names! {
       TypingStart = "TYPING_START",
       VoiceStateUpdate = "VOICE_STATE_UPDATE",
       VoiceStateUpdateBatch = "VOICE_STATE_UPDATE_BATCH",
+      StreamCreate = "STREAM_CREATE",
+      StreamDelete = "STREAM_DELETE",
       PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
       CallCreate = "CALL_CREATE",
       CallDelete = "CALL_DELETE",
@@ -186,16 +188,16 @@ names! {
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
       /// User mentions in messages take the member's role color, text and pill, as
-      /// Discord's own mentions of a role do. x86-64 desktop.
+      /// Discord's own mentions of a role do. x86-64 and macOS.
       RoleColorMentions = "role-color-mentions",
-      /// Role headers in the member list take their role's color. x86-64 desktop.
+      /// Role headers in the member list take their role's color. x86-64 and macOS.
       RoleColorMemberList = "role-color-member-list",
       /// People in a server's voice channels take their role color in the channel list. x86-64
-      /// desktop.
+      /// and macOS.
       RoleColorVoiceUsers = "role-color-voice-users",
-      /// People in the dialog of who reacted take their role color. x86-64 desktop.
+      /// People in the dialog of who reacted take their role color. x86-64 and macOS.
       RoleColorReactors = "role-color-reactors",
-      /// People in the dialog of who voted in a poll take their role color. x86-64 desktop.
+      /// People in the dialog of who voted in a poll take their role color. x86-64 and macOS.
       RoleColorPollVoters = "role-color-poll-voters",
       /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
       /// sends. x86-64 and macOS.
@@ -203,6 +205,8 @@ names! {
       /// A GIF chosen in the picker goes into the message box as its link instead of being
       /// sent. Desktop.
       GifPaste = "gif-paste",
+      /// Use the Shift layout for hovered messages. Windows x64 only.
+      ExpandedMessageToolbar = "expanded-message-toolbar",
       /// A collapsed server folder shows the folder glyph an open one shows, in the folder's
       /// colour, in place of its servers' icons, and without its mention and voice badges.
       /// Desktop.
@@ -351,14 +355,15 @@ names! {
 names! {
    /// Places `ui.decorate` draws, by name.
    Decoration {
-      /// A line under a message's content. The id is the message's.
+      /// One line per piece under a message, with icons alongside text. The id is the message's.
       MessageContent = "message-content",
       /// A line under a message's content, its text taken as Discord markup (mentions,
       /// emojis, timestamps and markdown) in the message's server and channel. Desktop draws it
       /// like a message, and phones as plain text with names. Hosts from before it refuse it as
       /// `not-found-in-this-build`.
       MessageContentMarkup = "message-content-markup",
-      /// After a message's timestamp, on phones. Desktop draws it under the content.
+      /// After the timestamp on phones. Desktop draws it after the author or below a
+      /// headerless message.
       MessageHeader = "message-header",
       /// A small mark on a message, like an icon that tells its state. Desktop draws it after
       /// the author's name, and on a message that shows no name beside its text while the
@@ -368,6 +373,10 @@ names! {
       /// Phones draw it after the timestamp, and on a message that shows none beside its text.
       /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
       MessageMark = "message-mark",
+      /// The tooltip of the icon on a timed out author, on Desktop. The id is the message's, and
+      /// the pieces' text replaces Discord's. Hosts from before it refuse it as
+      /// `not-found-in-this-build`.
+      TimeoutTooltip = "timeout-tooltip",
       /// A message's body text, on Desktop. The id is the message's. Pieces are not drawn: the
       /// tint mixes into the text's own color with its alpha as the share, and the author's name
       /// keeps its color. Up to two color-only pieces supply further gradient stops, each

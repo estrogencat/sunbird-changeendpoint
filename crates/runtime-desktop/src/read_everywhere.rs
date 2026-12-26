@@ -228,7 +228,7 @@ fn post(user: u64, credential: &str, body: Vec<u8>) -> Result<i32, String> {
    match servers::identity(credential) {
       Identity::Discord => {
          let holds = |other: &str| other == credential;
-         crate::discord::send_as(
+         crate::discord::send_holding(
             &holds,
             "POST",
             &format!("{}{PATH}", servers::DISCORD_API),

@@ -112,6 +112,7 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::RoleColors(_)
          | Tweak::CtrlEnterSend
          | Tweak::GifPaste
+         | Tweak::ExpandedMessageToolbar
          | Tweak::FolderColumn
          | Tweak::HorizontalServers(_)
          | Tweak::PlainFolderIcons
@@ -135,7 +136,15 @@ impl Tweak {
             Err(UiRefusal::NotOnThisPlatform)
          },
          Self::NativeTitlebar if os != "linux" => Err(UiRefusal::NotOnThisPlatform),
-         Self::RoleColors(_) if arch != "x86_64" || !matches!(os, "windows" | "linux") => {
+         Self::RoleColors(_)
+            if !matches!(
+               (os, arch),
+               ("windows" | "linux", "x86_64") | ("macos", "aarch64")
+            ) =>
+         {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
+         Self::ExpandedMessageToolbar if (os, arch) != ("windows", "x86_64") => {
             Err(UiRefusal::NotOnThisPlatform)
          },
          Self::NoAnimationMessageFade if arch != "x86_64" => Err(UiRefusal::NotOnThisPlatform),
@@ -178,6 +187,7 @@ mod tests {
             assert!(tweak.check_desktop((os, "x86_64")).is_ok());
             assert!(tweak.check_desktop((os, "aarch64")).is_err());
          }
+         assert!(tweak.check_desktop(("macos", "aarch64")).is_ok());
          assert!(tweak.check_desktop(("macos", "x86_64")).is_err());
          assert!(MobileTweak::try_from(tweak).is_err());
       }
@@ -205,5 +215,14 @@ mod tests {
          MobileTweak::try_from(Tweak::IdleTimeout(30)),
          Err(UiRefusal::NotOnThisPlatform)
       ));
+   }
+
+   #[test]
+   fn expanded_message_toolbar_is_windows_x64_only() {
+      let tweak = "expanded-message-toolbar".parse::<Tweak>().unwrap();
+      assert!(tweak.check_desktop(("windows", "x86_64")).is_ok());
+      assert!(tweak.check_desktop(("windows", "aarch64")).is_err());
+      assert!(tweak.check_desktop(("linux", "x86_64")).is_err());
+      assert!(MobileTweak::try_from(tweak).is_err());
    }
 }

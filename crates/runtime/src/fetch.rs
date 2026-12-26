@@ -23,6 +23,23 @@ pub enum FetchError {
    Backend(Box<dyn std::error::Error + Send + Sync>),
 }
 
+impl FetchError {
+   /// What went wrong, for the plugin that asked. It may log or show this, and
+   /// an address may hold a token or what someone wrote, so that is left out.
+   pub(crate) fn reason(&self) -> String {
+      match self {
+         Self::Status { status, .. } => format!("HTTP {status}"),
+         Self::Platform { url, message } if !url.is_empty() => message.replace(url, "[URL]"),
+         Self::Platform { message, .. } => message.clone(),
+         Self::TooLarge { .. } => format!("larger than {LIMIT} bytes"),
+         Self::NotHttp { .. } => "not an HTTP URL".to_owned(),
+         Self::NotStarted { .. } => "phoenix has not started".to_owned(),
+         Self::Redirected { .. } => "redirect not allowed".to_owned(),
+         Self::Backend(err) => err.to_string(),
+      }
+   }
+}
+
 pub struct Request {
    pub url:              String,
    pub method:           String,
@@ -256,6 +273,31 @@ mod tests {
 
    const PAGE: &str = "https://mirror.example/post/1";
 
+   #[test]
+   fn a_plugin_is_told_the_reason_without_the_address() {
+      let url = || "https://translate.example/?token=secret&text=what someone wrote".to_owned();
+      let timeout = FetchError::Platform {
+         url:     url(),
+         message: "Timeout was reached".to_owned(),
+      };
+      assert_eq!(timeout.reason(), "Timeout was reached");
+      for err in [
+         FetchError::Status {
+            url:    url(),
+            status: 500,
+         },
+         FetchError::Platform {
+            url:     url(),
+            message: format!("Failed to reach {}", url()),
+         },
+         FetchError::TooLarge { url: url() },
+         FetchError::NotHttp { url: url() },
+         FetchError::NotStarted { url: url() },
+      ] {
+         assert!(!err.reason().contains("secret"), "{}", err.reason());
+      }
+   }
+
    fn reply(location: Option<&str>) -> Response {
       Response {
          status:  if location.is_some() { 302 } else { 200 },
@@ -309,6 +351,7 @@ mod tests {
 
       for refused in [
          "//other.example/a",
+         "https://PrivateText.example/login?token=secret",
          "https://cdn.example.other.example/",
          "https://cdn.example@other.example/",
          "https://other.example@cdn.example/",
@@ -319,10 +362,10 @@ mod tests {
       ] {
          let (sent, result) = redirects(Some(&allowed), &[next, refused]);
          assert_eq!(sent, [PAGE, next], "{refused}");
-         assert!(
-            matches!(result, Err(FetchError::Redirected { .. })),
-            "{refused}"
-         );
+         let Err(err @ FetchError::Redirected { .. }) = result else {
+            panic!("expected a refused redirect for {refused}");
+         };
+         assert_eq!(err.reason(), "redirect not allowed");
       }
    }
 

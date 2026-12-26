@@ -441,7 +441,7 @@ impl Excerpt {
 #[derive(Clone)]
 enum FieldStatus {
    Idle,
-   Working(String),
+   Working(Arc<()>),
    Failed(String),
 }
 
@@ -449,7 +449,7 @@ impl FieldStatus {
    fn line(&self) -> Option<(&str, u32)> {
       match self {
          Self::Idle => None,
-         Self::Working(msg) => Some((msg, col_ok())),
+         Self::Working(_) => Some(("Downloading and installing plugin...", col_ok())),
          Self::Failed(msg) => Some((msg, col_error())),
       }
    }
@@ -927,6 +927,23 @@ impl ModalState {
          let (pos, vel) = self.sample_current(now);
          self.closing = Some(taken);
          self.transition = Some(Transition::close_from(pos, vel, now));
+      }
+      true
+   }
+
+   // A download can finish after the plugin opened a permission question or
+   // the user started a second install, even during the same transition.
+   fn finish_install(&mut self, download: &Arc<()>, error: Option<String>) -> bool {
+      let Some(ActiveModal::InstallUrl(field)) = &mut self.active else {
+         return false;
+      };
+      if !matches!(&field.status, FieldStatus::Working(id) if Arc::ptr_eq(id, download)) {
+         return false;
+      }
+      if let Some(error) = error {
+         field.status = FieldStatus::Failed(error);
+      } else {
+         self.close(Instant::now());
       }
       true
    }
@@ -2021,11 +2038,13 @@ fn lookup_modal_action(id: u64) -> Option<ModalAction> {
    modal_actions().held.get(&id).map(|(_, action)| action.clone())
 }
 
-/// Whether a panel's card or a slider's thumb is being dragged, or a released
-/// thumb is settling. Both follow the OS pointer between frames, so frames
-/// have to keep coming while one is.
+/// Whether a drag or a released slider thumb's settling is live. Drags follow
+/// the OS pointer between frames, so frames have to keep coming meanwhile.
 pub fn drag_live() -> bool {
-   crate::floating_panels::dragging() || crate::slider::held() || crate::dm_list::dragging()
+   crate::floating_panels::dragging()
+      || crate::slider::held()
+      || crate::dm_list::dragging()
+      || crate::notices::swiping()
 }
 
 // ---------------------------------------------------------------------------
@@ -2691,18 +2710,16 @@ fn run_action(action: ModalAction, app: *mut c_void) {
             ));
             return;
          }
-         set_install_status(FieldStatus::Working(
-            "Downloading and installing plugin...".to_owned(),
-         ));
+         let download = Arc::new(());
+         set_install_status(FieldStatus::Working(Arc::clone(&download)));
          std::thread::spawn(move || {
-            match phoenix_runtime::install(&url) {
-               Ok(installed) => {
-                  close_active();
-                  phoenix_ui_desktop::toast(&installed.to_string());
-               },
-               Err(err) => {
-                  set_install_status(FieldStatus::Failed(err.to_string()));
-               },
+            let result = phoenix_runtime::install(&url);
+            let error = result.as_ref().err().map(ToString::to_string);
+            if active_modal().finish_install(&download, error) {
+               refresh_overlays();
+            }
+            if let Ok(installed) = result {
+               phoenix_ui_desktop::toast(&installed.to_string());
             }
          });
       },
@@ -2877,9 +2894,12 @@ pub fn ask(
    options: Vec<ChoiceOption>,
    timeout: Duration,
 ) -> i32 {
-   let choice = open_choice(title, body, options);
+   wait_for_choice(&open_choice(title, body, options), timeout)
+}
+
+pub fn wait_for_choice(choice: &Arc<Choice>, timeout: Duration) -> i32 {
    choice.wait(timeout).unwrap_or_else(|| {
-      dismiss_choice(&choice);
+      dismiss_choice(choice);
       -1
    })
 }
@@ -3153,15 +3173,17 @@ fn save_server_field(key: &str, text: &str) {
       set_install_status(FieldStatus::Failed("Enter the server's address".to_owned()));
       return;
    }
-   set_install_status(FieldStatus::Working("Looking for the server...".to_owned()));
+   let looking = Arc::new(());
+   set_install_status(FieldStatus::Working(Arc::clone(&looking)));
    let address = text.to_owned();
    std::thread::spawn(move || {
-      match crate::gpui::add_server(&address) {
-         Ok(name) => {
-            close_active();
-            phoenix_ui_desktop::toast(&format!("Added {name}"));
-         },
-         Err(err) => set_install_status(FieldStatus::Failed(err)),
+      let added = crate::gpui::add_server(&address);
+      let error = added.as_ref().err().cloned();
+      if active_modal().finish_install(&looking, error) {
+         refresh_overlays();
+      }
+      if let Ok(name) = added {
+         phoenix_ui_desktop::toast(&format!("Added {name}"));
       }
    });
 }
@@ -3229,7 +3251,13 @@ fn save_code(plugin: &str, code: &str) {
       .and_then(|()| phoenix_runtime::save_source(plugin, code.to_owned()));
    let err = match saved {
       Ok(()) => {
-         close_active();
+         let mut guard = active_modal();
+         let closed = matches!(&guard.active, Some(ActiveModal::CodeEditor(ed)) if ed.plugin == plugin)
+            && guard.close(Instant::now());
+         drop(guard);
+         if closed {
+            refresh_overlays();
+         }
          phoenix_ui_desktop::toast(&format!("Saved & reloaded {plugin}"));
          return;
       },
@@ -6039,7 +6067,7 @@ impl Tree<'_> {
       let chosen = options
          .iter()
          .find_map(|(label, chosen, _)| chosen.then_some(label.as_str()))
-         .unwrap_or_default();
+         .unwrap_or("Select");
       let mut block = gpui::v_stack(0.0)?;
       gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
       crate::floating_panels::leave_press_to_control(&mut block);
@@ -7066,7 +7094,13 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             ) {
                append(b, msg);
             }
-            if let Some((msg, color)) = inst.status.line()
+            let line = match (&inst.status, &inst.target) {
+               (FieldStatus::Working(_), FieldTarget::Server(_)) => {
+                  Some(("Looking for the server...", col_ok()))
+               },
+               (status, _) => status.line(),
+            };
+            if let Some((msg, color)) = line
                && let Some(st) = plain_text_div(msg, Some(color), 13.0)
             {
                append(b, st);
@@ -7410,5 +7444,67 @@ mod tests {
 
       super::clear_modal_selects();
       assert!(super::lookup_modal_action(id).is_none());
+   }
+
+   #[test]
+   fn an_install_only_finishes_its_own_field() {
+      use std::{
+         sync::Arc,
+         time::{
+            Duration,
+            Instant,
+         },
+      };
+
+      use super::{
+         ActiveModal,
+         Choice,
+         FieldStatus,
+         FieldTarget,
+         InstallUrlModal,
+         ModalState,
+         PageModalSpec,
+      };
+
+      let mut state = ModalState::empty();
+      let first = Arc::new(());
+      let second = Arc::new(());
+      let field = |id| {
+         ActiveModal::InstallUrl(InstallUrlModal {
+            target:       FieldTarget::Install,
+            pending_init: None,
+            status:       FieldStatus::Working(id),
+            under:        None,
+         })
+      };
+
+      state.open(field(Arc::clone(&first)), Instant::now());
+      assert!(state.finish_install(&first, None));
+      assert!(state.active.is_none());
+
+      state.open(field(Arc::clone(&second)), Instant::now());
+      assert!(!state.finish_install(&first, None));
+      assert!(!state.finish_install(&first, Some("stale".into())));
+      assert!(state.finish_install(&second, Some("failed".into())));
+      assert!(
+         matches!(&state.active, Some(ActiveModal::InstallUrl(inst)) if matches!(&inst.status, FieldStatus::Failed(msg) if msg == "failed"))
+      );
+
+      let choice = Arc::new(Choice::new());
+      state.open(
+         ActiveModal::Choice {
+            spec:   PageModalSpec {
+               title:    String::new(),
+               sections: Vec::new(),
+               frames:   Vec::new(),
+            },
+            choice: Arc::clone(&choice),
+            under:  None,
+         },
+         Instant::now(),
+      );
+      assert!(!state.finish_install(&second, None));
+      assert!(matches!(state.active, Some(ActiveModal::Choice { .. })));
+      assert_eq!(choice.wait(Duration::ZERO), None);
    }
 }

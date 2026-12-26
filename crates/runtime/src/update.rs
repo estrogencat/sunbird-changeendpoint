@@ -7,6 +7,9 @@
 //! verify its CRC-32 against `version.json` and hot-reload it. A loader
 //! update is the platform's ([`crate::Platform::update_loader`]).
 
+#[cfg(any(target_os = "android", test))]
+pub mod android;
+
 use std::{
    collections::{
       BTreeMap,
@@ -893,7 +896,8 @@ fn plugin_version(version: &str) -> Option<semver::Version> {
 }
 
 /// Unparseable versions leave legacy site and repository updates to the CRC.
-pub(crate) fn newer_version(listed: &str, running: &str) -> Option<bool> {
+#[must_use]
+pub fn newer_version(listed: &str, running: &str) -> Option<bool> {
    let listed = plugin_version(listed)?;
    let running = plugin_version(running)?;
    Some(listed.cmp_precedence(&running).is_gt())
@@ -1331,8 +1335,8 @@ fn install_update(
    }
    crate::native::pin(name);
    match fetched {
-      Fetched::Js(source) => crate::save_source_locked(name, source, true),
-      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, &bytes),
+      Fetched::Js(source) => crate::save_source_locked(name, source, true, false),
+      Fetched::Wasm(bytes) => crate::save_wasm_locked(name, &bytes, false),
    }
    .map_err(|err| err.to_string())?;
    drop(guard);
@@ -1531,27 +1535,25 @@ pub fn adopt_staged(home: &Path, plugins: &Path) {
          },
       };
       let path = entry.path();
-      let Some(component) = path.extension().and_then(|extension| {
-         match extension.to_str()? {
-            "js" => Some(false),
-            "wasm" => Some(true),
-            _ => None,
-         }
-      }) else {
-         continue;
+      let other = match path.extension().and_then(std::ffi::OsStr::to_str) {
+         Some("js") => "wasm",
+         Some("wasm") => "js",
+         _ => continue,
       };
       let moved = entry.file_type().and_then(|kind| {
          if !kind.is_file() {
             return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
          }
-         fs::rename(&path, plugins.join(entry.file_name()))?;
-         // The component replaces the plugin's JS build, which would otherwise
-         // stay on disk.
-         if component {
-            let js = plugins.join(path.with_extension("js").file_name().unwrap_or_default());
-            remove_if_exists(&js)?;
+         let target = plugins.join(entry.file_name());
+         let previous = target.with_extension(other);
+         if !previous.try_exists()? {
+            return fs::rename(&path, target);
          }
-         Ok(())
+         // A leftover wasm file hides the JS build at startup. Keep the stage
+         // until cleanup succeeds so either format change can be retried.
+         atomic_file::write_if_changed(&target, &fs::read(&path)?)?;
+         remove_if_exists(&previous)?;
+         fs::remove_file(&path)
       });
       if let Err(err) = moved {
          failed = true;
@@ -1695,6 +1697,35 @@ mod tests {
       fs::remove_dir(plugins.join("blocked.js")).unwrap();
       adopt_staged(&home, &plugins);
       assert_eq!(fs::read(plugins.join("blocked.js")).unwrap(), b"blocked");
+      assert!(!stage.exists());
+      fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn adoption_retries_format_changes_until_the_old_build_is_gone() {
+      let home = stage_dir();
+      let stage = home.join(STAGED);
+      let plugins = home.join("plugins");
+      fs::create_dir_all(plugins.join("blocked.js")).unwrap();
+      fs::write(stage.join(STAGED_FOR), VERSION).unwrap();
+      fs::write(plugins.join("switch.wasm"), b"old").unwrap();
+      fs::write(stage.join("switch.js"), b"script").unwrap();
+      fs::write(stage.join("blocked.wasm"), b"component").unwrap();
+
+      adopt_staged(&home, &plugins);
+      assert_eq!(fs::read(plugins.join("switch.js")).unwrap(), b"script");
+      assert!(!plugins.join("switch.wasm").exists());
+      assert!(!stage.join("switch.js").exists());
+      assert!(stage.join("blocked.wasm").is_file());
+
+      fs::remove_dir(plugins.join("blocked.js")).unwrap();
+      fs::write(plugins.join("blocked.js"), b"old").unwrap();
+      adopt_staged(&home, &plugins);
+      assert_eq!(
+         fs::read(plugins.join("blocked.wasm")).unwrap(),
+         b"component"
+      );
+      assert!(!plugins.join("blocked.js").exists());
       assert!(!stage.exists());
       fs::remove_dir_all(home).unwrap();
    }

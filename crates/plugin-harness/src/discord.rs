@@ -118,6 +118,8 @@ pub struct Discord {
    language:  String,
    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
    pub(crate) cached: BTreeMap<String, Vec<u8>>,
+   /// A message to save just after the next snapshot for a message query.
+   pub(crate) late_message: Option<(String, Vec<u8>)>,
    last_said: u64,
    go_live:   GoLive,
 

@@ -40,9 +40,13 @@ pub fn start() {
    if RUNNING.swap(true, Ordering::AcqRel) {
       return;
    }
-   let _ = std::thread::Builder::new()
+   if let Err(err) = std::thread::Builder::new()
       .name("sunbird-recovery".to_owned())
-      .spawn(run);
+      .spawn(run)
+   {
+      RUNNING.store(false, Ordering::Release);
+      log::warn!("recovery: {err}");
+   }
 }
 
 fn run() {

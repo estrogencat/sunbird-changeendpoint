@@ -2135,7 +2135,17 @@ pub fn send(
    body: Vec<u8>,
 ) -> Result<Response, DiscordError> {
    let (url, merged) = front_session(path, headers)?;
-   // This goes past the hook that sends each account's requests to its server.
+   deliver(method, url, merged, body)
+}
+
+/// Sends a plugin's request to the server of the account whose session is in
+/// `merged`, as it goes past the hook that does this for Discord's own.
+fn deliver(
+   method: &str,
+   url: String,
+   merged: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
    if let Some(claim) = phoenix_spacebar::fluxer::claim(method, &url, &merged, &body) {
       return Ok(claim.respond());
    }
@@ -2153,7 +2163,7 @@ pub fn send(
 
 /// Sends `method url` to any API with the session of an account `holds`
 /// names, through Discord's API transport.
-pub fn send_as(
+pub fn send_holding(
    holds: &dyn Fn(&str) -> bool,
    method: &str,
    url: &str,
@@ -2173,6 +2183,29 @@ pub fn send_as(
       return Err(DiscordError::NoSession);
    }
    outgoing::send(method, url, merged, body)
+}
+
+/// Sends `method path` as `user`, in front or not, with the session of the
+/// requests its own client made. `NoSession` when no client runs as `user`
+/// or none of its requests passed yet, never another account's session. Goes to
+/// the server of that account.
+pub fn send_as(
+   user: u64,
+   method: &str,
+   path: &str,
+   headers: Vec<(String, String)>,
+   body: Vec<u8>,
+) -> Result<Response, DiscordError> {
+   if !clients::kept() {
+      return Err(DiscordError::NoSession);
+   }
+   let held = clients::credentials_of(&user.to_string());
+   if held.is_empty() {
+      return Err(DiscordError::NoSession);
+   }
+   let holds = |credential: &str| held.iter().any(|own| own.as_slice() == credential.as_bytes());
+   let (url, merged) = session_request(Account::Holding(&holds), path, headers)?;
+   deliver(method, url, merged, body)
 }
 
 /// The app an authorize GET describes.

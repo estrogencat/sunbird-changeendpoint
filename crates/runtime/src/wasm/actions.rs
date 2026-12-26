@@ -22,6 +22,7 @@ use wasmtime::component::{
 
 use crate::{
    ChoiceSpec,
+   DecorationHit,
    DmListLayoutSpec,
    DmSectionEvent,
    DmSectionOrder,
@@ -419,6 +420,36 @@ pub(crate) fn remove_tap(id: u64) {
 
 #[must_use]
 pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<Gesture> {
+   double_tapped_with_shift(message, modifiers).map(|tap| tap.gesture)
+}
+
+pub struct TapDecision {
+   pub gesture:       Gesture,
+   pub consume_shift: bool,
+}
+
+impl TapDecision {
+   const fn new(action: ui::Gesture, required: Option<ui::TapModifier>) -> Self {
+      let gesture = match action {
+         ui::Gesture::Reply => Gesture::Reply,
+         ui::Gesture::Edit => Gesture::Edit,
+      };
+      Self {
+         gesture,
+         consume_shift: matches!(
+            (gesture, required),
+            (Gesture::Reply, Some(ui::TapModifier::Shift))
+         ),
+      }
+   }
+}
+
+/// Only a reply whose own registration required Shift consumes that key.
+#[must_use]
+pub fn double_tapped_with_shift(
+   message: &str,
+   modifiers: Option<TapModifiers>,
+) -> Option<TapDecision> {
    let taps = lock(&TAPS).clone();
    let lease = lease_of(message);
    let gesture = taps.into_iter().find_map(|tap| {
@@ -441,14 +472,10 @@ pub fn double_tapped(message: &str, modifiers: Option<TapModifiers>) -> Option<G
             gesture
          })
          .flatten()
+         .map(|gesture| TapDecision::new(gesture, tap.modifier))
    });
    lease.end();
-   gesture.map(|gesture| {
-      match gesture {
-         ui::Gesture::Reply => Gesture::Reply,
-         ui::Gesture::Edit => Gesture::Edit,
-      }
-   })
+   gesture
 }
 
 const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapModifiers>) -> bool {
@@ -457,6 +484,24 @@ const fn accepts_modifier(required: Option<ui::TapModifier>, held: Option<TapMod
       (Some(ui::TapModifier::Shift), Some(held)) => held.shift,
       _ => true,
    }
+}
+
+#[test]
+fn only_shift_bound_replies_consume_shift() {
+   use ui::{
+      Gesture::{
+         Edit,
+         Reply,
+      },
+      TapModifier::{
+         Ctrl,
+         Shift,
+      },
+   };
+   assert!(TapDecision::new(Reply, Some(Shift)).consume_shift);
+   assert!(!TapDecision::new(Edit, Some(Shift)).consume_shift);
+   assert!(!TapDecision::new(Reply, Some(Ctrl)).consume_shift);
+   assert!(!TapDecision::new(Reply, None).consume_shift);
 }
 
 #[derive(Clone)]
@@ -527,7 +572,7 @@ static CLICKS: Mutex<Vec<(u64, Weak<Session>, u32)>> = Mutex::new(Vec::new());
 pub(crate) fn add_click(id: u64, session: Weak<Session>, tag: u32) -> Result<(), ui::UiError> {
    let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
    let mut clicks = lock(&CLICKS);
-   // Phones refresh marks when their owner starts or stops listening,
+   // Phones refresh decorations when their owner starts or stops listening,
    // even if another plugin still takes row clicks.
    platform.message_clicks(true).map_err(refusal)?;
    clicks.push((id, session, tag));
@@ -546,7 +591,7 @@ pub(crate) fn remove_click(id: u64) {
 /// Whether this decoration's own plugin takes message clicks.
 #[must_use]
 pub fn wasm_decorator_clicks(id: u64) -> bool {
-   crate::wasm::decorations::owner(id).is_some_and(|owner| {
+   crate::wasm::decorations::owner(id).is_some_and(|(owner, _)| {
       lock(&CLICKS).iter().any(|(_, session, _)| owner.ptr_eq(session))
    })
 }
@@ -595,15 +640,20 @@ pub fn edited_clicked(message: u64) {
 
 /// A stale decoration must never turn into a click on the message beneath it.
 #[must_use]
-pub fn clicked(message: &str, decorator: Option<u64>) -> bool {
-   let (owner, spot) = match decorator {
-      Some(id) => {
-         let Some(owner) = crate::wasm::decorations::owner(id) else {
-            return false;
-         };
-         (Some(owner), ui::ClickSpot::Decoration)
-      },
-      None => (None, ui::ClickSpot::Message),
+pub fn clicked(message: &str, hit: Option<DecorationHit>) -> bool {
+   let (owner, piece) = if let Some(hit) = hit {
+      let Some((owner, decorator)) = crate::wasm::decorations::owner(hit.decorator) else {
+         return false;
+      };
+      (
+         Some(owner),
+         Some(ui::ClickedPiece {
+            decorator,
+            piece: hit.piece,
+         }),
+      )
+   } else {
+      (None, None)
    };
    let clicks = lock(&CLICKS).clone();
    let lease = lease_of(message);
@@ -622,13 +672,21 @@ pub fn clicked(message: &str, decorator: Option<u64>) -> bool {
          };
          let message = accessor.with(|mut access| {
             let guest = access.get();
-            guest.table.push(root).inspect(|_| guest.clicked = spot)
+            guest.table.push(root).inspect(|_| {
+               guest.clicked_piece = piece;
+               guest.clicked = if piece.is_some() {
+                  ui::ClickSpot::Decoration
+               } else {
+                  ui::ClickSpot::Message
+               };
+            })
          })?;
          let borrowed = Resource::new_borrow(message.rep());
          let took = handler.call_message_clicked(accessor, tag, borrowed).await;
          accessor.with(|mut access| {
             let guest = access.get();
             guest.clicked = ui::ClickSpot::Message;
+            guest.clicked_piece = None;
             guest.table.delete(message)
          })?;
          took

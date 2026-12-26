@@ -104,11 +104,7 @@ pub fn read(source: &[u8]) -> Result<Info, Error> {
    for chunk in &chunks {
       match chunk.kind(bytes)? {
          RES_STRING_POOL => pool = Some(Pool::parse(chunk.bytes(bytes)?)?),
-         RES_XML_RESOURCE_MAP => {
-            resource_ids = (0..(chunk.size - 8) / 4)
-               .map(|id| bytes.u32(chunk.at + 8 + 4 * id))
-               .collect::<Result<Vec<u32>, Error>>()?;
-         },
+         RES_XML_RESOURCE_MAP => resource_ids = resource_map(bytes, *chunk)?,
          RES_XML_START_ELEMENT => {
             let strings = pool
                .as_ref()
@@ -141,10 +137,72 @@ pub fn read(source: &[u8]) -> Result<Info, Error> {
    Ok(info)
 }
 
+/// A start element of a binary XML file.
+pub(crate) struct Tag {
+   name:       Option<String>,
+   /// Its attributes that point at a resource, as `(attribute, resource)` ids.
+   references: Vec<(u32, u32)>,
+}
+
+impl Tag {
+   pub fn is(&self, name: &str) -> bool {
+      self.name.as_deref() == Some(name)
+   }
+
+   /// The resource `attribute` points at, like `android:icon="@mipmap/x"`.
+   pub fn reference(&self, attribute: u32) -> Option<u32> {
+      self
+         .references
+         .iter()
+         .find(|&&(id, _)| id == attribute)
+         .map(|&(_, resource)| resource)
+   }
+}
+
+/// Every start element of binary XML `source`, in document order.
+pub(crate) fn tags(source: &[u8]) -> Result<Vec<Tag>, Error> {
+   let bytes = Bytes(source);
+   let mut pool = None;
+   let mut resource_ids = Vec::new();
+   let mut tags = Vec::new();
+   for chunk in chunks(bytes, source.len())? {
+      match chunk.kind(bytes)? {
+         RES_STRING_POOL => pool = Some(Pool::parse(chunk.bytes(bytes)?)?),
+         RES_XML_RESOURCE_MAP => resource_ids = resource_map(bytes, chunk)?,
+         RES_XML_START_ELEMENT => {
+            let strings = pool
+               .as_ref()
+               .ok_or_else(|| Error::Manifest("element before the string pool".into()))?;
+            let element = Element::parse(bytes, chunk.at, strings, &resource_ids)?;
+            let mut references = Vec::new();
+            for &attribute in &element.attributes {
+               if let Some(id) = element.resource(attribute)?
+                  && bytes.u8(attribute + 15)? == TYPE_REFERENCE
+               {
+                  references.push((id, bytes.u32(attribute + 16)?));
+               }
+            }
+            tags.push(Tag {
+               name: element.tag,
+               references,
+            });
+         },
+         _ => {},
+      }
+   }
+   Ok(tags)
+}
+
+fn resource_map(bytes: Bytes<'_>, chunk: Chunk) -> Result<Vec<u32>, Error> {
+   (0..(chunk.size - 8) / 4)
+      .map(|id| bytes.u32(chunk.at + 8 + 4 * id))
+      .collect()
+}
+
 /// The chunks after the XML header, each checked to fit.
 fn chunks(bytes: Bytes<'_>, len: usize) -> Result<Vec<Chunk>, Error> {
    if bytes.u16(0)? != RES_XML {
-      return Err(Error::Manifest("not a binary XML manifest".into()));
+      return Err(Error::Manifest("not binary XML".into()));
    }
    let mut chunks = Vec::new();
    let mut at = usize::from(bytes.u16(2)?);
@@ -182,11 +240,7 @@ pub fn patch(
    for (index, chunk) in chunks.iter().enumerate() {
       match chunk.kind(bytes)? {
          RES_STRING_POOL => pool = Some((index, Pool::parse(chunk.bytes(bytes)?)?)),
-         RES_XML_RESOURCE_MAP => {
-            resource_ids = (0..(chunk.size - 8) / 4)
-               .map(|id| bytes.u32(chunk.at + 8 + 4 * id))
-               .collect::<Result<Vec<u32>, Error>>()?;
-         },
+         RES_XML_RESOURCE_MAP => resource_ids = resource_map(bytes, *chunk)?,
          RES_XML_START_ELEMENT => {
             let (_, strings) = pool
                .as_ref()

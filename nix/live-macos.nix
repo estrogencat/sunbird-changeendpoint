@@ -49,13 +49,22 @@ pkgs.runCommand "sunbird-live-macos-aarch64-${version}"
     cp -r ${plugins}/plugins live/plugins
 
     # nix/live-macos/guests.sh on the builder boots the guest, since no build may.
-    ask=/Users/Shared/sunbird-live/asks/$$-$RANDOM
-    mkdir -m 777 $ask
-    trap 'touch $ask/done; kill $(jobs -p) 2> /dev/null; ${ssh} -O exit admin@$address 2> /dev/null || true' EXIT
-    echo ${image} > $ask/image
-    until [ -e $ask/address ]; do
-      [ ! -e $ask/failed ] || { echo "Tart could not start the macOS guest" >&2; exit 1; }
-      sleep 1
+    # Give a failed boot one fresh guest. The builder processes the first
+    # request's done marker before the second request in directory order.
+    request=/Users/Shared/sunbird-live/asks/$$-$RANDOM
+    address=
+    for attempt in 1 2; do
+      ask=$request-$attempt
+      mkdir -m 777 "$ask"
+      trap 'touch "$ask/done"; kill $(jobs -p) 2> /dev/null || true; [ -z "$address" ] || ${ssh} -O exit admin@$address 2> /dev/null || true' EXIT
+      echo ${image} > "$ask/image"
+      until [ -e "$ask/address" ] || [ -e "$ask/failed" ]; do
+        sleep 1
+      done
+      [ -s "$ask/address" ] && break
+      echo "Tart could not start the macOS guest (attempt $attempt)" >&2
+      [ "$attempt" = 1 ] || exit 1
+      touch "$ask/done"
     done
     address=$(cat $ask/address)
 

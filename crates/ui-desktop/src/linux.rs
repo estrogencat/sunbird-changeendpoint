@@ -313,6 +313,85 @@ fn autostart_entry() -> Option<PathBuf> {
       .map(|config| config.join("autostart/sunbird.desktop"))
 }
 
+/// The menu entries `sunbird-linux.sh` writes. The hidden one named after
+/// Discord's window is what gives the taskbar its icon.
+const ENTRIES: [&str; 3] = [
+   "sunbird.desktop",
+   "sunbird-gate-only.desktop",
+   "com.discord.libdiscord.desktop",
+];
+/// Where an entry keeps the icon it had before one was chosen.
+const OWN_ICON: &str = "X-Sunbird-Icon=";
+
+/// `text` with its `Icon=` naming `icon`, or the entry's own again for `None`.
+fn with_icon(text: &str, icon: Option<&str>) -> String {
+   let own = text
+      .lines()
+      .find_map(|line| line.strip_prefix(OWN_ICON))
+      .or_else(|| text.lines().find_map(|line| line.strip_prefix("Icon=")))
+      .unwrap_or_default()
+      .to_owned();
+   let mut out = String::with_capacity(text.len() + 64);
+   for line in text.lines().filter(|line| !line.starts_with(OWN_ICON)) {
+      match (line.starts_with("Icon="), icon) {
+         (true, Some(icon)) => {
+            out.push_str("Icon=");
+            out.push_str(icon);
+            out.push('\n');
+            out.push_str(OWN_ICON);
+         },
+         (true, None) => out.push_str("Icon="),
+         (false, _) => {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+         },
+      }
+      out.push_str(&own);
+      out.push('\n');
+   }
+   out
+}
+
+fn set_app_icon(icon: Option<&std::path::Path>) -> Result<(), Error> {
+   let icon = icon
+      .map(|path| {
+         path
+            .to_str()
+            .filter(|path| !path.contains(['\n', '\r']))
+            .ok_or_else(|| platform(format!("{} is no path an entry can name", path.display())))
+      })
+      .transpose()?;
+   let applications = data_home()
+      .ok_or_else(|| platform("HOME is unset".to_owned()))?
+      .join("applications");
+   let mut written = 0;
+   for name in ENTRIES {
+      let entry = applications.join(name);
+      let text = match std::fs::read_to_string(&entry) {
+         Ok(text) => text,
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+         Err(err) => return Err(platform(format!("{}: {err}", entry.display()))),
+      };
+      let changed = with_icon(&text, icon);
+      if changed != text {
+         // Written aside and moved, since desktops reread an entry the moment
+         // it changes.
+         let tmp = entry.with_extension("desktop.tmp");
+         std::fs::write(&tmp, changed)
+            .and_then(|()| std::fs::rename(&tmp, &entry))
+            .map_err(|err| platform(format!("{}: {err}", entry.display())))?;
+      }
+      written += 1;
+   }
+   if written == 0 && icon.is_some() {
+      return Err(platform(
+         "Sunbird's menu entries are not installed".to_owned(),
+      ));
+   }
+   Ok(())
+}
+
 const fn platform(message: String) -> Error {
    Error::Platform { message }
 }
@@ -419,6 +498,10 @@ impl DesktopHost for Host {
 
    fn open(target: &str) -> Result<(), Error> {
       spawn_reaped(Command::new("xdg-open").arg(target))
+   }
+
+   fn set_app_icon(icon: Option<&std::path::Path>) -> Result<(), Error> {
+      set_app_icon(icon)
    }
 
    fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
@@ -616,4 +699,26 @@ fn start_indicator() -> Result<(u64, ChildStdin), Error> {
             message: format!("tray thread: {err}"),
          }
       })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::with_icon;
+
+   const ENTRY: &str =
+      "[Desktop Entry]\nName=Sunbird\nIcon=tools.sunbird.Sunbird\nTerminal=false\n";
+
+   #[test]
+   fn an_entry_keeps_its_own_icon_beside_a_chosen_one() {
+      let chosen = with_icon(ENTRY, Some("/home/a/icon-1.png"));
+      assert_eq!(
+         chosen,
+         "[Desktop Entry]\nName=Sunbird\nIcon=/home/a/icon-1.png\nX-Sunbird-Icon=tools.sunbird.\
+          Sunbird\nTerminal=false\n"
+      );
+      let again = with_icon(&chosen, Some("/home/a/icon-2.png"));
+      assert!(again.contains("Icon=/home/a/icon-2.png\nX-Sunbird-Icon=tools.sunbird.Sunbird\n"));
+      assert_eq!(with_icon(&again, None), ENTRY);
+      assert_eq!(with_icon(ENTRY, None), ENTRY);
+   }
 }

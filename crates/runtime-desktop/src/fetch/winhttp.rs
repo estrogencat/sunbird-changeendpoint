@@ -261,8 +261,9 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       return Err(os_err(url, "WinHttpOpen"));
    }
    // SAFETY: `session.0` is a live session handle.
-   unsafe {
-      WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS);
+   if unsafe { WinHttpSetTimeouts(session.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) } == 0
+   {
+      return Err(os_err(url, "WinHttpSetTimeouts"));
    }
    let fast_fallback = 1u32;
    // Older Windows rejects the option, so the result is ignored.
@@ -382,24 +383,26 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
          ptr::null_mut(),
       );
    }
+   if raw_size == 0 {
+      return Err(os_err(url, "WinHttpQueryHeaders"));
+   }
    let mut raw = vec![0u16; (raw_size as usize).div_ceil(2)];
    // SAFETY: `raw` holds `raw_size` writable bytes.
-   if raw_size > 0
-      && unsafe {
-         WinHttpQueryHeaders(
-            req.0,
-            WINHTTP_QUERY_RAW_HEADERS_CRLF,
-            ptr::null(),
-            raw.as_mut_ptr().cast(),
-            &raw mut raw_size,
-            ptr::null_mut(),
-         )
-      } == 0
+   if unsafe {
+      WinHttpQueryHeaders(
+         req.0,
+         WINHTTP_QUERY_RAW_HEADERS_CRLF,
+         ptr::null(),
+         raw.as_mut_ptr().cast(),
+         &raw mut raw_size,
+         ptr::null_mut(),
+      )
+   } == 0
    {
       return Err(os_err(url, "WinHttpQueryHeaders"));
    }
    raw.truncate(raw_size as usize / 2);
-   let headers = String::from_utf16_lossy(&raw)
+   let headers: Vec<_> = String::from_utf16_lossy(&raw)
       .split("\r\n")
       .skip(1)
       .filter_map(|line| line.split_once(':'))
@@ -441,6 +444,24 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       if read == 0 {
          break;
       }
+   }
+
+   if !request.method.eq_ignore_ascii_case("HEAD")
+      && !matches!(status, 204 | 304)
+      && !headers.iter().any(|(name, _)| {
+         name.eq_ignore_ascii_case("transfer-encoding")
+            || name.eq_ignore_ascii_case("content-encoding")
+      })
+      && let Some((_, length)) = headers
+         .iter()
+         .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+      && let Ok(expected) = length.parse::<u64>()
+      && expected != body.len() as u64
+   {
+      return Err(FetchError::Platform {
+         url:     url.to_owned(),
+         message: format!("expected {expected} bytes, received {}", body.len()),
+      });
    }
 
    Ok(Response {

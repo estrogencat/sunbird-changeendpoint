@@ -18,6 +18,7 @@ use phoenix_runtime::{
    Chosen,
    CommandOutcome,
    Decoration,
+   DecorationHit,
    DmListLayoutSpec,
    DmSectionEvent,
    Gesture,
@@ -714,9 +715,15 @@ pub struct Panel {
 pub enum Event {
    Ready,
    ReadySupplemental,
+   ChannelCreate,
+   VoiceStateUpdateBatch,
+   StreamCreate,
+   StreamDelete,
    MessageCreate,
    MessageUpdate,
    MessageDelete,
+   GuildMemberUpdate,
+   VoiceStateUpdate,
 }
 
 impl Event {
@@ -724,9 +731,15 @@ impl Event {
       match self {
          Self::Ready => "READY",
          Self::ReadySupplemental => "READY_SUPPLEMENTAL",
+         Self::ChannelCreate => "CHANNEL_CREATE",
+         Self::VoiceStateUpdateBatch => "VOICE_STATE_UPDATE_BATCH",
+         Self::StreamCreate => "STREAM_CREATE",
+         Self::StreamDelete => "STREAM_DELETE",
          Self::MessageCreate => "MESSAGE_CREATE",
          Self::MessageUpdate => "MESSAGE_UPDATE",
          Self::MessageDelete => "MESSAGE_DELETE",
+         Self::GuildMemberUpdate => "GUILD_MEMBER_UPDATE",
+         Self::VoiceStateUpdate => "VOICE_STATE_UPDATE",
       }
    }
 }
@@ -1259,6 +1272,14 @@ impl Message {
       self
    }
 
+   fn cache_entry(&self) -> (String, Vec<u8>) {
+      let key = crate::cache::key_in(
+         self.channel_id.parse().expect("channel id"),
+         self.id.parse().expect("message id"),
+      );
+      (key, self.json().into_bytes())
+   }
+
    fn json(&self) -> String {
       serde_json::to_string(self).expect("a message's fields are strings and a bool")
    }
@@ -1355,6 +1376,23 @@ impl App {
          id,
          label,
       }
+   }
+
+   /// The buttons the plugin has in the toolbar over a hovered message, oldest
+   /// first, none on a phone.
+   #[must_use]
+   pub fn message_buttons(&self) -> Vec<Action<'_>> {
+      RECORDER
+         .actions(MenuTarget::MessageToolbar)
+         .into_iter()
+         .map(|(id, label)| {
+            Action {
+               app: self,
+               id,
+               label,
+            }
+         })
+         .collect()
    }
 
    /// The one row labeled `label` among those the plugin added to the
@@ -1927,9 +1965,29 @@ impl App {
    }
 
    /// Press a particular decoration, including a stale one, or the row itself.
+   #[must_use]
    pub fn click_on(&self, message: &Message, held: HeldKeys, decorator: Option<u64>) -> bool {
+      self.click_piece(
+         message,
+         held,
+         decorator.map(|decorator| {
+            DecorationHit {
+               decorator,
+               piece: 0,
+            }
+         }),
+      )
+   }
+
+   /// Press a particular piece, or the message itself.
+   pub fn click_piece(
+      &self,
+      message: &Message,
+      held: HeldKeys,
+      hit: Option<DecorationHit>,
+   ) -> bool {
       RECORDER.hold(held);
-      let taken = phoenix_runtime::wasm_message_click(&message.json(), decorator);
+      let taken = phoenix_runtime::wasm_message_click(&message.json(), hit);
       RECORDER.hold(HeldKeys::default());
       self.session.wait().expect("the plugin settles");
       taken
@@ -2005,6 +2063,11 @@ impl App {
       RECORDER.discord(|discord| discord.go_live().add_screen(name))
    }
 
+   /// Moves the cursor to a display, or makes its position unavailable.
+   pub fn cursor_screen(&self, id: Option<&str>) {
+      RECORDER.discord(|discord| discord.go_live().cursor = id.map(str::to_owned));
+   }
+
    /// Removes a display, keeping the remaining source IDs stable.
    pub fn unplug_screen(&self, id: &str) {
       RECORDER.discord(|discord| {
@@ -2051,6 +2114,23 @@ impl App {
    pub fn share_from_picker(&self, at: usize) {
       RECORDER.discord(|discord| discord.go_live().share_from_picker(at));
       self.tell_voice();
+   }
+
+   /// Starts or changes a share from Discord, including windows and cameras.
+   pub fn share_source(&self, id: &str, sound: bool) {
+      RECORDER.discord(|discord| discord.go_live().share(id, sound));
+      self.tell_voice();
+   }
+
+   /// How many times the plugin asked Go Live to start or change a share.
+   #[must_use]
+   pub fn share_requests(&self) -> usize {
+      self
+         .session
+         .trace()
+         .iter()
+         .filter(|line| line.starts_with("share_screen "))
+         .count()
    }
 
    /// Simulates a missing share-start hook.
@@ -2149,11 +2229,18 @@ impl App {
    ///
    /// When either id is not a snowflake.
    pub fn cache_message(&self, message: &Message) {
-      let key = crate::cache::key_in(
-         message.channel_id.parse().expect("channel id"),
-         message.id.parse().expect("message id"),
-      );
-      RECORDER.discord(|discord| discord.cached.insert(key, message.json().into_bytes()));
+      let (key, value) = message.cache_entry();
+      RECORDER.discord(|discord| discord.cached.insert(key, value));
+   }
+
+   /// Simulates Discord saving a message just after the next message query.
+   ///
+   /// # Panics
+   ///
+   /// When either id is not a snowflake.
+   pub fn cache_message_late(&self, message: &Message) {
+      let entry = message.cache_entry();
+      RECORDER.discord(|discord| discord.late_message = Some(entry));
    }
 
    /// How often the plugin queried the messages table.
@@ -2305,6 +2392,12 @@ impl App {
    #[must_use]
    pub fn joins_voice(&self, channel: Channel) -> bool {
       phoenix_runtime::wasm_voice_join(channel.0)
+   }
+
+   /// The line the plugin adds to the voice connection panel.
+   #[must_use]
+   pub fn voice_status(&self) -> Option<String> {
+      RECORDER.voice_status()
    }
 
    /// The panel the plugin draws above the account's own, when it draws one.
@@ -2991,11 +3084,17 @@ impl UserAction<'_> {
    /// Submenu row labels this action returns for `user`.
    #[must_use]
    pub fn children(&self, user: User) -> Vec<String> {
-      phoenix_runtime::wasm_menu_children(self.id, MenuTarget::User, user.0)
+      let registered = RECORDER.action_children(self.id);
+      let dynamic = phoenix_runtime::wasm_menu_children(self.id, MenuTarget::User, user.0)
          .expect("the plugin answers its submenu rows")
          .into_iter()
          .map(|choice| choice.label)
-         .collect()
+         .collect::<Vec<_>>();
+      if !dynamic.is_empty() && (registered.is_empty() || dynamic.len() == registered.len()) {
+         dynamic
+      } else {
+         registered
+      }
    }
 
    /// Presses submenu `row` in this action's menu on `user` and waits.
@@ -3061,11 +3160,17 @@ impl ChannelAction<'_> {
    /// Submenu row labels this action returns for `channel`.
    #[must_use]
    pub fn children(&self, channel: Channel) -> Vec<String> {
-      phoenix_runtime::wasm_menu_children(self.id, MenuTarget::Channel, channel.0)
+      let registered = RECORDER.action_children(self.id);
+      let dynamic = phoenix_runtime::wasm_menu_children(self.id, MenuTarget::Channel, channel.0)
          .expect("the plugin answers its submenu rows")
          .into_iter()
          .map(|choice| choice.label)
-         .collect()
+         .collect::<Vec<_>>();
+      if !dynamic.is_empty() && (registered.is_empty() || dynamic.len() == registered.len()) {
+         dynamic
+      } else {
+         registered
+      }
    }
 
    /// Presses submenu `row` in this action's menu on `channel` and waits.

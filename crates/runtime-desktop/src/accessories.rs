@@ -29,6 +29,7 @@ use phoenix_hook::image::Image;
 use phoenix_runtime::js::Engine;
 use phoenix_runtime::{
    Decoration,
+   DecorationHit,
    Glyph,
    Piece,
    Rendered,
@@ -128,6 +129,8 @@ pub struct RenderedAccessory {
    pub side:       Side,
    /// Whether it draws in the message's header, and as what.
    pub header:     Header,
+   /// The text of the timeout icon's tooltip.
+   pub timeout:    Option<String>,
    /// `text` as Discord markup with the names it shows, drawn in its place
    /// under a message.
    pub markup:     Option<Arc<crate::markup::Prepared>>,
@@ -141,7 +144,7 @@ pub struct RenderedAccessory {
    pub gray:       bool,
    /// The wasm decorator that drew it on a message, whose plugin alone
    /// hears a click on it.
-   pub owner:      Option<u64>,
+   pub owner:      Option<DecorationHit>,
 }
 
 /// Where a channel decoration draws in its row.
@@ -169,6 +172,7 @@ impl RenderedAccessory {
          icons: rendered.icons().take(8).filter_map(icon_of).collect(),
          side,
          header: Header::No,
+         timeout: None,
          markup: None,
          edits: Vec::new(),
          row: None,
@@ -178,72 +182,65 @@ impl RenderedAccessory {
       }
    }
 
-   /// What a wasm decorator at message place `decoration` drew on message
-   /// `message_id`. One at `message-text` only colors the body text, with its
-   /// tint.
-   fn of_message(decoration: Decoration, rendered: &Rendered, message_id: u64) -> Self {
+   fn extend_message(items: &mut Vec<Self>, decoration: Decoration, rendered: Rendered, mid: u64) {
+      let mut item = Self {
+         priority: rendered.priority,
+         ..Self::default()
+      };
       match decoration {
          Decoration::MessageText => {
-            Self {
-               priority: rendered.priority,
-               text_color: rendered.tint.map(|tint| {
-                  let mut stops = rendered
-                     .pieces
-                     .iter()
-                     .filter(|p| p.text.is_empty() && p.icons.is_empty())
-                     .filter_map(|p| p.color);
-                  BodyColor::Mix(tint, [stops.next(), stops.next()])
-               }),
-               ..Self::default()
-            }
-         },
-         Decoration::MessageEdits => {
-            Self {
-               priority: rendered.priority,
-               edits: rendered
+            item.text_color = rendered.tint.map(|tint| {
+               let mut stops = rendered
                   .pieces
                   .iter()
-                  .map(|piece| piece.text.clone())
-                  .collect(),
-               ..Self::default()
-            }
+                  .filter(|p| p.text.is_empty() && p.icons.is_empty())
+                  .filter_map(|p| p.color);
+               BodyColor::Mix(tint, [stops.next(), stops.next()])
+            });
          },
-         Decoration::MessageRow => {
-            Self {
-               priority: rendered.priority,
-               row: rendered.tint,
-               ..Self::default()
-            }
+         Decoration::TimeoutTooltip => item.timeout = Some(rendered.text()),
+         Decoration::MessageEdits => {
+            item.edits = rendered
+               .pieces
+               .into_iter()
+               .map(|piece| piece.text)
+               .collect();
          },
-         Decoration::MessageToolbar => {
-            Self {
-               priority: rendered.priority,
-               bare: true,
-               ..Self::default()
-            }
-         },
-         Decoration::MessageMedia => {
-            Self {
-               priority: rendered.priority,
-               gray: true,
-               ..Self::default()
-            }
-         },
+         Decoration::MessageRow => item.row = rendered.tint,
+         Decoration::MessageToolbar => item.bare = true,
+         Decoration::MessageMedia => item.gray = true,
          _ => {
-            Self {
-               header: match decoration {
-                  Decoration::MessageHeader => Header::Piece,
-                  Decoration::MessageMark => Header::Mark,
-                  _ => Header::No,
-               },
-               markup: (decoration == Decoration::MessageContentMarkup)
-                  .then(|| crate::markup::prepare(&rendered.text(), message_id))
-                  .flatten(),
-               owner: Some(rendered.decorator),
-               ..Self::from_wasm(rendered, Side::Start)
+            item.tint = rendered.tint;
+            item.header = match decoration {
+               Decoration::MessageHeader => Header::Piece,
+               Decoration::MessageMark => Header::Mark,
+               _ => Header::No,
+            };
+            // A tint alone still colors the message.
+            if !rendered.pieces.is_empty() {
+               items.extend(rendered.pieces.into_iter().map(|piece| {
+                  Self {
+                     priority: item.priority,
+                     tint: item.tint,
+                     header: item.header,
+                     markup: (decoration == Decoration::MessageContentMarkup)
+                        .then(|| crate::markup::prepare(&piece.text, mid))
+                        .flatten(),
+                     owner: Some(DecorationHit {
+                        decorator: rendered.decorator,
+                        piece:     piece.index,
+                     }),
+                     text: piece.text,
+                     color: piece.color,
+                     icons: piece.icons.iter().take(8).filter_map(icon_of).collect(),
+                     ..Self::default()
+                  }
+               }));
+               return;
             }
          },
       }
+      items.push(item);
    }
 
    /// One piece of what a wasm decorator drew, with its icons registered.
@@ -340,9 +337,10 @@ pub fn active() -> bool {
 }
 
 /// The places wasm decorators draw on a message.
-const MESSAGE_PLACES: [Decoration; 9] = [
+const MESSAGE_PLACES: [Decoration; 10] = [
    Decoration::MessageContent,
    Decoration::MessageHeader,
+   Decoration::TimeoutTooltip,
    Decoration::MessageContentMarkup,
    Decoration::MessageText,
    Decoration::MessageMark,
@@ -529,11 +527,9 @@ fn ensure_worker() -> &'static mpsc::Sender<u64> {
                      })
                   };
                   for decoration in MESSAGE_PLACES {
-                     items.extend(
-                        phoenix_runtime::wasm_decorate(decoration, mid)
-                           .iter()
-                           .map(|rendered| RenderedAccessory::of_message(decoration, rendered, mid)),
-                     );
+                     for rendered in phoenix_runtime::wasm_decorate(decoration, mid) {
+                        RenderedAccessory::extend_message(&mut items, decoration, rendered, mid);
+                     }
                   }
                   any_visible |= complete(mid, items, revision);
                }
@@ -638,6 +634,18 @@ pub fn header_items(message_id: u64) -> Vec<RenderedAccessory> {
 /// `render_row_detour`, which triggers a repaint.
 pub fn cached_tint(message_id: u64) -> Option<u32> {
    CACHE.read().ok()?.get(message_id)?.shown().iter().rev().find_map(|item| item.tint)
+}
+
+/// What the timeout icon on `message_id` says, when a plugin answers for it.
+#[cfg(x86_desktop)]
+pub fn timeout_text(message_id: u64) -> Option<String> {
+   let cache = CACHE.read().ok()?;
+   cache
+      .get(message_id)?
+      .shown()
+      .iter()
+      .rev()
+      .find_map(|item| item.timeout.clone())
 }
 
 /// The earlier versions plugins keep of `message_id`, oldest first, for the
@@ -799,6 +807,9 @@ impl RenderContext {
 std::thread_local! {
    /// The message the render on this thread is drawing, read by header hooks.
    static RENDERING: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+   /// The message of the row this thread rendered last.
+   #[cfg(x86_desktop)]
+   static RENDERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether chat rows are wrapped, which a press inside one needs to name its
@@ -811,6 +822,14 @@ pub fn wraps_chat_rows() -> bool {
 /// The message id currently being rendered on this thread.
 pub fn current_rendering_message_id() -> u64 {
    RENDERING.with(std::cell::Cell::get)
+}
+
+/// The message whose row was rendered last on this thread. GPUI lays a row out
+/// before it renders the next, so this is the message of a component that
+/// renders while its row is laid out.
+#[cfg(x86_desktop)]
+pub fn last_rendered_message_id() -> u64 {
+   RENDERED.with(std::cell::Cell::get)
 }
 
 /// Locates and hooks Discord's GPUI `MessageRow::render` from `DllMain`.
@@ -1058,6 +1077,8 @@ unsafe extern "C" fn render_row_detour(
       }
    }
    let prev = RENDERING.with(|slot| slot.replace(message_id));
+   #[cfg(x86_desktop)]
+   RENDERED.with(|slot| slot.set(message_id));
    // SAFETY: forwards all arguments verbatim to the original
    // `MessageRow::render`.
    let out = unsafe {
@@ -1096,8 +1117,12 @@ fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderCont
    // A message without a header draws its `message-header` pieces as one row,
    // icons included, under the content, and its `message-mark` pieces beside
    // its text.
-   let (header, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| item.header != Header::No);
-   let (marks, header): (Vec<_>, Vec<_>) = header.into_iter().partition(|item| item.header == Header::Mark);
+   let (header, mut lines): (Vec<_>, Vec<_>) = items
+      .into_iter()
+      .partition(|item| item.header != Header::No);
+   let (marks, header): (Vec<_>, Vec<_>) = header
+      .into_iter()
+      .partition(|item| item.header == Header::Mark);
    let pieces = |items: &[RenderedAccessory]| {
       items
          .iter()
@@ -1105,18 +1130,7 @@ fn add_accessories(sret: *mut RawAnyElement, message_id: u64, render: RenderCont
          .collect::<Vec<_>>()
    };
    let (header, marks) = (pieces(&header), pieces(&marks));
-   let lines = rest
-      .into_iter()
-      .filter(|item| !item.text.is_empty())
-      .map(|item| {
-         gpui::Line {
-            text:   item.text,
-            color:  item.color,
-            markup: item.markup,
-            owner:  item.owner,
-         }
-      })
-      .collect::<Vec<_>>();
+   lines.retain(|item| !item.text.is_empty() || (item.owner.is_some() && !item.icons.is_empty()));
    if lines.is_empty() && header.is_empty() && marks.is_empty() && tint.is_none() && row.is_none() {
       return;
    }
@@ -1286,6 +1300,51 @@ unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn message_pieces_keep_their_original_hits_and_styles() {
+      for (place, header) in [
+         (Decoration::MessageContent, Header::No),
+         (Decoration::MessageContentMarkup, Header::No),
+         (Decoration::MessageHeader, Header::Piece),
+         (Decoration::MessageMark, Header::Mark),
+      ] {
+         let rendered = Rendered {
+            priority:  3,
+            tint:      Some(17),
+            decorator: 9,
+            pieces:    [0, 2]
+               .map(|index| {
+                  Piece {
+                     index,
+                     text: format!("piece {index}\nsecond line"),
+                     color: Some(index + 10),
+                     icons: Vec::new(),
+                  }
+               })
+               .into(),
+         };
+         let mut items = Vec::new();
+         RenderedAccessory::extend_message(&mut items, place, rendered, 123);
+         assert_eq!(items.len(), 2);
+         for (item, index) in items.iter().zip([0, 2]) {
+            assert_eq!(item.header, header);
+            assert_eq!(
+               item.markup.is_some(),
+               place == Decoration::MessageContentMarkup
+            );
+            assert_eq!(item.text, format!("piece {index}\nsecond line"));
+            assert_eq!(item.color, Some(index + 10));
+            assert_eq!(
+               item.piece().owner,
+               Some(DecorationHit {
+                  decorator: 9,
+                  piece:     index,
+               })
+            );
+         }
+      }
+   }
 
    #[test]
    fn argb_to_rgba_preserves_channels_and_alpha() {

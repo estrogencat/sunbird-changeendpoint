@@ -6,7 +6,7 @@ use std::sync::{
    Mutex,
    Weak,
    atomic::{
-      AtomicU64,
+      AtomicU32,
       AtomicUsize,
       Ordering,
    },
@@ -20,6 +20,7 @@ use crate::{
    Piece,
    Rendered,
    WasmDecorator,
+   permissions::Permissions,
    wasm::{
       Guest,
       bindings::sunbird::plugin::ui,
@@ -41,7 +42,7 @@ struct Registration {
 static REGISTRATIONS: Mutex<Vec<Registration>> = Mutex::new(Vec::new());
 /// Registrations per [`Decoration`], read on Discord's render paths without
 /// the lock.
-static COUNTS: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+static COUNTS: [AtomicUsize; 17] = [const { AtomicUsize::new(0) }; 17];
 
 const fn slot(decoration: Decoration) -> usize {
    match decoration {
@@ -61,6 +62,7 @@ const fn slot(decoration: Decoration) -> usize {
       Decoration::MessageMedia => 13,
       Decoration::MessageMark => 14,
       Decoration::ComposerCount => 15,
+      Decoration::TimeoutTooltip => 16,
    }
 }
 
@@ -73,6 +75,7 @@ pub fn named(name: &str) -> Option<Decoration> {
       "message-content-markup" => Decoration::MessageContentMarkup,
       "message-header" => Decoration::MessageHeader,
       "message-mark" => Decoration::MessageMark,
+      "timeout-tooltip" => Decoration::TimeoutTooltip,
       "message-text" => Decoration::MessageText,
       "member-name" => Decoration::MemberName,
       "author-name" => Decoration::AuthorName,
@@ -109,11 +112,15 @@ impl Guest {
       priority: i32,
       title: String,
    ) -> Result<Resource<Decorator>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1);
+      static NEXT: AtomicU32 = AtomicU32::new(1);
       if let Some(platform) = crate::platform() {
          platform.supports_decoration(decoration).map_err(refusal)?;
       }
-      let id = NEXT.fetch_add(1, Ordering::Relaxed);
+      // GPUI packs the registration and piece into a single listener pointer.
+      let id = NEXT
+         .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+         .map_err(|_| ui::UiError::Failed)?;
+      let id = u64::from(id);
       let decorator = WasmDecorator {
          id,
          plugin: self.plugin.name.clone(),
@@ -204,13 +211,12 @@ pub fn render(decoration: Decoration, id: u64) -> Vec<Rendered> {
    drawn
 }
 
-/// The session of the plugin that registered `decorator`, while it is
-/// registered.
-pub(crate) fn owner(decorator: u64) -> Option<Weak<Session>> {
+/// The session and plugin tag of `decorator`, while it is registered.
+pub(crate) fn owner(decorator: u64) -> Option<(Weak<Session>, u32)> {
    lock(&REGISTRATIONS)
       .iter()
       .find(|registration| registration.decorator.id == decorator)
-      .map(|registration| registration.session.clone())
+      .map(|registration| (registration.session.clone(), registration.tag))
 }
 
 /// Non-blocking variant of [`render`]: returns `None` if any active decorator's
@@ -276,11 +282,17 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
    let pieces = rendered
       .pieces
       .into_iter()
-      .map(|piece| {
+      .zip(0_u32..)
+      .map(|(piece, index)| {
          Piece {
+            index,
             text:  piece.text,
             color: piece.color,
-            icons: piece.icons.into_iter().map(Glyph::from).collect(),
+            icons: piece
+               .icons
+               .into_iter()
+               .map(|icon| glyph(icon, &session.shared.permissions))
+               .collect(),
          }
       })
       .filter(|piece| {
@@ -304,24 +316,57 @@ fn render_one_with(decorator: u64, id: u64, wait: bool) -> Result<Option<Rendere
    }))
 }
 
-impl From<ui::Glyph> for Glyph {
-   fn from(glyph: ui::Glyph) -> Self {
-      let (frames, frame_ms) = match glyph.art {
-         ui::GlyphArt::Svg(svg) => (vec![svg], 100),
-         ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
-      };
-      Self {
-         frames,
-         frame_ms,
-         color: glyph.color,
-         uri: glyph.uri,
-      }
+/// `icon` for the platform, without a `uri` the plugin has no grant for.
+fn glyph(icon: ui::Glyph, permissions: &Permissions) -> Glyph {
+   let (frames, frame_ms) = match icon.art {
+      ui::GlyphArt::Svg(svg) => (vec![svg], 100),
+      ui::GlyphArt::Frames(frames) => (frames.svgs, frames.frame_ms),
+   };
+   Glyph {
+      frames,
+      frame_ms,
+      color: icon.color,
+      uri: icon.uri.filter(|uri| permissions.image(uri)),
    }
 }
 
 #[cfg(test)]
 mod tests {
+   use std::collections::BTreeSet;
+
    use super::*;
+   use crate::permissions::Permission;
+
+   #[test]
+   fn an_icon_loads_only_what_its_plugin_has_a_grant_for() {
+      let uri = |uri: &str, permissions: &Permissions| {
+         let icon = ui::Glyph {
+            art:   ui::GlyphArt::Svg("<svg/>".to_owned()),
+            color: None,
+            uri:   Some(uri.to_owned()),
+         };
+         let drawn = glyph(icon, permissions);
+         assert_eq!(drawn.frames, ["<svg/>"], "the shape stays");
+         drawn.uri
+      };
+      let none = Permissions::Declared(BTreeSet::new());
+      let http = Permissions::Declared(BTreeSet::from([Permission::Http]));
+      let foreign = "https://example.org/icon.png";
+
+      assert_eq!(uri(foreign, &none), None);
+      assert_eq!(uri(foreign, &http).as_deref(), Some(foreign));
+      let relative = "//example.org/icon.png";
+      assert_eq!(uri(relative, &none), None);
+      assert_eq!(uri(relative, &http).as_deref(), Some(relative));
+      for own in [
+         "//cdn.discordapp.com/emojis/1.webp",
+         "res://ic_mana_check",
+         "data:image/png;base64,AAAA",
+         "https://cdn.discordapp.com/emojis/1.webp",
+      ] {
+         assert_eq!(uri(own, &none).as_deref(), Some(own));
+      }
+   }
 
    #[test]
    fn a_busy_decorator_is_asked_again() {

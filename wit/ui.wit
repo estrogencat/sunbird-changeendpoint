@@ -79,8 +79,8 @@ interface ui {
    }
 
    /// Discord's dropdown, made with `node.create-select`. Picking an entry sends `input` with its
-   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. Phones
-   /// list the entries as rows with a check on the pick.
+   /// value to the node's tag, and the pick shows until the plugin sets `selected` again. With
+   /// `none` it asks for a pick. Phones list the entries in a sheet with a check on the pick.
    record select {
       entries: list<select-entry>,
       selected: option<string>,
@@ -330,24 +330,27 @@ interface ui {
       frames(frames),
    }
 
-   /// An icon a decoration draws, its shape filled with `color`. Phones draw no SVG and show
-   /// `uri` (PNG, WebP or `data:`) as it is.
+   /// An icon a decoration draws, its shape filled with `color`. Phones draw `uri` instead
+   /// of SVG and apply `color` to content and mark icons.
+   /// A URI outside the plugin's image grants is omitted.
    record glyph {
       art: glyph-art,
       color: option<argb>,
       uri: option<string>,
    }
 
-   /// One run of a decoration. `icons` show where the client draws icons (member, author and
-   /// channel decorations, server tooltips), and `text` elsewhere.
+   /// One run of a decoration. At `message-content`, icons and text share a line.
+   /// Phones draw icons with a `uri`. At marks, names, channels and server tooltips,
+   /// icons take the place of text where supported.
    record piece {
       text: string,
       color: option<argb>,
       icons: list<glyph>,
    }
 
-   /// What a decorator draws for one item. Server tooltips draw the pieces side by side, and
-   /// other places join them into one run.
+   /// What a decorator draws for one item. Message content and markup draw each piece
+   /// separately under the message. Headers, marks and server tooltips lay pieces out
+   /// side by side. Places that draw one run join the pieces.
    record rendered {
       pieces: list<piece>,
       /// Under a message's content, also the color of its author and text. At `message-text`,
@@ -483,6 +486,13 @@ interface ui {
       buttons: list<panel-button>,
    }
 
+   /// A line under the channel name in the desktop voice connection panel. Only the first line,
+   /// up to 64 characters, is shown. Dropping it removes the line.
+   resource voice-status {
+      /// Shows `text`, or clears the line on `none` or an empty string.
+      update: func(text: option<string>);
+   }
+
    /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
    resource user-panel {
       /// Draws it anew, or hides it until the next `update` with `none`.
@@ -524,7 +534,7 @@ interface ui {
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
    /// At `message-content-markup`, a piece's text is Discord markup (mentions, emojis, timestamps
    /// and markdown) drawn like a message in the message's server and channel, and phones show it
-      /// as plain text. At `message-edits` each piece is an earlier version above the message.
+   /// as plain text. At `message-edits` each piece is an earlier version above the message.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    /// A fold of no messages yet, whose rows say `one` for a single message and `other` for more,
    /// with their number in place of `{count}`. Desktop only.
@@ -587,6 +597,8 @@ interface ui {
    /// Asks `voice-join-handler.on-voice-join-request` each time the user picks a voice channel
    /// to join on desktop, before Discord connects. Desktop only.
    hook-voice-join-requests: func(tag: u32) -> result<mounted, ui-error>;
+   /// A line under the channel name in the desktop voice connection panel. Desktop only.
+   add-voice-status: func() -> result<voice-status, ui-error>;
    /// A user panel showing `panel`, or hidden until its first `update` with `none`. Desktop
    /// only.
    add-user-panel: func(panel: option<panel>) -> result<user-panel, ui-error>;
@@ -667,8 +679,20 @@ interface ui {
       decoration,
    }
    /// Where the click that `click-handler.message-clicked` is asked about landed. `message`
-   /// outside that call. A phone tells only a `message-mark` from the row it is on.
+   /// outside that call. Both desktop and phones distinguish `message-content`,
+   /// `message-content-markup` and `message-mark` pieces. Desktop also distinguishes
+   /// `message-header` pieces.
    clicked-on: func() -> click-spot;
+   /// Which decoration and piece `click-handler.message-clicked` landed on.
+   record clicked-piece {
+      /// The `tag` passed to `decorate` for the decorator that drew it.
+      decorator: u32,
+      /// Zero-based index into the `pieces` that `ui-handler.render` returned.
+      piece: u32,
+   }
+   /// Which of this plugin's decorations and pieces `click-handler.message-clicked` landed on,
+   /// or `none` when the click hit the message itself or outside that call.
+   clicked-decoration: func() -> option<clicked-piece>;
    /// What `add-image-lens` starts each press with.
    record image-lens {
       /// How many times as large the lens shows the picture, from 1 to 50.

@@ -25,6 +25,7 @@ pub struct GoLive {
    /// The server and voice channel the account is in.
    call:             Option<(u64, u64)>,
    pub sources:      ShareSources,
+   pub cursor:       Option<String>,
    pub stream:       Option<Stream>,
    /// What the account's last share started with, from any path.
    last:             Option<Share>,

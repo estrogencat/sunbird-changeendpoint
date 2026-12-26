@@ -42,7 +42,7 @@ use crate::permissions::Permissions;
 
 pub mod account;
 pub mod arguments;
-mod atomic_file;
+pub mod atomic_file;
 pub mod capabilities;
 pub mod codecs;
 pub mod console;
@@ -85,6 +85,7 @@ pub use platform::{
    CommandRefusal,
    Completion,
    Decoration,
+   DecorationHit,
    DialogSize,
    DialogSpec,
    DiscordBuild,
@@ -112,6 +113,7 @@ pub use platform::{
    MessageFold,
    MountSlot,
    Notice,
+   OpenChoice,
    PageEvent,
    PageKind,
    PageControl,
@@ -243,6 +245,8 @@ static PLATFORM: OnceLock<&'static dyn Platform> = OnceLock::new();
 static STAFF: AtomicBool = AtomicBool::new(false);
 /// Whether the mobile message box moves above plugin buttons when text wraps.
 static EXPAND_COMPOSER: AtomicBool = AtomicBool::new(true);
+#[cfg(any(target_os = "android", test))]
+static DEVELOPER_MODE: AtomicBool = AtomicBool::new(false);
 
 /// Keeps every plugin off for this start without saving that over the user's
 /// choices. Set by the platform before [`start`].
@@ -789,10 +793,10 @@ pub use wasm::actions::wasm_decorator_clicks;
 /// message's JSON.
 ///
 /// Blocks on each plugin in turn, and each one hears it. A click on what
-/// `decorator` drew on the message reaches its plugin alone.
+/// a decorator drew on the message reaches its plugin alone.
 #[must_use]
-pub fn wasm_message_click(message: &str, decorator: Option<u64>) -> bool {
-   wasm::actions::clicked(message, decorator)
+pub fn wasm_message_click(message: &str, hit: Option<DecorationHit>) -> bool {
+   wasm::actions::clicked(message, hit)
 }
 
 /// Tells the wasm plugin behind image lens `id` what zoom and size a press
@@ -914,6 +918,18 @@ pub fn set_expand_composer_enabled(enabled: bool) {
    if let Some(engine) = engine() {
       engine.save_choices();
    }
+}
+
+#[cfg(any(target_os = "android", test))]
+#[must_use]
+pub fn developer_mode() -> bool {
+   DEVELOPER_MODE.load(Ordering::Acquire)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub fn set_developer_mode(enabled: bool) {
+   DEVELOPER_MODE.store(enabled, Ordering::Release);
+   save_choices();
 }
 
 /// Whether the localhost debug shell (`127.0.0.1:4242`) is enabled.
@@ -1134,12 +1150,12 @@ fn add(
    origin: &str,
    repo: Option<&str>,
 ) -> Result<installer::Installed, Error> {
-   native::forget(&name);
+   let _guard = initial_plugins::file_lock();
    let previous = plugins().into_iter().find(|plugin| plugin.name == name);
    if bytes.starts_with(WASM_MAGIC) {
       {
          let replaced = installer::Replaced::of(previous.as_ref(), wasm::version_of(&bytes));
-         save_wasm(&name, &bytes)?;
+         save_wasm_locked(&name, &bytes, true)?;
          repos::record(&name, repo);
          needs_restart(&name);
          return Ok(installer::Installed { name, replaced });
@@ -1152,33 +1168,49 @@ fn add(
    })?;
    installer::check(&name, &source)?;
    let replaced = installer::Replaced::of(previous.as_ref(), Header::from(source.as_str()).version);
-   save_source(&name, source)?;
+   save_source_locked(&name, source, true, true)?;
    repos::record(&name, repo);
    needs_restart(&name);
    Ok(installer::Installed { name, replaced })
+}
+
+fn stage_plugin(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Error> {
+   let pending = dir.join(format!(".{name}.pending"));
+   atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
+   Ok(pending)
+}
+
+fn publish_plugin(name: &str, pending: &Path, file: &Path, reinstall: bool) -> Result<(), Error> {
+   let publish = || std::fs::rename(pending, file).map_err(io_error(file));
+   if reinstall {
+      native::revoke(name, publish)
+   } else {
+      publish()
+   }
 }
 
 /// Loads a wasm component as plugin `name` and writes it to
 /// `home/plugins/<name>.wasm`, replacing a JS plugin of the same name.
 pub fn save_wasm(name: &str, bytes: &[u8]) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_wasm_locked(name, bytes)
+   save_wasm_locked(name, bytes, false)
 }
 
-fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
+fn save_wasm_locked(name: &str, bytes: &[u8], reinstall: bool) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let host = wasm::host().ok_or(Error::Wasm(wasm::WasmError::NotStarted))?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.wasm"));
-   let pending = dir.join(format!(".{name}.pending"));
    // A copy this host can't run leaves the running one in place.
    let checked = host.check(name, bytes).map_err(Error::Wasm)?;
    let choices = wasm::choices(&state.choices_path(), name).map_err(Error::Wasm)?;
-   std::fs::create_dir_all(&dir).map_err(io_error(&dir))?;
-   atomic_file::replace(&pending, bytes).map_err(io_error(&pending))?;
-   if let Err(err) = std::fs::rename(&pending, &file) {
+   let pending = stage_plugin(&dir, name, bytes)?;
+   if let Err(err) = publish_plugin(name, &pending, &file, reinstall) {
       let _ = std::fs::remove_file(&pending);
-      return Err(io_error(&file)(err));
+      return Err(err);
+   }
+   if reinstall {
+      native::reset_questions(name);
    }
    // Unloading the JS copy forgets every hook registered under its name, so
    // it goes before the component's `init` registers its own.
@@ -1206,34 +1238,31 @@ fn save_wasm_locked(name: &str, bytes: &[u8]) -> Result<(), Error> {
 /// is not saved, and the version that ran before runs on.
 pub fn save_source(name: &str, source: String) -> Result<(), Error> {
    let _guard = initial_plugins::file_lock();
-   save_source_locked(name, source, true)
+   save_source_locked(name, source, true, false)
 }
 
-fn save_source_locked(name: &str, source: String, enable_new: bool) -> Result<(), Error> {
+fn save_source_locked(
+   name: &str,
+   source: String,
+   enable_new: bool,
+   reinstall: bool,
+) -> Result<(), Error> {
    let state = STATE.get().ok_or(Error::NotStarted)?;
    let dir = state.plugins_dir();
    let file = dir.join(format!("{name}.js"));
-   // Written beside the plugin first, so a crash leaves its file whole.
-   let pending = dir.join(format!(".{name}.pending"));
-   let write = || {
-      std::fs::create_dir_all(&dir)?;
-      let mut handle = std::fs::File::create(&pending)?;
-      std::io::Write::write_all(&mut handle, source.as_bytes())?;
-      handle.sync_all()
-   };
-   write().map_err(io_error(&pending))?;
-   let started = engine().map_or(Ok(()), |mut engine| {
-      engine.install(name, source, enable_new)
+   let pending = stage_plugin(&dir, name, source.as_bytes())?;
+   // Switching formats never carries a component's permission over to JS.
+   let reinstall = reinstall || wasm_owner(name).is_some();
+   let mut engine = state.js.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+   let result = engine.install(name, source, enable_new, reinstall, || {
+      publish_plugin(name, &pending, &file, reinstall)
    });
-   if let Err(error) = started {
+   drop(engine);
+   if let Err(error) = result {
       let _ = std::fs::remove_file(&pending);
-      return Err(Error::PluginStart {
-         name: name.to_owned(),
-         error,
-      });
+      return Err(error);
    }
    plugins_changed();
-   std::fs::rename(&pending, &file).map_err(io_error(&file))?;
    if let Some(host) = wasm_owner(name) {
       host.unload(name);
       let component = dir.join(format!("{name}.wasm"));

@@ -32,16 +32,13 @@ use phoenix_runtime::{
    SelectEntry,
    Space,
    TextStyle,
-   fetch::{
-      self,
-      Request,
-   },
 };
 use phoenix_themes::{
    Param,
    ParamKind,
    Picked,
    ThemeSpec,
+   archive,
    import::{
       self,
       MAX_THEME_BYTES,
@@ -78,6 +75,7 @@ use crate::{
       Owner,
    },
    mana_theme,
+   theme_links,
 };
 
 /// What the last action did, shown above the themes until the next one.
@@ -162,7 +160,7 @@ fn delete(file: String) {
             })
          }
       };
-      let deleted = import::delete(&looks::themes_dir(), &file);
+      let deleted = theme_links::delete(&looks::themes_dir(), &file);
       drop(opening);
       if forgot.is_err() {
          save_soon();
@@ -179,10 +177,15 @@ fn delete(file: String) {
    });
 }
 
-/// Checks `bytes` imported as `name` and saves them into the themes folder.
-fn save(name: &str, bytes: &[u8]) -> Result<String, String> {
+/// Checks `bytes` imported as `name`, from `url` if they came from a link,
+/// and saves them into the themes folder.
+fn save(name: &str, bytes: &[u8], url: Option<&str>) -> Result<String, String> {
+   if archive::is_zip(name, bytes) {
+      return archive::install(&looks::themes_dir(), name, bytes);
+   }
    let theme = import::prepare(name, bytes).map_err(|err| format!("Not imported: {err}"))?;
-   let replaced = import::save(&looks::themes_dir(), &theme).map_err(|err| err.to_string())?;
+   let replaced =
+      theme_links::save(&looks::themes_dir(), &theme, url).map_err(|err| err.to_string())?;
    let verb = if replaced { "Updated" } else { "Imported" };
    Ok(format!("{verb} {}", theme.file))
 }
@@ -194,7 +197,7 @@ fn import_local(name: &str, bytes: &[u8], base_dir: Option<&std::path::Path>) ->
       let hint = name.trim_end_matches(".json");
       icon_packs::install_from_dir(hint, bytes, base_dir).map(|pack| format!("Imported {pack}"))
    } else {
-      save(name, bytes)
+      save(name, bytes, None)
    }
 }
 
@@ -207,15 +210,20 @@ pub(super) fn import_file() {
          .file_name()
          .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
       // One byte past the cap is enough to refuse it without reading it all.
+      let limit = if archive::is_zip(&name, &[]) {
+         archive::MAX_ZIP_BYTES
+      } else {
+         MAX_THEME_BYTES
+      };
       let mut bytes = Vec::new();
       let read = std::fs::File::open(&path).and_then(|file| {
          file
-            .take(MAX_THEME_BYTES as u64 + 1)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
       });
       let result = match read {
-         Ok(_) if bytes.len() > MAX_THEME_BYTES => {
-            Err(format!("{name} is larger than {MAX_THEME_BYTES} bytes"))
+         Ok(_) if bytes.len() > limit => {
+            Err(format!("{name} is larger than {limit} bytes"))
          },
          Ok(_) => import_local(&name, &bytes, path.parent()),
          Err(err) => Err(format!("Reading {name}: {err}")),
@@ -234,27 +242,11 @@ pub(super) fn import_url() {
 }
 
 fn download(url: &str) -> Result<String, String> {
-   if !url.starts_with("https://") && !fetch::local_http(url) {
-      return Err("Links must use https, or http on the local network".to_owned());
-   }
-   let request = Request {
-      url:              url.to_owned(),
-      method:           "GET".to_owned(),
-      headers:          Vec::new(),
-      body:             None,
-      follow_redirects: false,
-   };
-   let response = fetch::send_within(request, |next| {
-      next.starts_with("https://") || fetch::local_http(next)
-   })
-   .map_err(|err| format!("Downloading: {err}"))?;
-   if !(200..300).contains(&response.status) {
-      return Err(format!("Downloading: HTTP {}", response.status));
-   }
-   if phoenix_themes::icon_packs::is_manifest(&response.body) {
-      icon_packs::install_from_url(url, &response.body).map(|pack| format!("Imported {pack}"))
+   let body = theme_links::download(url)?;
+   if phoenix_themes::icon_packs::is_manifest(&body) {
+      icon_packs::install_from_url(url, &body).map(|pack| format!("Imported {pack}"))
    } else {
-      save(url, &response.body)
+      save(url, &body, Some(url))
    }
 }
 
@@ -320,11 +312,10 @@ pub(super) fn confirm_delete(file: &str) {
 }
 
 /// The theme watcher applies what the editor saves to the theme in effect.
-pub(super) fn edit(file: String) {
-   if !phoenix_themes::valid_theme_file(&file) {
+pub(super) fn edit(file: &str) {
+   let Some(path) = phoenix_themes::theme_path(&looks::themes_dir(), file) else {
       return;
-   }
-   let path = looks::themes_dir().join(file);
+   };
    std::thread::spawn(move || gpui_theme::edit_file(&path));
 }
 
@@ -887,7 +878,7 @@ pub(super) fn render_tab(b: &Builder, root: RawDiv) -> RawDiv {
          b,
          "Themes",
          cards,
-         "Import a .theme.css file or link, or put one in the themes folder.",
+         "Import a theme file, ZIP or link, or copy a theme folder into Themes.",
          None,
       ),
    );
@@ -932,7 +923,7 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
       (
          "sunbird-theme-import-file",
          "FileUp",
-         "Install from File",
+         "Install from File or ZIP",
          Action::ImportThemeFile,
       ),
       (
@@ -948,6 +939,17 @@ fn toolbar(b: &Builder, supported: bool) -> RawDiv {
    }
    row = b.push_div(row, actions);
    bar = b.push_div(bar, row);
+   bar = b.push_div(bar, b.divider());
+   bar = b.push_div(
+      bar,
+      b.switch_row(
+         "sunbird-theme-updates",
+         "Auto-update themes",
+         Some("Check HTTPS links when Discord starts. Locally edited themes stay unchanged."),
+         crate::config::load().update_themes,
+         Action::SetThemeUpdates,
+      ),
+   );
 
    let notice = NOTICE
       .lock()

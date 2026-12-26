@@ -7,10 +7,12 @@ use std::{
    ptr,
    sync::{
       Mutex,
+      Once,
       OnceLock,
       PoisonError,
       atomic::{
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
       mpsc,
@@ -60,6 +62,8 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 /// is drawn. Linux and macOS read the store without its WAL, where the
 /// `selected` row lags until Phoenix checkpoints.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+/// The pane that message box is in, by address.
+static PANE: AtomicUsize = AtomicUsize::new(0);
 
 struct Request {
    id:      u64,
@@ -68,7 +72,11 @@ struct Request {
 }
 
 enum Action {
-   Read(mpsc::Sender<String>),
+   /// Answered only when the box may be taken for the account in front's.
+   Read {
+      front: Option<u64>,
+      done:  mpsc::Sender<String>,
+   },
    Insert {
       text:  String,
       focus: bool,
@@ -113,6 +121,36 @@ pub(super) fn bar_draws_field() -> bool {
    INPUT.get().is_some_and(|input| input.field.is_none())
 }
 
+/// Has [`super::room`] place the message box of `pane` in the render about to
+/// run, while plugins have buttons beside it.
+///
+/// # Safety
+///
+/// Called on GPUI's thread ahead of the render that draws the box, with its
+/// live pane and Context.
+pub(super) unsafe fn make_room(pane: usize, cx: usize) -> Option<super::room::Drawing> {
+   static UNREAD: Once = Once::new();
+   if !super::room::active() || !crate::elements::supported() {
+      return None;
+   }
+   let input = INPUT.get()?;
+   let editor = ptr::with_exposed_provenance::<u8>(pane).wrapping_add(input.editor);
+   // SAFETY: the pane owns this editor entity, which no lease holds before
+   // its render, and the Context borrows the App, all on GPUI's thread.
+   let text = unsafe {
+      let app = ptr::with_exposed_provenance::<*mut c_void>(cx).read();
+      crate::modal::editor_text(app, editor)
+   };
+   // Text that cannot be read is no empty box, which would move back.
+   let Some(text) = text else {
+      UNREAD.call_once(|| {
+         log::warn!("composer room: the message box's text cannot be read, it stays in place");
+      });
+      return None;
+   };
+   Some(super::room::begin(pane, &text))
+}
+
 unsafe extern "C" fn field_detour(
    a0: usize,
    a1: usize,
@@ -127,8 +165,11 @@ unsafe extern "C" fn field_detour(
    let previous_field = FIELD_DRAWN.replace(false);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    let previous_list = LIST_DRAWN.replace(false);
+   // SAFETY: the render's own pane and Context, before it runs.
+   let drawing = super::room::DRAWING.replace(unsafe { make_room(a0, a4) });
    // SAFETY: forwards every argument to the render.
    let out = unsafe { orig(a0, a1, a2, a3, a4) };
+   super::room::DRAWING.set(drawing);
    IN_FIELD.set(in_field);
    if FIELD_DRAWN.replace(previous_field) {
       // SAFETY: the render has released its child borrows. Its pane,
@@ -151,7 +192,8 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
 }
 
 pub fn text(desktop: &Desktop) -> Option<String> {
-   request(desktop, Action::Read).ok()
+   let front = phoenix_runtime::account::current_user();
+   request(desktop, |done| Action::Read { front, done }).ok()
 }
 
 pub fn located() -> bool {
@@ -177,6 +219,12 @@ pub fn tracks_channel() -> bool {
 /// [`DRAWN`], once a message box was drawn.
 pub fn drawn_channel() -> Option<u64> {
    Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
+}
+
+/// [`PANE`], 0 before one was drawn. It may have closed since, so only
+/// `read_memory` may follow it.
+pub fn drawn_pane() -> usize {
+   PANE.load(Ordering::Relaxed)
 }
 
 fn enqueue(channel: u64, action: Action) -> u64 {
@@ -328,6 +376,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       return;
    }
    DRAWN.store(channel as u64, Ordering::Relaxed);
+   PANE.store(pane, Ordering::Relaxed);
    let pane = ptr::with_exposed_provenance::<u8>(pane);
    #[cfg(any(x86_desktop, target_os = "macos"))]
    crate::ctrl_enter::message_box_drawn(
@@ -338,7 +387,13 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let requests: Vec<_> = PENDING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .extract_if(.., |request| request.channel == channel as u64)
+      .extract_if(.., |request| {
+         request.channel == channel as u64
+            && match &request.action {
+               Action::Read { front, .. } => crate::clients::reads_as(pane.addr(), *front),
+               Action::Insert { .. } => true,
+            }
+      })
       .map(|request| request.action)
       .collect();
    if requests.is_empty() {
@@ -351,7 +406,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    // Read once before any edits scheduled for the same draw.
    let text = requests
       .iter()
-      .any(|op| matches!(op, Action::Read(_)))
+      .any(|op| matches!(op, Action::Read { .. }))
       .then(|| {
          // SAFETY: the pane still owns this unleased editor on GPUI's thread.
          unsafe { crate::modal::editor_text(app, editor) }
@@ -360,7 +415,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let mut focus = false;
    for action in requests {
       match action {
-         Action::Read(done) => {
+         Action::Read { done, .. } => {
             if let Some(text) = &text {
                let _ = done.send(text.clone());
             }

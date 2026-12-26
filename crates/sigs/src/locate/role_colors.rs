@@ -8,12 +8,14 @@ use iced_x86::{
    DecoderOptions,
    Mnemonic,
 };
+use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
       Reg,
@@ -27,13 +29,22 @@ use crate::{
    locate::{
       ARG,
       arg_offset,
+      entry_hookable,
       framed_steps,
+      profiles::unthunk,
       regs_of,
       rows::x86_frame,
       seeded_steps,
       stack_arg,
    },
    only,
+};
+
+mod arm64;
+
+pub use arm64::{
+   MentionRuns,
+   mention_runs,
 };
 
 /// The most the search for the run at a position spans.
@@ -349,6 +360,9 @@ pub fn member_group(ix: &Index<'_>, text_color: usize) -> Found<MemberGroup> {
          arg_offset(value) == Some(0)
             || matches!(value, Val::Spilled { slot, bias: 0 } if spills.contains(&slot))
       };
+      if let Native::Arm64(Insn::Cbz { rt, .. }) = step.native {
+         return held(rt);
+      }
       match step.op {
          Op::Cmp { reg, value: 0 } => held(reg),
          Op::Test {
@@ -391,11 +405,15 @@ pub fn member_group(ix: &Index<'_>, text_color: usize) -> Found<MemberGroup> {
             .and_then(|func| func.call(0))
             .is_ok_and(|first| first.start == convert)
       })
-      .map(|(site, _)| site)
       .collect();
+   let (color, setter) = only(colors, "the role header's text color")?;
+   if ix.isa == Isa::Aarch64 {
+      entry_hookable(ix, header.start)?;
+      arm64::hookable_call(ix, color, setter)?;
+   }
    Ok(MemberGroup {
       header: header.start,
-      color:  only(colors, "the role header's text color")?,
+      color,
    })
 }
 
@@ -567,7 +585,7 @@ pub struct VoiceName {
    /// The row's call of `fn(out, node, &State) -> out` that picks one, where
    /// a state opens with a `&bool` for the slot's color and that slot's
    /// address. The rest are offsets of the row's slots from
-   /// [`super::Frame::of`].
+   /// [`super::Frame::of`], or on arm64 from the state.
    pub site:   usize,
    /// The color, `0xRRGGBBAA`.
    pub color:  isize,
@@ -578,11 +596,22 @@ pub struct VoiceName {
    pub user:   isize,
 }
 
+const VOICE_NAME: &[u8] = b"voice-user-name-leaf";
+
 /// [`VoiceName`], from the row's call that hands the person and the color on
 /// and the call before it that takes the color's address.
 pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
-   const NAME: &[u8] = b"voice-user-name-leaf";
-   let row = ix.literal(NAME).one("the voice user row")?;
+   if ix.isa == Isa::Aarch64 {
+      return arm64::voice_name(ix);
+   }
+   // More than one view can use this element ID. Require a single row
+   // with the matching user, server and name color layout.
+   crate::locate::one_decoded("the voice user row", ix.literal(VOICE_NAME), |row| {
+      voice_row(ix, row)
+   })
+}
+
+fn voice_row(ix: &Index<'_>, row: Func<'_>) -> Found<VoiceName> {
    let steps = row.flat_steps();
    let frame = frame_reg(ix);
    let user = steps
@@ -592,7 +621,7 @@ pub fn voice_name(ix: &Index<'_>) -> Found<VoiceName> {
          let Op::Addr { reg, target } = step.op else {
             return None;
          };
-         (ix.image.read(target, NAME.len()) == Some(NAME))
+         (ix.image.read(target, VOICE_NAME.len()) == Some(VOICE_NAME))
             .then(|| id_number(&steps, at, reg, frame))
             .flatten()
       })
@@ -743,19 +772,21 @@ fn picks_color(ix: &Index<'_>, func: usize) -> bool {
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DialogName {
    pub avatar: usize,
-   pub user:   isize,
+   /// Where the person `avatar` takes keeps the user's id, or `None` when it
+   /// takes the id itself.
+   pub user:   Option<isize>,
    pub site:   usize,
 }
 
 pub fn reactor_name(ix: &Index<'_>) -> Found<DialogName> {
-   dialogs(ix).map(|pair| pair[0])
+   dialog_name(ix, false)
 }
 
 pub fn voter_name(ix: &Index<'_>) -> Found<DialogName> {
-   dialogs(ix).map(|pair| pair[1])
+   dialog_name(ix, true)
 }
 
-fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
+fn dialog_name(ix: &Index<'_>, poll: bool) -> Found<DialogName> {
    const NAME: &[u8] = b"reactor-name";
    let reactor = ix.literal(NAME).one("the reactor row")?;
    let steps = reactor.flat_steps();
@@ -773,12 +804,15 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       return Err("the reactor's name is made in fewer calls".to_owned());
    };
 
+   // On Win64 101989 the reactor calls a jump thunk and the voter calls
+   // the text builder directly. Keep the call sites in the rows themselves.
+   let text = unthunk(ix, text);
+   let name = |pair: &[(usize, usize)]| pair[1].1 == line && unthunk(ix, pair[0].1) == text;
    let voter = ix
-      .func(text)?
-      .callers()
-      .and(&ix.source("poll_voters.rs"))
+      .source("poll_voters.rs")
+      .filter(|row| row.calls_at().windows(2).any(name))
       .one("the poll voter row")?;
-   let second = ix.isa.arg(1).ok_or("no second argument register")?;
+   let second = ix.isa.slot_arg(0).ok_or("no second argument register")?;
    let calls = voter.calls();
    // Both dialogs call the same avatar builder with the person second.
    // Its first word read from the person follows the two-word display name.
@@ -805,7 +839,7 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
       let site = only(
          made
             .windows(2)
-            .filter(|p| p[0].1 == text && p[1].1 == line)
+            .filter(|pair| name(pair))
             .map(|p| p[1].0)
             .collect(),
          "dialog name",
@@ -818,9 +852,21 @@ fn dialogs(ix: &Index<'_>) -> Found<[DialogName; 2]> {
             .collect(),
          "avatar call",
       )?;
-      Ok::<_, String>(DialogName { avatar, user, site })
+      Ok::<_, String>(DialogName {
+         avatar,
+         user: Some(user),
+         site,
+      })
    };
-   Ok([row(reactor)?, row(voter)?])
+   let found = row(if poll { voter } else { reactor })?;
+   if ix.isa == Isa::Aarch64 {
+      arm64::hookable_call(ix, found.site, line)?;
+      if poll {
+         return arm64::member_avatar(ix, &voter, &found);
+      }
+      arm64::hookable_call(ix, found.avatar, avatar)?;
+   }
+   Ok(found)
 }
 
 fn first_word(ix: &Index<'_>, func: &Func<'_>, arg: Reg) -> Option<isize> {
