@@ -22,10 +22,9 @@ use std::sync::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_sigs::{
-   index::Index,
-   locate::accounts,
-};
+use phoenix_sigs::locate::accounts;
+
+use crate::located::{self, LazyIndex};
 
 static LIFTED: AtomicBool = AtomicBool::new(false);
 static CHECK: AtomicUsize = AtomicUsize::new(0);
@@ -35,7 +34,7 @@ static HOLDERS: Mutex<usize> = Mutex::new(0);
 /// before Discord's threads run. The split goes first and is kept without the
 /// check, so accounts already signed in stay. The check is left alone without
 /// the split, so a lifted limit never adds accounts that saving then drops.
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    match overflow(ix) {
       Ok(Some(split)) => {
          // SAFETY: runs before Discord's threads, and the shim keeps the
@@ -54,7 +53,7 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
          return;
       },
    }
-   let check = match accounts::account_limit(ix) {
+   let check = match located::get("accounts::account_limit", || accounts::account_limit(ix)) {
       Ok(check) => check,
       Err(err) => {
          log::warn!("account limit: {err}, no more accounts can be added past five");
@@ -71,12 +70,12 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn overflow(ix: &Index<'_>) -> Result<Option<usize>, String> {
-   accounts::account_overflow(ix).map(Some)
+fn overflow(ix: &LazyIndex<'_>) -> Result<Option<usize>, String> {
+   located::get("accounts::account_overflow", || accounts::account_overflow(ix)).map(Some)
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn overflow(_: &Index<'_>) -> Result<Option<usize>, String> {
+fn overflow(_: &LazyIndex<'_>) -> Result<Option<usize>, String> {
    Ok(None)
 }
 

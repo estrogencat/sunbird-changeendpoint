@@ -33,7 +33,7 @@ static KNOWN: Mutex<Option<HashMap<u64, servers::Identity>>> = Mutex::new(None);
 static UNNAMED: Mutex<Option<u64>> = Mutex::new(None);
 
 pub fn install(image: &Image<'static>) {
-   let func = match sunbird::account_switch(image) {
+   let func = match crate::located::get("sunbird::account_switch", || sunbird::account_switch(image)) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("account switch: {err}, images follow history loads only");

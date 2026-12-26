@@ -106,6 +106,13 @@ fn ref_index(
    index
 }
 
+/// Drops both indexes, 80 MB on a 2.0 build.
+pub fn forget() {
+   for cache in [&CALLS, &LEAS] {
+      *cache.lock().unwrap_or_else(PoisonError::into_inner) = None;
+   }
+}
+
 /// Every call into code.
 fn call_index(image: &Image<'_>) -> Arc<RefIndex> {
    ref_index(image, &CALLS, |addr, bytes, push| {
@@ -301,7 +308,7 @@ pub fn endpoints_hookable(image: &Image<'_>, func: usize) -> bool {
 }
 
 /// `libdiscord`'s endpoint table builder, `fn(out, stack: u8) -> out`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Endpoints {
    pub func:        usize,
    /// Discord's `String::from(out, ptr, len)`, which allocates through its own
@@ -537,7 +544,7 @@ pub fn login_qr(image: &Image<'_>, ix: &Index<'_>) -> Found<usize> {
 
 /// The login page and the Add Account window, which 2.0.101989 draws in one
 /// piece each, so nothing goes between their rows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LoginPage {
    /// `fn(out: *mut AnyElement, view, window, cx, ..)` with six arguments.
    pub render: usize,
@@ -615,27 +622,12 @@ pub fn login_filled(image: &Image<'_>) -> Found<usize> {
 
 /// `libdiscord`'s token to user ID parser, `fn(&&Token) -> Option<u64>`, and
 /// where the token's string data and length sit in `Token`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct TokenUserId {
-   pub func:     usize,
-   /// The entry a hook displaces, which differs between builds.
-   pub prologue: Prologue,
-   pub data:     usize,
-   pub len:      usize,
+   pub func: usize,
+   pub data: usize,
+   pub len:  usize,
 }
-
-/// `SysV` token parser prologue: 4 pushes, `sub rsp, imm8` and `mov rax, [rdi]`.
-pub const TOKEN_USER_ID_PROLOGUE_SYSV: Prologue = Prologue {
-   pattern: Pattern::new("41 57 41 56 41 54 53 48 83 EC ?? 48 8B 07"),
-   len:     14,
-};
-
-/// Win64 token parser prologue on 2.0.100825: 4 pushes, `sub rsp, imm8`,
-/// `lea rbp` and the unwind marker store.
-pub const TOKEN_USER_ID_PROLOGUE_100825: Prologue = Prologue {
-   pattern: Pattern::new("55 56 57 53 48 83 EC ?? 48 8D 6C 24 ?? 48 C7 45 00 FE FF FF FF"),
-   len:     21,
-};
 
 /// It splits the token on `.` and base64-decodes the first part as the ID,
 /// which only Discord's token format satisfies.
@@ -655,7 +647,6 @@ pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
       let head = image.read(func + 27, 8).ok_or("token user ID parser is unreadable")?;
       return Ok(TokenUserId {
          func,
-         prologue: TOKEN_USER_ID_PROLOGUE_100825,
          data: usize::from(head[0]),
          len: usize::from(head[4]),
       });
@@ -682,11 +673,6 @@ pub fn token_user_id(image: &Image<'_>) -> Found<TokenUserId> {
       .ok_or("token user ID parser is unreadable")?;
    Ok(TokenUserId {
       func,
-      prologue: if Abi::of(image) == Abi::Win64 {
-         ENDPOINTS_PROLOGUE
-      } else {
-         TOKEN_USER_ID_PROLOGUE_SYSV
-      },
       data: usize::from(head[0]),
       len: usize::from(head[4]),
    })
@@ -809,7 +795,7 @@ pub fn settings_sections(image: &Image<'_>) -> Found<SidebarSections> {
 
 /// The function building the account's perks, and where its answer keeps the
 /// upload limit in bytes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct UploadLimit {
    pub func:  usize,
    pub field: usize,
@@ -1150,7 +1136,7 @@ fn upload_limit_field(
 /// The import slots it registers and cancels through, the callback it
 /// registers for interface changes, and the check that lists the adapters that
 /// are up, answering 0 when none are.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NetworkWatch {
    pub register:   usize,
    pub cancel:     usize,

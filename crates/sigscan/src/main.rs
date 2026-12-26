@@ -655,12 +655,8 @@ fn check(
             checks.report("DAVE downgrade allow", || sunbird::dave_downgrade_allow(image).map(at));
             checks.report(
                "token user ID",
-               || sunbird::token_user_id(image).and_then(|found| {
-                  found
-                     .prologue
-                     .at(image, found.func)
-                     .then(|| format!("{} (data +{:#x}, len +{:#x})", at(found.func), found.data, found.len))
-                     .ok_or_else(|| format!("prologue changed @ {}", at(found.func)))
+               || sunbird::token_user_id(image).map(|found| {
+                  format!("{} (data +{:#x}, len +{:#x})", at(found.func), found.data, found.len)
                }),
             );
             checks.report(

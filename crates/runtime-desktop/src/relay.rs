@@ -6,6 +6,7 @@
 //! uncompressed so READY can be fixed up for Phoenix.
 
 mod media;
+mod shrink;
 #[cfg(windows)]
 mod upstream;
 #[cfg(target_os = "linux")]
@@ -161,8 +162,9 @@ struct Upgrade {
 /// What Phoenix opened a connection for.
 enum Incoming {
    Upgrade(Upgrade),
-   /// An image fetched without Phoenix's Discord referer.
-   Media(String),
+   /// An image fetched without Phoenix's Discord referer, and what else it
+   /// sent along.
+   Media(String, Vec<(String, String)>),
    /// A file that goes on in parts: its name and length.
    Upload(String, usize),
 }
@@ -205,7 +207,7 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
    if key.is_none()
       && let Some(url) = target.strip_prefix(media::PREFIX)
    {
-      return Ok(Incoming::Media(url.to_owned()));
+      return Ok(Incoming::Media(url.to_owned(), headers));
    }
    if puts
       && let Some(name) = path.strip_prefix(media::UPLOADS)
@@ -312,7 +314,7 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
    let mut reader = BufReader::new(stream.try_clone()?);
    let upgrade = match handshake(&mut stream, &mut reader)? {
       Incoming::Upgrade(upgrade) => upgrade,
-      Incoming::Media(url) => return media::serve(&mut stream, &url),
+      Incoming::Media(url, headers) => return media::serve(&mut stream, &url, headers),
       Incoming::Upload(name, length) => return media::upload(&mut stream, &mut reader, &name, length),
    };
    let writer: Writer = Arc::new(Mutex::new(stream));

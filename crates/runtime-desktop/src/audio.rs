@@ -12,7 +12,10 @@ const MEDIA_CORE: &str = "discord_media_core.dll";
 const MEDIA_CORE: &str = "libdiscord_media_core.so";
 
 pub fn install(image: &Image<'static>) {
-   match sunbird::high_pass_coefficients(image) {
+   let table = crate::located::get("sunbird::high_pass_coefficients", || {
+      sunbird::high_pass_coefficients(image)
+   });
+   match table {
       Ok(table) => flatten(image, table),
       #[cfg(any(windows, target_os = "linux"))]
       Err(_) => {
@@ -59,6 +62,8 @@ fn flatten_media_core() {
             Ok(table) => flatten(&core, table),
             Err(err) => log::warn!("audio: {err}, the capture high-pass filter stays on"),
          }
+         #[cfg(windows)]
+         crate::trim::release(&core);
          return;
       }
       std::thread::sleep(std::time::Duration::from_millis(500));

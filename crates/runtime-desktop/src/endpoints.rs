@@ -4,7 +4,7 @@ use phoenix_hook::{image::Image, x86};
 use phoenix_sigs::locate::sunbird;
 use phoenix_spacebar::media::{external_url, on_server, without_proxy_options};
 
-use crate::servers;
+use crate::{located, servers};
 
 type ForStackFn = unsafe extern "C" fn(*mut u8, u8) -> *mut u8;
 type StringFromFn = unsafe extern "C" fn(*mut [usize; 3], *const u8, usize) -> *mut [usize; 3];
@@ -205,7 +205,7 @@ fn relayed() -> Target {
 
 pub fn install(image: &Image<'static>) {
    let target = relayed();
-   let found = match sunbird::endpoints(image) {
+   let found = match located::get("sunbird::endpoints", || sunbird::endpoints(image)) {
       Ok(found) if sunbird::endpoints_hookable(image, found.func) => found,
       Ok(found) => {
          log::warn!(
@@ -245,13 +245,13 @@ pub fn install(image: &Image<'static>) {
       },
    };
    let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, ForStackFn>(trampoline) });
-   match sunbird::preferred_regions_skip(image)
+   match located::get("sunbird::preferred_regions_skip", || sunbird::preferred_regions_skip(image))
       .and_then(|je| unsafe { image.write_code(je, &[0xEB]) }.map_err(|err| err.to_string()))
    {
       Ok(()) => log::info!("endpoints: voice state updates leave out preferred_regions"),
       Err(err) => log::warn!("endpoints: preferred_regions stays in voice state updates: {err}"),
    }
-   match sunbird::dave_downgrade_allow(image)
+   match located::get("sunbird::dave_downgrade_allow", || sunbird::dave_downgrade_allow(image))
       .and_then(|jne| unsafe { image.write_code(jne, &[0xEB]) }.map_err(|err| err.to_string()))
    {
       Ok(()) => log::info!("endpoints: voice accepts DAVE protocol version 0"),
@@ -282,10 +282,7 @@ struct TokenParser {
 static TOKEN_PARSER: OnceLock<TokenParser> = OnceLock::new();
 
 fn install_token_user_id(image: &Image<'static>) -> Result<(), String> {
-   let found = sunbird::token_user_id(image)?;
-   if !found.prologue.at(image, found.func) {
-      return Err(format!("prologue changed @ {:#x}", found.func));
-   }
+   let found = located::get("sunbird::token_user_id", || sunbird::token_user_id(image))?;
    let trampoline = unsafe {
       image.hook_entry(
          found.func,

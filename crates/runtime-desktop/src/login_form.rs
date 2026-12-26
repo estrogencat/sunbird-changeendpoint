@@ -16,11 +16,12 @@ use phoenix_hook::{
    image::Image,
    x86::{self, Regs, observe},
 };
-use phoenix_sigs::{index::Index, locate::sunbird};
+use phoenix_sigs::locate::sunbird;
 
 use crate::{
    bot_login,
    gpui::{self, LoginPlace, LoginServers, RawAnyElement},
+   located::{self, LazyIndex},
    servers,
 };
 
@@ -65,10 +66,10 @@ thread_local! {
    static BUILT: Cell<[bool; 2]> = const { Cell::new([false; 2]) };
 }
 
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    // both are found by the form, whose entry the hook changes
-   let page = sunbird::login_page(ix);
-   let form = sunbird::login_form(image);
+   let page = located::get("sunbird::login_page", || sunbird::login_page(ix));
+   let form = located::get("sunbird::login_form", || sunbird::login_form(image));
    if let (Err(page), Err(form)) = (&page, &form) {
       log::warn!("login form: {form}, {page}, no server picker");
       return;
@@ -137,8 +138,8 @@ fn wrap(out: *mut RawAnyElement, place: LoginPlace) {
    });
 }
 
-fn install_form(image: &Image<'static>, ix: &Index<'_>, func: usize) {
-   let qr = sunbird::login_qr(image, ix);
+fn install_form(image: &Image<'static>, ix: &LazyIndex<'_>, func: usize) {
+   let qr = located::get("sunbird::login_qr", || sunbird::login_qr(image, ix));
    // SAFETY: runs from `prepare` before Discord's threads, and `detour` has the
    // form builder's six-argument sret ABI.
    let trampoline = match unsafe {

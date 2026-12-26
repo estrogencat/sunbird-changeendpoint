@@ -14,10 +14,13 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::fetch::Request;
-use phoenix_sigs::{index::Index, locate::sunbird};
+use phoenix_sigs::locate::sunbird;
 use phoenix_spacebar::{fluxer, theme_perk};
 
-use crate::servers::{self, Identity};
+use crate::{
+   located::{self, LazyIndex},
+   servers::{self, Identity},
+};
 
 type PerksFn = unsafe extern "C" fn(out: *mut u8, state: *mut c_void) -> *mut u8;
 
@@ -46,8 +49,8 @@ struct Limits {
    length: u32,
 }
 
-pub fn install(image: &Image<'static>, ix: &Index<'_>) {
-   let found = sunbird::upload_limit(image, ix);
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let found = located::get("sunbird::upload_limit", || sunbird::upload_limit(image, ix));
    let found = match found {
       Ok(found) => found,
       Err(err) => {
@@ -79,8 +82,8 @@ pub fn install(image: &Image<'static>, ix: &Index<'_>) {
 
 /// Unlocks color themes on Fluxer in the perks that this or [`crate::stream`]
 /// sees built.
-pub fn themes(ix: &crate::located::LazyIndex<'_>) {
-   match crate::located::THEME_PERK.get(ix) {
+pub fn themes(ix: &LazyIndex<'_>) {
+   match located::THEME_PERK.get(ix) {
       Ok(found) => theme_perk::start(found.field.into(), found.user),
       Err(err) => log::warn!("color themes: {err}, they need Nitro on Fluxer too"),
    }

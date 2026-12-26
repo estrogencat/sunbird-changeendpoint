@@ -17,7 +17,7 @@ const FILLED: u8 = 2;
 static ORIGINAL: OnceLock<FilledFn> = OnceLock::new();
 
 pub fn install(image: &Image<'static>) {
-   let func = match sunbird::login_filled(image) {
+   let func = match crate::located::get("sunbird::login_filled", || sunbird::login_filled(image)) {
       Ok(func) => func,
       Err(err) => {
          log::warn!("bot login: {err}, the password can't stay empty");

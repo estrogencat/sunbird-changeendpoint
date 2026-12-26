@@ -62,7 +62,7 @@ struct Watch {
 static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
 
 pub fn install(image: &Image<'static>) {
-   let found = sunbird::network_watch(image);
+   let found = crate::located::get("sunbird::network_watch", || sunbird::network_watch(image));
    let found = match found {
       Ok(found) => found,
       Err(err) => {

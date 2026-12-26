@@ -70,7 +70,8 @@ pub fn without_proxy_options(url: &str) -> Option<String> {
 
 /// Whether `host` is a server's CDN, which takes the same options as
 /// Discord's media proxy.
-fn serves_media(host: &str) -> bool {
+#[must_use]
+pub fn serves_media(host: &str) -> bool {
    servers::routes().servers().any(|(_, server)| {
       [&server.cdn, &server.media].into_iter().flatten().any(|url| {
          let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);

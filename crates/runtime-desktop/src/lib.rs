@@ -105,6 +105,8 @@ mod looks;
 pub mod mana_theme;
 mod managed;
 mod markup;
+#[cfg(any(windows, target_os = "linux"))]
+mod media_cache;
 mod media_owner;
 mod members;
 mod message;
@@ -162,6 +164,8 @@ mod timestamps;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+#[cfg(windows)]
+mod trim;
 mod tween;
 mod upload_limit;
 mod unread_badge;
@@ -599,6 +603,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    critical("access_gate", open_access_gate(&image, &ix));
    open_gate_extras(&image, &ix);
    feature("endpoints", || endpoints::install(&image));
+   #[cfg(any(windows, target_os = "linux"))]
+   media_cache::trim_once(home);
    feature("audio", || audio::install(&image));
    match config::read(home) {
       Some(config) if config.patch_build_expiry => {
@@ -835,6 +841,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    located::save();
    // The indexes are tens of MB and nothing reads them after startup.
    drop(ix);
+   phoenix_sigs::locate::sunbird::forget();
+   #[cfg(windows)]
+   trim::release_twice(&image);
    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
    Ok(())
 }
