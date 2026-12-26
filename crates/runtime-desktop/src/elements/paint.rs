@@ -52,7 +52,7 @@ use crate::{
 /// The four hooks, in the order of `Paints::subject`.
 const GLYPH: usize = 0;
 pub const IMAGE: usize = 1;
-const SVG: usize = 2;
+pub const SVG: usize = 2;
 pub const QUAD: usize = 3;
 const ENDINGS: [Target; 4] = [Target::Text, Target::Image, Target::Icon, Target::Box];
 
@@ -157,6 +157,12 @@ unsafe fn paint_with<const KIND: usize>(
       // SAFETY: `Window`'s paint function's own arguments, decoded by `paints`.
       unsafe { repaint(KIND, &mut call.x) };
    });
+   // After the rules, whose color an icon under a picture must not take.
+   #[cfg(x86_desktop)]
+   // SAFETY: the caller's call, of `KIND`.
+   guard("painting a channel's picture", || unsafe {
+      super::channel_pictures::paint(KIND, &mut call);
+   });
    let out = pass(&call);
    if let Some((at, clip)) = clip {
       // SAFETY: the window's own clip, which painting a quad neither moves nor
@@ -171,13 +177,6 @@ unsafe fn paint_with<const KIND: usize>(
 /// # Safety
 /// `x` are the arguments of the hooked paint function `kind`.
 unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
-   if kind == IMAGE && crate::channel_icons::painting_row()
-      && let Some(found) = FOUND.get()
-      && crate::channel_icons::uses_paint_image(found.paints.image)
-   {
-      static SQUARE: Floats = [0.0; 4];
-      x[found.paints.subject[IMAGE]] = SQUARE.as_ptr() as usize;
-   }
    let window = x[0];
    #[cfg(x86_desktop)]
    if kind == IMAGE

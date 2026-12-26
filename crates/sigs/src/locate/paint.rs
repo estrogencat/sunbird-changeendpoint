@@ -324,6 +324,15 @@ pub fn picture(ix: &Index<'_>, image: usize) -> Found<Picture> {
    })
 }
 
+/// Which argument of `paint_svg`, at `svg`, is the `&Bounds` it paints within:
+/// the first of those it reads as bounds, before its transformation.
+pub fn svg_bounds(ix: &Index<'_>, svg: usize) -> Found<usize> {
+   let steps = ix.func(svg)?.steps();
+   (1..8)
+      .find(|&index| reads(ix, &steps, index) == (u16::MAX, true))
+      .ok_or_else(|| "paint_svg reads no argument as bounds".to_owned())
+}
+
 /// The window's content masks. Check that the neighboring length and pointer
 /// actually address the last 16-byte bounds before trusting this stack.
 fn clips(ix: &Index<'_>, quad: &Func<'_>) -> Vec<usize> {

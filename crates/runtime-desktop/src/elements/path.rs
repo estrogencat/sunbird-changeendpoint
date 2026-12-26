@@ -24,19 +24,26 @@ const LONGEST: usize = 512;
 pub struct Names {
    /// The variants that start with a name: `ElementLayout::names`.
    variants: [(u8, usize); 2],
+   /// The variants that hold a number: `elements::element_numbers`.
+   numbers:  Option<[(u8, usize); 2]>,
    /// The start and end of each segment of Discord's image, where a
    /// `&'static str` lies.
    segments: &'static [(usize, usize)],
 }
 
 impl Names {
-   pub fn new(variants: [(u8, usize); 2], image: &Image<'_>) -> Self {
+   pub fn new(
+      variants: [(u8, usize); 2],
+      numbers: Option<[(u8, usize); 2]>,
+      image: &Image<'_>,
+   ) -> Self {
       let segments = image
          .segments
          .iter()
          .map(|segment| (segment.addr, segment.addr + segment.bytes.len()));
       Self {
          variants,
+         numbers,
          // Once per run, for the run.
          segments: segments.collect::<Vec<_>>().leak(),
       }
@@ -110,6 +117,14 @@ impl<'a> Stack<'a> {
       // entry. A pointer a build moved is the risk `ElementLayout::names`
       // guards against.
       (fits && (1..=LONGEST).contains(&len)).then(|| unsafe { slice::from_raw_parts(ptr, len) })
+   }
+
+   /// The number of entry `index`, if its kind has one.
+   #[cfg_attr(not(x86_desktop), expect(dead_code, reason = "only x86 has inserts"))]
+   pub fn number(&self, index: usize) -> Option<u64> {
+      let entry = self.bytes.get(index * self.entry..(index + 1) * self.entry)?;
+      let (_, at) = self.names.numbers?.into_iter().find(|&(tag, _)| entry[0] == tag)?;
+      Some(u64::from_ne_bytes(*entry.get(at..)?.first_chunk()?))
    }
 
    /// Every aligned word of the entries, for a number an ID carries.
@@ -199,6 +214,7 @@ pub mod tests {
 
    pub const NAMES: Names = Names {
       variants: [(2, 8), (5, 16)],
+      numbers:  Some([(1, 8), (5, 8)]),
       segments: &[(0, usize::MAX)],
    };
 
@@ -210,6 +226,19 @@ pub mod tests {
             names: &NAMES,
          }
       }
+   }
+
+   /// The entry of a `NamedInteger`.
+   #[cfg(x86_desktop)]
+   pub fn numbered(name: &'static str, number: u64) -> Vec<u8> {
+      let mut entry = vec![0u8; ENTRY];
+      let string = SharedString::from_static(name);
+      entry[0] = 5;
+      entry[8..16].copy_from_slice(&number.to_ne_bytes());
+      entry[16] = string.tag;
+      entry[24..32].copy_from_slice(&(string.ptr as usize).to_ne_bytes());
+      entry[32..40].copy_from_slice(&string.len.to_ne_bytes());
+      entry
    }
 
    /// An ID stack of these entries, `None` for an ID without a name.

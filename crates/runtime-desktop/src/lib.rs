@@ -23,6 +23,7 @@ mod builtins;
 mod cache;
 mod call_buttons;
 mod call_idle;
+#[cfg(x86_desktop)]
 mod channel_icons;
 mod channel_gate;
 mod channels;
@@ -578,7 +579,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       history_loaded: account_switch::history_loaded,
       changed:        upload_limit::refresh,
       send_as:        discord::send_holding,
+      #[cfg(x86_desktop)]
       channel:        channel_icons::note,
+      #[cfg(not(x86_desktop))]
+      channel:        |_| {},
       // Off the caller's thread, since opening a page can pump window messages.
       open:           |page| {
          let page = page.to_owned();
@@ -651,7 +655,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    if X86_CODE {
       feature("upload_limit", || upload_limit::install(&image, &ix));
       feature("theme_perk", || upload_limit::themes(&ix));
-      feature("channel_icons", || channel_icons::install(&image, &ix));
    }
    feature("context_menu", || context_menu::install(&image, &ix));
    #[cfg(x86_desktop)]
@@ -757,6 +760,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("mana_theme", || mana_theme::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("element_rules", || elements::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("channel_icons", || elements::channel_pictures::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "macos")]

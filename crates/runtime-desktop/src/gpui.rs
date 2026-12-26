@@ -2511,19 +2511,33 @@ pub fn write_nothing(sret: *mut RawAnyElement) -> bool {
    true
 }
 
-/// Wraps a rendered element in place under a dropdown picking the server new
-/// logins go to. `bot` adds the switch for bot logins under it, on or off.
+/// What a login picks before it starts.
+pub struct LoginServers<'a> {
+   /// Each server's key and name.
+   pub choices: &'a [(String, String)],
+   pub chosen:  &'a str,
+   /// The switch for bot logins, on or off, where there is one.
+   pub bot:     Option<bool>,
+}
+
+/// Where the picker for [`LoginServers`] goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoginPlace {
+   /// Above the form, in its column.
+   Form,
+   /// Above a window's whole content, which has space of its own above it.
+   Window,
+   /// Over the top of the login page.
+   Page,
+}
+
+/// Puts the picker for the server new logins go to with a rendered element, in
+/// place.
 pub fn wrap_with_login_servers(
    sret: *mut RawAnyElement,
-   label: &str,
-   choices: &[(String, String)],
-   chosen: &str,
-   bot: Option<bool>,
+   servers: &LoginServers<'_>,
+   place: LoginPlace,
 ) -> bool {
-   const LABEL: [f32; 4] = [0.0, 0.0, 0.95, 1.0];
-   // Discord's rows don't wrap, and a wider one pushes the form into the QR code
-   const WIDTH: usize = 370;
-
    let Some(sym) = SYMBOLS.get() else {
       return false;
    };
@@ -2531,13 +2545,75 @@ pub fn wrap_with_login_servers(
       return false;
    }
    let b = Builder::new(sym);
-   let mut field = b.v_stack(8.0);
-   // as wide as the form, without its longest line widening the form
-   b.style_div(&mut field, |s| {
-      s.length(s.at.size[0], gpui_px(0.0));
-      s.length(s.at.min_size[0], W_FULL);
+   let picker = login_picker(&b, servers);
+   let more = login_more(&b, servers.bot);
+   let mut outer = b.v_stack(if place == LoginPlace::Form { 20.0 } else { 0.0 });
+   let over = if place == LoginPlace::Page {
+      b.style_div(&mut outer, |s| s.lengths(&s.at.size, W_FULL));
+      Some(login_bar(&b, picker, more))
+   } else {
+      let mut field = b.push_div(b.v_stack(8.0), picker);
+      // as wide as the form, without its longest line widening the form
+      b.style_div(&mut field, |s| {
+         s.length(s.at.size[0], gpui_px(0.0));
+         s.length(s.at.min_size[0], W_FULL);
+      });
+      for part in more {
+         field = b.push_div(field, part);
+      }
+      outer = b.push_div(outer, field);
+      None
+   };
+   // SAFETY: takes ownership of the original rendered `AnyElement` out of
+   // `sret`; it is written back before returning, in the new one or alone.
+   let mut orig = unsafe { ptr::read(sret) };
+   if !b.push_any(&mut outer, &mut orig) {
+      // SAFETY: restore original element if push failed.
+      unsafe { ptr::write(sret, orig) };
+      return false;
+   }
+   if let Some(over) = over {
+      outer = b.push_div(outer, over);
+   }
+   b.write_any(outer, sret);
+   true
+}
+
+/// The picker and what goes with it side by side, over the top of a page.
+fn login_bar(b: &Builder, mut picker: RawDiv, more: Vec<RawDiv>) -> RawDiv {
+   const JUSTIFY_CENTER: u8 = 4;
+   b.style_div(&mut picker, |s| s.length(s.at.size[0], gpui_px(260.0)));
+   let mut row = b.push_div(b.h_row(24.0, false), picker);
+   if !more.is_empty() {
+      let mut column = b.v_stack(8.0);
+      b.style_div(&mut column, |s| s.length(s.at.size[0], gpui_px(360.0)));
+      for part in more {
+         column = b.push_div(column, part);
+      }
+      row = b.push_div(row, column);
+   }
+   let mut card = b.push_div(b.card(0.0, 16.0, 8.0, 0.4), row);
+   let surface = crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().bg_surface, None);
+   b.style_div(&mut card, |s| s.solid_background(surface));
+   let mut bar = b.push_div(b.h_row(0.0, false), card);
+   b.style_div(&mut bar, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.lengths(&[s.at.inset[1], s.at.inset[3]], gpui_px(0.0));
+      s.length(s.at.inset[0], gpui_px(16.0));
+      s.set(s.at.justify_content, JUSTIFY_CENTER);
    });
-   if let Some(text) = b.text_line(label, LABEL, 16.0) {
+   bar
+}
+
+/// The label and the dropdown.
+fn login_picker(b: &Builder, servers: &LoginServers<'_>) -> RawDiv {
+   const LABEL: [f32; 4] = [0.0, 0.0, 0.95, 1.0];
+   // Discord's rows don't wrap, and a wider one pushes the form into the QR code
+   const WIDTH: usize = 370;
+
+   let &LoginServers { choices, chosen, .. } = servers;
+   let mut field = b.v_stack(8.0);
+   if let Some(text) = b.text_line("Server", LABEL, 16.0) {
       field = b.push_div(field, text);
    }
    let pick = |value: &str| Action::Servers(servers_tab::Press::Login(value.to_owned()));
@@ -2566,26 +2642,25 @@ pub fn wrap_with_login_servers(
       }
       field = b.push_div(field, row);
    }
+   field
+}
 
-   // SAFETY: takes ownership of the original rendered `AnyElement` out of
-   // `sret`; the replacement is written back before returning.
-   let mut orig = unsafe { ptr::read(sret) };
+/// The switch for bot logins and what a login on the chosen server needs.
+fn login_more(b: &Builder, bot: Option<bool>) -> Vec<RawDiv> {
+   let mut parts = Vec::new();
    if let Some(on) = bot {
       let description = if crate::bot_login::skips_password() {
          "Paste your bot's token in the email field below. The password can stay empty."
       } else {
          "Paste your bot's token in the email field below and type anything as the password."
       };
-      field = b.push_div(
-         field,
-         b.switch_row(
-            "sunbird-login-bot",
-            "Log In as a Bot",
-            Some(description),
-            on,
-            Action::BotLogin,
-         ),
-      );
+      parts.push(b.switch_row(
+         "sunbird-login-bot",
+         "Log In as a Bot",
+         Some(description),
+         on,
+         Action::BotLogin,
+      ));
    }
    if phoenix_spacebar::fluxer::chosen() {
       let (title, text) = phoenix_spacebar::fluxer::code().map_or_else(
@@ -2597,17 +2672,9 @@ pub fn wrap_with_login_servers(
          },
          |code| (format!("Your code is {code}"), "Check that your browser shows the same one, then sign in."),
       );
-      field = b.push_div(field, b.text_block(&title, text));
+      parts.push(b.text_block(&title, text));
    }
-   let mut outer = b.v_stack(20.0);
-   outer = b.push_div(outer, field);
-   if !b.push_any(&mut outer, &mut orig) {
-      // SAFETY: restore original element if push failed.
-      unsafe { ptr::write(sret, orig) };
-      return false;
-   }
-   b.write_any(outer, sret);
-   true
+   parts
 }
 
 /// Where a message's marks sit in its row, in rems: the text column starts
@@ -3076,6 +3143,35 @@ pub fn image_cornered(
    height: u64,
    radii: [u64; 4],
 ) -> Option<RawAnyElement> {
+   image_with(source, |_, s| {
+      s.length(s.at.size[0], width);
+      s.length(s.at.size[1], height);
+      for (&corner, radius) in s.at.corner_radii.iter().zip(radii) {
+         s.length(corner, radius);
+      }
+   })
+}
+
+/// An `img(source)` in a square of `side` whose ID is `name`, which GPUI needs
+/// to play an animated one. `id` is where the `Interactivity` an `Img` opens
+/// with has its ID, and `tag` and `text` a named one's tag and its name's place.
+#[cfg(x86_desktop)]
+pub fn image_named(
+   source: &str,
+   side: u64,
+   name: &'static str,
+   id: usize,
+   (tag, text): (u8, usize),
+) -> Option<RawAnyElement> {
+   image_with(source, |built, s| {
+      s.lengths(&s.at.size, side);
+      built.put(id + text, SharedString::from_static(name));
+      built.put(id, tag);
+   })
+}
+
+/// An `img(source)` which `style` changes before it becomes an element.
+fn image_with(source: &str, style: impl FnOnce(&mut RawImg, &Style)) -> Option<RawAnyElement> {
    let sym = SYMBOLS.get()?;
    let img = IMG.get()?;
    let mut built = RawImg::zeroed();
@@ -3095,23 +3191,19 @@ pub fn image_cornered(
    // SAFETY: the `Img`'s boxed `StyleRefinement`, at the offset decoded from
    // `Img` style setters, which the locator bounds by the `Img`'s size and
    // `locate_img` by `IMG_CAP`.
-   let style = unsafe {
+   let boxed = unsafe {
       built
          .as_mut_ptr()
          .add(img.style_box)
          .cast::<*mut u8>()
          .read_unaligned()
    };
-   if !style.is_null() {
+   if !boxed.is_null() {
       let s = Style {
-         ptr: style,
+         ptr: boxed,
          at:  &sym.layout.style,
       };
-      s.length(s.at.size[0], width);
-      s.length(s.at.size[1], height);
-      for (&corner, radius) in s.at.corner_radii.iter().zip(radii) {
-         s.length(corner, radius);
-      }
+      style(&mut built, &s);
       s.float(s.at.flex_shrink, 0.0);
    }
    let mut any = MaybeUninit::<RawAnyElement>::uninit();

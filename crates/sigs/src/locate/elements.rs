@@ -171,14 +171,35 @@ fn names(ix: &Index<'_>) -> Found<[(u8, usize); 2]> {
    only(found.collect(), "ElementId's Debug")
 }
 
+/// Where an `ElementId` keeps its number: the tag and the number's place of its
+/// `Integer(u64)` and its `NamedInteger(SharedString, u64)`, off the same
+/// `Debug` as [`ElementLayout::names`].
+pub fn element_numbers(ix: &Index<'_>) -> Found<[(u8, usize); 2]> {
+   let copies = ix.literal(b"NamedInteger");
+   let found = copies.iter().filter_map(|func| debug_numbers(ix, func));
+   only(found.collect(), "ElementId's Debug")
+}
+
 fn debug_names(ix: &Index<'_>, func: &Func<'_>) -> Option<[(u8, usize); 2]> {
+   let [name, named_integer, ..] = id_fields(ix, func)?;
+   Some([name?, named_integer?])
+}
+
+fn debug_numbers(ix: &Index<'_>, func: &Func<'_>) -> Option<[(u8, usize); 2]> {
+   let [.., integer, named_integer] = id_fields(ix, func)?;
+   Some([integer?, named_integer?])
+}
+
+/// The names of an `ElementId`'s `Name` and `NamedInteger`, then the numbers of
+/// its `Integer` and `NamedInteger`: each one's tag and place.
+fn id_fields(ix: &Index<'_>, func: &Func<'_>) -> Option<[Option<(u8, usize)>; 4]> {
    let (this, name, len, first) = (
       ix.isa.arg(0)?,
       ix.isa.arg(1)?,
       ix.isa.arg(2)?,
       ix.isa.arg(3)?,
    );
-   let mut found = [None; 2];
+   let mut found = [None; 4];
    for (tag, start) in (0..).zip(cases(ix, func)?) {
       let Some(steps) = case_steps(ix, func, start) else {
          continue;
@@ -208,17 +229,20 @@ fn debug_names(ix: &Index<'_>, func: &Func<'_>) -> Option<[(u8, usize); 2]> {
       };
       // `debug_tuple_field2_finish` takes the first of two fields as it is, the
       // last and an only one through a reference on the stack.
-      let (place, field) = match ix.image.read(at, usize::try_from(len).ok()?) {
-         Some(b"Name") if stored.len() == 1 => (0, Some(stored[0])),
-         Some(b"NamedInteger") => (1, arg_offset(regs[usize::from(first)])),
+      let referred = <[_; 1]>::try_from(&stored[..]).ok().map(|[at]| at);
+      let fields = match ix.image.read(at, usize::try_from(len).ok()?) {
+         Some(b"Name") => [(0, referred), (0, None)],
+         Some(b"NamedInteger") => [(1, arg_offset(regs[usize::from(first)])), (3, referred)],
+         Some(b"Integer") => [(2, referred), (2, None)],
          _ => continue,
       };
-      if let Some(at) = field.and_then(|at| usize::try_from(at).ok()) {
-         found[place].get_or_insert((tag, at));
+      for (place, field) in fields {
+         if let Some(at) = field.and_then(|at| usize::try_from(at).ok()) {
+            found[place].get_or_insert((tag, at));
+         }
       }
    }
-   let [name, named_integer] = found;
-   Some([name?, named_integer?])
+   Some(found)
 }
 
 /// A case of `func` from `start` to the call it ends in, through jumps to a
@@ -937,6 +961,7 @@ mod tests {
    use super::{
       IdStack,
       debug_names,
+      id_fields,
       id_stack,
       pair,
       refine_copies,
@@ -1024,6 +1049,8 @@ mod tests {
       let ix = Index::new(&image, Isa::Aarch64);
       let names = |at| debug_names(&ix, &ix.func(at).expect("a function"));
       assert_eq!(names(BASE), Some([(1, 8), (0, 16)]));
+      let fields = id_fields(&ix, &ix.func(BASE).expect("a function"));
+      assert_eq!(fields, Some([Some((1, 8)), Some((0, 16)), None, Some((0, 8))]));
    }
 
    #[test]

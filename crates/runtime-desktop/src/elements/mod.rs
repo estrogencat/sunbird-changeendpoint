@@ -2,9 +2,9 @@
 //! as each is laid out or painted.
 //!
 //! What the rules need is located in `install`, as Discord starts, and a
-//! function is hooked while channel icons or the rules need it. The UI thread's
-//! theme flush puts each hook in or takes it out. A hook whose rules went out
-//! of effect before it did passes its call straight on.
+//! function is hooked while the rules or what [`insert`] adds need it. The UI
+//! thread's theme flush puts each hook in or takes it out. A hook whose rules
+//! went out of effect before it did passes its call straight on.
 //!
 //! `mana_theme` publishes the active theme's rules here with its tokens, from
 //! whatever thread applied the theme, and the font files they bring are read
@@ -85,7 +85,11 @@ macro_rules! hook {
    }};
 }
 
+#[cfg(x86_desktop)]
+pub mod channel_pictures;
 pub mod gradient;
+#[cfg(x86_desktop)]
+pub mod insert;
 mod layout;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub mod lens;
@@ -203,6 +207,8 @@ static VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING: AtomicBool = AtomicBool::new(false);
 /// The ID paths recorded, root first, with how many times each was laid out.
 static SEEN: Mutex<BTreeMap<Vec<String>, u64>> = Mutex::new(BTreeMap::new());
+/// `Option<ElementId>`'s `None`.
+const NO_ID: u8 = 0xFF;
 /// How many paths a recording keeps: some IDs carry a number, such as a
 /// message's.
 const MOST_SEEN: usize = 4096;
@@ -396,6 +402,29 @@ pub fn pads_body() -> bool {
    PADS.load(Ordering::Acquire)
 }
 
+/// Whether something of ours goes into Discord's containers.
+#[cfg_attr(not(x86_desktop), expect(clippy::missing_const_for_fn, reason = "only x86 has any"))]
+fn filling() -> bool {
+   #[cfg(x86_desktop)]
+   return insert::active();
+   #[cfg(not(x86_desktop))]
+   false
+}
+
+/// Whether [`insert`] wants the layout hook, and channels' pictures those of
+/// images and icons.
+#[cfg_attr(not(x86_desktop), expect(clippy::missing_const_for_fn, reason = "only x86 has any"))]
+fn inserting() -> (bool, bool) {
+   #[cfg(x86_desktop)]
+   return if supported() {
+      (insert::wanted(), channel_pictures::wanted())
+   } else {
+      (false, false)
+   };
+   #[cfg(not(x86_desktop))]
+   (false, false)
+}
+
 /// Whether the body's padding wants the layout hook.
 fn padding() -> bool {
    crate::rail_row::held() && supported()
@@ -448,7 +477,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          paints: crate::located::ELEMENT_PAINTS.get(ix)?,
          nodes: crate::located::ELEMENT_NODES.get(ix)?,
          svg: crate::located::ELEMENT_SVG.get(ix)?,
-         names: path::Names::new(layout.names, image),
+         names: path::Names::new(layout.names, numbers(ix), image),
       })
    })();
    let found = found.and_then(|found| {
@@ -457,12 +486,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    });
    match found {
       Ok(found) => {
-         // channel icons share the image hook with themes, including before the first flush.
-         if crate::channel_icons::uses_paint_image(found.paints.image)
-            && let Err(err) = paint::HOOKS[paint::IMAGE].set(found.paints.image, true)
-         {
-            return off(format!("paint image did not hook: {err}"));
-         }
          #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
          gray::install(ix);
          #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
@@ -477,6 +500,21 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = FOUND.set(found);
       },
       Err(err) => off(err),
+   }
+}
+
+/// Where an ID keeps a number, for the containers told by one.
+#[cfg_attr(not(x86_desktop), expect(clippy::missing_const_for_fn, reason = "only x86 reads any"))]
+fn numbers(ix: &crate::located::LazyIndex<'_>) -> Option<[(u8, usize); 2]> {
+   #[cfg(x86_desktop)]
+   return crate::located::ELEMENT_NUMBERS
+      .get(ix)
+      .inspect_err(|err| log::warn!("element IDs: {err}, their numbers stay unread"))
+      .ok();
+   #[cfg(not(x86_desktop))]
+   {
+      let _ = ix;
+      None
    }
 }
 
@@ -510,10 +548,16 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
    let [glyph, picture, svg, quad] = &paint::HOOKS;
    let lens = lensing();
    let row = padding();
+   let (inserts, pictures) = inserting();
    [
       (
          &layout::DIV,
-         sheet.is_some_and(lays_out) || inspecting() || crate::edits::clicking() || lens || row,
+         sheet.is_some_and(lays_out)
+            || inspecting()
+            || crate::edits::clicking()
+            || lens
+            || row
+            || inserts,
       ),
       // The request also reads the rem size, which painted `px` follow.
       (
@@ -523,10 +567,8 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       ),
       (&layout::SVG, ending(Target::Svg)),
       (glyph, ending(Target::Text) || gradient::wanted()),
-      (picture, ending(Target::Image) || graying() || lens || FOUND.get().is_some_and(|found| {
-         crate::channel_icons::uses_paint_image(found.paints.image)
-      })),
-      (svg, ending(Target::Icon)),
+      (picture, ending(Target::Image) || graying() || lens || pictures),
+      (svg, ending(Target::Icon) || pictures),
       // The server row turns its markers there.
       // Header icons and the message box measure their bounds here.
       (
@@ -537,8 +579,8 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
 }
 
 /// Puts in the hooks `sheet` needs and takes out the others. On the UI thread
-/// at the flush only. If one does not go in, element rules go off and every
-/// hook comes out.
+/// at the flush, or from [`crate::prepare`]. If one does not go in, element
+/// rules go off and every hook comes out.
 fn sync(sheet: Option<&Sheet>) {
    let Some(found) = FOUND.get() else {
       return;
@@ -559,6 +601,8 @@ fn sync(sheet: Option<&Sheet>) {
       }
    }
    PADS.store(padding(), Ordering::Release);
+   #[cfg(x86_desktop)]
+   insert::set_active(inserting().0);
    if !changed.is_empty() {
       log::info!("element rules: hooks {}", changed.join(", "));
    }
@@ -584,6 +628,8 @@ fn off(why: String) {
    *off = Some(why);
    drop(off);
    PADS.store(false, Ordering::Release);
+   #[cfg(x86_desktop)]
+   insert::set_active(false);
    let _ = IN_EFFECT.try_with(RefCell::take);
    crate::mana_theme::request_apply();
 }
@@ -715,7 +761,7 @@ struct Flushed {
    /// Whether the hooks went in for the debug shell.
    recording:  bool,
    /// Extra paints needed outside a theme.
-   paints:     (bool, bool, bool, bool, bool),
+   paints:     (bool, bool, bool, bool, bool, (bool, bool)),
    /// Whether they went in for the body's padding.
    padding:    bool,
 }
@@ -776,11 +822,14 @@ impl Flushed {
          gradient::wanted(),
          header_clicks(),
          measure_composer(),
+         inserting(),
       );
       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
       let padding = padding();
       let padded = std::mem::replace(&mut self.padding, padding) != padding;
       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
+      #[cfg(x86_desktop)]
+      let lit = insert::take_change() || lit;
       if same {
          if recording != self.recording || paints_changed || padded {
             self.recording = recording;

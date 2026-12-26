@@ -388,6 +388,16 @@ pub static ELEMENT_PAINTS: Locator<locate::paint::Paints> =
 pub static PICTURE: Locator<locate::paint::Picture> = Locator::new("paint::picture", |ix| {
    locate::paint::picture(ix, ELEMENT_PAINTS.get(ix)?.image)
 });
+#[cfg(x86_desktop)]
+pub static SVG_BOUNDS: Locator<usize> = Locator::new("paint::svg_bounds", |ix| {
+   locate::paint::svg_bounds(ix, ELEMENT_PAINTS.get(ix)?.svg)
+});
+#[cfg(x86_desktop)]
+pub static ELEMENT_NUMBERS: Locator<[(u8, usize); 2]> =
+   Locator::new("elements::element_numbers", |ix| locate::elements::element_numbers(ix));
+#[cfg(x86_desktop)]
+pub static CHANNEL_ROW_MODEL: Locator<locate::sunbird::ChannelRowModel> =
+   Locator::new("sunbird::channel_row_model", |ix| locate::sunbird::channel_row_model(ix));
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static MOUSE_INPUT: Locator<locate::mouse_input::MouseInput> =
    Locator::new("mouse_input::mouse_input", |ix| {
@@ -624,8 +634,13 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &ACCESS_GATE,
       // reads the counts that counts.rs hooks.
       &ACCOUNT_PINGS,
-      // older builds cached a miss after channel icons patched paint_image.
       &ELEMENT_PAINTS,
+      #[cfg(x86_desktop)]
+      &SVG_BOUNDS,
+      #[cfg(x86_desktop)]
+      &ELEMENT_NUMBERS,
+      #[cfg(x86_desktop)]
+      &CHANNEL_ROW_MODEL,
       #[cfg(any(x86_desktop, arm64_desktop))]
       &COMPOSER_INPUT,
       &TEXT_FIELDS,

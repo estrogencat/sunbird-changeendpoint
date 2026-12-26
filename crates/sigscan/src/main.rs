@@ -645,8 +645,12 @@ fn check(
                      .ok_or_else(|| format!("prologue changed @ {}", at(found.func)))
                }),
             );
-            checks.report("login form", || sunbird::login_form(image).map(at));
-            checks.report("login QR code", || sunbird::login_qr(image, ix).map(at));
+            checks.report("login page", || sunbird::login_page(ix).map(|found| format!("{found:x?}")));
+            // 2.0.101989 has only the new page
+            if sunbird::login_form(image).is_ok() || sunbird::login_page(ix).is_err() {
+               checks.report("login form", || sunbird::login_form(image).map(at));
+               checks.report("login QR code", || sunbird::login_qr(image, ix).map(at));
+            }
             checks.report("login field check", || sunbird::login_filled(image).map(at));
             checks.report("DAVE downgrade allow", || sunbird::dave_downgrade_allow(image).map(at));
             checks.report(
@@ -690,31 +694,19 @@ fn check(
                || sunbird::upload_limit(image, ix)
                   .map(|limit| format!("{} (field +{:#x})", at(limit.func), limit.field)),
             );
-            checks.report(
-               "channel row picture",
-               || sunbird::channel_row_picture(image, ix)
-                  .map(|found| {
-                     format!(
-                        "{} ({} args, kind check {})",
-                        at(found.lookup),
-                        args(found.lookup),
-                        at(found.kind_check)
-                     )
-                  }),
-            );
-            checks.report(
-               "picture mask",
-               || sunbird::picture_mask(image, ix)
-                  .map(|found| {
-                     format!(
-                        "paint {} ({} args), mask {} ({} args)",
-                        at(found.paint_image),
-                        args(found.paint_image),
-                        at(found.mask),
-                        args(found.mask)
-                     )
-                  }),
-            );
+            if matches!(ix.isa, Isa::X86_64 { .. }) && !macho {
+               checks.report("channel row model", || {
+                  sunbird::channel_row_model(ix)
+                     .map(|row| format!("{} (channel +{:#x})", at(row.build), row.channel))
+               });
+               checks.report("element numbers", || {
+                  locate::elements::element_numbers(ix).map(|found| format!("{found:x?}"))
+               });
+               checks.report("svg bounds", || {
+                  let svg = locate::paint::paints(ix)?.svg;
+                  locate::paint::svg_bounds(ix, svg).map(|arg| format!("argument {arg}"))
+               });
+            }
             checks.report("gpui layouts", || {
                layouts
                   .as_ref()

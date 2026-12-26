@@ -1,6 +1,6 @@
 //! Sunbird's own locators: server endpoints, voice, accounts, the settings
-//! sidebar's spare page, upload limits, the network watcher and channel row
-//! pictures.
+//! sidebar's spare page, upload limits, the network watcher and the channel
+//! list's rows.
 //!
 //! They read the image directly with a shared call and `lea` index, as the
 //! legacy desktop locators did.
@@ -532,6 +532,70 @@ pub fn login_qr(image: &Image<'_>, ix: &Index<'_>) -> Found<usize> {
    // all of its arguments are in registers
    super::stack_arity(ix, &ix.func(column)?).map_or(Ok(column), |args| {
       Err(format!("login QR code column takes {args} arguments"))
+   })
+}
+
+/// The login page and the Add Account window, which 2.0.101989 draws in one
+/// piece each, so nothing goes between their rows.
+#[derive(Clone, Copy, Debug)]
+pub struct LoginPage {
+   /// `fn(out: *mut AnyElement, view, window, cx, ..)` with six arguments.
+   pub render: usize,
+   /// Builds the email field, which both have while they ask to log in.
+   pub email:  usize,
+   /// Builds the page's form around that field, but not the window's.
+   pub page:   usize,
+}
+
+#[cfg(desktop_locators)]
+pub fn login_page(ix: &Index<'_>) -> Found<LoginPage> {
+   const VIEW: &[u8] = b"discord_desktop_auth_view::login::DomLogin";
+   let named = |func: &crate::index::Func<'_>| {
+      func
+         .loads()
+         .into_iter()
+         .filter(|&at| ix.image.read(at, VIEW.len()) == Some(VIEW))
+         .count()
+   };
+   // GPUI calls a render from a closure in its `app.rs`. It names its type for
+   // every listener it hands out, and nothing else does as often.
+   let closures = ["gpui-pre/src/app.rs", "vendor/gpui/src/app.rs"].map(|file| ix.source(file));
+   let counts: Vec<(usize, usize)> = ix
+      .literal(VIEW)
+      .iter()
+      .filter(|func| {
+         let callers = func.callers();
+         closures
+            .iter()
+            .flat_map(crate::index::Funcs::iter)
+            .any(|from| callers.iter().any(|to| to.start == from.start))
+      })
+      .map(|func| (named(func), func.start))
+      .collect();
+   let most = counts.iter().map(|&(count, _)| count).max().unwrap_or(0);
+   let renders: Vec<usize> =
+      counts.iter().filter(|&&(count, _)| count == most).map(|&(_, start)| start).collect();
+   let render = one("login page render", &renders)?;
+   let old = login_form(ix.image).ok();
+   let emails: Vec<usize> = ix
+      .literal(b"FORM_LABEL_EMAIL_OR_PHONE_NUMBER")
+      .iter()
+      .map(|func| func.start)
+      .filter(|&start| Some(start) != old)
+      .collect();
+   let email = one("login page email field", &emails)?;
+   let titled = ix.literal(b"LOGIN_TITLE");
+   let pages: Vec<usize> = ix
+      .func(email)?
+      .callers()
+      .iter()
+      .map(|func| func.start)
+      .filter(|&start| titled.iter().any(|func| func.start == start))
+      .collect();
+   Ok(LoginPage {
+      render,
+      email,
+      page: one("login page form", &pages)?,
    })
 }
 
@@ -1149,176 +1213,41 @@ pub fn network_watch(image: &Image<'_>) -> Found<NetworkWatch> {
    })
 }
 
-/// The sidebar's channel row picture, which only group DM and user rows use.
-#[derive(Debug, Clone, Copy)]
-pub struct ChannelRowPicture {
-   /// `(sret, channel_id, kind: u16, ...)`, an `Option` of the row's picture,
-   /// a group DM's own for kind 3.
-   pub lookup: usize,
-   /// The 6-byte `jne` after it that drops the picture unless the row's kind
-   /// is 1 or 3.
-   pub kind_check: usize,
-   pub args: usize,
+/// What builds a row of the mana channel list, which nearly every channel's is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ChannelRowModel {
+   /// `fn(&row, ..)`, called right before the row it describes is laid out.
+   pub build:   usize,
+   /// The channel's id in the row's description.
+   pub channel: usize,
 }
 
-pub fn channel_row_picture(image: &Image<'_>, ix: &Index<'_>) -> Found<ChannelRowPicture> {
-   /// `cmp r8w, 1; je ...; movzx eax, r8w; cmp eax, 3; jne ...`
-   const WIN_KINDS: Pattern = Pattern::new("66 41 83 F8 01 74 ?? 41 0F B7 C0 83 F8 03 0F 85");
-   /// 2.0.101652 moves a register between the two: `mov rdx, rax`.
-   const WIN_KINDS_MOVED: Pattern =
-      Pattern::new("66 41 83 F8 01 74 ?? 48 89 C2 41 0F B7 C0 83 F8 03 0F 85");
-   /// sysv passes the kind through `dx`.
-   const SYSV_KINDS: Pattern = Pattern::new("66 83 FA 01 74 ?? 0F B7 C2 83 F8 03 0F 85");
-   /// `or ecx, 2; cmp ecx, 3; jne ...`
-   const CHECK: Pattern = Pattern::new("83 C9 02 83 F9 03 0F 85");
-   let (kinds, sysv): (&[Pattern], bool) = match (Abi::of(image), image.format) {
-      (Abi::Win64, _) => (&[WIN_KINDS, WIN_KINDS_MOVED], false),
-      (Abi::SysV, Format::Elf) => (&[SYSV_KINDS], true),
-      (Abi::SysV, _) => {
-         return Err("channel row pictures are not decoded for this format".to_owned());
-      },
-   };
-   let sites: Vec<usize> = kinds
-      .iter()
-      .flat_map(|&kinds| image.scan(kinds))
-      .filter_map(|site| Some(image.function_bounds(site)?.0))
-      .collect();
-   let lookup = one("channel row picture lookup", &sites)?;
-   let checks: Vec<usize> = call_index(image)
-      .sites(lookup)
-      .filter_map(|call| {
-         if sysv {
-            channel_row_kind_check(ix, call)
-         } else {
-            let after = image.read(call, 0x60)?;
-            let at = *CHECK.find_in(after).first()?;
-            Some(call + at + 6)
-         }
-      })
-      .collect();
-   let kind_check = one("channel row picture kind check", &checks)?;
-   let args = super::stack_arity(ix, &ix.func(lookup)?);
-   let Some(args @ (8 | 9)) = args else {
-      return Err(format!("unsupported channel picture argument count: {args:?}"));
-   };
-   Ok(ChannelRowPicture { lookup, kind_check, args })
-}
-
-#[cfg(desktop_locators)]
-fn channel_row_kind_check(ix: &Index<'_>, call: usize) -> Option<usize> {
-   let function = ix.function(call)?;
-   let steps = function.steps();
-   let call_at = steps.binary_search_by_key(&call, |step| step.at).ok()?;
-   let end = call.checked_add(0x60)?;
-   for at in call_at + 1..steps.len() {
-      let step = &steps[at];
-      if step.at >= end {
-         break;
-      }
-      let Some(reg) = or_two(ix.image, step) else {
-         continue;
-      };
-      let (Some(cmp), Some(branch)) = (steps.get(at + 1), steps.get(at + 2)) else {
-         continue;
-      };
-      if matches!(cmp.op, Op::Cmp { reg: compared, value: 3 } if compared == reg)
-         && matches!(branch.native, Native::X86(iced_x86::Mnemonic::Jne))
-      {
-         return Some(branch.at);
-      }
-   }
-   None
-}
-
-#[cfg(not(desktop_locators))]
-fn channel_row_kind_check(_: &Index<'_>, _: usize) -> Option<usize> {
-   None
-}
-
-#[cfg(desktop_locators)]
-fn or_two(image: &Image<'_>, step: &crate::index::Step) -> Option<u8> {
-   if !matches!(step.native, Native::X86(iced_x86::Mnemonic::Or)) {
-      return None;
-   }
-   let bytes = image.read(step.at, usize::from(step.len))?;
-   let (rex, modrm) = match bytes {
-      [0x83, modrm, 2] => (0, *modrm),
-      [rex, 0x83, modrm, 2] if rex & 0xF0 == 0x40 => (*rex, *modrm),
-      _ => return None,
-   };
-   if modrm & 0xC0 != 0xC0 || modrm & 0x38 != 0x08 {
-      return None;
-   }
-   let reg = (modrm & 7) | ((rex & 1) << 3);
-   (step.writes == 1 << reg).then_some(reg)
-}
-
-/// What masks an avatar's picture into a circle.
-#[derive(Debug, Clone, Copy)]
-pub struct PictureMask {
-   /// GPUI's `Window::paint_image(&mut self, bounds, mask_bounds, &corner_radii,
-   /// ...)`.
-   pub paint_image: usize,
-   /// Mana's blob mask builder, which returns null when a picture has no mask.
-   pub mask: usize,
-}
-
-/// GPUI's `Window::paint_image`.
+/// Finds [`ChannelRowModel`] from the id it gives the row.
 ///
-/// Newer builds open it with `movq xmm1, [rdx]; movq xmm0, [r8]` and the float
-/// ordering trick it clamps the bounds with. Elsewhere it is the one caller of
-/// the tile cache whose closure expects a valid frame index, which the cache
-/// passes by vtable.
-fn paint_image(image: &Image<'_>) -> Found<usize> {
-   const PAINT_IMAGE: Pattern =
-      Pattern::new("F3 0F 7E 0A F3 41 0F 7E 00 66 0F 6F F1 66 0F 72 E6 1F 66 0F 72 D6 01 66 0F EF F1");
-   const FRAME: &[u8] = b"It's the caller's job to pass a valid frame index";
-   let paints: Vec<usize> = image
-      .scan(PAINT_IMAGE)
-      .into_iter()
-      .filter_map(|site| Some(image.function_bounds(site)?.0))
-      .collect();
-   if let [paint] = paints[..] {
-      return Ok(paint);
-   }
-   let leas = lea_index(image);
-   let mut caches: Vec<usize> = image
-      .find_bytes(FRAME)
-      .into_iter()
-      .flat_map(|text| leas.sites(text).collect::<Vec<_>>())
-      .filter_map(|site| image.function_containing(site))
-      .flat_map(|closure| image.pointers_to(closure))
-      // A `dyn FnMut` vtable keeps its calls 0x18 and 0x20 past its start.
-      .flat_map(|slot| leas.range(slot.saturating_sub(0x20)..=slot.saturating_sub(0x18)))
-      .filter_map(|(site, _)| image.function_containing(site))
-      .collect();
-   caches.sort_unstable();
-   caches.dedup();
-   let cache = one("frame tile cache", &caches)?;
-   one("paint_image", &callers(image, cache).into_iter().collect::<Vec<_>>())
+/// The list's older rows, `channel::channel_row`, have the same id. They are
+/// handed their return slot first, where this reads its description: the
+/// channel, before it calls or tests anything, and nothing else as wide.
+#[cfg(desktop_locators)]
+pub fn channel_row_model(ix: &Index<'_>) -> Found<ChannelRowModel> {
+   const ROW_ID: &[u8] = b"sidebar-channel";
+   super::one_decoded("channel row model", ix.literal(ROW_ID), |func| {
+      let row = ix.isa.arg(0).ok_or("no first argument register")?;
+      let steps = func.steps();
+      let head = steps
+         .iter()
+         .position(|step| flow::calls(step) || flow::jumps_away(step) || matches!(step.op, Op::Branch(_)))
+         .unwrap_or(steps.len());
+      let mut fields = Vec::new();
+      flow::follow(ix.isa, &steps[..head], row, |step, holds| {
+         if let Op::Load { base, offset, size: 8, .. } = step.op
+            && holds(base)
+         {
+            fields.extend(usize::try_from(offset));
+         }
+      });
+      Ok(ChannelRowModel {
+         build:   func.start,
+         channel: one("channel in the row's description", &fields)?,
+      })
+   })
 }
-
-pub fn picture_mask(image: &Image<'_>, ix: &Index<'_>) -> Found<PictureMask> {
-   /// `cmp r8, 0x1b; sete r8; cmove r64, rax`, right before the mask call.
-   const BEFORE_MASK: Pattern = Pattern::new("80 ?? 1B ?? 0F 94 ?? ?? 0F 44");
-   /// sysv's mask-kind check before the builder call.
-   const SYSV_BEFORE_MASK: Pattern = Pattern::new("80 FB 1B 40 0F 94 C7");
-   let paint_image = paint_image(image)?;
-   #[cfg(desktop_locators)]
-   let site = if ix.isa == (Isa::X86_64 { win64: false }) && image.format == Format::Elf {
-      one("picture mask call", &image.scan(SYSV_BEFORE_MASK))?
-   } else {
-      one("picture mask call", &image.scan(BEFORE_MASK))?
-   };
-   #[cfg(not(desktop_locators))]
-   let site = {
-      let _ = ix;
-      one("picture mask call", &image.scan(BEFORE_MASK))?
-   };
-   let mask = calls_in(image, site, 0x40)
-      .first()
-      .map(|&(_, callee)| callee)
-      .ok_or("picture mask builder call not found")?;
-   Ok(PictureMask { paint_image, mask })
-}
-

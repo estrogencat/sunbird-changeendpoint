@@ -266,6 +266,18 @@ pub unsafe fn observe_app(app: *mut c_void) {
    }
 }
 
+/// The live `&mut App` for work inside a render on GPUI's UI thread, null
+/// elsewhere and until one was observed.
+#[cfg(x86_desktop)]
+pub fn app() -> *mut c_void {
+   APP.get()
+      .zip(LAYOUT.get())
+      .filter(|(app, _)| app.thread == std::thread::current().id())
+      .map_or(ptr::null_mut(), |(app, layout)| {
+         ptr::with_exposed_provenance_mut(app.cell + layout.app.app_ptr)
+      })
+}
+
 pub fn register(target: Target, entity: EntityId) {
    if APP.get().is_some() {
       queue().register(target, entity);

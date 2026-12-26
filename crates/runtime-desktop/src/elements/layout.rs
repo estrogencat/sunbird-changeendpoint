@@ -56,6 +56,7 @@ use crate::{
       Found,
       Hook,
       InEffect,
+      NO_ID,
       guard,
       inspecting,
       lays_out,
@@ -97,8 +98,6 @@ thread_local! {
 
 /// The ID of the workspace's body, under its title bar.
 const BODY: &[u8] = b"app-body";
-/// `Option<ElementId>`'s `None`.
-const NO_ID: u8 = 0xFF;
 
 /// What `px` pixels at 100% zoom come to at the rem size the layout engine
 /// was last handed, for what is painted, which takes no rems.
@@ -303,7 +302,8 @@ unsafe fn enter(call: &Call) -> Leave {
    let lensing = super::lensing();
    let room = crate::rail_row::placement();
    let marking = crate::edits::clicking();
-   if adding() || !(inspecting || styling || marking || lensing || room.is_some()) {
+   let filling = super::filling();
+   if adding() || !(inspecting || styling || marking || lensing || filling || room.is_some()) {
       return leave;
    }
    let [window, _, env, ..] = call.x;
@@ -336,6 +336,12 @@ unsafe fn enter(call: &Call) -> Leave {
    if lit {
       // SAFETY: the live `Div` being laid out, after the rules wrote it.
       unsafe { paint_over(div) };
+   }
+   #[cfg(x86_desktop)]
+   if filling {
+      // SAFETY: the live window and the `Div` it is laying out.
+      let added = unsafe { super::insert::lay_out(window, div) };
+      leave.depth.into_iter().for_each(|depth| mark_added(depth, added));
    }
    leave
 }
@@ -648,11 +654,18 @@ unsafe fn style(found: &Found, window: usize, div: *mut u8, depth: usize) {
    let (before, after) = (before.into_iter().collect(), after.into_iter().collect());
    // SAFETY: the caller's `Div`, whose children are not read yet.
    unsafe { crate::views::fill(div, before, after, false) };
+   mark_added(depth, added);
+}
+
+/// Notes that the `Div` whose frame is `depth` has a first and a last child of
+/// ours, which no rule counts.
+fn mark_added(depth: usize, [first, last]: [bool; 2]) {
    let _ = FRAMES.try_with(|frames| {
       if let Ok(mut frames) = frames.try_borrow_mut()
-         && let Some(frame) = frames.get_mut(depth)
+         && let Some(Frame { added: [before, after], .. }) = frames.get_mut(depth)
       {
-         frame.added = added;
+         *before |= first;
+         *after |= last;
       }
    });
 }

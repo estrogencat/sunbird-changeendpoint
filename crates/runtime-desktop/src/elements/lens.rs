@@ -124,11 +124,30 @@ struct Hold {
    picture: Option<[f32; 4]>,
 }
 
-/// The viewer's own call of `paint_image`, with a count of its picture.
-struct Taken {
-   call: Call,
-   /// All of the picture, of which the viewer may show a part.
-   all:  [f32; 4],
+/// A call of `paint_image`, with a count of its picture.
+pub(super) struct Taken {
+   call:           Call,
+   /// Where all of the picture is, of which a part may show.
+   pub(super) all: [f32; 4],
+}
+
+impl Taken {
+   /// Takes `call` down, to make it once more with [`again`].
+   ///
+   /// # Safety
+   /// `call` is Discord's, of `paint_image`, whose arguments `picture` has.
+   pub(super) unsafe fn new(call: &Call, picture: &Picture) -> Self {
+      // SAFETY: the locator checked that this is read as `Bounds`, and the
+      // picture is a live `Arc`, whose strong count comes first. `again`
+      // hands this count to the function that gives it back.
+      unsafe {
+         AtomicUsize::from_ptr(call.x[picture.image] as *mut usize).fetch_add(1, Ordering::Relaxed);
+         Self {
+            call: *call,
+            all:  (call.x[picture.bounds[1]] as *const [f32; 4]).read_unaligned(),
+         }
+      }
+   }
 }
 
 thread_local! {
@@ -515,17 +534,12 @@ pub(super) unsafe fn paint(kind: usize, call: &Call) -> bool {
    let corners = found.paints.subject[IMAGE];
    if kind == IMAGE {
       if stack.names(0).any(|name| name == MEDIA) {
-         let [shown, all] = picture.bounds.map(|index| {
-            // SAFETY: the locator checked that these are read as `Bounds`.
-            unsafe { (call.x[index] as *const [f32; 4]).read_unaligned() }
-         });
-         // SAFETY: the picture's live `Arc`, whose strong count comes first.
-         // `again` hands this count to the function that gives it back.
-         unsafe {
-            AtomicUsize::from_ptr(call.x[picture.image] as *mut usize)
-               .fetch_add(1, Ordering::Relaxed);
-         }
-         if let Some(before) = TAKEN.replace(Some(Taken { call: *call, all })) {
+         // SAFETY: the locator checked that this is read as `Bounds`.
+         let shown = unsafe { (call.x[picture.bounds[0]] as *const [f32; 4]).read_unaligned() };
+         // SAFETY: the caller's call.
+         let taken = unsafe { Taken::new(call, picture) };
+         let all = taken.all;
+         if let Some(before) = TAKEN.replace(Some(taken)) {
             // SAFETY: the window being painted.
             unsafe { again(&before, [0.0; 4], [0.0; 4], picture, corners, call.x[0]) };
          }
@@ -562,7 +576,7 @@ pub(super) unsafe fn paint(kind: usize, call: &Call) -> bool {
 ///
 /// # Safety
 /// `taken` holds a count of its picture, and `window` is being painted.
-unsafe fn again(
+pub(super) unsafe fn again(
    taken: &Taken,
    bounds: [f32; 4],
    square: [f32; 4],
@@ -576,7 +590,7 @@ unsafe fn again(
       call.x[index] = (&raw const bounds).expose_provenance();
    }
    call.x[corners] = (&raw const square).expose_provenance();
-   // SAFETY: the viewer's own arguments but for the rectangles and corners,
+   // SAFETY: the call's own arguments but for the rectangles and corners,
    // which outlive the call, and the count `taken` holds.
    unsafe { HOOKS[IMAGE].pass(&call) };
 }
