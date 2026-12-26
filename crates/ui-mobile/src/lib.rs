@@ -721,75 +721,91 @@ pub fn strip_haptic_props(ops: &mut [Op]) -> bool {
 /// Turns each [`Value::WPatch`] in `ops` into the [`Value::Words`] it stands
 /// for, so ops can be added, dropped or reordered without breaking them.
 ///
-/// A patch copies a list by its place in the batch's words table, every
-/// top-level prop list in op order, so a rewrite that adds or drops one points
-/// every later patch at another list and Discord rejects the batch ("word N
-/// past its list"). Stops at a patch that does not resolve, leaving it and the
-/// rest as they came, and returns whether all resolved.
+/// A patch copies a list by its place in the batch's words table, every list
+/// in op order, also those inside other values. So a rewrite that adds or
+/// drops one points every later patch at another list and Discord rejects the
+/// batch ("word N past its list"). Stops at a patch that does not resolve,
+/// leaving it and the rest as they came, and returns whether all resolved.
 pub fn resolve_word_patches(ops: &mut [Op]) -> bool {
-   let mut table: Vec<Vec<i32>> = Vec::new();
-   for op in ops {
-      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
-         continue;
-      };
-      for (_, value) in props {
-         match value {
-            Value::Words(words) => table.push(words.clone()),
-            Value::WPatch { list, set } => {
-               let Some(mut words) = usize::try_from(*list)
-                  .ok()
-                  .and_then(|list| table.get(list))
-                  .cloned()
-               else {
+   fn resolve(value: &mut Value, table: &mut Vec<Vec<i32>>) -> bool {
+      match value {
+         Value::Words(words) => table.push(words.clone()),
+         Value::WPatch { list, set } => {
+            let Some(mut words) = usize::try_from(*list)
+               .ok()
+               .and_then(|list| table.get(list))
+               .cloned()
+            else {
+               return false;
+            };
+            for &(index, word) in set.iter() {
+               let Some(slot) = words.get_mut(usize::from(index)) else {
                   return false;
                };
-               for &(index, word) in set.iter() {
-                  let Some(slot) = words.get_mut(usize::from(index)) else {
-                     return false;
-                  };
-                  *slot = word;
-               }
-               table.push(words.clone());
-               *value = Value::Words(words);
-            },
-            _ => {},
-         }
+               *slot = word;
+            }
+            table.push(words.clone());
+            *value = Value::Words(words);
+         },
+         Value::Arr(items) => return items.iter_mut().all(|item| resolve(item, table)),
+         Value::Obj(fields) => return fields.iter_mut().all(|(_, item)| resolve(item, table)),
+         Value::Map(pairs) => return pairs.iter_mut().all(|(_, item)| resolve(item, table)),
+         _ => {},
       }
+      true
    }
-   true
+
+   let mut table = Vec::new();
+   ops.iter_mut().all(|op| {
+      match op {
+         Op::Create { props, .. } | Op::Update { props, .. } => {
+            props.iter_mut().all(|(_, value)| resolve(value, &mut table))
+         },
+         Op::ScrollTo { value, .. } => resolve(value, &mut table),
+         _ => true,
+      }
+   })
 }
 
 /// Why Discord would reject `ops`, checked the way its decoder reads them, or
 /// `None`. For batches Sunbird rewrote, before they reach Discord.
 #[must_use]
 pub fn rejected(ops: &[Op]) -> Option<&'static str> {
-   const PAST: &str = "a word patch points past its list";
    // Only list lengths matter: a patch's copy is as long as its source.
-   let mut lengths = Vec::new();
-   for op in ops {
-      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
-         continue;
-      };
-      for (_, value) in props {
-         match value {
-            Value::Words(words) => lengths.push(words.len()),
-            Value::WPatch { list, set } => {
-               let Some(&len) = usize::try_from(*list)
-                  .ok()
-                  .and_then(|list| lengths.get(list))
-               else {
-                  return Some(PAST);
-               };
-               if set.iter().any(|&(index, _)| usize::from(index) >= len) {
-                  return Some(PAST);
-               }
-               lengths.push(len);
-            },
-            _ => {},
-         }
+   fn fits(value: &Value, lengths: &mut Vec<usize>) -> bool {
+      match value {
+         Value::Words(words) => lengths.push(words.len()),
+         Value::WPatch { list, set } => {
+            let Some(&len) = usize::try_from(*list)
+               .ok()
+               .and_then(|list| lengths.get(list))
+            else {
+               return false;
+            };
+            if set.iter().any(|&(index, _)| usize::from(index) >= len) {
+               return false;
+            }
+            lengths.push(len);
+         },
+         Value::Arr(items) => return items.iter().all(|item| fits(item, lengths)),
+         Value::Obj(fields) => return fields.iter().all(|(_, item)| fits(item, lengths)),
+         Value::Map(pairs) => return pairs.iter().all(|(_, item)| fits(item, lengths)),
+         _ => {},
       }
+      true
    }
-   None
+
+   let mut lengths = Vec::new();
+   let all = ops.iter().all(|op| {
+      match op {
+         Op::Create { props, .. } | Op::Update { props, .. } => {
+            props.iter().all(|(_, value)| fits(value, &mut lengths))
+         },
+         Op::ScrollTo { value, .. } => fits(value, &mut lengths),
+         _ => true,
+      }
+   });
+   (!all).then_some("a word patch points past its list")
 }
 
 pub fn templates() -> &'static Templates {
@@ -857,6 +873,34 @@ mod word_patches {
          .collect::<Vec<_>>();
       assert_eq!(lists[3], Value::Words(vec![1, 2, 9]));
       assert_eq!(lists[4], Value::Words(vec![5, 2, 9]));
+   }
+
+   #[test]
+   fn lists_inside_other_values_count_too() {
+      let words = |words: &[i32]| Value::Words(words.to_vec());
+      let patch = |list, index, word| {
+         Value::WPatch {
+            list,
+            set: vec![(index, word)],
+         }
+      };
+      let mut ops = vec![
+         update(1, words(&[1])),
+         update(2, Value::Arr(vec![
+            Value::Obj(vec![(Prop::COLOR.key(), words(&[2, 3]))]),
+            Value::Map(vec![("a".to_owned(), words(&[4, 5, 6]))]),
+         ])),
+         Op::ScrollTo {
+            id:    1,
+            value: Value::Obj(vec![(Prop::COLOR.key(), words(&[7, 8, 9, 10]))]),
+         },
+         update(3, patch(2, 2, 0)),
+         update(4, Value::Arr(vec![patch(3, 3, 0), patch(5, 0, 0)])),
+      ];
+      assert!(rejected(&ops).is_none());
+      assert!(resolve_word_patches(&mut ops));
+      assert_eq!(ops[3], update(3, words(&[4, 5, 0])));
+      assert_eq!(ops[4], update(4, Value::Arr(vec![words(&[7, 8, 9, 0]), words(&[0, 8, 9, 0])])));
    }
 
    #[test]

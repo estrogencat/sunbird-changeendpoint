@@ -198,8 +198,8 @@ impl Sink for PatchSink {
       // A rewrite below may add or drop word lists, which would point the
       // batch's later patches at other lists.
       if !phoenix_ui_mobile::resolve_word_patches(&mut ops) {
-         log::warn!("patches: a word patch did not resolve, leaving the batch as sent");
-         return Action::Pass;
+         log::warn!("patches: a word patch did not resolve, only its pictures are looked after");
+         return images::only(batch);
       }
       if debug {
          crate::debug::record_ops(&ops);

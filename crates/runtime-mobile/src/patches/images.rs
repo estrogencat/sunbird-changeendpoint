@@ -31,6 +31,8 @@ use phoenix_ui_mobile::{
    Op,
    Prop,
    ViewKind,
+   decode,
+   encode,
    prop,
 };
 use phoenix_wire::{
@@ -40,7 +42,10 @@ use phoenix_wire::{
    decode_dispatch,
 };
 
-use crate::bridge;
+use crate::bridge::{
+   self,
+   Action,
+};
 
 /// In every address of Discord's CDN and media proxy.
 const DISCORD_CDN: &[u8] = b".discordapp.";
@@ -128,6 +133,19 @@ pub fn failed(dispatch: &[u8]) {
       {
          log::warn!("pictures: the app couldn't show a {what}");
       }
+   }
+}
+
+/// Does that for `batch` alone, for one that nothing else may change. It keeps
+/// every word list in its place.
+pub fn only(batch: &[u8]) -> Action {
+   let Ok(mut ops) = decode(batch) else {
+      return Action::Pass;
+   };
+   if any(batch) && route(&mut ops) {
+      Action::Replace(encode(&ops))
+   } else {
+      Action::Pass
    }
 }
 
