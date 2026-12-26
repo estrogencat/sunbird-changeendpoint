@@ -66,6 +66,8 @@ pub struct State {
    pub settings:       Value,
    /// Discord's other settings by their number, which stay on this device.
    pub others:         BTreeMap<u64, String>,
+   /// The flags of Discord's own notification settings, which stay here too.
+   pub notifications:  u64,
    /// How far the favourite GIFs in there are Fluxer's.
    pub favorites:      Favorites,
    pub notes:          Map<String, Value>,
@@ -258,6 +260,7 @@ impl State {
          // People met before a new session are still who they were.
          users: std::mem::take(&mut self.users),
          others: std::mem::take(&mut self.others),
+         notifications: self.notifications,
          favorites: std::mem::take(&mut self.favorites),
          ..Self::default()
       };
@@ -451,6 +454,7 @@ pub fn account(user: u64) -> Arc<Account> {
          }
          let mut state = account.state();
          state.others = kept::others(user);
+         state.notifications = kept::notifications(user);
          state.told_gifs();
          drop(state);
          Arc::new(account)

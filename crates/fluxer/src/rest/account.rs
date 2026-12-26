@@ -7,7 +7,6 @@ use crate::{
    Answer,
    convert::guild,
    json::{items, text},
-   login::time,
 };
 
 pub(super) const ROUTES: &[Route] = &[
@@ -36,12 +35,14 @@ fn session(held: &Value) -> Value {
    if !place.is_empty() {
       info["location"] = json!(place.join(", "));
    }
-   json!({
+   let mut out = json!({
       "id_hash": text(held, "id_hash").unwrap_or_default(),
-      "approx_last_used_time":
-         text(held, "approx_last_used_at").map_or_else(|| time::iso(time::now_ms()), str::to_owned),
       "client_info": info,
-   })
+   });
+   if let Some(used) = text(held, "approx_last_used_at") {
+      out["approx_last_used_time"] = json!(used);
+   }
+   out
 }
 
 fn sessions(ask: &Ask) -> Reply {
@@ -86,7 +87,7 @@ mod tests {
          "id_hash": "h", "approx_last_used_time": "2026-01-01T00:00:00.000Z",
          "client_info": { "os": "Unknown", "platform": "Sunbird", "location": "Leeds, UK" },
       }));
-      assert!(out["user_sessions"][1]["approx_last_used_time"].is_string());
+      assert!(out["user_sessions"][1].get("approx_last_used_time").is_none());
       let body = json!({ "session_id_hashes": ["h"], "password": "example-pass" });
       fake.serve(&call("POST", "/auth/sessions/logout", &body));
       assert_eq!(fake.asked()[1].1, body);

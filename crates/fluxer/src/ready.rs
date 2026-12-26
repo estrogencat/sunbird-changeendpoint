@@ -100,6 +100,7 @@ pub fn ready(ready: &Value, state: &State, relay: &str) -> (Value, Value) {
    if state.settings.is_object() {
       put("user_settings_proto", json!(settings::to_proto(&state.settings)));
    }
+   put("notification_settings", json!({ "flags": state.notifications }));
    put("sessions", Value::Array(sessions(ready, session)));
    put("session_id", json!(session));
    put("resume_gateway_url", json!(relay));
@@ -145,7 +146,6 @@ fn filled() -> Map<String, Value> {
       "api_code_version": 1,
       "consents": { "personalization": { "consented": false } },
       "friend_suggestion_count": 0,
-      "notification_settings": { "flags": 0 },
       "session_type": "normal",
       "static_client_session_id": "",
       "tutorial": null,

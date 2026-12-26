@@ -7,7 +7,7 @@ use crate::{
    Answer,
    convert::people,
    favorites::replaced,
-   json::text,
+   json::{id_at, text},
    kept,
    settings::{
       KEPT,
@@ -24,6 +24,8 @@ pub(super) const ROUTES: &[Route] = &[
    ("PATCH", "/users/@me/settings-proto/2", favorites::edit),
    ("GET", "/users/@me/settings-proto/{id}", |ask| Ok(wrapped(&ask.with(|state| state.other(ask.id(0)).clone())))),
    ("PATCH", "/users/@me/settings-proto/{id}", |ask| Ok(edit_other(ask))),
+   ("GET", "/users/@me/notification-settings", |ask| Ok(notifications(ask))),
+   ("PATCH", "/users/@me/notification-settings", |ask| Ok(edit_notifications(ask))),
    ("PATCH", "/users/@me/guilds/settings", edit_servers),
    ("PATCH", "/users/@me/guilds/@me/settings", |ask| edit_server(ask, "@me", &ask.call.body).map(ok)),
    ("PATCH", "/users/@me/guilds/{id}/settings", |ask| edit_server(ask, ask.part(0), &ask.call.body).map(ok)),
@@ -93,6 +95,19 @@ fn edit_other(ask: &Ask) -> Answer {
       }
       held.clone()
    }))
+}
+
+/// The account's own notification flags, which Fluxer doesn't have.
+fn notifications(ask: &Ask) -> Answer {
+   ok(json!({ "flags": ask.with(|state| state.notifications) }))
+}
+
+fn edit_notifications(ask: &Ask) -> Answer {
+   if let Some(flags) = id_at(&ask.call.body, "flags") {
+      ask.with(|state| state.notifications = flags);
+      kept::write_notifications(ask.account.user, flags);
+   }
+   notifications(ask)
 }
 
 /// Changes the notification settings of a server, or of DMs for `@me`.
@@ -218,6 +233,24 @@ mod tests {
       assert_eq!(fake.serve(&call("GET", "/users/@me/settings-proto/4", &Value::Null)).body, json!({ "settings": "" }));
       assert_eq!(fake.asked().len(), 0);
       assert_eq!(replaced("", "not base64!"), None);
+   }
+
+   #[test]
+   fn keeps_the_notification_flags() {
+      let path = "/users/@me/notification-settings";
+      let fake = Fake::new(&[]);
+      let flags = |answer: crate::Answer| answer.body["flags"].clone();
+      assert_eq!(flags(fake.serve(&call("GET", path, &Value::Null))), 0);
+      assert_eq!(flags(fake.serve(&call("PATCH", path, &json!({ "flags": 16, "x": 1 })))), 16);
+      // a change of nothing leaves them
+      assert_eq!(flags(fake.serve(&call("PATCH", path, &json!({})))), 16);
+      // neither does a new connection
+      let ready = json!({ "user": { "id": "1", "username": "me" } });
+      fake.account.state().apply("READY", &ready);
+      assert_eq!(flags(fake.serve(&call("GET", path, &Value::Null))), 16);
+      let told = crate::ready::ready(&ready, &fake.account.state(), "").0;
+      assert_eq!(told["notification_settings"], json!({ "flags": 16 }));
+      assert_eq!(fake.asked().len(), 0);
    }
 
    #[test]

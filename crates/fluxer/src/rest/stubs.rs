@@ -6,10 +6,10 @@ use std::{
    sync::{Mutex, PoisonError},
 };
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{ok, said};
-use crate::{Answer, Call, json::given};
+use crate::{Answer, Call};
 
 /// What a request gets.
 #[derive(Clone, Copy)]
@@ -36,7 +36,6 @@ const NO_FRIEND_INVITES: Shape = Say("Fluxer doesn't have friend invites. Share 
 const NO_REPORTS: Shape = Say("Report this on the Fluxer website instead.");
 const NO_COMMANDS: Shape = Json(r#"{"applications":[],"application_commands":[]}"#);
 const THREADS: Shape = Json(r#"{"threads":[],"members":[],"has_more":false,"total_results":0,"first_messages":[]}"#);
-const FLAGS: Shape = Json(r#"{"flags":0}"#);
 
 /// A method, a path and what it gets. The first that fits counts. `*` stands
 /// for any one part, or method, and `**` at the end for whatever follows.
@@ -101,8 +100,6 @@ const STUBS: &[(&str, &str, Shape)] = &[
    ("GET", "/users/@me/invites", List),
    ("POST", "/users/@me/invites", NO_FRIEND_INVITES),
    // the account
-   ("GET", "/users/@me/notification-settings", FLAGS),
-   ("PATCH", "/users/@me/notification-settings", FLAGS),
    ("GET", "/users/@me/consent", Json(r#"{"usage_statistics":{"consented":false},"personalization":{"consented":false}}"#)),
    ("GET", "/users/@me/linked-users", Json(r#"{"linked_users":[],"users":[]}"#)),
    ("GET", "/users/@me/survey", Json(r#"{"survey":null}"#)),
@@ -239,21 +236,11 @@ fn find(table: &[(&str, &str, Shape)], call: &Call) -> Option<Shape> {
       .map(|&(.., shape)| shape)
 }
 
-fn shaped(shape: Shape, call: &Call) -> Answer {
+fn shaped(shape: Shape) -> Answer {
    match shape {
       Done => Answer::empty(),
       List => ok(json!([])),
-      Json(text) => {
-         let mut body: Value = serde_json::from_str(text).unwrap_or_else(|_| json!({}));
-         // what was just set comes back
-         if call.method == "PATCH"
-            && let Value::Object(body) = &mut body
-         {
-            let keys: Vec<String> = body.keys().cloned().collect();
-            body.extend(given(&call.body, &keys.iter().map(String::as_str).collect::<Vec<_>>()));
-         }
-         ok(body)
-      },
+      Json(text) => ok(serde_json::from_str(text).unwrap_or_else(|_| json!({}))),
       Missing => Answer::unknown(),
       Say(why) => said(why),
    }
@@ -287,12 +274,12 @@ fn unknown(call: &Call) -> Answer {
 
 /// The answer to a request that isn't for Fluxer.
 pub fn answer(call: &Call) -> Answer {
-   find(STUBS, call).map_or_else(|| unknown(call), |shape| shaped(shape, call))
+   find(STUBS, call).map_or_else(|| unknown(call), shaped)
 }
 
 /// The answer to a request from the login screen.
 pub fn signed_out(call: &Call) -> Answer {
-   find(SIGNED_OUT, call).map_or_else(|| answer(call), |shape| shaped(shape, call))
+   find(SIGNED_OUT, call).map_or_else(|| answer(call), shaped)
 }
 
 #[cfg(test)]
@@ -325,8 +312,6 @@ mod tests {
       assert_eq!(get("/store/published-listings/skus/1").status, 404);
       assert_eq!(get("/guilds/10/onboarding").status, 404);
       assert_eq!(get("/channels/11/threads/archived/public").body["threads"], json!([]));
-      let flags = answer(&call("PATCH", "/users/@me/notification-settings", &json!({ "flags": 16, "x": 1 })));
-      assert_eq!(flags.body, json!({ "flags": 16 }));
       assert_eq!(answer(&call("POST", "/channels/20/call/ring", &json!({}))).status, 400);
    }
 
