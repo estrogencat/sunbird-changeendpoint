@@ -1,7 +1,7 @@
 use std::{ffi::c_void, sync::OnceLock};
 
 use phoenix_hook::{image::Image, x86};
-use phoenix_sigs::locate::sunbird;
+use phoenix_sigs::{index::Index, locate::sunbird};
 
 use crate::{
    bot_login,
@@ -18,11 +18,19 @@ type LoginFormFn = unsafe extern "C" fn(
    cx: *mut c_void,
 ) -> *mut RawAnyElement;
 
+type QrFn = unsafe extern "C" fn(
+   sret: *mut RawAnyElement,
+   view: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> *mut RawAnyElement;
+
 static ORIGINAL: OnceLock<LoginFormFn> = OnceLock::new();
+static QR: OnceLock<QrFn> = OnceLock::new();
 
 const CREDENTIALS: u64 = 0;
 
-pub fn install(image: &Image<'static>) {
+pub fn install(image: &Image<'static>, ix: &Index<'_>) {
    let func = match sunbird::login_form(image) {
       Ok(func) => func,
       Err(err) => {
@@ -30,6 +38,8 @@ pub fn install(image: &Image<'static>) {
          return;
       },
    };
+   // it is found by the form, whose entry the hook changes
+   let qr = sunbird::login_qr(image, ix);
    // SAFETY: runs from `prepare` before Discord's threads, and `detour` has the
    // form builder's six-argument sret ABI.
    let trampoline = match unsafe {
@@ -47,6 +57,33 @@ pub fn install(image: &Image<'static>) {
    // SAFETY: the trampoline replays the prologue and jumps back into `func`.
    let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, LoginFormFn>(trampoline) });
    log::info!("login form: server picker hooked @ {func:#x}");
+   // SAFETY: as above, `qr_detour` has the column's four arguments.
+   let hooked = qr.and_then(|func| {
+      unsafe { image.hook_entry(func, qr_detour as *const () as usize) }
+         .map_err(|err| err.to_string())
+   });
+   match hooked {
+      // SAFETY: the trampoline replays the prologue and jumps back.
+      Ok(trampoline) => {
+         let _ = QR.set(unsafe { std::mem::transmute::<usize, QrFn>(trampoline) });
+      },
+      Err(err) => log::warn!("login form: {err}, the QR code stays"),
+   }
+}
+
+/// Only Discord's own app can scan the code, for Discord accounts.
+unsafe extern "C" fn qr_detour(
+   sret: *mut RawAnyElement,
+   view: *mut c_void,
+   window: *mut c_void,
+   cx: *mut c_void,
+) -> *mut RawAnyElement {
+   let elsewhere = std::panic::catch_unwind(|| servers::routes().login_choices().1 != "discord");
+   if elsewhere.unwrap_or(false) && gpui::write_nothing(sret) {
+      return sret;
+   }
+   // SAFETY: forwards every argument to the original.
+   unsafe { QR.wait()(sret, view, window, cx) }
 }
 
 unsafe extern "C" fn detour(

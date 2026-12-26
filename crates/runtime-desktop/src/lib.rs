@@ -622,7 +622,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(windows)]
    feature("net_refresh", || net_refresh::install(&image));
    feature("staff", || staff::prepare(&ix));
-   feature("login_form", || login_form::install(&image));
+   feature("login_form", || login_form::install(&image, &ix));
    feature("bot_login", || bot_login::install(&image));
    feature("account_switch", || account_switch::install(&image));
    #[cfg(windows)]

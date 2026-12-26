@@ -396,15 +396,30 @@ fn sized_before(image: &Image<'_>, call: usize, len: usize) -> bool {
 /// (op 4) when it is `None`: `cmp r64, -1; je past_the_field` just before the
 /// field name's load.
 ///
-/// The register may be `r8..r15` (REX.B), as on Linux.
+/// The register may be `r8..r15` (REX.B), as on Linux. 2.0.101989 loads the
+/// name in a function of its own, which is called in the load's place.
 pub fn preferred_regions_skip(image: &Image<'_>) -> Found<usize> {
+   const NAME: &[u8; 0x11] = b"preferred_regions";
+   const LEN: [u8; 4] = [0x11, 0, 0, 0];
+   /// Further than any setup between the load and the length's.
+   const REACH: usize = 0x18;
    let leas = lea_index(image);
    let sites: Vec<usize> = image
-      .find_bytes(b"preferred_regions")
+      .find_bytes(NAME)
       .into_iter()
       .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+      // `preferred_region` can sit right before a name that starts with an s.
+      .filter(|&site| {
+         image
+            .read(site + 7, REACH)
+            .is_some_and(|after| after.windows(4).any(|len| len == LEN))
+      })
       .collect();
-   let site = one("preferred_regions load", &sites)?;
+   let load = one("preferred_regions load", &sites)?;
+   let site = call_index(image)
+      .range(load.saturating_sub(0x10)..=load)
+      .first()
+      .map_or(load, |&(call, _)| call);
    let start = site - 0x20;
    let head = image
       .read(start, 0x20)
@@ -496,6 +511,28 @@ pub fn login_form(image: &Image<'_>) -> Found<usize> {
    funcs.sort_unstable();
    funcs.dedup();
    one("login form", &funcs)
+}
+
+/// The login page's QR code column, `fn(sret: *mut AnyElement, view, window,
+/// cx)`: what calls the QR code's card, in the pages with the login form.
+pub fn login_qr(image: &Image<'_>, ix: &Index<'_>) -> Found<usize> {
+   let pages = callers(image, login_form(image)?);
+   let leas = lea_index(image);
+   let mut columns: Vec<usize> = image
+      .find_bytes(b"Log in with QR Code")
+      .into_iter()
+      .flat_map(|target| leas.sites(target).collect::<Vec<_>>())
+      .filter_map(|site| image.function_containing(site))
+      .flat_map(|card| callers(image, card))
+      .filter(|&column| !callers(image, column).is_disjoint(&pages))
+      .collect();
+   columns.sort_unstable();
+   columns.dedup();
+   let column = one("login QR code column", &columns)?;
+   // all of its arguments are in registers
+   super::stack_arity(ix, &ix.func(column)?).map_or(Ok(column), |args| {
+      Err(format!("login QR code column takes {args} arguments"))
+   })
 }
 
 /// The check every login form runs before it sends anything.
@@ -728,7 +765,7 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
       .collect();
    #[cfg(desktop_locators)]
    if ix.isa == (Isa::X86_64 { win64: false }) && image.format == Format::Elf {
-      return upload_limit_sysv(ix, &sites);
+      return upload_limit_inlined(ix, &sites);
    }
    #[cfg(not(desktop_locators))]
    let _ = ix;
@@ -743,6 +780,11 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
             .map(move |&(outer, _)| (outer, (inner, site)))
       })
       .collect();
+   // 101989 builds the perks in the caller itself, as Linux does.
+   #[cfg(desktop_locators)]
+   if pairs.is_empty() {
+      return upload_limit_inlined(ix, &sites);
+   }
    let [(outer, (inner, site))] = pairs[..] else {
       return Err(format!(
          "upload limit tiers matched {} times, {} calling each other",
@@ -788,7 +830,7 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
 }
 
 #[cfg(desktop_locators)]
-fn upload_limit_sysv(ix: &Index<'_>, sites: &[(usize, usize)]) -> Found<UploadLimit> {
+fn upload_limit_inlined(ix: &Index<'_>, sites: &[(usize, usize)]) -> Found<UploadLimit> {
    let mut funcs = sites.iter().map(|&(func, _)| func).collect::<Vec<_>>();
    funcs.sort_unstable();
    // the builder picks a tier twice, and 101321 has the tiers once elsewhere.
@@ -830,12 +872,15 @@ fn upload_limit_sysv(ix: &Index<'_>, sites: &[(usize, usize)]) -> Found<UploadLi
       })
       .filter(|&reg| reg != u8::MAX)
       .ok_or("upload limit builder return pointer not found")?;
-   let mut stack = vec![None; steps.len()];
-   let sp = usize::from(ix.isa.sp());
+   let mut stack = vec![Vec::new(); steps.len()];
    flow::walk(ix.isa, &steps, |at, _, regs| {
-      if let flow::Val::Stack(offset) = regs[sp] {
-         stack[at] = Some(offset);
-      }
+      stack[at] = (0u8..)
+         .zip(regs)
+         .filter_map(|(reg, val)| match val {
+            flow::Val::Stack(offset) => Some((reg, *offset)),
+            _ => None,
+         })
+         .collect();
    });
    let mut fields = sites
       .iter()
@@ -877,7 +922,8 @@ impl UploadAliases {
 fn upload_limit_field(
    ix: &Index<'_>,
    steps: &[crate::index::Step],
-   stack: &[Option<isize>],
+   // what each step's registers point at on the stack
+   stack: &[Vec<(u8, isize)>],
    site: usize,
    result: u8,
 ) -> Found<usize> {
@@ -901,7 +947,10 @@ fn upload_limit_field(
    states[start] = Some(initial);
    let mut pending = VecDeque::from([start]);
    let mut fields = HashSet::new();
-   let sp = ix.isa.sp();
+   let place = |at: usize, base: u8, offset: isize| {
+      let &(_, start) = stack[at].iter().find(|&&(reg, _)| reg == base)?;
+      start.checked_add(offset)
+   };
    let caller_saved = ix.isa.caller_saved();
    while let Some(at) = pending.pop_front() {
       let mut state = states[at].clone().unwrap_or_default();
@@ -918,9 +967,7 @@ fn upload_limit_field(
                if let Ok(field) = usize::try_from(offset) {
                   fields.insert(field);
                }
-            } else if base == sp
-               && let Some(slot) = stack[at].and_then(|base| base.checked_add(offset))
-            {
+            } else if let Some(slot) = place(at, base, offset) {
                state.stack.insert(slot);
             }
          },
@@ -929,8 +976,8 @@ fn upload_limit_field(
             offset,
             size: 8,
             ..
-         } if base == sp => {
-            if let Some(slot) = stack[at].and_then(|base| base.checked_add(offset)) {
+         } => {
+            if let Some(slot) = place(at, base, offset) {
                state.stack.remove(&slot);
             }
          },
@@ -946,9 +993,7 @@ fn upload_limit_field(
                   if let Ok(field) = usize::try_from(field) {
                      fields.insert(field);
                   }
-               } else if base == sp
-                  && let Some(slot) = stack[at].and_then(|base| base.checked_add(field))
-               {
+               } else if let Some(slot) = place(at, base, field) {
                   if before[usize::from(reg)] {
                      state.stack.insert(slot);
                   } else {
@@ -971,23 +1016,20 @@ fn upload_limit_field(
             base,
             offset,
             size: 8,
-         } if base == sp => {
-            state.regs[usize::from(reg)] = stack[at]
-               .and_then(|base| base.checked_add(offset))
-               .is_some_and(|slot| state.stack.contains(&slot));
+         } => {
+            state.regs[usize::from(reg)] =
+               place(at, base, offset).is_some_and(|slot| state.stack.contains(&slot));
          },
          Op::LoadPair {
             regs,
             base,
             offset,
             size,
-         } if base == sp => {
+         } => {
             for (index, reg) in regs.into_iter().enumerate() {
-               state.regs[usize::from(reg)] = stack[at]
-                  .and_then(|base| {
-                     base.checked_add(offset + isize::from(size) * index.cast_signed())
-                  })
-                  .is_some_and(|slot| state.stack.contains(&slot));
+               let field = offset + isize::from(size) * index.cast_signed();
+               state.regs[usize::from(reg)] =
+                  place(at, base, field).is_some_and(|slot| state.stack.contains(&slot));
             }
          },
          _ => {},

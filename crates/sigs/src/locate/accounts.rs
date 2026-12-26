@@ -587,7 +587,8 @@ fn tag_field(steps: &[Step], account: Reg) -> Option<usize> {
 const APP_TYPE: &[u8] = b"discord_desktop::app::DiscordApp";
 const APP_SOURCE: &str = "discord-desktop/src/app.rs";
 const NAV_SOURCE: &str = "nav/workspace_nav.rs";
-const VIEW_SOURCE: &str = "gpui-pre/src/view.rs";
+/// 2.0.101989 dropped the `-pre`.
+const VIEW_SOURCES: [&str; 2] = ["gpui-pre/src/view.rs", "vendor/gpui/src/view.rs"];
 /// How far into the switch it reads its event.
 const SWITCH_HEAD: usize = 24;
 /// How far into a select it reads the app out of its context.
@@ -702,11 +703,11 @@ pub fn app_switch(ix: &Index<'_>) -> Found<AppSwitch> {
 /// The render of the view named `type_name`, among `source`'s functions.
 fn view_render(ix: &Index<'_>, type_name: &[u8], source: &Funcs<'_>) -> Found<usize> {
    let width = ix.image.pointer_width;
-   let views = ix.source(VIEW_SOURCE);
+   let views = VIEW_SOURCES.map(|file| ix.source(file));
    let mut renders = ix
       .literal(type_name)
       .iter()
-      .filter(|func| views.iter().any(|view| view.start == func.start))
+      .filter(|func| views.iter().flat_map(Funcs::iter).any(|view| view.start == func.start))
       .flat_map(Func::loads)
       .filter_map(|table| ix.image.read_usize(table + 3 * width))
       .filter_map(|call| ix.func(rail::through_thunk(ix, jump_target(ix, call))).ok())

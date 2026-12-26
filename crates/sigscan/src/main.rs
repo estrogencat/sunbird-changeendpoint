@@ -646,6 +646,7 @@ fn check(
                }),
             );
             checks.report("login form", || sunbird::login_form(image).map(at));
+            checks.report("login QR code", || sunbird::login_qr(image, ix).map(at));
             checks.report("login field check", || sunbird::login_filled(image).map(at));
             checks.report("DAVE downgrade allow", || sunbird::dave_downgrade_allow(image).map(at));
             checks.report(

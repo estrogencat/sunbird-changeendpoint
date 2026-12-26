@@ -2498,9 +2498,21 @@ pub fn wrap_with_accessories(
    true
 }
 
-/// Wraps a rendered element in place under a row of buttons picking the
-/// server new logins go to, the chosen one highlighted. `bot` adds the switch
-/// for bot logins under them, on or off.
+/// Writes an element that shows nothing to `sret`, out of the flow so it gets
+/// no gap either.
+pub fn write_nothing(sret: *mut RawAnyElement) -> bool {
+   let Some(sym) = SYMBOLS.get() else {
+      return false;
+   };
+   let b = Builder::new(sym);
+   let mut nothing = b.raw_div();
+   b.style_div(&mut nothing, |s| s.set(s.at.position, POSITION_ABSOLUTE));
+   b.write_any(nothing, sret);
+   true
+}
+
+/// Wraps a rendered element in place under a dropdown picking the server new
+/// logins go to. `bot` adds the switch for bot logins under it, on or off.
 pub fn wrap_with_login_servers(
    sret: *mut RawAnyElement,
    label: &str,
@@ -2520,36 +2532,44 @@ pub fn wrap_with_login_servers(
    }
    let b = Builder::new(sym);
    let mut field = b.v_stack(8.0);
+   // as wide as the form, without its longest line widening the form
+   b.style_div(&mut field, |s| {
+      s.length(s.at.size[0], gpui_px(0.0));
+      s.length(s.at.min_size[0], W_FULL);
+   });
    if let Some(text) = b.text_line(label, LABEL, 16.0) {
       field = b.push_div(field, text);
    }
-   let mut row = b.h_row(8.0, false);
-   let mut used = 0;
-   for (value, text) in choices {
-      let width = 24 + 7 * text.chars().count() + 8;
-      if used > 0 && used + width > WIDTH {
-         field = b.push_div(field, std::mem::replace(&mut row, b.h_row(8.0, false)));
-         used = 0;
+   let pick = |value: &str| Action::Servers(servers_tab::Press::Login(value.to_owned()));
+   let labels: Vec<&str> = choices.iter().map(|(_, text)| text.as_str()).collect();
+   let select = native_select(
+      "sunbird-login-server",
+      &labels,
+      choices.iter().position(|(value, _)| value == chosen),
+      &raw const SELECT_FN_VTBL,
+      register_action(Action::Choose(choices.iter().map(|(value, _)| pick(value)).collect())),
+   );
+   if !select.is_some_and(|mut select| b.push_any(&mut field, &mut select)) {
+      // builds without Discord's own dropdown get a button for each
+      let mut row = b.h_row(8.0, false);
+      let mut used = 0;
+      for (value, text) in choices {
+         let width = 24 + 7 * text.chars().count() + 8;
+         if used > 0 && used + width > WIDTH {
+            field = b.push_div(field, std::mem::replace(&mut row, b.h_row(8.0, false)));
+            used = 0;
+         }
+         used += width;
+         let variant = if value == chosen { BtnVariant::Primary } else { BtnVariant::Secondary };
+         let id = format!("sunbird-login-server-{value}");
+         row = b.push_button(row, &id, text, variant, BtnSize::Small, pick(value));
       }
-      used += width;
-      row = b.push_button(
-         row,
-         &format!("sunbird-login-server-{value}"),
-         text,
-         if value == chosen {
-            BtnVariant::Primary
-         } else {
-            BtnVariant::Secondary
-         },
-         BtnSize::Small,
-         Action::Servers(servers_tab::Press::Login(value.clone())),
-      );
+      field = b.push_div(field, row);
    }
 
    // SAFETY: takes ownership of the original rendered `AnyElement` out of
    // `sret`; the replacement is written back before returning.
    let mut orig = unsafe { ptr::read(sret) };
-   field = b.push_div(field, row);
    if let Some(on) = bot {
       let description = if crate::bot_login::skips_password() {
          "Paste your bot's token in the email field below. The password can stay empty."
