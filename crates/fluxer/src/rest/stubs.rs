@@ -29,13 +29,10 @@ enum Shape {
 use Shape::{Done, Json, List, Missing, Say};
 
 const WEBSITE: Shape = Say("Change this on the Fluxer website instead.");
-const NO_CALLS: Shape = Say("Calls on Fluxer don't work here yet.");
-const NO_THREADS: Shape = Say("Threads on Fluxer don't work here yet.");
 const NO_APPS: Shape = Say("Fluxer doesn't have apps and commands.");
 const NO_FRIEND_INVITES: Shape = Say("Fluxer doesn't have friend invites. Share your username instead.");
 const NO_REPORTS: Shape = Say("Report this on the Fluxer website instead.");
 const NO_COMMANDS: Shape = Json(r#"{"applications":[],"application_commands":[]}"#);
-const THREADS: Shape = Json(r#"{"threads":[],"members":[],"has_more":false,"total_results":0,"first_messages":[]}"#);
 
 /// A method, a path and what it gets. The first that fits counts. `*` stands
 /// for any one part, or method, and `**` at the end for whatever follows.
@@ -82,16 +79,8 @@ const STUBS: &[(&str, &str, Shape)] = &[
    ("GET", "/guilds/*/soundboard-sounds", Json(r#"{"items":[]}"#)),
    ("GET", "/voice/regions", List),
    ("GET", "/guilds/*/regions", List),
-   ("GET", "/channels/*/call", Json(r#"{"ringable":false}"#)),
-   ("*", "/channels/*/call/**", NO_CALLS),
    ("GET", "/guilds/*/scheduled-events", List),
    ("GET", "/users/@me/scheduled-events", List),
-   // threads
-   ("GET", "/guilds/*/threads/active", THREADS),
-   ("GET", "/channels/*/threads/**", THREADS),
-   ("GET", "/channels/*/users/@me/threads/**", THREADS),
-   ("POST", "/channels/*/threads", NO_THREADS),
-   ("POST", "/channels/*/messages/*/threads", NO_THREADS),
    // discovery
    ("GET", "/discoverable-guilds", Json(r#"{"guilds":[],"total":0,"offset":0,"limit":0}"#)),
    ("GET", "/discovery/categories", List),
@@ -168,7 +157,6 @@ const STUBS: &[(&str, &str, Shape)] = &[
    ("*", "/safety-flows/**", Missing),
    ("*", "/safety-hub/**", Missing),
    ("*", "/soundboard-sounds/**", Missing),
-   ("*", "/stage-instances/**", Missing),
    ("*", "/sticker-packs/**", Missing),
    ("*", "/store/**", Missing),
    ("*", "/storefront/**", Missing),
@@ -311,8 +299,6 @@ mod tests {
       assert_eq!(get("/users/@me/billing/country-code"), Answer::unknown());
       assert_eq!(get("/store/published-listings/skus/1").status, 404);
       assert_eq!(get("/guilds/10/onboarding").status, 404);
-      assert_eq!(get("/channels/11/threads/archived/public").body["threads"], json!([]));
-      assert_eq!(answer(&call("POST", "/channels/20/call/ring", &json!({}))).status, 400);
    }
 
    #[test]

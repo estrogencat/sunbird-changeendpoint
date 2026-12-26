@@ -50,6 +50,7 @@ pub use phoenix_fluxer::{
       Link,
       QUERY,
    },
+   voice::key_of as call_key,
 };
 use phoenix_runtime::fetch::{
    Request,
@@ -83,6 +84,9 @@ pub fn agent() -> String {
    format!("Sunbird/{} ({SYSTEM})", env!("CARGO_PKG_VERSION"))
 }
 
+/// What Phoenix knows of besides the usual, as Fluxer leaves it out otherwise.
+const FEATURES: &str = "channel_threads,stage_channels,polls";
+
 /// The longest rate limit that is waited out, and how often.
 const PATIENCE: f64 = 15.0;
 const TRIES: u32 = 3;
@@ -98,6 +102,7 @@ impl Wire {
       let mut headers = vec![
          ("Accept".to_owned(), "application/json".to_owned()),
          ("User-Agent".to_owned(), agent()),
+         ("X-Fluxer-Features".to_owned(), FEATURES.to_owned()),
       ];
       if body.is_some() {
          headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
@@ -385,6 +390,7 @@ impl Claim {
 pub fn link(user: u64, relay: &str, say: impl Fn(Vec<u8>) + Send + Sync + 'static) -> Link {
    let link = Link::new(state::account(user), relay);
    link.sends_with(say);
+   link.tells_with(phoenix_runtime::toast);
    link
 }
 

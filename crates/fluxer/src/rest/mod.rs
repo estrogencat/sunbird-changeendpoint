@@ -4,6 +4,7 @@
 //! alone: [`stubs`] answers it, and it never goes out.
 
 mod account;
+mod calls;
 mod channels;
 mod expressions;
 mod favorites;
@@ -16,9 +17,11 @@ mod order;
 mod people;
 mod reading;
 mod settings;
+mod stages;
 mod stubs;
 #[cfg(test)]
 mod testing;
+mod threads;
 
 use std::sync::MutexGuard;
 
@@ -41,10 +44,13 @@ type Reply = Result<Answer, Answer>;
 /// number and `{word}` for anything.
 type Route = (&'static str, &'static str, fn(&Ask) -> Reply);
 
-const AREAS: [&[Route]; 10] = [
+const AREAS: [&[Route]; 13] = [
    messages::ROUTES,
    reading::ROUTES,
    channels::ROUTES,
+   calls::ROUTES,
+   threads::ROUTES,
+   stages::ROUTES,
    people::ROUTES,
    settings::ROUTES,
    guilds::ROUTES,

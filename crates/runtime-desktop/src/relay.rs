@@ -319,6 +319,9 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
    if let Some(host) = upgrade.path.strip_prefix("/r/") {
       return voice::bridge(&mut reader, &writer, host, &upgrade.headers);
    }
+   if let Some(key) = upgrade.path.strip_prefix("/l/") {
+      return voice::livekit(&mut reader, &writer, key);
+   }
    let Some((token, pending)) = signs_in(&mut reader, &writer)? else {
       return Ok(());
    };
@@ -451,7 +454,8 @@ fn fluxer(
          return socket.send(&message);
       };
       let payload = phoenix_spacebar::fluxer::with_token(&payload, token).unwrap_or(payload);
-      link.up(&payload).into_iter().try_for_each(|frame| socket.send(&Message::Text(frame)))
+      link.up(&payload).into_iter().try_for_each(|frame| socket.send(&Message::Text(frame)))?;
+      link.answers().into_iter().try_for_each(|frame| wire::write_message(writer, &Message::Text(frame)))
    };
    for message in pending {
       send(message)?;

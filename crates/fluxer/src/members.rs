@@ -23,6 +23,8 @@ const STATUSES: usize = 600;
 const RANGES: usize = 10;
 const RANGE: u64 = 99;
 const LAST_ROW: u64 = 100_000;
+/// How many threads can have their people followed.
+const THREAD_LISTS: usize = 10;
 /// Fluxer closes over 16,384 bytes, so a frame is full before that.
 const FULL: usize = 15_000;
 
@@ -47,8 +49,10 @@ pub struct Members {
 
 #[derive(Default, Debug)]
 struct Followed {
-   opened: bool,
-   active: bool,
+   opened:  bool,
+   active:  bool,
+   /// Whether Phoenix wants to hear of every thread.
+   threads: bool,
    /// The lists Phoenix last asked for, by channel.
    named:  BTreeMap<u64, Ranges>,
    /// The one of them that Fluxer is asked for.
@@ -71,6 +75,9 @@ impl Followed {
          ask.insert("active".to_owned(), json!(true));
          ask.insert("sync".to_owned(), json!(true));
          ask.insert("sync_nonce".to_owned(), json!(*nonce));
+         if self.threads {
+            ask.insert("threads".to_owned(), json!(true));
+         }
       }
    }
 
@@ -172,6 +179,14 @@ impl Members {
          if let Some(typing) = entry.get("typing").and_then(Value::as_bool) {
             ask.insert("typing".to_owned(), json!(typing));
             followed.opened |= typing;
+         }
+         if let Some(threads) = entry.get("threads").and_then(Value::as_bool) {
+            ask.insert("threads".to_owned(), json!(threads));
+            followed.threads = threads;
+         }
+         if entry.get("thread_member_lists").is_some_and(Value::is_array) {
+            let threads = items(entry, "thread_member_lists").filter_map(id).take(THREAD_LISTS);
+            ask.insert("thread_member_lists".to_owned(), threads.map(|thread| json!(thread.to_string())).collect());
          }
          let none = Value::Null;
          let channels = if entry.is_object() { entry.get("channels") } else { Some(&none) };
@@ -457,7 +472,22 @@ mod tests {
    fn renames_and_drops() {
       let mut members = Members::default();
       let sent = members.wanted(37, &list("10", &json!({ "11": [[0, 99]] })), &state());
-      assert_eq!(asked(&sent, "10"), json!({ "typing": true, "member_list_channels": { "11": [[0, 99]] } }));
+      assert_eq!(asked(&sent, "10"), json!({
+         "typing": true, "threads": true, "member_list_channels": { "11": [[0, 99]] },
+      }));
+   }
+
+   #[test]
+   fn follows_threads() {
+      let mut members = Members::default();
+      let ids: Vec<Value> = (50..70).map(|id| json!(id)).collect();
+      let sent = members.wanted(37, &json!({ "subscriptions": { "20": { "threads": true } } }), &state());
+      assert_eq!(asked(&sent, "20"), json!({ "threads": true }));
+      let sent = members.wanted(37, &json!({ "subscriptions": { "20": { "typing": true, "thread_member_lists": ids } } }), &state());
+      let ask = asked(&sent, "20");
+      assert_eq!((ask["thread_member_lists"].as_array().unwrap().len(), &ask["thread_member_lists"][0]), (10, &json!("50")));
+      // a big server that becomes active is asked for them again
+      assert_eq!((&ask["active"], &ask["threads"]), (&json!(true), &json!(true)));
    }
 
    #[test]
@@ -496,7 +526,7 @@ mod tests {
       let mut members = Members::default();
       members.starts_with(20);
       let sent = asked(&members.wanted(37, &list("20", &json!({})), &state()), "20");
-      assert_eq!(sent, json!({ "typing": true }));
+      assert_eq!(sent, json!({ "typing": true, "threads": true }));
    }
 
    #[test]

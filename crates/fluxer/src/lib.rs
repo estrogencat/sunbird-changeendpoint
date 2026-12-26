@@ -22,6 +22,7 @@ pub mod ready;
 pub mod rest;
 pub mod settings;
 pub mod state;
+pub mod voice;
 
 use serde_json::Value;
 

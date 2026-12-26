@@ -6,6 +6,8 @@
 
 pub mod channel;
 pub mod guild;
+pub mod link;
 pub mod message;
 pub mod people;
+pub mod thread;
 pub mod user;

@@ -1,5 +1,6 @@
-//! The relay's side of voice on Spacebar servers ([`phoenix_spacebar::voice`]):
-//! Phoenix's voice websocket comes in here, and the server's goes out.
+//! The relay's side of voice on Spacebar and Fluxer servers
+//! ([`phoenix_spacebar::voice`]): Phoenix's voice websocket comes in here, and
+//! the server's goes out.
 
 use std::{
    io::{self, BufReader},
@@ -8,7 +9,10 @@ use std::{
    thread,
 };
 
-use phoenix_spacebar::voice::{self, Call, Sockets};
+use phoenix_spacebar::{
+   fluxer,
+   voice::{self, Call, Sockets, livekit::{self, Leg, Way}},
+};
 
 use super::{Writer, upstream::Socket, wire, wire::Message};
 
@@ -24,7 +28,9 @@ pub fn bridged(relay: &str, endpoint: &str) -> Option<String> {
 
 struct Pair {
    phoenix: Writer,
-   server: Arc<Socket>,
+   server: Option<Arc<Socket>>,
+   /// How the server wants its messages.
+   frame: fn(Vec<u8>) -> Message,
 }
 
 impl Sockets for Pair {
@@ -37,13 +43,17 @@ impl Sockets for Pair {
    }
 
    fn to_server(&self, text: Vec<u8>) {
-      if let Err(err) = self.server.send(&Message::Text(text)) {
+      if let Some(server) = &self.server
+         && let Err(err) = server.send(&(self.frame)(text))
+      {
          log::warn!("voice: send to server: {err}");
       }
    }
 
    fn close_server(&self) {
-      self.server.shutdown(1000, b"");
+      if let Some(server) = &self.server {
+         server.shutdown(1000, b"");
+      }
    }
 }
 
@@ -69,7 +79,8 @@ pub fn bridge(
    };
    let call = Call::start(host, Box::new(Pair {
       phoenix: phoenix.clone(),
-      server: server.clone(),
+      server: Some(server.clone()),
+      frame: Message::Text,
    }))?;
    thread::Builder::new().name("sunbird-voice-server".to_owned()).spawn({
       let call = call.clone();
@@ -103,6 +114,55 @@ fn from_server(call: &Call, server: &Socket) {
          },
       }
    }
+}
+
+/// Runs one voice connection of a Fluxer account, after Phoenix's websocket
+/// upgrade. `key` is what its gateway named the call.
+pub fn livekit(reader: &mut BufReader<TcpStream>, phoenix: &Writer, key: &str) -> io::Result<()> {
+   // Phoenix adds a slash and its own version
+   let key = key.split(['/', '?']).next().unwrap_or(key);
+   let server = match livekit::way(key) {
+      Some(Way::Call(address)) => {
+         let agent = [("user-agent".to_owned(), fluxer::agent())];
+         match Socket::connect(&address, &agent) {
+            Ok(socket) => Some(Arc::new(socket)),
+            Err(err) => {
+               wire::close(phoenix, 4015, b"voice server unreachable");
+               return Err(err);
+            },
+         }
+      },
+      Some(Way::Screen) => None,
+      None => {
+         wire::close(phoenix, 4006, b"this call is over");
+         return Ok(());
+      },
+   };
+   let leg = Leg::start(key, Box::new(Pair {
+      phoenix: phoenix.clone(),
+      server: server.clone(),
+      frame: Message::Binary,
+   }))?;
+   if let Some(server) = server {
+      let leg = leg.clone();
+      thread::Builder::new().name("sunbird-voice-server".to_owned()).spawn(move || loop {
+         match server.receive() {
+            Ok(Message::Binary(bytes)) => leg.server_sent(&bytes),
+            Ok(Message::Text(_)) => {},
+            Ok(Message::Close(code, _)) => return leg.server_left(&format!("the voice server closed {code}")),
+            Err(err) => return leg.server_left(&format!("the voice server is gone: {err}")),
+         }
+      })?;
+   }
+   while !leg.ended() {
+      match wire::read_message(reader, phoenix) {
+         Ok(Message::Text(bytes)) => leg.phoenix_sent(&bytes),
+         Ok(Message::Binary(_)) => {},
+         Ok(Message::Close(code, _)) => leg.phoenix_left(&format!("Phoenix closed {code}")),
+         Err(_) => leg.phoenix_left("Phoenix went away"),
+      }
+   }
+   Ok(())
 }
 
 #[cfg(test)]

@@ -6,12 +6,13 @@ use serde_json::{Map, Value, json};
 
 use super::changes;
 use crate::{
-   convert::{channel, guild, message, people, user},
+   convert::{channel, guild, message, people, thread, user},
    json::{id, id_at, items, text},
    members::Members,
    ready,
    settings::{self, KEPT},
    state::{Guild, State},
+   voice::{self, Own},
 };
 
 /// An event for Phoenix.
@@ -40,9 +41,9 @@ impl From<Vec<Event>> for Sent {
    }
 }
 
-/// Channels that Discord doesn't have: links and personal notes. The notes'
-/// channel has the id of the account.
-const FOREIGN: [u64; 2] = [998, 999];
+/// The channel for personal notes, which Discord doesn't have. It has the id of
+/// the account.
+const NOTES: u64 = 999;
 
 /// A message that Fluxer's own client makes up.
 const MADE_UP: u64 = 99;
@@ -54,7 +55,7 @@ pub fn hidden(channel: u64, state: &State) -> bool {
          .channel(channel)
          .and_then(|held| held.get("type"))
          .and_then(Value::as_u64)
-         .is_some_and(|kind| FOREIGN.contains(&kind))
+         == Some(NOTES)
 }
 
 type Change = fn(&Value, &State) -> Option<Value>;
@@ -107,6 +108,25 @@ const SINGLE: &[(&str, &str, Change)] = &[
       out["version"] = json!(0);
       Some(out)
    }),
+   ("THREAD_CREATE", "THREAD_CREATE", thread::thread),
+   ("THREAD_UPDATE", "THREAD_UPDATE", thread::thread),
+   ("THREAD_DELETE", "THREAD_DELETE", |data, _| {
+      ids(data, &["id", "guild_id", "parent_id"], &[]).with("type", json!(id_at(data, "type").unwrap_or(11)))
+   }),
+   ("THREAD_LIST_SYNC", "THREAD_LIST_SYNC", thread_sync),
+   ("THREAD_MEMBER_UPDATE", "THREAD_MEMBER_UPDATE", |data, _| {
+      let mut out = thread::member(data);
+      out["guild_id"] = json!(id_at(data, "guild_id")?.to_string());
+      id_at(data, "id").map(|_| out)
+   }),
+   ("THREAD_MEMBERS_UPDATE", "THREAD_MEMBERS_UPDATE", thread_members),
+   ("THREAD_MEMBER_LIST_UPDATE", "THREAD_MEMBER_LIST_UPDATE", |data, state| {
+      ids(data, &["guild_id", "thread_id"], &[]).with("members", people_in(data, "members", state))
+   }),
+   ("FORUM_UNREADS", "FORUM_UNREADS", forum_unreads),
+   ("STAGE_INSTANCE_CREATE", "STAGE_INSTANCE_CREATE", |data, _| guild::stage(data)),
+   ("STAGE_INSTANCE_UPDATE", "STAGE_INSTANCE_UPDATE", |data, _| guild::stage(data)),
+   ("STAGE_INSTANCE_DELETE", "STAGE_INSTANCE_DELETE", |data, _| guild::stage(data)),
    ("PASSIVE_UPDATES", "PASSIVE_UPDATE_V2", |data, state| {
       let read = data.get("channels")?.as_object()?.iter().filter_map(|(channel, last)| {
          let channel: u64 = channel.parse().ok()?;
@@ -129,6 +149,9 @@ const SINGLE: &[(&str, &str, Change)] = &[
    ("MESSAGE_POLL_VOTE_ADD", "MESSAGE_POLL_VOTE_ADD", vote),
    ("MESSAGE_POLL_VOTE_REMOVE", "MESSAGE_POLL_VOTE_REMOVE", vote),
    ("TYPING_START", "TYPING_START", typing),
+   ("CALL_CREATE", "CALL_CREATE", voice::call),
+   ("CALL_UPDATE", "CALL_UPDATE", voice::call),
+   ("CALL_DELETE", "CALL_DELETE", |data, _| ids(data, &["channel_id"], &[]).done()),
 ];
 
 /// Dispatches about many things that Phoenix gets one by one: Fluxer's name,
@@ -142,10 +165,28 @@ const SPLIT: &[(&str, &str, &str)] = &[
 ];
 
 /// Takes Fluxer's `event` in and says what Phoenix gets for it.
-pub fn dispatch(event: &str, data: &Value, state: &mut State, members: &mut Members, relay: &str) -> Sent {
+pub fn dispatch(
+   event: &str,
+   data: &Value,
+   state: &mut State,
+   members: &mut Members,
+   own: &mut Own,
+   relay: &str,
+) -> Sent {
    match event {
-      "READY" => return sign_in(data, state, members, relay),
-      "GUILD_CREATE" | "GUILD_SYNC" => return arrived(event, data, state, members),
+      "READY" => {
+         *own = Own::of(text(data, "session_id").unwrap_or_default());
+         return sign_in(data, state, members, relay);
+      },
+      "GUILD_CREATE" | "GUILD_SYNC" => return arrived(event, data, state, members, &own.session),
+      "VOICE_STATE_UPDATE" => {
+         let (events, asks) = own.changed(data, state);
+         return Sent { events, asks };
+      },
+      "VOICE_SERVER_UPDATE" => {
+         let (events, asks) = own.granted(data, state, relay);
+         return Sent { events, asks };
+      },
       "GUILD_DELETE" => return gone(data, state, members),
       "GUILD_MEMBER_LIST_UPDATE" => {
          let rows = items(data, "ops").flat_map(|op| items(op, "items")).filter_map(|item| item.get("member"));
@@ -307,7 +348,7 @@ fn is(value: &Value, key: &str) -> bool {
 
 /// A server that can be reached. Phoenix only hears what is new about one it
 /// already shows, as a whole one could close what is open in it.
-fn arrived(event: &str, data: &Value, state: &mut State, members: &mut Members) -> Sent {
+fn arrived(event: &str, data: &Value, state: &mut State, members: &mut Members, session: &str) -> Sent {
    let Some(key) = id_at(data, "id") else {
       return Sent::default();
    };
@@ -316,14 +357,20 @@ fn arrived(event: &str, data: &Value, state: &mut State, members: &mut Members) 
    }
    let told = members.tell(key);
    let before = state.guilds.get(&key).filter(|held| told && !is(&held.fields, "unavailable")).cloned();
+   let voices = voice::states(key, state, session);
    state.apply(event, data);
    let events = before.map_or_else(
       || {
          let mut whole = guild::full(data, state);
-         ready::without_people(&mut whole, &["presences", "voice_states"]);
+         ready::without_people(&mut whole, &["presences"]);
+         whole["voice_states"] = Value::Array(voice::states(key, state, session));
          vec![("GUILD_CREATE", whole)]
       },
-      |before| changes::since(key, &before, state),
+      |before| {
+         let mut events = changes::since(key, &before, state);
+         events.extend(voice::since_then(key, &voices, state, session));
+         events
+      },
    );
    Sent {
       events,
@@ -508,7 +555,7 @@ fn chunk(data: &Value, state: &State) -> Option<Value> {
 /// Phoenix doesn't have. `before` is what was known of a deleted one.
 fn whole_channel(data: &Value, before: Option<&Value>, state: &State) -> Option<Value> {
    let key = id_at(data, "id")?;
-   if hidden(key, state) || data.get("type").and_then(Value::as_u64).is_some_and(|kind| FOREIGN.contains(&kind)) {
+   if hidden(key, state) || data.get("type").and_then(Value::as_u64) == Some(NOTES) {
       return None;
    }
    let mut whole = data.clone();
@@ -526,6 +573,43 @@ fn whole_channel(data: &Value, before: Option<&Value>, state: &State) -> Option<
       whole["guild_id"] = json!(guild.to_string());
    }
    channel::channel(&whole, state)
+}
+
+fn thread_sync(data: &Value, state: &State) -> Option<Value> {
+   let mut out = thread::listed(data, state);
+   out["guild_id"] = json!(id_at(data, "guild_id")?.to_string());
+   if data.get("channel_ids").is_some_and(Value::is_array) {
+      out["channel_ids"] = items(data, "channel_ids").filter_map(id).map(|id| json!(id.to_string())).collect();
+   }
+   out["most_recent_messages"] = json!([]);
+   Some(out)
+}
+
+fn people_in(data: &Value, list: &str, state: &State) -> Value {
+   items(data, list).filter(|held| id_at(held, "user_id").is_some()).map(|held| thread::person(held, state)).collect()
+}
+
+fn thread_members(data: &Value, state: &State) -> Option<Value> {
+   let mut out = ids(data, &["id", "guild_id"], &[]).done()?;
+   let count = data.get("member_count").and_then(Value::as_u64).unwrap_or(0);
+   out["member_count"] = json!(u32::try_from(count).unwrap_or(u32::MAX));
+   out["added_members"] = people_in(data, "added_members", state);
+   out["removed_member_ids"] =
+      items(data, "removed_member_ids").filter_map(id).map(|id| json!(id.to_string())).collect();
+   Some(out)
+}
+
+/// How many messages are new in the posts Phoenix asked about.
+fn forum_unreads(data: &Value, _: &State) -> Option<Value> {
+   let posts = items(data, "threads").filter_map(|post| {
+      let mut out = json!({ "thread_id": id_at(post, "thread_id")?.to_string() });
+      match post.get("count").and_then(Value::as_u64) {
+         Some(count) => out["count"] = json!(count),
+         None => out["missing"] = json!(true),
+      }
+      Some(out)
+   });
+   ids(data, &["guild_id", "channel_id"], &[]).with("threads", posts.collect())
 }
 
 fn whole_message(data: &Value, state: &State) -> Option<Value> {

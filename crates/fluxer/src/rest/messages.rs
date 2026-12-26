@@ -6,7 +6,7 @@ use super::{Ask, Reply, Route, each, favorites, ok, said};
 use crate::{
    Answer,
    Call,
-   convert::{message, user},
+   convert::{link, message, user},
    json::{escape, id, id_at, items, text},
 };
 
@@ -56,11 +56,27 @@ pub(super) const ROUTES: &[Route] = &[
 ];
 
 const LOST: &str = "Something went wrong with your file. Remove it, add it again and then send your message.";
+const ONLY_A_LINK: &str = "This channel only holds a link, so nobody can write here.";
 const TOO_BIG: &str = "Files over 10 MB can't be sent to Fluxer from here yet.";
 /// What a wave becomes, as Fluxer doesn't have Discord's stickers.
 const WAVE: &str = "\u{1f44b}";
 
+/// What a channel for a website holds, `None` for any other.
+fn website(ask: &Ask) -> Option<Reply> {
+   ask.with(|state| {
+      let held = state.channel(ask.id(0)).filter(|held| link::is_link(held))?;
+      let guild = state.guild_of(ask.id(0)).and_then(|guild| state.guilds.get(&guild));
+      let name = guild.and_then(|guild| guild.field("name")?.as_str()).unwrap_or("Website");
+      // there is nothing on its other pages
+      let more = ["before", "after"].iter().any(|page| ask.call.param(page).is_some());
+      Some(Ok(ok(link::message(held, name).filter(|_| !more).into_iter().collect())))
+   })
+}
+
 fn history(ask: &Ask) -> Reply {
+   if let Some(answer) = website(ask) {
+      return answer;
+   }
    let query = ask.query(100, &["before", "after", "around"]);
    let list = ask.get(&format!("/channels/{}/messages{query}", ask.part(0)))?;
    Ok(ok(ask.with(|state| each(&list, |held| message::message(held, state)))))
@@ -107,6 +123,9 @@ fn send(ask: &Ask) -> Reply {
    let body = &ask.call.body;
    if !body.is_object() || message::lost_upload(body) {
       return Err(said(LOST));
+   }
+   if website(ask).is_some() {
+      return Err(said(ONLY_A_LINK));
    }
    let mut fresh = body.clone();
    if let Some(link) = text(body, "content").and_then(|content| favorites::signed_again(ask, content)) {
@@ -326,6 +345,18 @@ mod tests {
    use serde_json::{Value, json};
 
    use crate::rest::testing::{Fake, call};
+
+   #[test]
+   fn a_website_is_a_channel_with_one_message() {
+      let fake = Fake::new(&[]);
+      let link = json!({ "id": "18", "type": 998, "guild_id": "10", "name": "shop", "url": "https://a.test" });
+      fake.account.state().apply("CHANNEL_CREATE", &link);
+      let out = fake.serve(&call("GET", "/channels/18/messages?limit=50", &Value::Null)).body;
+      assert_eq!((&out[0]["content"], &out[0]["author"]["username"]), (&json!("https://a.test"), &json!("ten")));
+      assert_eq!(fake.serve(&call("GET", "/channels/18/messages?limit=50&before=18", &Value::Null)).body, json!([]));
+      assert_eq!(fake.serve(&call("POST", "/channels/18/messages", &json!({ "content": "x" }))).status, 400);
+      assert_eq!(fake.asked().len(), 0);
+   }
 
    fn held(id: &str) -> Value {
       json!({

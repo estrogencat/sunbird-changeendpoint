@@ -324,7 +324,8 @@ fn copy_level(out: &mut Map<String, Value>, from: &Value) {
    }
 }
 
-fn mute(config: Option<&Value>) -> Value {
+#[must_use]
+pub fn mute(config: Option<&Value>) -> Value {
    let Some(config) = config.filter(|config| config.is_object()) else {
       return Value::Null;
    };

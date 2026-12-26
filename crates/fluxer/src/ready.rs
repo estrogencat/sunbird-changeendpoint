@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 
 use crate::{
-   convert::{channel, guild, people, user},
+   convert::{channel, guild, link, people, user},
    gateway::hidden,
    json::{id_at, items, text},
    settings,
    state::State,
+   voice,
 };
 
 /// Whether Fluxer can't reach a server at the moment.
@@ -17,8 +18,7 @@ fn unreachable(guild: &Value) -> bool {
    guild.get("unavailable").and_then(Value::as_bool) == Some(true)
 }
 
-/// Lists that Phoenix gets elsewhere. Voice isn't there yet, and nobody would
-/// ever leave it.
+/// Lists that Phoenix gets elsewhere.
 pub fn without_people(guild: &mut Value, lists: &[&str]) {
    if let Value::Object(guild) = guild {
       for list in lists {
@@ -46,7 +46,10 @@ fn own_member(guild: u64, me: Option<u64>, state: &State) -> Value {
 pub fn ready(ready: &Value, state: &State, relay: &str) -> (Value, Value) {
    let me = id_at(&state.me, "id");
    let (mut guilds, mut members, mut extras, mut nobody) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+   let mut talkers = Vec::new();
+   let session = text(ready, "session_id").unwrap_or_default();
    for entry in items(ready, "guilds") {
+      let mut there = Vec::new();
       let Some(key) = id_at(entry, "id") else {
          continue;
       };
@@ -63,13 +66,25 @@ pub fn ready(ready: &Value, state: &State, relay: &str) -> (Value, Value) {
          without_people(&mut whole, &["members", "presences", "voice_states"]);
          guilds.push(whole);
          members.push(own_member(key, me, state));
-         extras.push(json!({ "id": name, "voice_states": [], "activity_instances": [], "embedded_activities": [] }));
+         let mut talking = voice::states(key, state, session);
+         there.extend(talking.iter_mut().filter_map(|line| {
+            let user = line["user_id"].clone();
+            let mut member = line.as_object_mut()?.remove("member")?;
+            member["user_id"] = user;
+            Some(member)
+         }));
+         extras.push(json!({
+            "id": name,
+            "voice_states": talking,
+            "activity_instances": [],
+            "embedded_activities": [],
+         }));
       }
       // these lists all go by the place of the server
       nobody.push(json!([]));
+      talkers.push(Value::Array(there));
    }
 
-   let session = text(ready, "session_id").unwrap_or_default();
    let mut out = filled();
    let mut put = |key: &str, value: Value| out.insert(key.to_owned(), value);
    put("user", user::me(ready.get("user").unwrap_or(&state.me)));
@@ -90,10 +105,15 @@ pub fn ready(ready: &Value, state: &State, relay: &str) -> (Value, Value) {
          .map(|one| people::relationship(one, state))
          .collect(),
    );
+   let links = || state.guilds.values().flat_map(|guild| guild.channels.values()).filter(|held| link::is_link(held));
    put("read_state", versioned(
       items(ready, "read_states")
-         .filter(|read| id_at(read, "id").is_some_and(|key| !hidden(key, state)))
-         .filter_map(people::read_state)
+         .filter(|read| {
+            id_at(read, "id").is_some_and(|key| !hidden(key, state) && !state.channel(key).is_some_and(link::is_link))
+         })
+         .cloned()
+         .chain(links().filter_map(link::seen))
+         .filter_map(|read| people::read_state(&read))
          .collect(),
    ));
    put("user_guild_settings", versioned(items(ready, "user_guild_settings").map(people::guild_settings).collect()));
@@ -116,7 +136,7 @@ pub fn ready(ready: &Value, state: &State, relay: &str) -> (Value, Value) {
    }
    let mut more = Map::new();
    more.insert("guilds".to_owned(), Value::Array(extras));
-   more.insert("merged_members".to_owned(), Value::Array(nobody.clone()));
+   more.insert("merged_members".to_owned(), Value::Array(talkers));
    more.insert("merged_presences".to_owned(), json!({ "guilds": nobody, "friends": friends }));
    for empty in ["lazy_private_channels", "disclose", "game_invites"] {
       more.insert(empty.to_owned(), json!([]));
@@ -169,6 +189,9 @@ fn users(ready: &Value, me: Option<u64>) -> Vec<Value> {
    let mut seen: HashSet<u64> = me.into_iter().collect();
    items(ready, "users")
       .chain(items(ready, "private_channels").flat_map(|dm| items(dm, "recipients")))
+      .chain(items(ready, "guilds").flat_map(|guild| items(guild, "voice_states")).filter_map(|line| {
+         line.get("member")?.get("user")
+      }))
       .filter(|one| one.get("username").is_some_and(Value::is_string))
       .filter(|one| id_at(one, "id").is_some_and(|key| seen.insert(key)))
       .map(user::user)
@@ -277,10 +300,12 @@ mod tests {
    }
 
    #[test]
-   fn leaves_personal_notes_and_links_out() {
+   fn leaves_personal_notes_out() {
       let (first, _) = both(&payload());
       assert_eq!(ids(&first["private_channels"]), ["20"]);
-      assert_eq!(ids(&first["read_state"]["entries"]), ["11"]);
+      assert_eq!(ids(&first["read_state"]["entries"]), ["11", "12"]);
+      // the one message in a link channel isn't news
+      assert_eq!(first["read_state"]["entries"][1]["last_message_id"], "12");
       assert_eq!(first["read_state"]["partial"], false);
       assert_eq!(ids(&first["relationships"]), ["2"]);
    }

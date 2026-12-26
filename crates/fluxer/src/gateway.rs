@@ -6,19 +6,21 @@ mod dispatch;
 use std::{
    collections::VecDeque,
    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
+   thread,
    time::Duration,
 };
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-pub(crate) use self::dispatch::hidden;
+pub(crate) use self::dispatch::{Event, hidden};
 use crate::{
    convert::people,
    favorites,
-   json::{id, text},
+   json::{id, id_at, items, text},
    members::Members,
    state::Account,
+   voice::{self, Own},
 };
 
 /// What the connection to Fluxer asks for in its address. Fluxer closes over
@@ -31,10 +33,16 @@ const LONGEST: usize = 16_384;
 const NAMED: usize = 100;
 /// How long Fluxer counts sign-ins for.
 const PAUSE: Duration = Duration::from_secs(60);
+/// How soon a full stage is asked again at the earliest.
+const SHORTEST: Duration = Duration::from_millis(100);
 /// How many frames wait for [`Link::up`] when nobody else sends them.
 const WAITING: usize = 64;
-/// What Fluxer is asked to send besides the usual: its list of favourites.
-const FAVORITES: u64 = 32;
+/// What Fluxer is asked to send besides the usual.
+const THREADS: u64 = 1 << 2;
+const STAGES: u64 = 1 << 4;
+const FAVORITES: u64 = 1 << 5;
+/// How many posts one question about unread ones may name.
+const POSTS: usize = 40;
 /// How many sessions are remembered for a connection that resumes one.
 const SESSIONS: usize = 16;
 
@@ -51,7 +59,14 @@ pub struct Closed {
 }
 
 type Say = Box<dyn Fn(Vec<u8>) + Send + Sync>;
-type Subscriptions = Arc<Mutex<Members>>;
+type Notice = Box<dyn Fn(&str) + Send + Sync>;
+
+/// What a session asked for, which Fluxer still knows when it is resumed.
+#[derive(Clone, Default)]
+struct Session {
+   members: Arc<Mutex<Members>>,
+   voice:   Arc<Mutex<Own>>,
+}
 
 /// How this connection last asked for a session.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -67,7 +82,7 @@ struct Inner {
    start:    Start,
    /// Whether Fluxer took it.
    ready:    bool,
-   members:  Subscriptions,
+   session:  Session,
    /// The status that was last sent.
    presence: Value,
    /// The last change to the favourite GIFs that Phoenix heard of here.
@@ -75,12 +90,15 @@ struct Inner {
    seq:      Option<u64>,
    /// Frames for Fluxer that Phoenix didn't ask for.
    waiting:  VecDeque<Vec<u8>>,
+   /// Frames for Phoenix that Fluxer didn't send.
+   answers:  Vec<Vec<u8>>,
 }
 
 struct Shared {
    account: Arc<Account>,
    inner:   Mutex<Inner>,
    say:     OnceLock<Say>,
+   notice:  OnceLock<Notice>,
    /// Held while sending, so that frames keep their order.
    turn:    Mutex<()>,
 }
@@ -95,7 +113,7 @@ pub struct Link {
 static LIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// What each session asked for, as Fluxer remembers it when one is resumed.
-static KNOWN: Mutex<VecDeque<(String, Subscriptions)>> = Mutex::new(VecDeque::new());
+static KNOWN: Mutex<VecDeque<(String, Session)>> = Mutex::new(VecDeque::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
    mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -115,7 +133,7 @@ pub fn opened(user: u64, channel: u64) {
 impl Shared {
    fn opened(&self, channel: u64) {
       let mut inner = lock(&self.inner);
-      let asks = lock(&inner.members).opened(channel, &self.account.state());
+      let asks = lock(&inner.session.members).opened(channel, &self.account.state());
       inner.wait_with(&asks);
       drop(inner);
       self.flush();
@@ -136,6 +154,27 @@ impl Shared {
    }
 }
 
+impl Shared {
+   /// Joins a stage once more after `wait`, as Fluxer has a line for it.
+   fn joins_later(self: &Arc<Self>, wait: Duration) {
+      let shared = Arc::downgrade(self);
+      let later = move || {
+         thread::sleep(wait);
+         let Some(shared) = shared.upgrade() else {
+            return;
+         };
+         let mut inner = lock(&shared.inner);
+         let asks = lock(&inner.session.voice).asks_again();
+         inner.wait_with(&asks);
+         drop(inner);
+         shared.flush();
+      };
+      if let Err(err) = thread::Builder::new().name("sunbird-fluxer-queue".to_owned()).spawn(later) {
+         log::warn!("fluxer: {err}");
+      }
+   }
+}
+
 impl Inner {
    fn wait_with(&mut self, asks: &[Value]) {
       self.waiting.extend(asks.iter().filter_map(packed));
@@ -145,12 +184,12 @@ impl Inner {
 
    fn identify(&mut self, asked: &Value) -> Value {
       self.begin(Start::Identify);
-      self.members = Subscriptions::default();
+      self.session = Session::default();
       let told = |key: &str| asked.pointer(&format!("/properties/{key}")).and_then(Value::as_str).unwrap_or_default();
       let mut out = json!({
          "token": asked.get("token"),
          "properties": { "os": told("os"), "browser": "Sunbird", "device": told("device") },
-         "flags": FAVORITES,
+         "flags": THREADS | STAGES | FAVORITES,
       });
       if let Some(presence) = asked.get("presence").and_then(people::presence_up) {
          out["presence"] = presence.clone();
@@ -162,7 +201,7 @@ impl Inner {
          .and_then(id);
       if let Some(guild) = first {
          out["initial_guild_id"] = json!(guild.to_string());
-         lock(&self.members).starts_with(guild);
+         lock(&self.session.members).starts_with(guild);
       }
       out
    }
@@ -170,13 +209,14 @@ impl Inner {
    fn resume(&mut self, asked: &Value) -> Value {
       self.begin(Start::Resume);
       let session = text(asked, "session_id").unwrap_or_default();
-      self.members = lock(&KNOWN)
+      self.session = lock(&KNOWN)
          .iter()
          .find(|(known, _)| known == session)
-         .map_or_else(Subscriptions::default, |(_, members)| members.clone());
+         .map_or_else(Session::default, |(_, kept)| kept.clone());
+      session.clone_into(&mut lock(&self.session.voice).session);
       // over a wrong type Fluxer closes, while an old number only ends the session
       let seq = asked.get("seq").and_then(Value::as_u64).unwrap_or(0);
-      let seq = lock(&self.members).after(seq);
+      let seq = lock(&self.session.members).after(seq);
       json!({
          "token": asked.get("token"),
          "session_id": session,
@@ -189,13 +229,14 @@ impl Inner {
       self.ready = false;
       self.presence = Value::Null;
       self.waiting.clear();
+      self.answers.clear();
    }
 
    /// Remembers what this session asks for.
    fn remember(&self, session: &str) {
       let mut known = lock(&KNOWN);
       known.retain(|(held, _)| held != session);
-      known.push_back((session.to_owned(), self.members.clone()));
+      known.push_back((session.to_owned(), self.session.clone()));
       if known.len() > SESSIONS {
          known.pop_front();
       }
@@ -264,6 +305,29 @@ fn members_wanted(asked: &Value) -> Vec<Value> {
       .collect()
 }
 
+/// The posts of a forum that Phoenix wants to know what is unread in.
+fn posts_wanted(asked: &Value) -> Vec<Value> {
+   let (Some(guild), Some(channel)) = (id_at(asked, "guild_id"), id_at(asked, "channel_id")) else {
+      return Vec::new();
+   };
+   let posts: Vec<Value> = items(asked, "threads")
+      .filter_map(|post| {
+         let mut out = json!({ "thread_id": id_at(post, "thread_id")?.to_string() });
+         if let Some(read) = id_at(post, "ack_message_id") {
+            out["ack_message_id"] = json!(read.to_string());
+         }
+         Some(out)
+      })
+      .collect();
+   posts
+      .chunks(POSTS)
+      .map(|posts| {
+         let asked = json!({ "guild_id": guild.to_string(), "channel_id": channel.to_string(), "threads": posts });
+         json!({ "op": 28, "d": asked })
+      })
+      .collect()
+}
+
 /// A frame for Phoenix. Its name comes first, as others look for it there.
 fn framed(name: &str, seq: Option<u64>, data: &Value) -> Vec<u8> {
    let seq = seq.map_or_else(String::new, |seq| format!("\"s\":{seq},"));
@@ -288,6 +352,7 @@ impl Link {
          account,
          inner: Mutex::default(),
          say: OnceLock::new(),
+         notice: OnceLock::new(),
          turn: Mutex::new(()),
       });
       let mut live = lock(&LIVE);
@@ -308,6 +373,12 @@ impl Link {
       self.shared.flush();
    }
 
+   /// Gives the link a way to tell the person something, such as why a call
+   /// didn't start.
+   pub fn tells_with(&self, notice: impl Fn(&str) + Send + Sync + 'static) {
+      let _ = self.shared.notice.set(Box::new(notice));
+   }
+
    /// Phoenix to Fluxer: what to send for `payload`, whose token is the real
    /// one already. Nothing when Fluxer has no use for it.
    pub fn up(&self, payload: &[u8]) -> Vec<Vec<u8>> {
@@ -325,6 +396,13 @@ impl Link {
       out
    }
 
+   /// What Phoenix gets for the last [`Link::up`], from here rather than from
+   /// Fluxer.
+   #[must_use]
+   pub fn answers(&self) -> Vec<Vec<u8>> {
+      std::mem::take(&mut lock(&self.shared.inner).answers)
+   }
+
    fn translated(&self, inner: &mut Inner, frame: &Frame) -> Vec<Value> {
       let asked = &frame.d;
       match frame.op {
@@ -339,10 +417,20 @@ impl Link {
                vec![json!({ "op": 3, "d": presence })]
             })
          },
+         4 if inner.start != Start::Nothing => lock(&inner.session.voice).wants(asked),
+         op @ (voice::SHARE | voice::STOP | voice::WATCH) if inner.start != Start::Nothing => {
+            let state = self.shared.account.state();
+            let (events, asks) = lock(&inner.session.voice).screen(op, asked, &state, &self.relay);
+            drop(state);
+            let seq = inner.seq;
+            inner.answers.extend(events.iter().map(|(name, data)| framed(name, seq, data)));
+            asks
+         },
          8 if inner.start != Start::Nothing => members_wanted(asked),
+         28 if inner.start != Start::Nothing => posts_wanted(asked),
          14 | 37 if inner.start != Start::Nothing => {
             // these wait with the link's own, so that the last one stays the last
-            let asks = lock(&inner.members).wanted(frame.op, asked, &self.shared.account.state());
+            let asks = lock(&inner.session.members).wanted(frame.op, asked, &self.shared.account.state());
             inner.wait_with(&asks);
             Vec::new()
          },
@@ -371,6 +459,7 @@ impl Link {
             lock(&self.shared.inner).begin(Start::Nothing);
             vec![NO_SESSION.to_vec()]
          },
+         12 => self.refused(&read.d),
          op => {
             log::debug!("fluxer: op {op} has no meaning to Phoenix");
             Vec::new()
@@ -391,15 +480,44 @@ impl Link {
       Some(framed("USER_SETTINGS_PROTO_UPDATE", inner.seq, &data))
    }
 
+   /// Fluxer didn't do what it was asked for. Only voice waits for an answer.
+   fn refused(&self, error: &Value) -> Vec<Vec<u8>> {
+      let code = text(error, "code").unwrap_or_default();
+      log::info!("fluxer: the gateway refused something ({code})");
+      let Some(why) = voice::refusal(error) else {
+         return Vec::new();
+      };
+      if let Some(notice) = self.shared.notice.get() {
+         notice(why);
+      }
+      let inner = lock(&self.shared.inner);
+      let (voice, seq) = (inner.session.voice.clone(), inner.seq);
+      drop(inner);
+      let events = lock(&voice).refused(&self.shared.account.state());
+      events.iter().map(|(name, data)| framed(name, seq, data)).collect()
+   }
+
    fn dispatched(&self, frame: &Frame) -> Vec<Vec<u8>> {
       let Some(event) = frame.t.as_deref() else {
          return Vec::new();
       };
+      if event == "VOICE_JOIN_QUEUED" {
+         let wait = frame.d.get("retry_after_ms").and_then(Value::as_u64).unwrap_or(0);
+         self.shared.joins_later(Duration::from_millis(wait).clamp(SHORTEST, PAUSE));
+         return Vec::new();
+      }
       let mut inner = lock(&self.shared.inner);
       let sent = {
-         let mut members = lock(&inner.members);
+         let mut members = lock(&inner.session.members);
          members.heard(frame.s);
-         let sent = dispatch::dispatch(event, &frame.d, &mut self.shared.account.state(), &mut members, &self.relay);
+         let sent = dispatch::dispatch(
+            event,
+            &frame.d,
+            &mut self.shared.account.state(),
+            &mut members,
+            &mut lock(&inner.session.voice),
+            &self.relay,
+         );
          if !sent.events.is_empty() {
             members.pass(frame.s);
          }

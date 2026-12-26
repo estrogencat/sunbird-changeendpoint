@@ -2,14 +2,18 @@
 
 use serde_json::{Map, Value, json};
 
-use super::user::{self, Kind, U32, fit, put};
+use super::{
+   link,
+   thread,
+   user::{self, Kind, U32, fit, put},
+};
 use crate::{
    json::{id, id_at, items},
    state::State,
 };
 
-/// Fluxer's link channels and personal notes, which Discord has nothing like.
-const UNKNOWN: [u64; 2] = [998, 999];
+/// Fluxer's personal notes, which Discord has nothing like.
+const NOTES: u64 = 999;
 const DM: u64 = 1;
 const VOICE: u64 = 2;
 const GROUP: u64 = 3;
@@ -136,8 +140,11 @@ fn private(out: &mut Map<String, Value>, channel: &Value, state: &State) {
 
 pub(super) fn build(channel: &Value, state: &State, around: &Around) -> Option<Value> {
    let kind = channel.get("type").and_then(id);
-   if kind.is_some_and(|kind| UNKNOWN.contains(&kind)) {
+   if kind == Some(NOTES) {
       return None;
+   }
+   if kind.is_some_and(thread::is_thread) {
+      return thread::thread(channel, state);
    }
    let mut out = fit(channel, &CHANNEL);
    // nothing can be done with one that has no id
@@ -149,12 +156,16 @@ pub(super) fn build(channel: &Value, state: &State, around: &Around) -> Option<V
       private(&mut out, channel, state);
    } else {
       server(&mut out, channel, around);
+      thread::describe(&mut out, channel, kind);
+      if link::is_link(channel) {
+         link::show(&mut out, channel);
+      }
    }
    Some(Value::Object(out))
 }
 
-/// A channel, or `None` for one of a kind Discord doesn't have (links and
-/// personal notes). `state` has the recipients that are only named by id.
+/// A channel, or `None` for personal notes, which Discord doesn't have. `state`
+/// has the recipients that are only named by id.
 #[must_use]
 pub fn channel(channel: &Value, state: &State) -> Option<Value> {
    let guild = id_at(channel, "guild_id").or_else(|| state.guild_of(id_at(channel, "id")?));
@@ -201,6 +212,9 @@ const CHANGES: [(&str, Kind); 12] = [
 /// one, whose permission bits that Discord doesn't know have to stay.
 #[must_use]
 pub fn channel_up(change: &Value, held: Option<&Value>) -> Value {
+   if thread::is_for_thread(change, held) {
+      return Value::Object(thread::thread_up(change));
+   }
    let mut out = fit(change, &CHANGES);
    // a group changes hands with `owner` in Discord
    if let Some(owner) = id_at(change, "owner") {
@@ -219,6 +233,11 @@ pub fn channel_up(change: &Value, held: Option<&Value>) -> Value {
          })
          .collect();
       put(&mut out, "permission_overwrites", overwrites);
+   }
+   let kind = change.get("type").and_then(id).or_else(|| id_at(held?, "type"));
+   thread::describe_up(&mut out, change, kind);
+   if held.is_some_and(link::is_link) {
+      link::change_up(&mut out);
    }
    Value::Object(out)
 }
@@ -290,7 +309,6 @@ mod tests {
    #[test]
    fn drops_kinds_discord_lacks() {
       let state = State::default();
-      assert!(channel(&json!({ "id": "1", "type": 998, "guild_id": "10" }), &state).is_none());
       assert!(channel(&json!({ "id": "1", "type": "999" }), &state).is_none());
       assert!(channel(&json!({ "id": null, "type": 0 }), &state).is_none());
       assert!(channel(&json!({ "id": "1", "type": 77 }), &state).is_some());

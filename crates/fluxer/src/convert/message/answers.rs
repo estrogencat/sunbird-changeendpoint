@@ -10,6 +10,7 @@ use serde_json::{
 
 use super::message;
 use crate::{
+   convert::thread,
    Answer,
    Call,
    json::{
@@ -126,20 +127,26 @@ pub fn search_up(call: &Call) -> Option<Value> {
    Some(Value::Object(out))
 }
 
+/// What Discord says while it still makes a search possible.
+#[must_use]
+pub fn not_ready() -> Answer {
+   Answer::of(
+      202,
+      json!({
+         "message": "Still getting search ready. Try again in a moment.",
+         "code": 110_000,
+         "documents_indexed": 0,
+         "retry_after": 2,
+      }),
+   )
+}
+
 /// Phoenix's answer to a search. Each hit is a group of its own, as Fluxer
 /// sends none of the messages around it.
 #[must_use]
 pub fn search(answer: &Value, state: &State) -> Answer {
    if answer.get("indexing").and_then(Value::as_bool) == Some(true) {
-      return Answer::of(
-         202,
-         json!({
-            "message": "Still getting search ready. Try again in a moment.",
-            "code": 110_000,
-            "documents_indexed": 0,
-            "retry_after": 2,
-         }),
-      );
+      return not_ready();
    }
    let groups = mapped(answer, "messages", |held| {
       let mut hit = message(held, state);
@@ -152,7 +159,11 @@ pub fn search(answer: &Value, state: &State) -> Answer {
       .get("total")
       .and_then(Value::as_u64)
       .unwrap_or_else(|| items(answer, "messages").count() as u64);
-   Answer::of(200, json!({ "total_results": total, "messages": groups, "doing_deep_historical_index": false }))
+   let mut out = thread::listed(answer, state);
+   out["total_results"] = json!(total);
+   out["messages"] = groups;
+   out["doing_deep_historical_index"] = json!(false);
+   Answer::of(200, out)
 }
 
 /// The first of Fluxer's `formats` of a GIF, through its own proxy when it can.

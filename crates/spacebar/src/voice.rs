@@ -8,6 +8,8 @@
 //! over the loopback.
 
 mod feedback;
+pub mod livekit;
+mod phoenix;
 
 use std::{
    collections::{HashMap, HashSet},
@@ -22,10 +24,7 @@ use std::{
    time::{Duration, Instant},
 };
 
-use aes_gcm::{
-   Aes256Gcm, Key, KeyInit, Nonce, Tag,
-   aead::{AeadInPlace, OsRng, rand_core::RngCore},
-};
+use aes_gcm::aead::{OsRng, rand_core::RngCore};
 use serde_json::{Value, json};
 use str0m::{
    Candidate, Event, IceConnectionState, Input, Output, Rtc,
@@ -36,34 +35,16 @@ use str0m::{
    rtp::{RtpPacket, RtpWrite, SeqNo, Ssrc},
 };
 
-use feedback::Feedback;
+use phoenix::{MODE, Opened, PHOENIX_OPUS, Phoenix, Taken};
 
-const MODE: &str = "aead_aes256_gcm_rtpsize";
-/// The payload type Phoenix plays Opus from.
-const PHOENIX_OPUS: u8 = 120;
 const OPUS: u8 = 111;
 /// What the voice server asks browsers for, so viewers can decode it.
 const H264_PROFILE: u32 = 0x42_e0_1f;
 const PHOENIX_HEARTBEAT_MS: u64 = 13_750;
-const RTCP_HEADER: usize = 8;
-const PSFB: u8 = 206;
-const PLI: u8 = 1;
-const FIR: u8 = 4;
 const KEYFRAME_GAP: Duration = Duration::from_millis(300);
 /// Some voice servers ask for a keyframe only once per viewer and never
 /// resend lost packets, and a screen share sends none on its own.
 const KEYFRAME_REFRESH: Duration = Duration::from_secs(3);
-const ONE_BYTE_EXTENSIONS: [u8; 2] = [0xBE, 0xDE];
-/// Where Phoenix puts its transport-wide sequence number on video packets
-/// (seen on build 356207, it never says so in signalling).
-const TRANSPORT_SEQ_EXTENSION: u8 = 5;
-const DISCOVERY_LEN: usize = 74;
-/// Phoenix measures its ping by sending this with a counter every 5 seconds
-/// and timing the echo, which waits out the server's round trip since the
-/// bridge itself is next door.
-const KEEPALIVE: [u8; 4] = [0x13, 0x37, 0xCA, 0xFE];
-const KEEPALIVE_LEN: usize = 8;
-const MAX_ECHOES: usize = 8;
 /// An ack slower than this means a stuck connection, not a ping to show.
 const MAX_RTT_MS: u64 = 10_000;
 /// Browsers keep sending Opus frames this small while silent (DTX), and
@@ -91,8 +72,6 @@ const LEAST_LOSSY_ROOM: Bitrate = Bitrate::kbps(400);
 const LOSSY_CHECKS: u8 = 3;
 /// Phoenix sends no video past this.
 const MOST_ROOM: Bitrate = Bitrate::mbps(10);
-const TAG_LEN: usize = 16;
-const NONCE_TAIL: usize = 4;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
 /// Speakers are learned from their packets, so a flood can't grow this
@@ -191,8 +170,7 @@ impl Call {
    /// Starts the connection to the server at `host`, whose websocket is open,
    /// and greets Phoenix.
    pub fn start(host: &str, sockets: Box<dyn Sockets>) -> io::Result<Self> {
-      let phoenix_udp = UdpSocket::bind(("127.0.0.1", 0))?;
-      phoenix_udp.set_read_timeout(Some(READ_TIMEOUT))?;
+      let phoenix_udp = Phoenix::socket()?;
       let (work, inbox) = mpsc::channel();
       let shared = Arc::new(Shared {
          sockets,
@@ -206,7 +184,7 @@ impl Call {
       spawn("sunbird-voice-udp", {
          let shared = shared.clone();
          let socket = phoenix_udp.try_clone()?;
-         move || read_udp(&shared, &socket, |packet, from, _| Work::Phoenix(packet, from))
+         move || read_udp(&socket, &shared.closed, |packet, from| shared.work.send(Work::Phoenix(packet, from)).is_ok())
       })?;
       spawn("sunbird-voice-media", {
          let shared = shared.clone();
@@ -271,19 +249,13 @@ fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
    thread::Builder::new().name(name.to_owned()).spawn(run).map(drop)
 }
 
-fn read_udp(
-   shared: &Shared,
-   socket: &UdpSocket,
-   wrap: impl Fn(Vec<u8>, SocketAddr, SocketAddr) -> Work,
-) {
-   let Ok(local) = socket.local_addr() else {
-      return;
-   };
+/// Hands on what comes to `socket`, until `take` has enough or `closed`.
+fn read_udp(socket: &UdpSocket, closed: &AtomicBool, take: impl Fn(Vec<u8>, SocketAddr) -> bool) {
    let mut buf = vec![0; 2048];
-   while !shared.closed.load(Ordering::Acquire) {
+   while !closed.load(Ordering::Acquire) {
       match socket.recv_from(&mut buf) {
          Ok((len, from)) => {
-            if shared.work.send(wrap(buf[..len].to_vec(), from, local)).is_err() {
+            if !take(buf[..len].to_vec(), from) {
                return;
             }
          },
@@ -505,12 +477,8 @@ struct Person {
 
 struct Media {
    shared: Arc<Shared>,
-   phoenix_udp: UdpSocket,
+   phoenix: Phoenix,
    host: String,
-   phoenix_addr: Option<SocketAddr>,
-   key: [u8; 32],
-   cipher: Aes256Gcm,
-   counter: u32,
    webrtc: Option<Webrtc>,
    ready: bool,
    out_seq: u64,
@@ -542,27 +510,18 @@ struct Media {
    /// The last room logged, in kbps.
    room_noted: u64,
    last_keyframe: Option<Instant>,
-   fir_seq: u8,
    announce_at: Vec<Instant>,
    next_timeout: Option<Instant>,
-   feedback: Feedback,
-   echoes: Vec<(Instant, Vec<u8>, SocketAddr)>,
 }
 
 impl Media {
    fn new(shared: Arc<Shared>, phoenix_udp: UdpSocket, host: String) -> Self {
-      let mut key = [0u8; 32];
-      OsRng.fill_bytes(&mut key);
-      let mut feedback = Feedback::new(Instant::now());
-      feedback.set_room(Some(FIRST_ROOM.as_u64()));
+      let mut phoenix = Phoenix::new(phoenix_udp);
+      phoenix.feedback.set_room(Some(FIRST_ROOM.as_u64()));
       Self {
          shared,
-         phoenix_udp,
+         phoenix,
          host,
-         phoenix_addr: None,
-         cipher: Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&key)),
-         key,
-         counter: OsRng.next_u32() >> 1,
          webrtc: None,
          ready: false,
          out_seq: 0,
@@ -583,11 +542,8 @@ impl Media {
          lossy: 0,
          room_noted: 0,
          last_keyframe: None,
-         fir_seq: 0,
          announce_at: Vec::new(),
          next_timeout: None,
-         feedback,
-         echoes: Vec::new(),
       }
    }
 
@@ -600,8 +556,7 @@ impl Media {
             .copied()
             .chain(self.next_timeout)
             .chain(self.refresh_due())
-            .chain(self.feedback.due())
-            .chain(self.echoes.iter().map(|(at, ..)| *at))
+            .chain(self.phoenix.due())
             .min()
             .unwrap_or(now + IDLE);
          let wait = deadline.saturating_duration_since(now);
@@ -631,12 +586,7 @@ impl Media {
          if self.refresh_due().is_some_and(|at| at <= now) {
             self.ask_phoenix_for_keyframe();
          }
-         if self.feedback.due().is_some_and(|at| at <= now) {
-            self.send_feedback(now);
-         }
-         for (_, packet, to) in self.echoes.extract_if(.., |(at, ..)| *at <= now) {
-            let _ = self.phoenix_udp.send_to(&packet, to);
-         }
+         self.phoenix.tick(now, self.shared.our_ssrc.load(Ordering::Relaxed), self.phoenix_video);
          if self.next_timeout.is_some_and(|at| at <= now) {
             self.next_timeout = None;
             self.mutate(|rtc| rtc.handle_input(Input::Timeout(now)).map_err(|err| err.to_string()));
@@ -755,7 +705,7 @@ impl Media {
          self.room_noted = now;
          log::info!("voice: room for {now} kbps");
       }
-      self.feedback.set_room(Some(bitrate.as_u64()));
+      self.phoenix.feedback.set_room(Some(bitrate.as_u64()));
    }
 
    /// Without reports from the server, looks for its room by the loss.
@@ -828,7 +778,7 @@ impl Media {
       spawn("sunbird-voice-rtc", {
          let shared = self.shared.clone();
          let socket = socket.try_clone().map_err(|err| err.to_string())?;
-         move || read_udp(&shared, &socket, Work::Server)
+         move || read_udp(&socket, &shared.closed, |packet, from| shared.work.send(Work::Server(packet, from, local)).is_ok())
       })
       .map_err(|err| err.to_string())?;
       let mut codecs = vec![json!({ "name": "opus", "type": "audio", "priority": 1000, "payload_type": OPUS })];
@@ -889,7 +839,7 @@ impl Media {
          4,
          &json!({
             "mode": MODE,
-            "secret_key": self.key.to_vec(),
+            "secret_key": self.phoenix.key().to_vec(),
             "audio_codec": text("audio_codec", "opus"),
             "video_codec": text("video_codec", "H264"),
             "media_session_id": text("media_session_id", "sunbird"),
@@ -939,49 +889,19 @@ impl Media {
    }
 
    fn phoenix_packet(&mut self, packet: &[u8], from: SocketAddr) {
-      if packet.len() == DISCOVERY_LEN && packet.starts_with(&[0, 1]) {
-         let mut reply = [0u8; DISCOVERY_LEN];
-         reply[..2].copy_from_slice(&2u16.to_be_bytes());
-         reply[2..4].copy_from_slice(&70u16.to_be_bytes());
-         reply[4..8].copy_from_slice(&packet[4..8]);
-         reply[8..17].copy_from_slice(b"127.0.0.1");
-         reply[72..].copy_from_slice(&from.port().to_be_bytes());
-         let _ = self.phoenix_udp.send_to(&reply, from);
-         self.phoenix_addr = Some(from);
-         return;
-      }
-      self.phoenix_addr = Some(from);
-      if packet.len() == KEEPALIVE_LEN && packet.starts_with(&KEEPALIVE) {
-         if self.echoes.len() < MAX_ECHOES {
-            let rtt = Duration::from_millis(self.shared.server_rtt_ms.load(Ordering::Relaxed));
-            self.echoes.push((Instant::now() + rtt, packet.to_vec(), from));
-         }
-         return;
-      }
-      if packet.len() < 2 || !self.ready {
-         return;
-      }
-      let kind = packet[1] & 0x7F;
-      if (72..=79).contains(&kind) {
-         self.phoenix_rtcp(packet);
-         return;
-      }
-      let Some(Opened {
+      let rtt = Duration::from_millis(self.shared.server_rtt_ms.load(Ordering::Relaxed));
+      let (kind, opened) = match self.phoenix.take(packet, from, rtt) {
+         Taken::Media(kind, opened) => (kind, opened),
+         Taken::Keyframes(wanted) => return self.want_keyframes(&wanted),
+         Taken::Nothing => return,
+      };
+      let Opened {
          payload,
          timestamp,
          marker,
-         transport_seq,
-      }) = open(&self.cipher, packet)
-      else {
-         return;
-      };
-      if let Some(seq) = transport_seq {
-         self.feedback.record(seq, packet.len(), Instant::now());
-      }
-      if payload.is_empty() {
-         return;
-      }
-      let Some(webrtc) = self.webrtc.as_ref() else {
+         ..
+      } = opened;
+      let Some(webrtc) = self.webrtc.as_ref().filter(|_| self.ready) else {
          return;
       };
       let mid = webrtc.mid;
@@ -1036,11 +956,8 @@ impl Media {
 
    /// Passes Phoenix's keyframe requests for other people's video on to the
    /// server.
-   fn phoenix_rtcp(&mut self, packet: &[u8]) {
-      let Some(plain) = open_rtcp(&self.cipher, packet) else {
-         return;
-      };
-      for ssrc in keyframe_requests(&plain) {
+   fn want_keyframes(&mut self, wanted: &[u32]) {
+      for &ssrc in wanted {
          self.mutate(|rtc| {
             if let Some(stream) = rtc.direct_api().stream_rx(&Ssrc::from(ssrc)) {
                stream.request_keyframe(KeyframeRequestKind::Pli);
@@ -1063,35 +980,7 @@ impl Media {
          return;
       }
       self.last_keyframe = Some(now);
-      let Some(to) = self.phoenix_addr else {
-         return;
-      };
-      self.fir_seq = self.fir_seq.wrapping_add(1);
-      let packet = keyframe_request(
-         self.shared.our_ssrc.load(Ordering::Relaxed),
-         self.phoenix_video,
-         self.fir_seq,
-      );
-      self.counter = self.counter.wrapping_add(1);
-      let (header, body) = packet.split_at(RTCP_HEADER);
-      if let Some(sealed) = seal(&self.cipher, header, body, self.counter) {
-         let _ = self.phoenix_udp.send_to(&sealed, to);
-      }
-   }
-
-   fn send_feedback(&mut self, now: Instant) {
-      let sender = self.shared.our_ssrc.load(Ordering::Relaxed);
-      let Some(packet) = self.feedback.build(sender, self.phoenix_video, now) else {
-         return;
-      };
-      let Some(to) = self.phoenix_addr else {
-         return;
-      };
-      self.counter = self.counter.wrapping_add(1);
-      let (header, body) = packet.split_at(RTCP_HEADER);
-      if let Some(sealed) = seal(&self.cipher, header, body, self.counter) {
-         let _ = self.phoenix_udp.send_to(&sealed, to);
-      }
+      self.phoenix.ask_for_keyframe(self.shared.our_ssrc.load(Ordering::Relaxed), self.phoenix_video);
    }
 
    fn outgoing_video(&mut self, d: Value) {
@@ -1268,9 +1157,9 @@ impl Media {
    }
 
    fn play(&mut self, packet: &RtpPacket) {
-      let Some(to) = self.phoenix_addr.filter(|_| self.ready) else {
+      if !self.ready {
          return;
-      };
+      }
       let pt = *packet.header.payload_type;
       let video = self.webrtc.as_ref().and_then(|webrtc| webrtc.video).map(|(_, codec)| codec.pt);
       let pt = if pt == OPUS {
@@ -1289,11 +1178,7 @@ impl Media {
       header[2..4].copy_from_slice(&packet.header.sequence_number.to_be_bytes());
       header[4..8].copy_from_slice(&packet.header.timestamp.to_be_bytes());
       header[8..12].copy_from_slice(&(*packet.header.ssrc).to_be_bytes());
-      self.counter = self.counter.wrapping_add(1);
-      let Some(sealed) = seal(&self.cipher, &header, &packet.payload, self.counter) else {
-         return;
-      };
-      let _ = self.phoenix_udp.send_to(&sealed, to);
+      self.phoenix.play(&header, &packet.payload);
    }
 
    /// Tells the server that we send nothing, which it otherwise waits for, and
@@ -1412,157 +1297,6 @@ fn rtp_ssrc(packet: &[u8]) -> Option<u32> {
       return None;
    }
    Some(u32::from_be_bytes(*packet.get(8..12)?.first_chunk::<4>()?))
-}
-
-fn header_len(packet: &[u8]) -> usize {
-   let csrcs = usize::from(packet[0] & 0x0F);
-   let extension = if packet[0] & 0x10 == 0 { 0 } else { 4 };
-   12 + csrcs * 4 + extension
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Opened {
-   payload: Vec<u8>,
-   timestamp: u32,
-   marker: bool,
-   transport_seq: Option<u16>,
-}
-
-/// Phoenix's packet with its header extensions and padding taken off. The
-/// payload is empty for bandwidth probes, which carry only padding.
-fn open(cipher: &Aes256Gcm, packet: &[u8]) -> Option<Opened> {
-   if packet.len() < 12 + TAG_LEN + NONCE_TAIL {
-      return None;
-   }
-   let head = header_len(packet);
-   let body_end = packet.len().checked_sub(TAG_LEN + NONCE_TAIL)?;
-   if head > body_end {
-      return None;
-   }
-   let mut nonce = [0u8; 12];
-   nonce[..NONCE_TAIL].copy_from_slice(&packet[packet.len() - NONCE_TAIL..]);
-   let mut plain = packet[head..body_end].to_vec();
-   let tag = Tag::from_slice(&packet[body_end..body_end + TAG_LEN]);
-   cipher
-      .decrypt_in_place_detached(Nonce::from_slice(&nonce), &packet[..head], &mut plain, tag)
-      .ok()?;
-   let mut transport_seq = None;
-   if packet[0] & 0x10 != 0 {
-      let words = u16::from_be_bytes([packet[head - 2], packet[head - 1]]);
-      let extensions: Vec<u8> = plain.drain(..(usize::from(words) * 4).min(plain.len())).collect();
-      if packet[head - 4..head - 2] == ONE_BYTE_EXTENSIONS {
-         transport_seq = find_extension(&extensions, TRANSPORT_SEQ_EXTENSION)
-            .and_then(|value| value.first_chunk::<2>())
-            .map(|value| u16::from_be_bytes(*value));
-      }
-   }
-   if packet[0] & 0x20 != 0 {
-      let padding = usize::from(*plain.last()?);
-      plain.truncate(plain.len().checked_sub(padding)?);
-   }
-   let timestamp = u32::from_be_bytes(*packet.get(4..8)?.first_chunk::<4>()?);
-   Some(Opened {
-      payload: plain,
-      timestamp,
-      marker: packet[1] & 0x80 != 0,
-      transport_seq,
-   })
-}
-
-/// The value of one-byte header extension `id` (RFC 8285).
-fn find_extension(mut extensions: &[u8], id: u8) -> Option<&[u8]> {
-   while let [first, rest @ ..] = extensions {
-      if *first == 0 {
-         extensions = rest;
-         continue;
-      }
-      let (found, len) = (first >> 4, usize::from(first & 0x0F) + 1);
-      if found == 15 {
-         return None;
-      }
-      let value = rest.get(..len)?;
-      if found == id {
-         return Some(value);
-      }
-      extensions = &rest[len..];
-   }
-   None
-}
-
-/// Phoenix's RTCP packet, decrypted. Only its first 8 bytes travel in the
-/// clear.
-fn open_rtcp(cipher: &Aes256Gcm, packet: &[u8]) -> Option<Vec<u8>> {
-   let body_end = packet.len().checked_sub(TAG_LEN + NONCE_TAIL)?;
-   if body_end < RTCP_HEADER {
-      return None;
-   }
-   let mut nonce = [0u8; 12];
-   nonce[..NONCE_TAIL].copy_from_slice(&packet[packet.len() - NONCE_TAIL..]);
-   let mut plain = packet[RTCP_HEADER..body_end].to_vec();
-   let tag = Tag::from_slice(&packet[body_end..body_end + TAG_LEN]);
-   cipher
-      .decrypt_in_place_detached(Nonce::from_slice(&nonce), &packet[..RTCP_HEADER], &mut plain, tag)
-      .ok()?;
-   let mut out = packet[..RTCP_HEADER].to_vec();
-   out.extend_from_slice(&plain);
-   Some(out)
-}
-
-/// The SSRCs a compound RTCP packet asks keyframes for (PLI or FIR).
-fn keyframe_requests(compound: &[u8]) -> Vec<u32> {
-   let mut found = Vec::new();
-   let mut rest = compound;
-   while let [first, kind, high, low, ..] = *rest {
-      let len = (usize::from(u16::from_be_bytes([high, low])) + 1) * 4;
-      let Some(packet) = rest.get(..len) else {
-         break;
-      };
-      let at = match first & 0x1F {
-         PLI => 8,
-         FIR => 12,
-         _ => usize::MAX,
-      };
-      if kind == PSFB
-         && let Some(ssrc) = packet.get(at..at.saturating_add(4)).and_then(|bytes| bytes.first_chunk::<4>())
-      {
-         found.push(u32::from_be_bytes(*ssrc));
-      }
-      rest = &rest[len..];
-   }
-   found
-}
-
-/// A compound RTCP packet asking `media` for a keyframe: an empty receiver
-/// report first, as compound packets must start with one, then a PLI and a
-/// FIR.
-fn keyframe_request(sender: u32, media: u32, fir_seq: u8) -> Vec<u8> {
-   let mut packet = Vec::with_capacity(40);
-   packet.extend([0x80, 201, 0, 1]);
-   packet.extend(sender.to_be_bytes());
-   packet.extend([0x80 | PLI, PSFB, 0, 2]);
-   packet.extend(sender.to_be_bytes());
-   packet.extend(media.to_be_bytes());
-   packet.extend([0x80 | FIR, PSFB, 0, 4]);
-   packet.extend(sender.to_be_bytes());
-   packet.extend([0; 4]);
-   packet.extend(media.to_be_bytes());
-   packet.extend([fir_seq, 0, 0, 0]);
-   packet
-}
-
-fn seal(cipher: &Aes256Gcm, header: &[u8], payload: &[u8], counter: u32) -> Option<Vec<u8>> {
-   let mut nonce = [0u8; 12];
-   nonce[..4].copy_from_slice(&counter.to_be_bytes());
-   let mut body = payload.to_vec();
-   let tag = cipher
-      .encrypt_in_place_detached(Nonce::from_slice(&nonce), header, &mut body)
-      .ok()?;
-   let mut out = Vec::with_capacity(header.len() + body.len() + TAG_LEN + NONCE_TAIL);
-   out.extend_from_slice(header);
-   out.extend_from_slice(&body);
-   out.extend_from_slice(&tag);
-   out.extend_from_slice(&nonce[..NONCE_TAIL]);
-   Some(out)
 }
 
 /// A full answer from the compact one Spacebar sends: its address, ICE
@@ -1735,33 +1469,6 @@ mod tests {
    }
 
    #[test]
-   fn seals_and_opens_phoenix_packets() {
-      let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(&[7; 32]));
-      let mut header = [0u8; 12];
-      header[0] = 0x80;
-      header[1] = 0x80 | PHOENIX_OPUS;
-      header[4..8].copy_from_slice(&1234u32.to_be_bytes());
-      let opened = |payload: &[u8], transport_seq| Opened {
-         payload: payload.to_vec(),
-         timestamp: 1234,
-         marker: true,
-         transport_seq,
-      };
-      let sealed = seal(&cipher, &header, b"opus", 9).expect("seal");
-      assert_eq!(open(&cipher, &sealed), Some(opened(b"opus", None)));
-      header[0] |= 0x20;
-      let padded = seal(&cipher, &header, b"opus\0\0\x03", 10).expect("seal");
-      assert_eq!(open(&cipher, &padded), Some(opened(b"opus", None)));
-      let only_padding = seal(&cipher, &header, b"\0\x02", 11).expect("seal");
-      assert_eq!(open(&cipher, &only_padding), Some(opened(b"", None)));
-      let mut extended = header.to_vec();
-      extended[0] = 0x90;
-      extended.extend([0xBE, 0xDE, 0, 1]);
-      let sealed = seal(&cipher, &extended, b"\x51\x02\x28\0h264", 12).expect("seal");
-      assert_eq!(open(&cipher, &sealed), Some(opened(b"h264", Some(0x0228))));
-   }
-
-   #[test]
    fn reads_the_offered_ssrc() {
       let sdp = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ssrc:2591998996 cname:abc\r\n";
       assert_eq!(offered_ssrc(sdp), Some(2_591_998_996));
@@ -1837,16 +1544,6 @@ mod tests {
       assert_eq!(room_after(room, 0.05), room);
       assert!(room_after(room, 0.0) > room);
       assert_eq!(room_after(MOST_ROOM, 0.0), MOST_ROOM);
-   }
-
-   #[test]
-   fn finds_keyframe_requests() {
-      let mut compound = vec![0x81, 201, 0, 1, 0, 0, 0, 1];
-      compound.extend([0x81, PSFB, 0, 2, 0, 0, 0, 1, 0, 0, 0, 9]);
-      compound.extend([0x84, PSFB, 0, 4, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 7, 1, 0, 0, 0]);
-      compound.extend([0x81, PSFB, 0, 9]);
-      assert_eq!(keyframe_requests(&compound), vec![9, 7]);
-      assert_eq!(keyframe_requests(&keyframe_request(1, 5, 3)), vec![5, 5]);
    }
 
    #[test]

@@ -221,6 +221,9 @@ fn send(id: i32, mut call: HostCall) -> Action {
          let line = line.clone();
          drop(held);
          let mut frames = line.up(&call.body);
+         for frame in line.link.answers() {
+            tell_text(id, &frame);
+         }
          // One that still rests keeps them for later.
          if let Some(Socket::Fluxer { rests: Some(waiting), .. }) =
             sockets().as_mut().and_then(|sockets| sockets.get_mut(&id))

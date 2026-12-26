@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::dispatch::{self, Event};
 use crate::{
-   convert::{channel, guild},
+   convert::{channel, guild, thread},
    json::id_at,
    state::{Guild, State},
 };
@@ -22,6 +22,8 @@ type Names = [&'static str; 3];
 
 const ROLES: Names = ["GUILD_ROLE_CREATE", "GUILD_ROLE_UPDATE", "GUILD_ROLE_DELETE"];
 const CHANNELS: Names = ["CHANNEL_CREATE", "CHANNEL_UPDATE", "CHANNEL_DELETE"];
+const THREADS: Names = ["THREAD_CREATE", "THREAD_UPDATE", "THREAD_DELETE"];
+const STAGES: Names = ["STAGE_INSTANCE_CREATE", "STAGE_INSTANCE_UPDATE", "STAGE_INSTANCE_DELETE"];
 
 /// The events that turn `before` into what `state` holds of server `key` now.
 pub fn since(key: u64, before: &Guild, state: &State) -> Vec<Event> {
@@ -53,6 +55,14 @@ pub fn since(key: u64, before: &Guild, state: &State) -> Vec<Event> {
       }
       channel
    }));
+
+   // a thread leaves with its channel, which was just said
+   let known = |guild: &Guild| -> HashMap<u64, Value> {
+      let stays = |held: &Value| id_at(held, "parent_id").is_some_and(|parent| now.channels.contains_key(&parent));
+      guild.threads.iter().filter(|(_, held)| stays(held)).map(|(key, held)| (*key, steady(held, &place))).collect()
+   };
+   events.extend(differences(&known(before), &known(now), THREADS, |held| thread::thread(held, state), |held, _| held));
+   events.extend(differences(&before.stages, &now.stages, STAGES, guild::stage, |stage, _| stage));
 
    let emojis = dispatch::emojis(now.emojis.iter());
    if emojis != dispatch::emojis(before.emojis.iter()) {

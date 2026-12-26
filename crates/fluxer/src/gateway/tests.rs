@@ -76,7 +76,7 @@ fn identify_is_small_and_plain() {
       "client_state": { "guild_versions": {}, "initial_guild_id": "10" },
    }));
    assert_eq!(sent, [json!({ "op": 2, "d": {
-      "token": "flx_x", "flags": 32, "initial_guild_id": "10",
+      "token": "flx_x", "flags": 52, "initial_guild_id": "10",
       "properties": { "os": "Windows", "browser": "Sunbird", "device": "" },
    } })]);
    let sent = up(&link, 2, &json!({ "token": "flx_x", "properties": null, "client_state": { "initial_guild_id": null } }));
@@ -87,7 +87,7 @@ fn identify_is_small_and_plain() {
 #[test]
 fn only_known_ops_go_up() {
    let link = signed_in();
-   for op in [4, 5, 13, 16, 18, 19, 20, 34, 36, 41, 99] {
+   for op in [5, 13, 16, 18, 19, 20, 22, 34, 36, 41, 99] {
       assert_eq!(up(&link, op, &json!({ "channel_id": "11" })).len(), 0, "{op}");
    }
    assert_eq!(up(&link, 1, &json!(7)), [json!({ "op": 1, "d": 7 })]);
@@ -154,17 +154,97 @@ fn ready_comes_in_two() {
    assert_eq!(sent[0]["d"]["private_channels"].as_array().unwrap().len(), 1);
 }
 
+/// A thread as Fluxer's events hold it.
+fn thread(id: &str) -> Value {
+   json!({
+      "id": id, "type": 11, "guild_id": "10", "parent_id": "11", "owner_id": "2", "name": "a thread", "flags": 0,
+      "last_message_id": null, "last_pin_timestamp": null, "rate_limit_per_user": 0, "message_count": 0,
+      "total_message_sent": 0, "member_count": 1, "thread_metadata": {
+         "archived": false, "locked": false, "auto_archive_duration": 4320,
+         "archive_timestamp": "2026-01-01T00:00:00.000Z", "create_timestamp": "2026-01-01T00:00:00.000Z",
+      },
+   })
+}
+
+#[test]
+fn threads_come_and_go() {
+   let link = signed_in();
+   let held = |thread: u64| link.shared.account.state().channel(thread).cloned();
+   let mut mine = thread("50");
+   mine["newly_created"] = json!(true);
+   mine["member"] = json!({ "id": "50", "user_id": "1", "flags": 1, "join_timestamp": "2026-01-01T00:00:00.000Z" });
+   let sent = event(&link, "THREAD_CREATE", 2, &mine);
+   assert_eq!((&sent[0]["t"], &sent[0]["d"]["newly_created"]), (&json!("THREAD_CREATE"), &json!(true)));
+   assert!(held(50).is_some());
+   // messages in it are known to be in the server
+   let sent = event(&link, "MESSAGE_CREATE", 3, &json!({ "id": "60", "channel_id": "50", "content": "x", "author": { "id": "2" } }));
+   assert_eq!((sent.len(), held(50).unwrap()["last_message_id"].clone()), (1, json!("60")));
+
+   let sent = event(&link, "THREAD_MEMBERS_UPDATE", 4, &json!({
+      "id": "50", "guild_id": "10", "member_count": 1, "removed_member_ids": ["1"],
+      "added_members": [{ "id": "50", "user_id": "2", "flags": 0, "member": { "user": { "id": "2" } }, "presence": null }],
+   }));
+   let update = &sent[0]["d"];
+   assert_eq!((&update["removed_member_ids"], &update["added_members"][0]["user_id"]), (&json!(["1"]), &json!("2")));
+   assert!(held(50).unwrap().get("member").is_none());
+
+   let member = json!({ "id": "51", "user_id": "1", "guild_id": "10", "flags": 2, "muted": true, "mute_config": null });
+   let sync = json!({ "guild_id": "10", "threads": [thread("51")], "members": [member] });
+   let sent = event(&link, "THREAD_LIST_SYNC", 5, &sync);
+   assert_eq!((&sent[0]["d"]["threads"][0]["id"], &sent[0]["d"]["members"][0]["muted"]), (&json!("51"), &json!(true)));
+   assert!(sent[0]["d"].get("channel_ids").is_none() && held(50).is_none());
+   assert_eq!(held(51).unwrap()["member"]["muted"], true);
+   // only the threads of a channel that is named are replaced
+   event(&link, "THREAD_LIST_SYNC", 6, &json!({ "guild_id": "10", "channel_ids": ["12"], "threads": [], "members": [] }));
+   assert!(held(51).is_some());
+   let sent = event(&link, "THREAD_DELETE", 7, &json!({ "id": "51", "guild_id": "10", "parent_id": "11", "type": 11 }));
+   assert_eq!((&sent[0]["d"], held(51)), (&json!({ "id": "51", "guild_id": "10", "parent_id": "11", "type": 11 }), None));
+
+   event(&link, "THREAD_CREATE", 8, &thread("52"));
+   event(&link, "CHANNEL_DELETE", 9, &json!({ "id": "11", "guild_id": "10", "type": 0 }));
+   assert!(held(52).is_none() && link.shared.account.state().guild_of(52).is_none());
+}
+
+#[test]
+fn asks_what_is_unread_in_a_forum() {
+   let link = signed_in();
+   let posts: Vec<Value> = (1..=41).map(|post| json!({ "thread_id": post, "ack_message_id": "5" })).collect();
+   let asked = json!({ "op": 28, "d": { "guild_id": "10", "channel_id": "11", "threads": posts } });
+   let sent = read(&link.up(asked.to_string().as_bytes()));
+   assert_eq!((sent.len(), &sent[0]["op"], &sent[1]["d"]["threads"]), (2, &json!(28), &json!([{ "thread_id": "41", "ack_message_id": "5" }])));
+   let told = json!({ "guild_id": "10", "channel_id": "11", "threads": [{ "thread_id": "1", "count": 3 }, { "thread_id": "2", "missing": true }] });
+   assert_eq!(event(&link, "FORUM_UNREADS", 2, &told)[0]["d"], told);
+}
+
+#[test]
+fn a_server_sent_again_brings_its_new_threads_and_stages() {
+   let link = signed_in();
+   event(&link, "THREAD_CREATE", 2, &thread("50"));
+   let mut again = ready("two")["guilds"][0].clone();
+   let mut joined = thread("51");
+   joined["member"] = json!({ "flags": 1, "join_timestamp": "2026-01-01T00:00:00.000Z" });
+   again["threads"] = json!([joined]);
+   again["stage_instances"] = json!([{ "id": "70", "guild_id": "10", "channel_id": "11", "topic": "talk", "privacy_level": 2 }]);
+   let sent = event(&link, "GUILD_SYNC", 3, &again);
+   let names: Vec<_> = sent.iter().map(|frame| (frame["t"].as_str().unwrap(), frame["d"]["id"].as_str().unwrap_or_default())).collect();
+   assert!(names.contains(&("THREAD_CREATE", "51")) && names.contains(&("STAGE_INSTANCE_CREATE", "70")), "{names:?}");
+   // this only lists the joined ones, so the other one is still open
+   assert!(!names.iter().any(|(name, _)| *name == "THREAD_DELETE"));
+   again["stage_instances"] = json!([]);
+   let sent = event(&link, "GUILD_SYNC", 4, &again);
+   assert_eq!((sent.len(), &sent[0]["t"]), (1, &json!("STAGE_INSTANCE_DELETE")));
+}
+
 #[test]
 fn unknown_and_foreign_events_are_dropped() {
    let link = signed_in();
-   for name in ["CALL_CREATE", "VOICE_SERVER_UPDATE", "GUILD_HEALTH_UPDATE", "USER_PINNED_DMS_UPDATE", "SOMETHING_NEW"] {
+   for name in ["VOICE_SERVER_UPDATE", "GUILD_HEALTH_UPDATE", "USER_PINNED_DMS_UPDATE", "SOMETHING_NEW"] {
       assert_eq!(event(&link, name, 2, &json!({ "channel_id": "11", "guild_id": "10" })).len(), 0, "{name}");
    }
    let note = json!({ "id": "50", "channel_id": "1", "author": { "id": "1", "username": "me" }, "type": 0, "content": "" });
    assert_eq!(event(&link, "MESSAGE_CREATE", 2, &note).len(), 0);
    assert_eq!(event(&link, "MESSAGE_ACK", 2, &json!({ "channel_id": "1", "message_id": "50" })).len(), 0);
-   assert_eq!(event(&link, "CHANNEL_CREATE", 2, &json!({ "id": "13", "type": 998, "guild_id": "10", "url": "x" })).len(), 0);
-   assert_eq!(event(&link, "CHANNEL_DELETE", 2, &json!({ "id": "13", "type": 998, "guild_id": "10" })).len(), 0);
+   assert_eq!(event(&link, "CHANNEL_CREATE", 2, &json!({ "id": "13", "type": 999 })).len(), 0);
    let made_up = json!({ "id": "50", "channel_id": "11", "type": 99 });
    assert_eq!(event(&link, "MESSAGE_CREATE", 2, &made_up).len(), 0);
 }
@@ -479,4 +559,178 @@ fn tells_of_favourite_gifs() {
    let told = read(&link.down(br#"{"op":11}"#));
    assert_eq!((told.len(), &told[0]["op"], &told[1]["s"]), (2, &json!(11), &json!(4)));
    assert_eq!(read(&link.down(br#"{"op":11}"#)).len(), 1);
+}
+
+fn grant(line: &str, guild: Option<&str>, channel: &str) -> Value {
+   let mut out = json!({
+      "token": "secret", "endpoint": "wss://voice.example.org/livekit", "connection_id": line, "channel_id": channel,
+   });
+   if let Some(guild) = guild {
+      out["guild_id"] = json!(guild);
+   }
+   out
+}
+
+fn talks(line: &str, user: &str, channel: Option<&str>, session: &str) -> Value {
+   json!({
+      "guild_id": "10", "channel_id": channel, "user_id": user, "connection_id": line, "session_id": session,
+      "member": { "user": { "id": user, "username": "someone" }, "roles": [], "joined_at": "2026-01-01T00:00:00.000Z" },
+      "self_mute": false, "self_deaf": false, "self_video": false, "self_stream": false, "viewer_stream_keys": [],
+   })
+}
+
+fn join(guild: Option<&str>, channel: Option<&str>, mute: bool) -> Value {
+   json!({ "guild_id": guild, "channel_id": channel, "self_mute": mute, "self_deaf": false, "self_video": false, "flags": 2 })
+}
+
+#[test]
+fn joins_and_leaves_voice() {
+   let link = signed_in();
+   let sent = up(&link, 4, &join(Some("10"), Some("11"), false));
+   assert_eq!(sent[0]["d"]["channel_id"], "11");
+   assert!(sent.len() == 1 && sent[0]["d"].get("connection_id").is_none());
+   // the number of the connection isn't known yet, and another join would make a second one
+   assert_eq!(up(&link, 4, &join(Some("10"), Some("11"), true)).len(), 0);
+
+   let heard = event(&link, "VOICE_SERVER_UPDATE", 2, &grant("line-a", Some("10"), "11"));
+   let names: Vec<_> = heard.iter().map(|frame| frame["t"].as_str().unwrap()).collect();
+   assert_eq!(names, ["VOICE_STATE_UPDATE", "VOICE_SERVER_UPDATE"]);
+   assert_eq!((&heard[0]["d"]["session_id"], &heard[0]["d"]["self_mute"]), (&json!("abc"), &json!(true)));
+   let (key, address) = (heard[1]["d"]["token"].as_str().unwrap(), heard[1]["d"]["endpoint"].as_str().unwrap());
+   assert_eq!(address, format!("ws://127.0.0.1:1/l/{key}"));
+   let Some(crate::voice::Pass::Call(held)) = crate::voice::pass(key) else {
+      panic!("no way in");
+   };
+   assert_eq!((held.token.as_str(), held.line.as_str(), held.user), ("secret", "line-a", 1));
+
+   // what Phoenix wanted in the meantime went out with the grant
+   let sent = up(&link, 1, &json!(null));
+   assert_eq!((&sent[1]["d"]["connection_id"], &sent[1]["d"]["self_mute"]), (&json!("line-a"), &json!(true)));
+   // the same again means that Phoenix can't get through
+   let sent = up(&link, 4, &join(Some("10"), Some("11"), true));
+   assert_eq!((sent.len(), &sent[0]["d"]["channel_id"]), (2, &Value::Null));
+   assert!(sent[1]["d"].get("connection_id").is_none());
+   assert_eq!(event(&link, "VOICE_STATE_UPDATE", 3, &talks("line-a", "1", None, "abc")).len(), 0);
+   event(&link, "VOICE_SERVER_UPDATE", 4, &grant("line-b", Some("10"), "11"));
+
+   // a server and a call can't share a connection
+   let sent = up(&link, 4, &join(None, Some("20"), true));
+   assert_eq!((&sent[0]["d"]["connection_id"], &sent[0]["d"]["guild_id"]), (&json!("line-b"), &json!("10")));
+   assert_eq!((&sent[1]["d"]["channel_id"], &sent[1]["d"]["guild_id"]), (&json!("20"), &Value::Null));
+   let heard = event(&link, "VOICE_SERVER_UPDATE", 5, &grant("line-c", None, "20"));
+   assert_eq!((&heard[1]["d"]["guild_id"], &heard[1]["d"]["channel_id"]), (&Value::Null, &json!("20")));
+   let sent = up(&link, 4, &join(None, None, false));
+   assert_eq!((&sent[0]["d"]["channel_id"], &sent[0]["d"]["connection_id"]), (&Value::Null, &json!("line-c")));
+   assert_eq!(up(&link, 4, &join(None, None, false)).len(), 0);
+}
+
+#[test]
+fn says_why_a_call_was_refused() {
+   let link = signed_in();
+   let heard = Arc::new(Mutex::new(Vec::new()));
+   let told = heard.clone();
+   link.tells_with(move |why| told.lock().unwrap().push(why.to_owned()));
+   up(&link, 4, &join(Some("10"), Some("11"), false));
+   let refused = json!({ "op": 12, "d": { "code": "VOICE_CHANNEL_FULL", "message": "" } }).to_string();
+   let back = read(&link.down(refused.as_bytes()));
+   assert_eq!((&back[0]["t"], &back[0]["d"]["channel_id"]), (&json!("VOICE_STATE_UPDATE"), &Value::Null));
+   assert_eq!(*heard.lock().unwrap(), ["This voice channel is full."]);
+   for (new, why) in [(false, "encrypted"), (true, "new voice system")] {
+      let error = json!({ "code": "VOICE_E2EE_REQUIRED", "fluxer_voice": new });
+      assert!(crate::voice::refusal(&error).unwrap().contains(why));
+   }
+   let other = json!({ "op": 12, "d": { "code": "SOMETHING_ELSE" } }).to_string();
+   assert_eq!(link.down(other.as_bytes()).len(), 0);
+   // and the next one goes out right away
+   assert_eq!(up(&link, 4, &join(Some("10"), Some("12"), false)).len(), 1);
+}
+
+#[test]
+fn waits_in_line_for_a_stage() {
+   let link = signed_in();
+   let sent = Arc::new(Mutex::new(Vec::new()));
+   let out = sent.clone();
+   link.sends_with(move |frame| out.lock().unwrap().push(frame));
+   up(&link, 4, &join(Some("10"), Some("11"), false));
+   assert_eq!(event(&link, "VOICE_JOIN_QUEUED", 2, &json!({ "retry_after_ms": 0 })).len(), 0);
+   std::thread::sleep(std::time::Duration::from_millis(400));
+   let again = read(&sent.lock().unwrap());
+   assert_eq!((again.len(), &again[0]["d"]["channel_id"]), (1, &json!("11")));
+}
+
+#[test]
+fn a_running_call_stays_as_it_is() {
+   let link = signed_in();
+   up(&link, 4, &join(Some("10"), Some("11"), false));
+   let heard = event(&link, "VOICE_SERVER_UPDATE", 2, &grant("line-r", Some("10"), "11"));
+   crate::voice::note_joined(heard[1]["d"]["token"].as_str().unwrap(), true);
+   assert_eq!(up(&link, 4, &join(Some("10"), Some("11"), false)).len(), 0);
+}
+
+#[test]
+fn shows_one_connection_per_person() {
+   let link = signed_in();
+   let shown = |line: &str, channel: Option<&str>, seq: u64| {
+      let heard = event(&link, "VOICE_STATE_UPDATE", seq, &talks(line, "2", channel, line));
+      heard[0]["d"]["channel_id"].clone()
+   };
+   assert_eq!(shown("phone", Some("11"), 2), "11");
+   assert_eq!(shown("laptop", Some("12"), 3), "12");
+   // the one that is left still counts
+   assert_eq!(shown("laptop", None, 4), "11");
+   assert_eq!(shown("phone", None, 5), Value::Null);
+}
+
+#[test]
+fn shares_and_watches_screens() {
+   let link = signed_in();
+   up(&link, 4, &join(Some("10"), Some("11"), false));
+   event(&link, "VOICE_SERVER_UPDATE", 2, &grant("line-a", Some("10"), "11"));
+   event(&link, "VOICE_STATE_UPDATE", 3, &talks("line-a", "1", Some("11"), "abc"));
+
+   let sent = up(&link, 18, &json!({ "type": "guild", "guild_id": "10", "channel_id": "11" }));
+   assert_eq!((&sent[0]["op"], &sent[0]["d"]["self_stream"]), (&json!(4), &json!(true)));
+   let back = read(&link.answers());
+   assert_eq!((&back[0]["t"], &back[0]["d"]["stream_key"]), (&json!("STREAM_CREATE"), &json!("guild:10:11:1")));
+   assert_eq!(back[1]["t"], "STREAM_SERVER_UPDATE");
+   assert_eq!(link.answers().len(), 0);
+
+   let mut theirs = talks("line-b", "2", Some("11"), "else");
+   (theirs["self_stream"], theirs["viewer_stream_keys"]) = (json!(true), json!(["10:11:line-a"]));
+   let heard = event(&link, "VOICE_STATE_UPDATE", 4, &theirs);
+   assert_eq!((&heard[1]["t"], &heard[1]["d"]["viewer_ids"]), (&json!("STREAM_UPDATE"), &json!(["2"])));
+   let sent = up(&link, 20, &json!({ "stream_key": "guild:10:11:2" }));
+   assert_eq!(sent[0]["d"]["viewer_stream_keys"], json!(["10:11:line-b"]));
+   let key = read(&link.answers())[1]["d"]["token"].as_str().unwrap().to_owned();
+   assert!(matches!(crate::voice::pass(&key), Some(crate::voice::Pass::Screen { of: Some(of), .. }) if of == "line-b"));
+
+   // a mute in between changes none of it
+   let sent = up(&link, 4, &join(Some("10"), Some("11"), true));
+   assert_eq!((&sent[0]["d"]["self_stream"], &sent[0]["d"]["viewer_stream_keys"]), (&json!(true), &json!(["10:11:line-b"])));
+   theirs["self_stream"] = json!(false);
+   let heard = event(&link, "VOICE_STATE_UPDATE", 5, &theirs);
+   assert_eq!((&heard[1]["t"], &heard[1]["d"]["stream_key"]), (&json!("STREAM_DELETE"), &json!("guild:10:11:2")));
+   let sent = up(&link, 19, &json!({ "stream_key": "guild:10:11:1" }));
+   assert_eq!(sent[0]["d"]["self_stream"], false);
+   assert_eq!(up(&link, 20, &json!({ "stream_key": "guild:10:11:2" })).len(), 0);
+   assert_eq!(read(&link.answers()).last().unwrap()["d"]["reason"], "stream_ended");
+}
+
+#[test]
+fn voice_comes_with_the_servers() {
+   let link = link();
+   link.up(br#"{"op":2,"d":{"token":"flx_x","properties":{}}}"#);
+   let mut all = ready("abc");
+   all["guilds"][0]["voice_states"] = json!([talks("line-b", "7", Some("11"), "else")]);
+   let heard = event(&link, "READY", 1, &all);
+   let more = &heard[1]["d"];
+   assert_eq!((&more["guilds"][0]["voice_states"][0]["user_id"], &more["merged_members"][0][0]["user_id"]), (&json!("7"), &json!("7")));
+   assert!(heard[0]["d"]["users"].as_array().unwrap().iter().any(|user| user["id"] == "7"));
+
+   let mut again = all["guilds"][0].clone();
+   again["voice_states"] = json!([talks("line-c", "8", Some("12"), "else")]);
+   let heard = event(&link, "GUILD_SYNC", 2, &again);
+   let mut moved: Vec<_> = heard.iter().map(|frame| (frame["d"]["user_id"].clone(), frame["d"]["channel_id"].clone())).collect();
+   moved.sort_by_key(|(user, _)| user.to_string());
+   assert_eq!(moved, [(json!("7"), Value::Null), (json!("8"), json!("12"))]);
 }

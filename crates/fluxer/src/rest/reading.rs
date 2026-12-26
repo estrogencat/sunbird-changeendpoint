@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use super::{Ask, Reply, Route, each, ok};
 use crate::{
    Answer,
-   convert::message,
+   convert::{link, message},
    json::{id, id_at, items},
 };
 
@@ -19,7 +19,15 @@ pub(super) const ROUTES: &[Route] = &[
    ("DELETE", "/users/@me/mentions/{id}", |ask| ask.same()),
 ];
 
+/// Whether `channel` only leads to a website, so Fluxer has nothing to mark.
+fn leads_away(ask: &Ask, channel: u64) -> bool {
+   ask.state().channel(channel).is_some_and(link::is_link)
+}
+
 fn read(ask: &Ask) -> Reply {
+   if leads_away(ask, ask.id(0)) {
+      return Ok(ok(json!({ "token": null })));
+   }
    let mut up = Map::new();
    if let Some(count) = ask.call.body.get("mention_count").filter(|count| count.is_u64()) {
       up.insert("mention_count".to_owned(), count.clone());
@@ -32,6 +40,7 @@ fn read(ask: &Ask) -> Reply {
 }
 
 fn marked(ask: &Ask, marks: &[(u64, u64)]) -> Reply {
+   let marks: Vec<_> = marks.iter().filter(|(channel, _)| !leads_away(ask, *channel)).collect();
    for some in marks.chunks(100) {
       let states: Vec<Value> = some
          .iter()
@@ -57,7 +66,11 @@ fn read_server(ask: &Ask) -> Reply {
       .guilds
       .get(&ask.id(0))
       .into_iter()
-      .flat_map(|guild| &guild.channels)
+      .flat_map(|guild| {
+         // threads one isn't in are never unread
+         let joined = guild.threads.iter().filter(|(_, thread)| thread.get("member").is_some());
+         guild.channels.iter().chain(joined)
+      })
       .filter_map(|(channel, held)| Some((*channel, held.get("last_message_id").and_then(id)?)))
       .collect();
    marked(ask, &marks)

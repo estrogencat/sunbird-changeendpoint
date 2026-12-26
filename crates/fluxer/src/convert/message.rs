@@ -16,6 +16,7 @@ use serde_json::{
 use crate::{
    convert::{
       guild,
+      thread,
       user,
    },
    json::{
@@ -33,6 +34,7 @@ pub use answers::{
    gif_share_up,
    gif_suggestions,
    gifs,
+   not_ready,
    old_pins,
    picture,
    pins,
@@ -177,6 +179,9 @@ pub fn message(message: &Value, state: &State) -> Value {
    }
    if let Some(poll) = message.get("poll").filter(|poll| poll.is_object()) {
       out.insert("poll".to_owned(), content::poll(poll));
+   }
+   if let Some(thread) = message.get("thread").and_then(|held| thread::thread(held, state)) {
+      out.insert("thread".to_owned(), thread);
    }
    Value::Object(out)
 }

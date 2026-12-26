@@ -15,10 +15,12 @@ use std::{
 use serde_json::{Map, Value, json};
 
 use crate::{
+   convert::thread::is_thread,
    favorites::Favorites,
    json::{id, id_at, items},
    kept,
    settings::KEPT,
+   voice::Lines,
 };
 
 /// A server, with its lists taken out of the payload.
@@ -28,6 +30,10 @@ pub struct Guild {
    pub fields:   Value,
    pub roles:    HashMap<u64, Value>,
    pub channels: HashMap<u64, Value>,
+   /// The active threads and posts that Fluxer told of.
+   pub threads:  HashMap<u64, Value>,
+   /// The live stages, by their channel.
+   pub stages:   HashMap<u64, Value>,
    pub emojis:   Vec<Value>,
    pub stickers: Vec<Value>,
    /// The account's own member.
@@ -54,7 +60,7 @@ pub struct State {
    /// Everyone seen so far, as partial users.
    pub users:          HashMap<u64, Value>,
    pub guilds:         HashMap<u64, Guild>,
-   /// The server each server channel is in.
+   /// The server each server channel and thread is in.
    pub channel_guilds: HashMap<u64, u64>,
    /// DMs and groups.
    pub dms:            HashMap<u64, Value>,
@@ -71,6 +77,7 @@ pub struct State {
    /// How far the favourite GIFs in there are Fluxer's.
    pub favorites:      Favorites,
    pub notes:          Map<String, Value>,
+   pub voices:         Lines,
 }
 
 impl State {
@@ -91,8 +98,8 @@ impl State {
    #[must_use]
    pub fn channel(&self, channel: u64) -> Option<&Value> {
       self.dms.get(&channel).or_else(|| {
-         let guild = self.channel_guilds.get(&channel)?;
-         self.guilds.get(guild)?.channels.get(&channel)
+         let guild = self.guilds.get(self.channel_guilds.get(&channel)?)?;
+         guild.channels.get(&channel).or_else(|| guild.threads.get(&channel))
       })
    }
 
@@ -115,7 +122,7 @@ impl State {
    pub fn apply(&mut self, event: &str, data: &Value) {
       match event {
          "READY" => self.ready(data),
-         "CHANNEL_CREATE" | "CHANNEL_UPDATE" => self.hold(data, None),
+         "CHANNEL_CREATE" | "CHANNEL_UPDATE" | "THREAD_CREATE" | "THREAD_UPDATE" => self.hold(data, None),
          "CHANNEL_UPDATE_BULK" => {
             let guild = id_at(data, "guild_id");
             for channel in items(data, "channels") {
@@ -129,7 +136,31 @@ impl State {
                   && let Some(guild) = self.guilds.get_mut(&guild)
                {
                   guild.channels.remove(&channel);
+                  // nobody says so of the threads in it
+                  let gone: Vec<u64> = guild
+                     .threads
+                     .extract_if(|_, thread| id_at(thread, "parent_id") == Some(channel))
+                     .map(|(thread, _)| thread)
+                     .collect();
+                  self.channel_guilds.retain(|thread, _| !gone.contains(thread));
                }
+            }
+         },
+         "THREAD_DELETE" => {
+            if let Some(thread) = id_at(data, "id") {
+               self.forget_thread(thread);
+            }
+         },
+         "THREAD_LIST_SYNC" => self.sync_threads(data),
+         "THREAD_MEMBER_UPDATE" => {
+            if let Some(Value::Object(held)) = id_at(data, "id").and_then(|thread| self.held(thread)) {
+               held.insert("member".to_owned(), data.clone());
+            }
+         },
+         "THREAD_MEMBERS_UPDATE" => self.thread_members(data),
+         "THREAD_MEMBER_LIST_UPDATE" => {
+            for user in items(data, "members").filter_map(|held| held.get("member")?.get("user")) {
+               self.meet(user);
             }
          },
          "CHANNEL_PINS_UPDATE" => {
@@ -204,6 +235,7 @@ impl State {
             {
                self.guilds.remove(&guild);
                self.channel_guilds.retain(|_, held| *held != guild);
+               self.voices.forget(guild);
             }
          },
          "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" => {
@@ -232,6 +264,16 @@ impl State {
          "GUILD_STICKERS_UPDATE" => {
             if let Some(guild) = self.guild_in(data) {
                guild.stickers = items(data, "stickers").cloned().collect();
+            }
+         },
+         "STAGE_INSTANCE_CREATE" | "STAGE_INSTANCE_UPDATE" => {
+            if let (Some(guild), Some(channel)) = (self.guild_in(data), id_at(data, "channel_id")) {
+               guild.stages.insert(channel, data.clone());
+            }
+         },
+         "STAGE_INSTANCE_DELETE" => {
+            if let (Some(guild), Some(channel)) = (self.guild_in(data), id_at(data, "channel_id")) {
+               guild.stages.remove(&channel);
             }
          },
          "GUILD_MEMBER_REMOVE" => self.counted(data, -1),
@@ -299,9 +341,14 @@ impl State {
       for user in items(data, "members").filter_map(|member| member.get("user")) {
          self.meet(user);
       }
+      if let Some(states) = data.get("voice_states") {
+         self.voices.arrived(key, states);
+      }
       let mut fields = data.clone();
       if let Value::Object(fields) = &mut fields {
-         for list in ["roles", "channels", "emojis", "stickers", "members", "presences", "threads"] {
+         for list in
+            ["roles", "channels", "emojis", "stickers", "members", "presences", "threads", "stage_instances", "voice_states"]
+         {
             fields.remove(list);
          }
       }
@@ -309,16 +356,25 @@ impl State {
          items(data, list).filter_map(|item| Some((id_at(item, "id")?, item.clone()))).collect()
       };
       let channels = by_id("channels");
+      let before = self.guilds.remove(&key).unwrap_or_default();
+      // only the joined ones come along, so the others stay until told otherwise
+      let mut threads = before.threads;
+      threads.retain(|_, thread| id_at(thread, "parent_id").is_some_and(|parent| channels.contains_key(&parent)));
+      threads.extend(by_id("threads"));
+      let stages = items(data, "stage_instances")
+         .filter_map(|stage| Some((id_at(stage, "channel_id")?, stage.clone())))
+         .collect();
       self.channel_guilds.retain(|_, held| *held != key);
-      self.channel_guilds.extend(channels.keys().map(|channel| (*channel, key)));
-      let before = self.guilds.remove(&key).map_or(Value::Null, |guild| guild.me);
+      self.channel_guilds.extend(channels.keys().chain(threads.keys()).map(|channel| (*channel, key)));
       self.guilds.insert(key, Guild {
          fields,
          roles: by_id("roles"),
          channels,
+         threads,
+         stages,
          emojis: items(data, "emojis").cloned().collect(),
          stickers: items(data, "stickers").cloned().collect(),
-         me: own.unwrap_or(before),
+         me: own.unwrap_or(before.me),
       });
    }
 
@@ -354,11 +410,62 @@ impl State {
       match id_at(channel, "guild_id").or(guild).or_else(|| self.guild_of(key)) {
          Some(guild) => {
             if let Some(held) = self.guilds.get_mut(&guild) {
-               merge(held.channels.entry(key).or_insert(Value::Null), channel);
+               let thread = id_at(channel, "type").is_some_and(is_thread) || held.threads.contains_key(&key);
+               let list = if thread { &mut held.threads } else { &mut held.channels };
+               merge(list.entry(key).or_insert(Value::Null), channel);
                self.channel_guilds.insert(key, guild);
             }
          },
          None => merge(self.dms.entry(key).or_insert(Value::Null), channel),
+      }
+   }
+
+   fn forget_thread(&mut self, thread: u64) {
+      if let Some(guild) = self.channel_guilds.remove(&thread)
+         && let Some(guild) = self.guilds.get_mut(&guild)
+      {
+         guild.threads.remove(&thread);
+      }
+   }
+
+   /// The active threads of a server, or of the channels it names, anew.
+   fn sync_threads(&mut self, data: &Value) {
+      let Some(guild) = self.guild_in(data) else {
+         return;
+      };
+      let some = data.get("channel_ids").is_some_and(Value::is_array);
+      let parents: Vec<u64> = items(data, "channel_ids").filter_map(id).collect();
+      let gone: Vec<u64> = guild
+         .threads
+         .iter()
+         .filter(|(_, thread)| !some || id_at(thread, "parent_id").is_some_and(|parent| parents.contains(&parent)))
+         .map(|(thread, _)| *thread)
+         .collect();
+      for thread in gone {
+         self.forget_thread(thread);
+      }
+      for thread in items(data, "threads") {
+         self.hold(thread, id_at(data, "guild_id"));
+      }
+      for member in items(data, "members") {
+         self.apply("THREAD_MEMBER_UPDATE", member);
+      }
+   }
+
+   /// People came into a thread or left it.
+   fn thread_members(&mut self, data: &Value) {
+      for user in items(data, "added_members").filter_map(|held| held.get("member")?.get("user")) {
+         self.meet(user);
+      }
+      let me = id_at(&self.me, "id");
+      let left = items(data, "removed_member_ids").filter_map(id).any(|user| Some(user) == me);
+      if let Some(Value::Object(held)) = id_at(data, "id").and_then(|thread| self.held(thread)) {
+         if let Some(count) = data.get("member_count") {
+            held.insert("member_count".to_owned(), count.clone());
+         }
+         if left {
+            held.remove("member");
+         }
       }
    }
 
@@ -382,7 +489,10 @@ impl State {
 
    fn held(&mut self, channel: u64) -> Option<&mut Value> {
       match self.channel_guilds.get(&channel) {
-         Some(guild) => self.guilds.get_mut(guild)?.channels.get_mut(&channel),
+         Some(guild) => {
+            let guild = self.guilds.get_mut(guild)?;
+            guild.channels.get_mut(&channel).or_else(|| guild.threads.get_mut(&channel))
+         },
          None => self.dms.get_mut(&channel),
       }
    }

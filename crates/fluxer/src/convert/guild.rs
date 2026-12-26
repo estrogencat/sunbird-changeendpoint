@@ -6,6 +6,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
    channel::{self, Around, permissions, permissions_up},
+   thread,
    user::{self, Kind, U8, U32, fit, put, second_factor},
 };
 use crate::{
@@ -166,11 +167,15 @@ pub fn full(guild: &Value, state: &State) -> Value {
    put(&mut out, "data_mode", "full");
    put(&mut out, "lazy", true);
    put(&mut out, "version", 1);
+   put(&mut out, "threads", items(guild, "threads").filter_map(|held| {
+      let mut held = held.clone();
+      held["guild_id"] = json!(own?.to_string());
+      thread::thread(&held, state)
+   }).collect::<Vec<_>>());
+   put(&mut out, "stage_instances", items(guild, "stage_instances").filter_map(stage).collect::<Vec<_>>());
    for key in [
-      "threads",
       "presences",
       "voice_states",
-      "stage_instances",
       "guild_scheduled_events",
       "soundboard_sounds",
    ] {
@@ -179,6 +184,23 @@ pub fn full(guild: &Value, state: &State) -> Value {
    put(&mut out, "guild_hashes", json!({}));
    put(&mut out, "application_command_counts", json!({}));
    Value::Object(out)
+}
+
+const STAGE: [(&str, Kind); 7] = [
+   ("id", Kind::Id),
+   ("guild_id", Kind::Id),
+   ("channel_id", Kind::Id),
+   ("topic", Kind::Text),
+   ("privacy_level", Kind::Uint(U8)),
+   ("discoverable_disabled", Kind::Bool),
+   ("guild_scheduled_event_id", Kind::MaybeId),
+];
+
+/// A live stage, `None` for one that isn't whole.
+#[must_use]
+pub fn stage(held: &Value) -> Option<Value> {
+   let out = fit(held, &STAGE);
+   ["id", "guild_id", "channel_id"].iter().all(|key| out.contains_key(*key)).then_some(Value::Object(out))
 }
 
 /// A server as `GUILD_UPDATE` and the API hold it, with everything on top.
@@ -490,7 +512,7 @@ mod tests {
       assert_eq!((&out["voice_states"], &out["threads"]), (&json!([]), &json!([])));
       assert_eq!(out["roles"].as_array().unwrap().len(), 1);
       let channels = out["channels"].as_array().unwrap();
-      assert_eq!(channels.len(), 1);
+      assert_eq!(channels.len(), 2);
       assert_eq!((&channels[0]["parent_id"], &channels[0]["guild_id"]), (&Value::Null, &json!("10")));
       assert_eq!(out["stickers"][0]["guild_id"], "10");
       let own = &out["members"][0];
@@ -529,7 +551,7 @@ mod tests {
          assert!(out.get(key).is_none(), "{key}");
       }
       let listed = flat(&entry());
-      assert_eq!(listed["channels"].as_array().unwrap().len(), 1);
+      assert_eq!(listed["channels"].as_array().unwrap().len(), 2);
       assert_eq!(listed["approximate_member_count"], 251);
    }
 
