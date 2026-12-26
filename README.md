@@ -61,6 +61,15 @@ Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open it
 
 The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins into WebAssembly with `plugin-pack` ([`web/tools/bundle-plugins.ts`](web/tools/bundle-plugins.ts) drives the build) and publishes them to the same site, so installed copies can update in place.
 
+### Installing this fork
+
+This fork's Sunbird signs in to other instances (Spacebar and Fluxer) and updates itself from this repository, so an update never takes that away. It installs over a Sunbird you already have and keeps your settings:
+
+- **Windows:** download and open [`sunbird-windows-x86_64.exe`](https://github.com/estrogencat/sunbird-changeendpoint/releases/latest/download/sunbird-windows-x86_64.exe).
+- **Linux:** run `curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/sunbird-linux.sh | sh`.
+
+It only offers the Discord versions in [`web/fork-discord.json`](web/fork-discord.json), the ones it was tested with. The `publish fork` workflows build it all and [`scripts/fork-site.sh`](scripts/fork-site.sh) puts together the site it updates from.
+
 ### ChangeEndpoint on Linux
 
 The Spacebar compatibility plugin is unlisted, so it is not in the plugin catalog. From the repository root, with the project Node.js toolchain and esbuild available, build it with:

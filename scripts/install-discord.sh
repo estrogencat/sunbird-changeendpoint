@@ -4,10 +4,10 @@
 # recommends (web/discord.json's `distros`) first, then the latest build on
 # each of Discord's channels. Running it again replaces the build it installed.
 #
-#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh
-#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- [--update] [--no-sunbird] [dir]
-#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- --uninstall [dir]
-#   curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh | sh -s -- --channel prerelease
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/install-discord.sh | sh
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/install-discord.sh | sh -s -- [--update] [--no-sunbird] [dir]
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/install-discord.sh | sh -s -- --uninstall [dir]
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/install-discord.sh | sh -s -- --channel prerelease
 #
 # --update skips the menu and installs the recommended build when it differs
 # from the installed one, leaving Sunbird as it is. --uninstall removes the
@@ -22,7 +22,7 @@
 set -eu
 
 main() {
-   site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
+   site=${SUNBIRD_SITE:-https://estrogencat.github.io/sunbird-changeendpoint}
    sunbird=1
    update=
    uninstall=
@@ -530,7 +530,7 @@ $1"
    }
    trap cleanup EXIT
    pins=$(curl -fsSL "$builds" 2>/dev/null) || {
-      [ "$channel" = stable ] && builds=https://update.sunbird.tools/discord.json &&
+      [ "$channel" = stable ] && builds=https://raw.githubusercontent.com/estrogencat/sunbird-changeendpoint/main/web/fork-discord.json &&
          pins=$(curl -fsSL "$builds")
    } || pins=
    # Each pin nests the build it replaced, whose fields would otherwise win.

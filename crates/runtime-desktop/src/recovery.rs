@@ -76,18 +76,6 @@ fn run() {
       );
       return;
    }
-   // a site update would swap this fork's loader for upstream's
-   if !crate::config::load().auto_update {
-      alert(
-         TITLE,
-         &format!(
-            "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nAutomatic \
-             updates are off, so Sunbird won't replace itself. Update Discord to the build this \
-             Sunbird supports, or start it in access-gate-only mode (--gate-only)."
-         ),
-      );
-      return;
-   }
    let asked = format!(
       "Sunbird {VERSION} could not patch this Discord build:\n\n{failed}\n\nDiscord most likely \
        updated before Sunbird did. Check for a Sunbird update and install it now?"
@@ -235,6 +223,8 @@ const LAUNCHER: &str = "sunbird-windows-aarch64.exe";
 const LAUNCHER: &str = "sunbird-linux.sh";
 #[cfg(target_os = "macos")]
 const LAUNCHER: &str = "sunbird-macos.sh";
+#[cfg(unix)]
+const UPSTREAM: &str = "https://assets.sunbird.tools";
 
 #[cfg(windows)]
 fn replace_launcher(_home: &Path, launcher: &Path, expected: u32) -> Result<bool, String> {
@@ -295,7 +285,8 @@ fn replace_launcher(home: &Path, launcher: &Path, expected: u32) -> Result<bool,
       .stdin(Stdio::null())
       .stdout(Stdio::null())
       .stderr(Stdio::null());
-   if let Some(site) = script_value(&text, "site") {
+   // a launcher from upstream's installer moves over to this fork's site
+   if let Some(site) = script_value(&text, "site").filter(|site| site != UPSTREAM) {
       command.env("SUNBIRD_SITE", site);
    }
    let status = command.status();

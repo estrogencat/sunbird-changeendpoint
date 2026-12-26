@@ -1,0 +1,56 @@
+{
+  "desktop": {
+    "linux": "2.0.101652",
+    "windows": "2.0.101652"
+  },
+  "distros": {
+    "windows-x86_64": {
+      "version": "2.0.101652",
+      "url": "https://stable.dl2.discordapp.net/distro/phoenix/stable/win/x64/2.0.101652/full.distro",
+      "sha256": "37705f6d8f3443f8824a8a745a30a50ba896f7043ea3eb25be118a285b93f328",
+      "size": 219673938
+    },
+    "linux-x86_64": {
+      "version": "2.0.101652",
+      "url": "https://stable.dl2.discordapp.net/distro/phoenix/stable/linux/x64/2.0.101652/full.distro",
+      "sha256": "517779a5488151314e0a28b02376509be896c05ecbfe235fd062693bf91a64dd",
+      "size": 327182545
+    }
+  },
+  "android": {
+    "versionCode": 359211,
+    "versionName": "359.11 - Alpha",
+    "verifiedWith": "v0.8.0",
+    "url": "https://tracker.vendetta.rocks/tracker/download/359211/",
+    "splits": {
+      "base": {
+        "sha256": "bcc6fcc04e9f772469ddd308a54eb54516b0ab7deccbd4ed6ada985786667f52",
+        "size": 71837590
+      },
+      "config.arm64_v8a": {
+        "sha256": "287f15e76cf4da8bb58e9949430354da1cf3a3ad37dc64178f7b43df9aa771ec",
+        "size": 145915720
+      },
+      "config.armeabi_v7a": {
+        "sha256": "8cc612c03ec7924e49774815dbd8a4c1d2614b63b5285b58281626eff978add7",
+        "size": 108269474
+      },
+      "config.x86_64": {
+        "sha256": "8725bdfaa0a0a0c55a580e713694d63cadd978a769da99c4bd7331e49fff8bad",
+        "size": 178429633
+      },
+      "config.hdpi": {
+        "sha256": "7b85b3fde3b57081c2d8bf003ef5251973a1b79857b9d3d9292bc3eabed17f3e",
+        "size": 3906029
+      },
+      "config.xxhdpi": {
+        "sha256": "736316ab40a2afdd4a9733be1cce129a40514404147aeb3be25d6063c54f2e2a",
+        "size": 5557896
+      },
+      "config.en": {
+        "sha256": "0986bcae659d130742fc8f2eb15ce536167ef286e51d940fb1f599351cacd40f",
+        "size": 45465
+      }
+    }
+  }
+}

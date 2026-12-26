@@ -998,7 +998,11 @@ fn check(
                locate::mobile::dave_downgrade_allow(image).map(|check| format!("{check:#x}"))
             });
          },
-         Machine::Arm => {},
+         Machine::Arm => {
+            checks.report("voice without DAVE", || {
+               locate::mobile::dave_downgrade_allow_arm32(image).map(|check| format!("{check:#x}"))
+            });
+         },
       }
       if family == Family::Desktop && !macho && image.pdata.is_none() {
          checks.report("wayland frame", || {

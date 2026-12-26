@@ -1,6 +1,6 @@
 name: publish fork loaders
-# Builds the Windows and Linux loaders apart from the plugins, which take a
-# minute where these take far longer, and adds them to the same release.
+# Builds the loaders and the Windows launcher apart from the plugins, puts them
+# on the same release and deploys the site Sunbird updates from.
 on:
   push:
     branches: [main]
@@ -11,7 +11,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - .cargo/**
-      - scripts/fork-release-notes.sh
+      - scripts/fork-release.sh
       - .github/workflows/fork-loaders.yml
   workflow_dispatch:
 
@@ -31,12 +31,17 @@ jobs:
         include:
           - os: windows-latest
             toolchain: stable-x86_64-pc-windows-msvc
+            packages: -p phoenix-loader -p phoenix-inject
+            # the same code gives the same launcher, which then isn't
+            # downloaded again with every loader.
+            flags: -C target-feature=+crt-static -C link-arg=/Brepro
             built: target/release/phoenix.dll
             asset: phoenix-windows-x86_64.dll
           # 22.04 links against an older glibc, so the loader loads wherever
           # Discord runs.
           - os: ubuntu-22.04
             toolchain: stable
+            packages: -p phoenix-loader
             built: target/release/libphoenix.so
             asset: libphoenix-linux-x86_64.so
     runs-on: ${{ matrix.os }}
@@ -54,21 +59,68 @@ jobs:
       # git's bash puts its own link.exe ahead of the MSVC linker, so cargo
       # runs from pwsh.
       - env:
-          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+          RUSTFLAGS: ${{ matrix.flags }}
         shell: pwsh
-        run: cargo +${{ matrix.toolchain }} build --locked --release -p phoenix-loader
+        run: cargo +${{ matrix.toolchain }} build --locked --release ${{ matrix.packages }}
       - shell: bash
         run: |
           mkdir -p out
           cp "${{ matrix.built }}" "out/${{ matrix.asset }}"
+          if [ -f target/release/phoenix-inject.exe ]; then
+            cp target/release/phoenix-inject.exe out/sunbird-windows-x86_64.exe
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}
-          path: out/${{ matrix.asset }}
+          path: out
+          if-no-files-found: error
+
+  # Phones swap the loader inside their installed app for one of these.
+  android:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+            asset: libphoenix-android-arm64.so
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+            asset: libphoenix-android-armv7.so
+    runs-on: ubuntu-latest
+    env:
+      API: 28
+      NDK: 28.2.13676358
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-loader-${{ matrix.target }}
+      - name: install the NDK and cargo-ndk
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null
+          cargo +stable install cargo-ndk --locked --version 4.1.2
+      # the same command as scripts/site.nu.
+      - name: build
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK" ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK"
+          sysroot="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          env "BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.target }}=--target=${{ matrix.target }}$API --sysroot=$sysroot" \
+            cargo +stable ndk -t ${{ matrix.abi }} -P "$API" --link-builtins build --locked --release -p phoenix-loader
+          mkdir -p out
+          cp "target/${{ matrix.target }}/release/libphoenix.so" "out/${{ matrix.asset }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.asset }}
+          path: out
           if-no-files-found: error
 
   publish:
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -88,15 +140,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: |
-          assets=(out/phoenix-windows-x86_64.dll out/libphoenix-linux-x86_64.so)
-          notes="$RUNNER_TEMP/notes.md"
-          if gh release view latest >/dev/null; then
-            gh release upload latest "${assets[@]}" --clobber
-          else
-            # keep the launcher's latest stable release separate from this tag.
-            gh release create latest "${assets[@]}" --target "$GITHUB_SHA" \
-              --title "Sunbird plugins and loaders" --notes "" --latest=false
-          fi
-          bash scripts/fork-release-notes.sh "$notes"
-          gh release edit latest --title "Sunbird plugins and loaders" --notes-file "$notes"
+        run: bash scripts/fork-release.sh out/*
+
+  site:
+    needs: publish
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/fork-site.yml

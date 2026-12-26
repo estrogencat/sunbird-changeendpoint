@@ -1,21 +1,22 @@
 name: publish fork plugins
+# Builds every plugin Sunbird's own catalog lists, and the ones this fork's
+# plugin repository offers.
 on:
   push:
     branches: [main]
     paths:
-      - plugins/account-switcher-pings/**
-      - plugins/lift-account-limit/**
-      - plugins/spacebar/**
-      - web/tools/bundle-plugins.ts
-      - web/tools/fork-index.ts
-      - scripts/fork-release-notes.sh
+      - plugins/**
+      - wit/**
+      - crates/plugin-pack/**
+      - crates/sdk/**
+      - crates/sdk-macros/**
+      - web/tools/**
+      - scripts/fork-release.sh
       - .github/workflows/fork-plugins.yml
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pages: write
-  id-token: write
+  contents: read
 
 concurrency:
   group: fork-plugins-latest
@@ -25,6 +26,11 @@ jobs:
   publish:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    outputs:
+      loaders: ${{ steps.loaders.outputs.building }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,10 +39,27 @@ jobs:
         with:
           node-version: 24
           package-manager-cache: false
-      - name: build and check plugin bundles
+      # plugins/ pins its own toolchain.
+      - run: |
+          rustup toolchain install stable --profile minimal
+          cd plugins && rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-plugins
+          workspaces: |
+            .
+            plugins
+      - name: build and check the plugins
         run: |
-          npm install --prefix "$RUNNER_TEMP/tools" --no-save --no-audit --no-fund esbuild@0.28.2
+          npm install --prefix "$RUNNER_TEMP/tools" --no-save --no-audit --no-fund esbuild@0.28.2 binaryen@134.0.0
           export ESBUILD="$RUNNER_TEMP/tools/node_modules/.bin/esbuild"
+          export WASM_OPT="$RUNNER_TEMP/tools/node_modules/.bin/wasm-opt"
+          crates=(plugins/*/Cargo.toml)
+          mkdir -p packed dist
+          cargo +stable run --quiet --release --locked -p plugin-pack -- \
+            "${crates[@]%/Cargo.toml}" --out packed > manifests.jsonl
+          mv manifests.jsonl packed/
+          tar czf dist/plugins.tar.gz -C packed .
           plugins=(account-switcher-pings lift-account-limit spacebar)
           node web/tools/bundle-plugins.ts --out dist "${plugins[@]}"
           for name in "${plugins[@]}"; do
@@ -44,32 +67,28 @@ jobs:
             grep -q '^// @version ' "dist/$name.js"
           done
           node web/tools/fork-index.ts dist "${plugins[@]}"
+          rm dist/index.json
       - name: refresh the latest release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+        run: bash scripts/fork-release.sh dist/*
+      # New plugins can need the loader built from the same push, so the site
+      # then waits for that workflow, which deploys it.
+      - id: loaders
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          assets=(dist/account-switcher-pings.js dist/lift-account-limit.js dist/spacebar.js dist/external.json)
-          notes="$RUNNER_TEMP/notes.md"
-          if gh release view latest >/dev/null; then
-            gh release upload latest "${assets[@]}" --clobber
-          else
-            # keep the launcher's latest stable release separate from this tag.
-            gh release create latest "${assets[@]}" --target "$GITHUB_SHA" \
-              --title "Sunbird plugins and loaders" --notes "" --latest=false
-          fi
-          bash scripts/fork-release-notes.sh "$notes"
-          gh release edit latest --title "Sunbird plugins and loaders" --notes-file "$notes"
-      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
-        with:
-          path: dist
+          building=$(gh run list --workflow fork-loaders.yml --commit "$GITHUB_SHA" --json status \
+            --jq 'any(.[]; .status != "completed")')
+          echo "building=$building" >> "$GITHUB_OUTPUT"
 
-  pages:
+  site:
     needs: publish
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
-    steps:
-      - id: deploy
-        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+    if: needs.publish.outputs.loaders != 'true'
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/fork-site.yml

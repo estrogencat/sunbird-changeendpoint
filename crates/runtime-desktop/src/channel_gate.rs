@@ -45,7 +45,7 @@ const PROMPTED: &str = "discord-prerelease.prompted";
 /// In Sunbird's home, the last prerelease pin a start warned was older than
 /// the installed Discord.
 const WARNED: &str = "discord-prerelease.warned";
-const INSTALL_DISCORD: &str = "curl -fsSL https://assets.sunbird.tools/plugins/install-discord.sh \
+const INSTALL_DISCORD: &str = "curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/install-discord.sh \
                                | sh -s -- --channel prerelease";
 /// Discord's warning yellow.
 const WARNING: u32 = 0xFFF0_B232;

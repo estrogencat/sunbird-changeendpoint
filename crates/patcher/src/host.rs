@@ -95,10 +95,12 @@ pub fn patch(path: &str, data: &mut [u8], needed: Option<&str>) -> Result<Patche
       let access_at = file
          .file_offset(access)
          .ok_or_else(|| Error::Host(format!("{path}: access evaluator has no file backing")))?;
-      let dave_at = (file.machine == Machine::Aarch64)
-         .then(|| locate::mobile::dave_downgrade_allow(&file.image).ok())
-         .flatten()
-         .and_then(|check| file.file_offset(check));
+      let dave = match file.machine {
+         Machine::Aarch64 => locate::mobile::dave_downgrade_allow(&file.image).ok(),
+         Machine::Arm => locate::mobile::dave_downgrade_allow_arm32(&file.image).ok(),
+         Machine::X86_64 => None,
+      };
+      let dave_at = dave.and_then(|check| file.file_offset(check));
       (file.machine, name, access, access_at, dave_at)
    };
 
@@ -114,7 +116,12 @@ pub fn patch(path: &str, data: &mut [u8], needed: Option<&str>) -> Result<Patche
    };
    data[access_at..access_at + return_true.len()].copy_from_slice(return_true);
    if let Some(at) = dave_at {
-      data[at..at + NOP.len()].copy_from_slice(&NOP);
+      if machine == Machine::Arm {
+         // the branch goes a few instructions ahead, so only its condition goes
+         data[at + 1] = 0xE0;
+      } else {
+         data[at..at + NOP.len()].copy_from_slice(&NOP);
+      }
    }
    Ok(Patched {
       machine,

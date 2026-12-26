@@ -3,11 +3,11 @@
 # loader into Discord, and a desktop entry for it. Discord's own files stay
 # untouched apart from its desktop entry, so its updates never undo Sunbird.
 #
-#   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
-#   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- /path/to/Discord.AppImage
-#   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- --no-runtime
-#   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- --uninstall
-#   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- --channel prerelease
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/sunbird-linux.sh | sh
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/sunbird-linux.sh | sh -s -- /path/to/Discord.AppImage
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/sunbird-linux.sh | sh -s -- --no-runtime
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/sunbird-linux.sh | sh -s -- --uninstall
+#   curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/sunbird-linux.sh | sh -s -- --channel prerelease
 #
 # The launcher runs a newer copy of this with --launcher-only, which rewrites
 # the launcher and the desktop entries and keeps the loader it has.
@@ -20,7 +20,7 @@
 # SUNBIRD_SITE points it at a local server for testing.
 set -eu
 
-site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
+site=${SUNBIRD_SITE:-https://estrogencat.github.io/sunbird-changeendpoint}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/sunbird
 terminal_entry=$HOME/.local/bin/sunbird

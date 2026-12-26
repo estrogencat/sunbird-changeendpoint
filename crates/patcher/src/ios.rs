@@ -431,7 +431,14 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
 /// A piece of code, where it goes in the file and what it is for.
 type Write = (&'static str, usize, Vec<u8>);
 
+/// 32-bit phones only carry the patcher to update their own app.
+#[cfg(target_arch = "arm")]
+const fn theme_detour(_: &MachOFile<'_>, _: &Index<'_>, _: &[u8]) -> Option<[Write; 2]> {
+   None
+}
+
 /// The detour the runtime unlocks color themes through, see [`ios::detour`].
+#[cfg(not(target_arch = "arm"))]
 fn theme_detour(file: &MachOFile<'_>, ix: &Index<'_>, data: &[u8]) -> Option<[Write; 2]> {
    const WHAT: &str = "color theme perk";
    let perk = locate::stream::theme_perk(ix).ok()?;

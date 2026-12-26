@@ -40,6 +40,17 @@ pub fn dave_downgrade_allow(image: &Image<'_>) -> Found<usize> {
    one("DAVE version check", &checks)
 }
 
+/// The same check in the 32-bit Android library. Its `bne` lets every version
+/// but 0 through, so as a `b` it accepts any.
+pub fn dave_downgrade_allow_arm32(image: &Image<'_>) -> Found<usize> {
+   /// `lsls r, <version>, #16; bne; mov; mov; lsls r, r, #24; bne;
+   /// ldrb.w r, [<call>, ..]; lsls r, r, #31; beq; movs r, #0xff; strb r, [<out>]`.
+   const CHECK: Pattern = Pattern::new(
+      "?? 04 ?? D1 ?? 46 ?? 46 ?? 06 ?? D1 ?? F8 ?? ?? ?? 07 ?? D0 FF ?? ?? 70",
+   );
+   Ok(one("DAVE version check", &image.scan(CHECK))? + 2)
+}
+
 /// The access gate's two evaluators, which open it when both return
 /// `Some(true)`. They share a body: compare the gate state with 2, read a
 /// flag byte off the first argument, and return 2 (`None`) early.

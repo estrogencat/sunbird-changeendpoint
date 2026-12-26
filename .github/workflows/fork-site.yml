@@ -1,0 +1,64 @@
+name: publish fork site
+# Deploys the site this fork's Sunbird updates from. It builds nothing: it
+# takes the loaders and plugins the other two workflows put on the `latest`
+# release (scripts/fork-site.sh), so any run publishes the current state.
+on:
+  push:
+    branches: [main]
+    paths:
+      - web/fork-discord.json
+      - web/tools/**
+      - scripts/fork-site.sh
+      - scripts/install-discord.sh
+      - scripts/sunbird-linux.sh
+      - .github/workflows/fork-site.yml
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  site:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    concurrency:
+      group: fork-site
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: put the site together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          npm install --prefix "$RUNNER_TEMP/tools" --no-save --no-audit --no-fund esbuild@0.28.2
+          export ESBUILD="$RUNNER_TEMP/tools/node_modules/.bin/esbuild"
+          gh release download latest --dir "$RUNNER_TEMP/assets"
+          bash scripts/fork-site.sh "$RUNNER_TEMP/assets" dist
+      # The Windows launcher reads it from here when the site can't be reached.
+      - if: hashFiles('dist/version.json') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload latest dist/version.json --clobber
+      - if: hashFiles('dist/version.json') != ''
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: dist
+      - id: deploy
+        if: hashFiles('dist/version.json') != ''
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

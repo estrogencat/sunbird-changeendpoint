@@ -222,7 +222,19 @@ fn load_from_disk() -> LauncherConfig {
 /// Changes the config [`load`] returns from now on, without saving it.
 pub fn update(change: impl FnOnce(&mut LauncherConfig)) {
    let mut current = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
-   change(current.get_or_insert_with(load_from_disk));
+   let config = current.get_or_insert_with(load_from_disk);
+   let before = config.auto_update;
+   change(config);
+   let turned_on = config.auto_update && !before;
+   drop(current);
+   // an older launcher would bring upstream's Sunbird on the next start, so it
+   // is replaced right away
+   if turned_on {
+      std::thread::spawn(|| {
+         phoenix_runtime::update::check_and_notify();
+         crate::recovery::refresh_launcher();
+      });
+   }
 }
 
 /// Writes the current config and updates the OS login entry to match it.
