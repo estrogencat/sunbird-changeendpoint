@@ -5,6 +5,9 @@
 //! are pointed at the server they are on as the notification goes by: from the
 //! guest through `Push.show` ([`shows`]), or out of `PushContent.nativeCall`
 //! ([`content`]) while no guest runs.
+//!
+//! Phoenix files these messages under "Other" there, which makes no sound, so
+//! they are moved to where Discord's own go ([`file_under`]).
 
 use std::{
    collections::HashMap,
@@ -41,6 +44,7 @@ use crate::{
    },
    host::{
       self,
+      Field,
       Method,
    },
    install::application,
@@ -82,6 +86,7 @@ pub fn hand(fields: &[(&'static str, String)], sent: u64) -> Result<(), String> 
       }
    });
    own_pictures(fields);
+   note_channel(fields);
    framed(|env| {
       // SAFETY: `env` is this thread's in a local frame, and each call gets the
       // arguments its signature names.
@@ -146,6 +151,81 @@ fn own_pictures(fields: &[(&'static str, String)]) {
    drop(held);
 }
 
+/// The channels messages were handed over from, and whether each is a private
+/// one.
+static CHANNELS: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+/// What the name of a message's notification starts with, before its channel.
+const MESSAGE: &str = "MESSAGE_CREATE";
+/// The category of everything that has none.
+const OTHER: &str = "default";
+/// What both categories have: a sound, and a banner at the top.
+const HIGH_IMPORTANCE: i32 = 4;
+/// The channel types of private messages, alone and in a group.
+const PRIVATE: [&str; 2] = ["1", "3"];
+
+fn note_channel(fields: &[(&'static str, String)]) {
+   let of = |name: &str| fields.iter().find(|(key, _)| *key == name).map(|(_, value)| value.as_str());
+   if of("type") != Some(MESSAGE) {
+      return;
+   }
+   if let Some(channel) = of("channel_id").and_then(|id| id.parse().ok()) {
+      CHANNELS
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .get_or_insert_default()
+         .insert(channel, of("channel_type").is_some_and(|kind| PRIVATE.contains(&kind)));
+   }
+}
+
+/// Discord's own category for the notification named `tag`, when it is one of
+/// the messages handed over here.
+fn category(tag: &str) -> Option<&'static str> {
+   let channel = tag.strip_prefix(MESSAGE)?.parse::<u64>().ok()?;
+   let private = *CHANNELS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .as_ref()?
+      .get(&channel)?;
+   Some(if private { "directMessages" } else { "messages" })
+}
+
+/// Files the notification in `value` under its [`category`], when it has none.
+/// Says how many it filed.
+fn file_under(value: &mut Value) -> usize {
+   let keys = host::table().map(|host| {
+      [Field::Tag, Field::OsChannel, Field::OsChannelId, Field::Importance].map(|field| host.key(field))
+   });
+   let Some([Some(tag), name, Some(place), importance]) = keys else {
+      return 0;
+   };
+   let wanted = value.field(tag).and_then(Value::as_str).and_then(category);
+   match value {
+      Value::Obj(fields) => {
+         let Some(wanted) = wanted else {
+            return fields.iter_mut().map(|(_, value)| file_under(value)).sum();
+         };
+         let mut filed = 0;
+         for (key, value) in fields {
+            match value {
+               Value::Str(held) if *key == place || Some(*key) == name => {
+                  if held.is_empty() || held == OTHER {
+                     wanted.clone_into(held);
+                     filed = 1;
+                  }
+               },
+               // what Android before 8 goes by, which has no categories
+               Value::I32(held) if Some(*key) == importance => *held = (*held).max(HIGH_IMPORTANCE),
+               _ => {},
+            }
+         }
+         filed
+      },
+      Value::Arr(items) => items.iter_mut().map(file_under).sum(),
+      Value::Map(fields) => fields.iter_mut().map(|(_, value)| file_under(value)).sum(),
+      _ => 0,
+   }
+}
+
 /// Puts [`content`] in the place of Phoenix's own function.
 fn stand_in() -> Result<(), String> {
    let symbol = jvm::library_symbol(HOST_LIBRARY, CONTENT_CALL);
@@ -191,24 +271,24 @@ unsafe extern "system" fn content(
          return answer;
       }
       let bytes = jvm::read_bytes(env, answer, None);
-      let moved = std::panic::catch_unwind(|| on_servers(&bytes)).unwrap_or(None);
+      let moved = std::panic::catch_unwind(|| fixed(&bytes)).unwrap_or(None);
       moved
          .and_then(|moved| jvm::new_bytes(env, &moved))
          .map_or(answer, |(moved, _)| moved)
    }
 }
 
-/// `answer` with the pictures of other servers at their own addresses, or
-/// `None` when it has none.
-fn on_servers(answer: &[u8]) -> Option<Vec<u8>> {
-   memchr::memmem::find(answer, DISCORD_CDN.as_bytes())?;
+/// `answer` with the pictures of other servers at their own addresses and in
+/// its own category, or `None` when it needs neither.
+fn fixed(answer: &[u8]) -> Option<Vec<u8>> {
+   [DISCORD_CDN, MESSAGE].iter().find_map(|text| memchr::memmem::find(answer, text.as_bytes()))?;
    // A zero for an answer that worked, then its record and body.
    let (0, record) = answer.split_first().map(|(first, rest)| (*first, rest))? else {
       return None;
    };
    let mut reader = Reader::new(record);
    let mut fields = reader.value().ok()?;
-   if relocate(&mut fields) == 0 {
+   if relocate(&mut fields) + file_under(&mut fields) == 0 {
       return None;
    }
    let mut out = vec![0];
@@ -224,12 +304,12 @@ pub fn wants(head: &[u8]) -> bool {
       .is_some_and(|(target, show)| target == show)
 }
 
-/// Fixes the pictures of a notification the guest shows.
+/// Fixes the pictures and the category of a notification the guest shows.
 pub fn shows(frame: &[u8]) -> Action {
    let Ok(mut call) = HostCall::decode(frame) else {
       return Action::Pass;
    };
-   if relocate(&mut call.args) == 0 {
+   if relocate(&mut call.args) + file_under(&mut call.args) == 0 {
       return Action::Pass;
    }
    Action::Replace(call.encode())

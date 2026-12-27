@@ -164,10 +164,14 @@ pub enum Field {
    Secure,
    Reason,
    File,
+   Tag,
+   OsChannel,
+   OsChannelId,
+   Importance,
 }
 
 impl Field {
-   pub const ALL: [Self; 34] = [
+   pub const ALL: [Self; 38] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -202,6 +206,10 @@ impl Field {
       Self::Secure,
       Self::Reason,
       Self::File,
+      Self::Tag,
+      Self::OsChannel,
+      Self::OsChannelId,
+      Self::Importance,
    ];
 
    #[must_use]
@@ -241,6 +249,10 @@ impl Field {
          Self::Secure => "secure",
          Self::Reason => "reason",
          Self::File => "file",
+         Self::Tag => "tag",
+         Self::OsChannel => "os_channel",
+         Self::OsChannelId => "os_channel_id",
+         Self::Importance => "importance",
       }
    }
 }
