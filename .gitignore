@@ -74,14 +74,6 @@
 !vendor/dimpl/src/**/*.rs
 !vendor/dimpl/src/**/*.bin
 !vendor/dimpl/src/**/*.der
-!vendor/str0m/
-!vendor/str0m/Cargo.toml
-!vendor/str0m/LICENSE-*.txt
-!vendor/str0m/README.md
-!vendor/str0m/src/
-!vendor/str0m/src/**/
-!vendor/str0m/src/**/*.rs
-!vendor/str0m/src/**/LICENSE-*.txt
 
 !docs/
 !docs/phoenix-*.json

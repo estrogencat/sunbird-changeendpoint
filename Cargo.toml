@@ -30,8 +30,9 @@ resolver = "3"
 # medooze voice servers only offer RSA certificates, which upstream dimpl can't verify.
 [patch.crates-io]
 dimpl = { path = "vendor/dimpl" }
-# 0.26.0 drops video that was sent again more than 100 packets late. has the fix (#1178) from after it.
-str0m = { path = "vendor/str0m" }
+# 0.26.0 drops video that was sent again more than 100 packets late. this fork is that with the fix (#1178) from after it.
+str0m       = { git = "https://github.com/estrogencat/str0m", rev = "8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a" }
+str0m-proto = { git = "https://github.com/estrogencat/str0m", rev = "8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a" }
 
 [workspace.package]
 edition = "2024"

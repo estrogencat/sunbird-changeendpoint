@@ -1480,8 +1480,7 @@ dependencies = [
 [[package]]
 name = "is"
 version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04258fe9dc0a6452010c36db2fd2bb63ab98554aaaac46bd9daa3696ccbfbc00"
+source = "git+https://github.com/estrogencat/str0m?rev=8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a#8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a"
 dependencies = [
  "crc",
  "serde",
@@ -2893,6 +2892,7 @@ dependencies = [
 [[package]]
 name = "str0m"
 version = "0.26.0"
+source = "git+https://github.com/estrogencat/str0m?rev=8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a#8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a"
 dependencies = [
  "arrayvec",
  "base64ct",
@@ -2911,8 +2911,7 @@ dependencies = [
 [[package]]
 name = "str0m-proto"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e6a9a46a0f013add7a1d0d53d9bc92c85c1ac95243140fe0d073fb6e57c99b63"
+source = "git+https://github.com/estrogencat/str0m?rev=8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a#8b6d0a20158ffa9f8b7413f2d5dbee1080babc9a"
 dependencies = [
  "base64ct",
  "dimpl",
