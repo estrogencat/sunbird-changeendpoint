@@ -12,7 +12,7 @@ use aes_gcm::{
    aead::{AeadInPlace, OsRng, rand_core::RngCore},
 };
 
-use super::feedback::Feedback;
+use super::feedback::{Feedback, extend};
 
 pub const MODE: &str = "aead_aes256_gcm_rtpsize";
 /// The payload type Phoenix plays Opus from.
@@ -32,6 +32,8 @@ const DISCOVERY_LEN: usize = 74;
 const KEEPALIVE: [u8; 4] = [0x13, 0x37, 0xCA, 0xFE];
 const KEEPALIVE_LEN: usize = 8;
 const MAX_ECHOES: usize = 8;
+/// How many of Phoenix's streams are kept count of.
+const MAX_SENT: usize = 16;
 const TAG_LEN: usize = 16;
 const NONCE_TAIL: usize = 4;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
@@ -47,6 +49,15 @@ pub enum Taken {
    Keyframes(Vec<u32>),
 }
 
+/// How much Phoenix sent on one SSRC.
+struct Sent {
+   ssrc:    u32,
+   highest: u64,
+   /// The highest one at the last report.
+   told:    u64,
+   lost:    f64,
+}
+
 pub struct Phoenix {
    udp:          UdpSocket,
    addr:         Option<SocketAddr>,
@@ -56,6 +67,9 @@ pub struct Phoenix {
    fir_seq:      u8,
    pub feedback: Feedback,
    echoes:       Vec<(Instant, Vec<u8>, SocketAddr)>,
+   sent:         Vec<Sent>,
+   /// The SSRC of Phoenix's audio, once it sent some.
+   pub audio:    u32,
 }
 
 impl Phoenix {
@@ -71,6 +85,8 @@ impl Phoenix {
          fir_seq: 0,
          feedback: Feedback::new(Instant::now()),
          echoes: Vec::new(),
+         sent: Vec::new(),
+         audio: 0,
       }
    }
 
@@ -124,6 +140,7 @@ impl Phoenix {
       if let Some(seq) = opened.transport_seq {
          self.feedback.record(seq, packet.len(), Instant::now());
       }
+      self.count(packet);
       if opened.payload.is_empty() { Taken::Nothing } else { Taken::Media(kind, opened) }
    }
 
@@ -145,6 +162,54 @@ impl Phoenix {
    fn send_rtcp(&mut self, packet: &[u8]) {
       let (header, body) = packet.split_at(RTCP_HEADER);
       self.send(header, body);
+   }
+
+   fn count(&mut self, packet: &[u8]) {
+      let seq = u16::from_be_bytes([packet[2], packet[3]]);
+      let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
+      if packet[1] & 0x7F == PHOENIX_OPUS {
+         self.audio = ssrc;
+      }
+      if let Some(sent) = self.sent.iter_mut().find(|sent| sent.ssrc == ssrc) {
+         sent.highest = sent.highest.max(extend(Some(sent.highest), seq));
+      } else if self.sent.len() < MAX_SENT {
+         let highest = extend(None, seq);
+         self.sent.push(Sent {
+            ssrc,
+            highest,
+            told: highest - 1,
+            lost: 0.0,
+         });
+      }
+   }
+
+   /// Tells Phoenix which part of what it sent on each SSRC got lost on the
+   /// way to the server.
+   pub fn report(&mut self, sender: u32, lost: &[(u32, f32)]) {
+      let mut blocks = Vec::new();
+      for &(ssrc, part) in lost {
+         if let Some(sent) = self.sent.iter_mut().find(|sent| sent.ssrc == ssrc && sent.highest > sent.told) {
+            blocks.extend(sent.block(part));
+         }
+      }
+      if !blocks.is_empty() && self.is_there() {
+         self.send_rtcp(&receiver_report(sender, &blocks));
+      }
+   }
+
+   /// Has Phoenix count a packet that couldn't be decrypted. It only sees what
+   /// gets through to it otherwise.
+   pub fn count_broken(&self, ssrc: u32) {
+      let mut packet = [0u8; 12 + TAG_LEN + NONCE_TAIL + 4];
+      packet[..12].copy_from_slice(&audio_header(ssrc));
+      if let Some(to) = self.addr {
+         let _ = self.udp.send_to(&packet, to);
+      }
+   }
+
+   /// Has Phoenix count a packet from an SSRC that nobody announced.
+   pub fn count_stray(&mut self, ssrc: u32) {
+      self.send(&audio_header(ssrc), &[0xF8, 0xFF, 0xFE]);
    }
 
    /// Asks Phoenix for a keyframe of its own video.
@@ -171,6 +236,41 @@ impl Phoenix {
          let _ = self.udp.send_to(&packet, to);
       }
    }
+}
+
+impl Sent {
+   /// A report block saying that this `part` got lost since the last one.
+   fn block(&mut self, part: f32) -> [u8; 24] {
+      let part = part.clamp(0.0, 1.0);
+      let since = u32::try_from(self.highest - self.told).unwrap_or(u32::MAX);
+      self.lost = f64::from(since).mul_add(f64::from(part), self.lost);
+      self.told = self.highest;
+      let mut block = [0u8; 24];
+      block[..4].copy_from_slice(&self.ssrc.to_be_bytes());
+      // both are far below what their fields hold
+      #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "in range")]
+      let (part, total) = ((part * 255.0) as u8, self.lost.min(8_388_607.0) as u32);
+      block[4..8].copy_from_slice(&total.to_be_bytes());
+      block[4] = part;
+      // counted from 1 << 16, so that is no cycle yet
+      block[8..12].copy_from_slice(&(self.highest - (1 << 16)).to_be_bytes()[4..]);
+      block
+   }
+}
+
+fn receiver_report(sender: u32, blocks: &[u8]) -> Vec<u8> {
+   let count = u8::try_from(blocks.len() / 24).unwrap_or(0);
+   let mut packet = vec![0x80 | count, 201, 0, 1 + count * 6];
+   packet.extend(sender.to_be_bytes());
+   packet.extend(blocks);
+   packet
+}
+
+fn audio_header(ssrc: u32) -> [u8; 12] {
+   let mut header = [0u8; 12];
+   header[..2].copy_from_slice(&[0x80, PHOENIX_OPUS]);
+   header[8..].copy_from_slice(&ssrc.to_be_bytes());
+   header
 }
 
 fn header_len(packet: &[u8]) -> usize {
@@ -353,6 +453,28 @@ mod tests {
       extended.extend([0xBE, 0xDE, 0, 1]);
       let sealed = seal(&cipher, &extended, b"\x51\x02\x28\0h264", 12).expect("seal");
       assert_eq!(open(&cipher, &sealed), Some(opened(b"h264", Some(0x0228))));
+   }
+
+   #[test]
+   fn reports_what_got_lost() {
+      let mut phoenix = Phoenix::new(Phoenix::socket().expect("socket"));
+      let packet = |seq: u16| {
+         let mut packet = audio_header(7);
+         packet[2..4].copy_from_slice(&seq.to_be_bytes());
+         packet
+      };
+      phoenix.count(&packet(65_500));
+      for seq in 0..99 {
+         phoenix.count(&packet(65_501u16.wrapping_add(seq)));
+      }
+      let block = phoenix.sent[0].block(0.1);
+      assert_eq!(block[..8], [0, 0, 0, 7, 25, 0, 0, 10]);
+      assert_eq!(block[8..12], [0, 1, 0, 63]);
+      phoenix.count(&packet(74));
+      assert_eq!(phoenix.sent[0].block(0.0)[4..8], [0, 0, 0, 10]);
+      let report = receiver_report(1, &block);
+      assert_eq!(report[..8], [0x81, 201, 0, 7, 0, 0, 0, 1]);
+      assert_eq!(report.len(), 32);
    }
 
    #[test]

@@ -145,7 +145,7 @@ impl Feedback {
 }
 
 /// `seq` widened past 16 bits, next to the highest one seen.
-fn extend(max: Option<u64>, seq: u16) -> u64 {
+pub fn extend(max: Option<u64>, seq: u16) -> u64 {
    let Some(max) = max else {
       return u64::from(seq) + (1 << 16);
    };

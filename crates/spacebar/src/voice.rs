@@ -85,6 +85,9 @@ const MOST_RESENT: f32 = 0.5;
 /// Space for packets that come at once, as Phoenix gives its own sockets. The
 /// usual on Windows only holds about 50.
 const SOCKET_SPACE: usize = 1 << 20;
+/// Whether Phoenix hears what goes wrong on the way to the server, for its debug
+/// panel. Phones have none, and it wasn't tried there.
+const HAS_PANEL: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
 /// Speakers are learned from their packets, so a flood can't grow this
 /// without end.
 const MAX_SPEAKERS: usize = 256;
@@ -501,6 +504,15 @@ struct Person {
    stale: u32,
 }
 
+/// The server's packet that is being taken in.
+#[derive(Clone, Copy, Default)]
+struct AtHand {
+   /// Whether it was sent again.
+   resent:  bool,
+   /// Whether something came out of it.
+   arrived: bool,
+}
+
 struct Media {
    shared: Arc<Shared>,
    phoenix: Phoenix,
@@ -512,6 +524,11 @@ struct Media {
    sent: u64,
    published: bool,
    speakers: HashSet<u32>,
+   /// The highest sequence number from each of them.
+   newest: HashMap<u32, u16>,
+   /// The next sequence number for packets that each video had sent again.
+   resends: HashMap<u32, u16>,
+   at_hand: AtHand,
    people: HashMap<String, Person>,
    /// Streams named before the call connected. Phoenix ignores those, and the
    /// server names each only once.
@@ -530,7 +547,7 @@ struct Media {
    room: Room,
    /// The part of what we sent that the transport-wide reports say never
    /// arrived.
-   missing: f32,
+   missing: Option<f32>,
    /// Checks in a row that both reports called lossy.
    lossy: u8,
    /// The last room logged, in kbps.
@@ -555,6 +572,9 @@ impl Media {
          sent: 0,
          published: false,
          speakers: HashSet::new(),
+         newest: HashMap::new(),
+         resends: HashMap::new(),
+         at_hand: AtHand::default(),
          people: HashMap::new(),
          early: Vec::new(),
          outgoing: None,
@@ -564,7 +584,7 @@ impl Media {
          video_flows: false,
          video_told: None,
          room: Room::Unknown,
-         missing: 0.0,
+         missing: None,
          lossy: 0,
          room_noted: 0,
          last_keyframe: None,
@@ -644,11 +664,13 @@ impl Media {
       let mut room = None;
       let mut lost = None;
       let mut missing = None;
+      let mut audio_lost = None;
       {
          let Some(webrtc) = self.webrtc.as_mut() else {
             return;
          };
          let video_mid = webrtc.video.map(|(mid, _)| mid);
+         let audio_mid = webrtc.mid;
          loop {
             match webrtc.rtc.poll_output() {
                Ok(Output::Timeout(at)) => {
@@ -664,7 +686,10 @@ impl Media {
                   keyframe |= Some(request.mid) == video_mid;
                },
                Ok(Output::Event(Event::MediaEgressStats(stats))) if Some(stats.mid) == video_mid => {
-                  lost = Some(stats.loss.unwrap_or(0.0));
+                  lost = Some(stats.loss);
+               },
+               Ok(Output::Event(Event::MediaEgressStats(stats))) if stats.mid == audio_mid => {
+                  audio_lost = stats.loss;
                },
                Ok(Output::Event(Event::PeerStats(stats))) => missing = stats.egress_loss_fraction,
                Ok(Output::Event(Event::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }))) => {
@@ -689,11 +714,13 @@ impl Media {
          }
       }
       for packet in packets {
+         self.at_hand.arrived = true;
          self.play(&packet);
       }
-      if let Some(missing) = missing {
+      if missing.is_some() {
          self.missing = missing;
       }
+      self.tell_losses(audio_lost, lost.flatten());
       match (self.room, room) {
          // the estimate it starts with says nothing.
          (Room::Unknown, Some(FIRST_ROOM)) => {},
@@ -704,7 +731,7 @@ impl Media {
          _ => {},
       }
       if let Some(lost) = lost {
-         self.check_room(lost);
+         self.check_room(lost.unwrap_or(0.0));
       }
       if keyframe {
          self.ask_phoenix_for_keyframe();
@@ -724,6 +751,23 @@ impl Media {
       }
    }
 
+   /// Hands the server's reports about our media on to Phoenix. They claim loss
+   /// at times when everything arrived, so the lower of the two counts.
+   fn tell_losses(&mut self, audio: Option<f32>, video: Option<f32>) {
+      if !HAS_PANEL {
+         return;
+      }
+      let mut lost = Vec::new();
+      for (ssrc, part) in [(self.phoenix.audio, audio), (self.phoenix_video, video)] {
+         if let Some(part) = part.filter(|_| ssrc != 0) {
+            lost.push((ssrc, self.missing.map_or(part, |missing| part.min(missing))));
+         }
+      }
+      if !lost.is_empty() {
+         self.phoenix.report(self.shared.our_ssrc.load(Ordering::Relaxed), &lost);
+      }
+   }
+
    fn set_room(&mut self, room: Room, bitrate: Bitrate) {
       self.room = room;
       let (now, noted) = (bitrate.as_u64() / 1000, self.room_noted);
@@ -736,7 +780,7 @@ impl Media {
 
    /// Without reports from the server, looks for its room by the loss.
    fn check_room(&mut self, lost: f32) {
-      self.lossy = if lost.min(self.missing) >= HIGH_LOSS {
+      self.lossy = if lost.min(self.missing.unwrap_or(0.0)) >= HIGH_LOSS {
          self.lossy.saturating_add(1)
       } else {
          0
@@ -878,9 +922,15 @@ impl Media {
    }
 
    fn server_packet(&mut self, packet: &[u8], source: SocketAddr, destination: SocketAddr) {
-      if let Some(ssrc) = rtp_ssrc(packet).filter(|_| packet[1] & 0x7F == OPUS) {
+      let ssrc = rtp_ssrc(packet);
+      if let Some(ssrc) = ssrc.filter(|_| packet[1] & 0x7F == OPUS) {
          self.learn_speaker(ssrc);
       }
+      let rtx = self.webrtc.as_ref().and_then(|webrtc| webrtc.video).and_then(|(_, codec)| codec.rtx);
+      self.at_hand = AtHand {
+         resent:  ssrc.is_some() && rtx == Some(packet[1] & 0x7F),
+         arrived: false,
+      };
       let now = Instant::now();
       self.mutate(|rtc| {
          let contents = str0m::net::DatagramRecv::try_from(packet).map_err(|err| err.to_string())?;
@@ -895,6 +945,31 @@ impl Media {
          ))
          .map_err(|err| err.to_string())
       });
+      let connected = self.webrtc.as_ref().is_some_and(|webrtc| webrtc.connected);
+      if let Some(ssrc) = ssrc.filter(|_| connected && HAS_PANEL) {
+         self.count_failure(ssrc, packet);
+      }
+   }
+
+   /// Has Phoenix count a packet that nothing came out of.
+   fn count_failure(&mut self, ssrc: u32, packet: &[u8]) {
+      if self.at_hand.resent {
+         return;
+      }
+      if !self.speakers.contains(&ssrc) {
+         self.phoenix.count_stray(ssrc);
+         return;
+      }
+      let seq = u16::from_be_bytes([packet[2], packet[3]]);
+      let newest = self.newest.entry(ssrc).or_insert_with(|| seq.wrapping_sub(1));
+      if seq.wrapping_sub(*newest).cast_signed() <= 0 {
+         return;
+      }
+      *newest = seq;
+      let only_padding = packet[0] & 0x20 != 0;
+      if !self.at_hand.arrived && !only_padding {
+         self.phoenix.count_broken(ssrc);
+      }
    }
 
    /// The server forwards other speakers without announcing their streams,
@@ -1207,6 +1282,20 @@ impl Media {
       header[2..4].copy_from_slice(&packet.header.sequence_number.to_be_bytes());
       header[4..8].copy_from_slice(&packet.header.timestamp.to_be_bytes());
       header[8..12].copy_from_slice(&(*packet.header.ssrc).to_be_bytes());
+      let rtx = self.webrtc.as_ref().and_then(|webrtc| webrtc.video).and_then(|(_, codec)| codec.rtx);
+      if let Some(rtx) = rtx.filter(|_| self.at_hand.resent && HAS_PANEL) {
+         // Discord's servers send a packet again on the SSRC after the video's,
+         // and Phoenix takes no other
+         let ssrc = (*packet.header.ssrc).wrapping_add(1);
+         let seq = self.resends.entry(*packet.header.ssrc).or_default();
+         let payload = [&packet.header.sequence_number.to_be_bytes(), &*packet.payload].concat();
+         header[1] = rtx | header[1] & 0x80;
+         header[2..4].copy_from_slice(&seq.to_be_bytes());
+         header[8..12].copy_from_slice(&ssrc.to_be_bytes());
+         *seq = seq.wrapping_add(1);
+         self.phoenix.play(&header, &payload);
+         return;
+      }
       self.phoenix.play(&header, &packet.payload);
    }
 
@@ -1444,6 +1533,27 @@ mod tests {
    }
 
    #[test]
+   fn phoenix_counts_what_it_never_got() {
+      let mut media = media(Nowhere::default());
+      let phoenix = UdpSocket::bind(("127.0.0.1", 0)).expect("socket");
+      phoenix.set_read_timeout(Some(Duration::from_millis(50))).expect("timeout");
+      let here = phoenix.local_addr().expect("address");
+      media.phoenix.take(&[0; 4], here, Duration::ZERO);
+      media.speakers.insert(5);
+      let mut counted = |ssrc: u8, seq: u8, arrived: bool| {
+         media.at_hand.arrived = arrived;
+         media.count_failure(ssrc.into(), &[0x80, 101, 0, seq, 0, 0, 0, 0, 0, 0, 0, ssrc]);
+         let mut packet = [0; 64];
+         phoenix.recv(&mut packet).is_ok().then_some(packet[11])
+      };
+      assert_eq!(counted(5, 1, true), None);
+      assert_eq!(counted(5, 2, false), Some(5));
+      // came twice
+      assert_eq!(counted(5, 2, false), None);
+      assert_eq!(counted(6, 1, false), Some(6));
+   }
+
+   #[test]
    fn a_late_leave_keeps_someone_who_came_back() {
       let sockets = Nowhere::default();
       let mut media = media(sockets.clone());
@@ -1560,7 +1670,7 @@ mod tests {
    fn only_both_reports_together_mean_loss() {
       let mut media = media(Nowhere(Arc::default()));
       for (lost, missing, lossy) in [(0.4, 0.0, 0), (0.0, 0.3, 0), (0.4, 0.3, 1), (0.4, 0.3, 2), (0.0, 0.3, 0)] {
-         media.missing = missing;
+         media.missing = Some(missing);
          media.check_room(lost);
          assert_eq!(media.lossy, lossy);
       }
