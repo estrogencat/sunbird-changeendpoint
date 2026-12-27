@@ -914,7 +914,9 @@ impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
             .into_iter()
             .map(|json| {
                let id = guest.queueable(&event, &json)?;
-               Ok(crate::gateway::apply(id, json))
+               let queued = crate::gateway::apply(id, json);
+               guest.applying.push(queued.0);
+               Ok(queued)
             })
             .collect::<Vec<_>>()
       });
@@ -942,6 +944,9 @@ impl<T: Send> rewrite::HostWithStore<T> for HasSelf<Guest> {
                },
                None => applied.await.ok(),
             };
+            accessor.with(|mut access| {
+               access.get().applying.retain(|&other| other != entry);
+            });
             match applied {
                Some(Applied::Ran) => Ok(()),
                Some(Applied::Rejected) => Err(rewrite::ApplyError::Rejected),
@@ -2673,6 +2678,14 @@ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
       sha256: String,
    ) -> Result<u32, String> {
       let plugin = owner(accessor);
+      let active = accessor.with(|mut access| {
+         access.get().session.upgrade()
+            .and_then(|session| session.plugin.upgrade())
+            .is_some_and(|owner| owner.requested())
+      });
+      if !active {
+         return Err("plugin is stopping".to_owned());
+      }
       if !crate::native::allowed(&plugin.name) {
          return Err("waiting for the user to allow native code".to_owned());
       }

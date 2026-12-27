@@ -376,6 +376,10 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       return;
    }
    DRAWN.store(channel as u64, Ordering::Relaxed);
+   #[cfg(all(x86_desktop, windows))]
+   if PANE.load(Ordering::Relaxed) != pane {
+      crate::unread_badge::active::pane_drawn(pane);
+   }
    PANE.store(pane, Ordering::Relaxed);
    let pane = ptr::with_exposed_provenance::<u8>(pane);
    #[cfg(any(x86_desktop, target_os = "macos"))]

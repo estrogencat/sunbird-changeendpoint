@@ -60,7 +60,7 @@ struct Options {
 
 thread_local! {
    static NODE: RefCell<Option<(Node, Mounted)>> = const { RefCell::new(None) };
-   static HOOK: RefCell<Option<Subscription>> = const { RefCell::new(None) };
+   static HOOKS: RefCell<Vec<Subscription>> = const { RefCell::new(Vec::new()) };
 }
 
 fn button(label: String) -> Component {
@@ -125,7 +125,7 @@ struct ServerListIndicators;
    grants: [gateway],
    settings: Options,
    description: "Shows online friend and server counts under Home in the desktop server list",
-   version: "1.1.0",
+   version: "1.1.1",
    author: "hadros, port of Vencord's ServerListIndicators by Rini",
    tags: Hook,
 )]
@@ -136,7 +136,14 @@ impl Plugin for ServerListIndicators {
          guild:   None,
          author:  None,
       };
-      HOOK.set(subscribe(Hook::Presence.into(), Gateway::PresenceUpdate.name(), all).ok());
+      // Discord tells which friends are online in the second, after it
+      // connects.
+      HOOKS.set(
+         [Gateway::PresenceUpdate, Gateway::ReadySupplemental]
+            .iter()
+            .filter_map(|event| subscribe(Hook::Presence.into(), event.name(), all).ok())
+            .collect(),
+      );
       let node = Node::create(Hook::Button.into(), &button("Counts".to_owned()))?;
       match mount(Slot::ServerList.name(), &node) {
          Ok(mounted) => {

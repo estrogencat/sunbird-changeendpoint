@@ -14,6 +14,15 @@ scenario!(counts_online_friends, |app| {
    assert_eq!(app.button(MountSlot::ServerList).label(), "2 online");
 });
 
+scenario!(counts_friends_as_soon_as_they_are_known, |app| {
+   assert_eq!(app.button(MountSlot::ServerList).label(), "? online");
+   app.user().befriend();
+
+   app.change(Change::Presences);
+
+   assert_eq!(app.button(MountSlot::ServerList).label(), "1 online");
+});
+
 scenario!(counts_servers_when_set_to, |app| {
    let _server = app.server();
    app.user().befriend();

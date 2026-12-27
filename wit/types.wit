@@ -48,6 +48,15 @@ interface account-handler {
    switched: async func(user: snowflake);
 }
 
+/// Exported by a plugin that puts things back when it goes.
+interface stopping-handler {
+   /// The user turned the plugin off or removed it. What it registered stays until it drops it or
+   /// this returns, which it has a minute for, but its native libraries are gone, and payloads an
+   /// earlier `rewrite.apply` still has queued are dropped. Turning it on again ends this early.
+   /// A reload, an update, a crash and the end of Discord don't call it.
+   stopping: async func();
+}
+
 interface log {
    enum level { debug, info, warn, error }
 

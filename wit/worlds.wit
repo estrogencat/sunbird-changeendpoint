@@ -106,6 +106,7 @@ world plugin {
    export gif-handler;
    export voice-join-handler;
    export account-handler;
+   export stopping-handler;
    export gateway-send-handler;
    export dm-list-handler;
 }

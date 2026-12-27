@@ -627,6 +627,24 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "stopping-handler",
+         grant:   None,
+         methods: &["stopping"],
+         items:   quote! {
+            /// The user turned the plugin off or removed it. What it
+            /// registered stays until it drops it or this returns, which it
+            /// has a minute for.
+            async fn stopping() {}
+         },
+         forward: quote! {
+            impl #handlers::stopping_handler::Guest for SunbirdExports {
+               async fn stopping() {
+                  <#ty as Plugin>::stopping().await;
+               }
+            }
+         },
+      },
+      Handler {
          export:  "dm-list-handler",
          grant:   None,
          methods: &["dm_section"],

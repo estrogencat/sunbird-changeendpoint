@@ -273,10 +273,10 @@ pub mod global {
    /// A recording [`arm`] started, which [`Armed::wait`] waits on. Dropping
    /// it ends the recording.
    pub struct Armed {
-      id:       u64,
-      page:     u64,
-      deadline: Instant,
-      receiver: mpsc::Receiver<Option<Shortcut>>,
+      pub(crate) id: u64,
+      page:          u64,
+      deadline:      Instant,
+      receiver:      mpsc::Receiver<Option<Shortcut>>,
    }
 
    /// Consume one recent settings gesture on this exact page.
@@ -337,7 +337,7 @@ pub mod global {
       }
    }
 
-   fn end(id: u64) {
+   pub fn end(id: u64) {
       cancel_if(|recording| recording.id == id);
    }
 

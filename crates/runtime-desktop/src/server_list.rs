@@ -565,9 +565,9 @@ fn pill(button: &Button) -> Option<RawDiv> {
    let palette = sunbird_palette();
    let mut pill = h_row(0.0, false)?;
    style_div(&mut pill, |s| {
-      s.length(s.at.size[0], gpui_px(BUTTON_PX));
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui_px(4.0));
-      s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.length(s.at.size[0], gpui::at_zoom(BUTTON_PX));
+      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui::at_zoom(4.0));
+      s.lengths(&s.at.corner_radii, gpui::at_zoom(8.0));
       s.set(s.at.justify_content, JUSTIFY_CENTER);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
@@ -594,8 +594,8 @@ fn pill(button: &Button) -> Option<RawDiv> {
    }
    let mut label = raw_div()?;
    style_div(&mut label, |s| {
-      s.length(s.at.font_size, gpui_px(FONT_PX));
-      s.length(s.at.line_height, gpui_px(FONT_PX + 3.0));
+      s.length(s.at.font_size, gpui::at_zoom(FONT_PX));
+      s.length(s.at.line_height, gpui::at_zoom(FONT_PX + 3.0));
       if !button.ghost {
          s.hsla(s.at.text_color, color_to_hsla(palette.text_muted, None));
       }

@@ -160,6 +160,6 @@ mod tests {
    fn a_fetcher_goes_by_most_of_its_pictures() {
       assert!(mostly(&[]).is_none());
       let loads = [(Identity::Discord, 2), (Identity::Jwt(7), 9)];
-      assert!(mostly(&loads) == Some(Identity::Jwt(7)));
+      assert_eq!(mostly(&loads), Some(Identity::Jwt(7)));
    }
 }

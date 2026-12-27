@@ -112,7 +112,7 @@ pub const fn is_ours(guild: u64) -> bool {
 pub fn rows(guild: u64) -> Vec<Vec<String>> {
    let groups = if is_ours(guild) {
       let target = *TARGET.lock().unwrap_or_else(PoisonError::into_inner);
-      target.map(account_servers::menu_of).unwrap_or_default()
+      target.map_or_default(account_servers::menu_of)
    } else {
       account_servers::menu_beside(guild)
    };

@@ -55,6 +55,7 @@ use crate::{
       RawAnyElement,
       RcFnVtbl,
    },
+   headers::zoom_px,
 };
 
 const ALIGN_CENTER: u8 = 4;
@@ -437,7 +438,7 @@ unsafe extern "C" fn row_height_detour(
       && index + 1 < total_len
    {
       match row_at(index, top_count) {
-         Some(VirtualRow::Category { .. }) => return CATEGORY_HEADER_HEIGHT,
+         Some(VirtualRow::Category { .. }) => return zoom_px(CATEGORY_HEADER_HEIGHT),
          Some(VirtualRow::CollapsedEmpty) => return 0.0,
          // SAFETY: the native header's own height, at its own index.
          Some(VirtualRow::DmHeader { .. }) => {
@@ -858,9 +859,9 @@ fn write_category_header(
 
    gpui::style_div(&mut row, |s| {
       s.length(s.at.size[0], gpui::W_FULL);
-      s.length(s.at.size[1], gpui::gpui_px(CATEGORY_HEADER_HEIGHT));
+      s.length(s.at.size[1], gpui::at_zoom(CATEGORY_HEADER_HEIGHT));
       s.set(s.at.align_items, ALIGN_CENTER);
-      s.pad_xy(10.0, 2.0);
+      s.pad_xy(zoom_px(10.0), zoom_px(2.0));
       s.lengths(&s.at.corner_radii, gpui::gpui_px(4.0));
       if is_source {
          s.float(s.at.opacity, 0.45);
@@ -889,8 +890,8 @@ fn write_category_header(
       return false;
    };
    gpui::style_div(&mut label, |s| {
-      s.length(s.at.font_size, gpui::gpui_px(11.5));
-      s.length(s.at.line_height, gpui::gpui_px(16.0));
+      s.length(s.at.font_size, gpui::at_zoom(11.5));
+      s.length(s.at.line_height, gpui::at_zoom(16.0));
       s.hsla(s.at.text_color, text_hsla);
       s.float(s.at.flex_shrink, 1.0);
       s.set(s.at.overflow_x, OVERFLOW_HIDDEN);

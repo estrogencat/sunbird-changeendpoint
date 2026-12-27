@@ -1263,8 +1263,11 @@ fn save_source_locked(
       return Err(error);
    }
    plugins_changed();
-   if let Some(host) = wasm_owner(name) {
-      host.unload(name);
+   let owned = wasm_owner(name).is_some();
+   if let Some(host) = wasm::host() {
+      host.replace(name);
+   }
+   if owned {
       let component = dir.join(format!("{name}.wasm"));
       match std::fs::remove_file(&component) {
          Err(err) if err.kind() != std::io::ErrorKind::NotFound => {

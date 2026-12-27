@@ -289,6 +289,8 @@ enum Mode {
 static MODE: OnceLock<Mode> = OnceLock::new();
 /// Whether the Sunbird entry was clicked since the last page change.
 static OPEN: AtomicBool = AtomicBool::new(false);
+/// Another Sunbird page was picked while one shows, not drawn yet.
+static SWAPPED: AtomicBool = AtomicBool::new(false);
 static ORIG_SECTION: OnceLock<OrigSection> = OnceLock::new();
 static ORIG_PUSH: OnceLock<PushFn> = OnceLock::new();
 static ORIG_SIDEBAR: OnceLock<SidebarFn> = OnceLock::new();
@@ -1172,9 +1174,22 @@ unsafe extern "C" fn entry_clicked(
 
 /// Shows Sunbird and has the sidebar's redraw select page 24 under it.
 fn open() {
+   if OPEN.load(Ordering::Acquire) {
+      back_to_top();
+   }
    PENDING.store(true, Ordering::Release);
    OPEN.store(true, Ordering::Release);
    refresh();
+}
+
+/// Has the next draw of the Sunbird page that shows start at its top.
+pub fn back_to_top() {
+   SWAPPED.store(true, Ordering::Release);
+}
+
+/// Whether the page now drawn takes the place of another Sunbird page, once.
+pub fn take_swapped() -> bool {
+   SWAPPED.swap(false, Ordering::AcqRel)
 }
 
 pub fn refresh() {

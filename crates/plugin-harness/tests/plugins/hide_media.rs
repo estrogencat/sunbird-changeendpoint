@@ -754,6 +754,71 @@ scenario!(
    }
 );
 
+scenario!(turning_off_gives_the_media_back, |app| {
+   for id in 891..900 {
+      let older = Message::new(id).in_channel(500).file("older.png");
+      app.receive(Event::MessageCreate, &older).unwrap();
+   }
+   app.receive(Event::MessageCreate, &post())
+      .expect("Discord takes the message");
+   assert!(app.edited().is_none());
+
+   app.turn(false);
+
+   let shown = app.edited().expect("the media comes back");
+   // Only the media, so an edit since is not undone.
+   assert_eq!(shown.content(), "");
+   assert_eq!(shown.files(), ["photo.png"]);
+   assert_eq!(shown.titles(), [""]);
+   assert!(app.edited().is_none(), "all restores ran on the first event");
+   assert!(app.requests().is_empty());
+   let next = app
+      .receive(Event::MessageCreate, &post())
+      .expect("Discord takes the message");
+   assert_eq!(next.files(), ["photo.png"]);
+
+   // The cache holds what the plugin gave back.
+   app.cache_message(&post());
+   app.turn(true);
+   let hidden = app.edited().expect("the media goes away again");
+   assert!(hidden.files().is_empty());
+});
+
+scenario!(turning_off_remembers_what_it_could_not_give_back, |app| {
+   app.receive(Event::MessageCreate, &post()).unwrap();
+   // The file is no longer kept, only that it was hidden.
+   app.restart();
+   app.gateway_json(
+      Event::MessageUpdate,
+      r#"{"id":"900","channel_id":"500","embeds":[{"url":"https://example.com/"}]}"#,
+   );
+
+   app.turn(false);
+
+   let shown = app.edited().expect("the preview comes back");
+   assert_eq!(shown.titles().len(), 1);
+   assert!(shown.files().is_empty());
+   app.turn(true);
+   assert!(
+      app.action_labeled("Show media")
+         .shown_on(&Message::new(900).embed())
+   );
+});
+
+scenario!(a_js_plugin_in_its_place_takes_over_at_once, |app| {
+   app.receive(Event::MessageCreate, &post()).unwrap();
+
+   phoenix_runtime::save_source("hide-media", "const other = true;".to_owned())
+      .expect("the JS plugin is saved");
+
+   app.elapse(Duration::from_secs(1));
+   assert!(app.edited().is_none());
+   let next = app
+      .receive(Event::MessageCreate, &post())
+      .expect("Discord takes the message");
+   assert_eq!(next.files(), ["photo.png"]);
+});
+
 scenario!(turning_off_cancels_a_hide_before_delivery, |app| {
    app.setting("hideAutomatically").switch(false);
    let hide = app.action_labeled("Hide media");
@@ -834,4 +899,43 @@ scenario!(the_button_on_the_media_hides_it, |app| {
 
    let hidden = app.edited().expect("the media goes away");
    assert!(hidden.files().is_empty());
+});
+
+scenario!(hides_and_shows_from_the_bar_over_a_message, |app| {
+   app.setting("hideAutomatically").switch(false);
+   let shown = app
+      .receive(Event::MessageCreate, &post())
+      .expect("Discord takes the message");
+   assert_eq!(shown.files(), ["photo.png"]);
+   let button = |label: &str| {
+      app.message_buttons()
+         .into_iter()
+         .find(|button| button.label() == label)
+   };
+   assert!(button("Hide media").is_none());
+   app.setting("quickButton").switch(true);
+   let (Some(hide), Some(show)) = (button("Hide media"), button("Show media")) else {
+      assert!(matches!(app.host(), Host::Android | Host::Ios));
+      return;
+   };
+   let offered = |message: &Message| (hide.shown_on(message), show.shown_on(message));
+   assert_eq!(offered(&post()), (true, false));
+   assert_eq!(
+      offered(&Message::new(901).saying("no media")),
+      (false, false)
+   );
+
+   hide.press(&post());
+   let hidden = app.edited().expect("the media goes away");
+   assert!(hidden.files().is_empty());
+   let bare = Message::new(900).in_channel(500).saying("look");
+   assert_eq!(offered(&bare), (false, true));
+
+   show.press(&bare);
+   let shown = app.edited().expect("the media comes back");
+   assert_eq!(shown.files(), ["photo.png"]);
+   assert_eq!(offered(&post()), (true, false));
+
+   app.setting("quickButton").switch(false);
+   assert!(button("Hide media").is_none());
 });

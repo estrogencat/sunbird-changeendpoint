@@ -5,10 +5,13 @@
 //! [`plugin_harness::Paths::from_env`] reads them, which
 //! `scripts/test-plugins.nu` sets up.
 
+mod active_account_badge;
 mod always_expand_roles;
 mod always_super;
 mod anonymise_file_names;
+mod audio_spectrum;
 mod better_folders;
+mod better_youtube_embeds;
 mod bigger_stream_preview;
 mod block_keywords;
 mod blur_nsfw;
@@ -37,6 +40,7 @@ mod favorite_anything;
 mod fix_embeds;
 mod font_changer;
 mod game_activity_toggle;
+mod gif_links;
 mod gif_names;
 mod gif_paste;
 mod gif_shuffle;
@@ -65,7 +69,9 @@ mod no_pending_count;
 mod no_profile_themes;
 mod no_reply_mention;
 mod no_telemetry;
+mod no_unblock_to_jump;
 mod notification_volume;
+mod one_ping_per_dm;
 mod pin_dms;
 mod preview_message;
 mod questify;
@@ -98,3 +104,4 @@ mod view_icons;
 mod view_raw;
 mod voice_indicator;
 mod voice_message_button;
+mod who_reacted;

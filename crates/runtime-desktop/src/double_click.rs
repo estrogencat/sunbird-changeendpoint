@@ -115,13 +115,20 @@ thread_local! {
 
 static DECORATION_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(decoration_press as *const c_void);
 
-/// An icon a decorator drew in a message's header. Headers are Discord's own
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum IconAction {
+   Header(DecorationHit),
+   #[cfg(x86_desktop)]
+   Toolbar(u64),
+}
+
+/// Both header icons and message toolbar buttons are Discord's own
 /// nodes, which take no listener, so the icon's node gets a fill no one can
 /// see that names its slot here, and painting that fill tells where it is.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct HeaderIcon {
    message: u64,
-   owner:   DecorationHit,
+   owner:   IconAction,
    /// `x`, `y`, width and height in the window, once painted.
    bounds:  Option<[f32; 4]>,
 }
@@ -141,7 +148,7 @@ const FILL_ALPHA: f32 = 1.0 / 2048.0;
 
 impl HeaderIcons {
    /// The fill for the icon `owner` drew in the header of `message`.
-   fn fill(&mut self, message: u64, owner: DecorationHit) -> [f32; 4] {
+   fn fill(&mut self, message: u64, owner: IconAction) -> [f32; 4] {
       let known = self
          .list
          .iter()
@@ -194,7 +201,7 @@ impl HeaderIcons {
    }
 
    /// Whose icon in the header of `message` is at `x`, `y`.
-   fn at(&self, message: u64, (x, y): (f32, f32)) -> Option<DecorationHit> {
+   fn at(&self, message: u64, (x, y): (f32, f32)) -> Option<IconAction> {
       self
          .list
          .iter()
@@ -222,8 +229,13 @@ pub fn wasm_clicks() -> bool {
 pub fn header_icon_fill(message: u64, owner: Option<DecorationHit>) -> Option<[f32; 4]> {
    let owner = owner.filter(|_| crate::elements::header_clicks())?;
    HEADER_DRAWN
-      .try_with(|icons| icons.borrow_mut().fill(message, owner))
+      .try_with(|icons| icons.borrow_mut().fill(message, IconAction::Header(owner)))
       .ok()
+}
+
+#[cfg(x86_desktop)]
+pub fn toolbar_fill(message: u64, token: u64) -> [f32; 4] {
+   HEADER_DRAWN.with_borrow_mut(|icons| icons.fill(message, IconAction::Toolbar(token)))
 }
 
 /// Notes a painted quad's fill and bounds for [`header_icon_fill`].
@@ -314,6 +326,7 @@ pub fn active() -> bool {
    [&ACTIVE, &CLICKS, &WASM_ACTIVE, &WASM_CLICKS]
       .iter()
       .any(|flag| flag.load(Ordering::Acquire))
+      || crate::context_menu::toolbar_secondary()
       || crate::media_actions::active()
 }
 
@@ -740,6 +753,20 @@ unsafe fn row_press(
             event.add(BUTTON).read(),
          )
       };
+      #[cfg(x86_desktop)]
+      if button == RIGHT
+         && phase == modal::PHASE_CAPTURE
+         && crate::context_menu::toolbar_secondary()
+         && let Some(at) = press_position(event.cast())
+         && let Some(IconAction::Toolbar(token)) =
+            HEADER_DRAWN.with_borrow(|icons| icons.at(data as u64, at))
+      {
+         // The toolbar overhangs the row, so use its painted bounds.
+         // SAFETY: GPUI lends this listener the live App.
+         unsafe { modal::stop_propagation(app) };
+         crate::context_menu::press(token);
+         return;
+      }
       if button != LEFT {
          return;
       }
@@ -761,7 +788,11 @@ unsafe fn row_press(
                return None;
             }
             let at = press_position(event.cast_const().cast())?;
-            HEADER_DRAWN.with_borrow(|icons| icons.at(message, at))
+            match HEADER_DRAWN.with_borrow(|icons| icons.at(message, at))? {
+               IconAction::Header(owner) => Some(owner),
+               #[cfg(x86_desktop)]
+               IconAction::Toolbar(_) => None,
+            }
          });
          if clicked(message, Os::keys_held(), decorator) {
             // SAFETY: GPUI lends the live App to the listener.
@@ -816,11 +847,28 @@ mod tests {
       HeaderIcons,
    };
 
-   const FIRST: super::DecorationHit = super::DecorationHit {
+   const FIRST: super::IconAction = super::IconAction::Header(super::DecorationHit {
       decorator: 7,
       piece:     0,
-   };
-   const NEXT: super::DecorationHit = super::DecorationHit { piece: 2, ..FIRST };
+   });
+   const NEXT: super::IconAction = super::IconAction::Header(super::DecorationHit {
+      decorator: 7,
+      piece:     2,
+   });
+
+   #[cfg(x86_desktop)]
+   #[test]
+   fn only_the_painted_toolbar_button_routes_the_secondary_action() {
+      let mut icons = HeaderIcons::default();
+      let action = super::IconAction::Toolbar(43);
+      let fill = icons.fill(7, action);
+      icons.painted(fill, [125.0, 15.0, 28.0, 28.0]);
+      assert_eq!(icons.at(7, (140.0, 29.0)), Some(action));
+      assert_eq!(icons.at(8, (140.0, 29.0)), None);
+      assert_eq!(icons.at(7, (153.0, 29.0)), None);
+      icons.redrawn(7);
+      assert_eq!(icons.at(7, (140.0, 29.0)), None);
+   }
 
    #[test]
    fn rebuilding_a_row_without_decorators_forgets_its_header_hits() {

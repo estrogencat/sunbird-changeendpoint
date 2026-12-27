@@ -312,9 +312,10 @@ impl<T: Send> global_shortcuts::HostWithStore<T> for HasSelf<Guest> {
       // Armed before the first await, while the executor holds the plugin's
       // store, so `Session::close` (which takes the store first) either comes
       // after and cancels it, or came before and left no store to run this.
-      let wait = platform
+      let (id, wait) = platform
          .record_shortcut(&plugin.name, WAIT)
          .map_err(refusal)?;
+      accessor.with(|mut access| access.get().recording = Some(id));
       let recorded = off_thread(&plugin, wait).await.ok_or(ui::UiError::Failed)?;
       Ok(recorded.map(|shortcut| {
          ui::Shortcut {

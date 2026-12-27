@@ -46,8 +46,7 @@ impl Options {
       let settings = phoenix_runtime::plugins()
          .into_iter()
          .find(|plugin| plugin.name == PLUGIN)
-         .map(|plugin| plugin.settings)
-         .unwrap_or_default();
+         .map_or_default(|plugin| plugin.settings);
       for setting in settings {
          match (setting.key.as_str(), setting.control) {
             ("includeMuted", Control::Switch(on)) => options.muted = on,

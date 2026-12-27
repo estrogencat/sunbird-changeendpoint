@@ -175,7 +175,8 @@ fn spawn_after_exit(launcher: &Path, pid: u32) -> std::io::Result<()> {
       .args(["-c", script, "_"])
       .arg(pid.to_string())
       .arg(launcher)
-      .env_remove("LD_PRELOAD")
+      // `LD_PRELOAD` stays: the loader already took itself out, so what is left
+      // is the user's own, which the launcher keeps as on the first start.
       .env_remove("DYLD_INSERT_LIBRARIES")
       .stdin(Stdio::null())
       .stdout(Stdio::null())

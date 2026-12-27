@@ -178,7 +178,6 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
    };
    let _ = FOUND.set(found);
-   crate::headers::locate_zoom(ix);
    // Installation runs before Discord starts its threads, and each locator
    // checks the ABI its detour below takes.
    install_render(image, &found);

@@ -9,6 +9,14 @@ struct Options {
       tweak = NoAnimationMessageFade
    )]
    message_fade: bool,
+   #[setting(
+      key = "typingDots",
+      title = "Typing dots",
+      description = "Keep the dots still while someone types (Windows x64 only)",
+      default = false,
+      tweak = NoAnimationTypingDots
+   )]
+   typing_dots:  bool,
 }
 
 struct NoAnimations;
@@ -18,7 +26,8 @@ struct NoAnimations;
    settings: Options,
    grants: [],
    description: "Turns off various Discord animations (Desktop)",
-   version: "0.1.0",
+   version: "0.2.0",
+   min_sunbird: "2026.12.27.0302",
    author: "sin-ack",
 )]
 impl Plugin for NoAnimations {}

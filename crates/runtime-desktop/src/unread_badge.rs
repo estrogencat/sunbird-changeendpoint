@@ -11,6 +11,9 @@
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate;
 
+#[cfg(all(x86_desktop, windows))]
+pub mod active;
+
 /// Patches the badge apply during [`crate::prepare`].
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let patch = match crate::located::UNREAD_BADGE.get(ix) {

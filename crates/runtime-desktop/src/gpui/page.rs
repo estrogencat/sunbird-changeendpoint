@@ -79,6 +79,13 @@ pub(super) fn render(
    };
 
    page = b.push_div(page, column);
+   if crate::settings::take_swapped() {
+      // Discord scrolls to the top as its own page changes, which it doesn't
+      // here. One draw with nothing to scroll does it. The page still shows,
+      // out of the one pixel.
+      b.style_div(&mut page, |s| s.length(s.at.size[1], gpui_px(1.0)));
+      crate::settings::refresh();
+   }
    b.write_any(page, sret);
 }
 
@@ -238,7 +245,7 @@ pub(super) fn toolbar(
       && let Some(mut select) = native_select(id, &names, chosen, &raw const SELECT_FN_VTBL, choose)
    {
       let mut wrap = b.raw_div();
-      b.style_div(&mut wrap, |s| s.length(s.at.size[0], gpui_px(190.0)));
+      b.style_div(&mut wrap, |s| s.length(s.at.size[0], (b.size)(190.0)));
       if b.push_any(&mut wrap, &mut select) {
          row = b.push_div(row, wrap);
          native = true;
@@ -260,7 +267,7 @@ pub(super) fn toolbar(
             );
             b.clickable(div, action)
          });
-      b.style_div(&mut picker, |s| s.length(s.at.size[0], gpui_px(190.0)));
+      b.style_div(&mut picker, |s| s.length(s.at.size[0], (b.size)(190.0)));
       row = b.push_div(row, picker);
       picker_menu
    };
@@ -268,7 +275,7 @@ pub(super) fn toolbar(
    bar = b.push_div(bar, row);
 
    if let Some(mut menu) = menu {
-      b.style_div(&mut menu, |s| s.length(s.at.size[0], gpui_px(190.0)));
+      b.style_div(&mut menu, |s| s.length(s.at.size[0], (b.size)(190.0)));
       bar = b.push_div(bar, menu);
    }
    (b.push_div(root, bar), query)

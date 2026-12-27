@@ -64,8 +64,13 @@ names! {
       PresenceUpdate = "PRESENCE_UPDATE",
       MessageCreate = "MESSAGE_CREATE",
       MessageUpdate = "MESSAGE_UPDATE",
+      MessageAck = "MESSAGE_ACK",
       MessageDelete = "MESSAGE_DELETE",
       MessageDeleteBulk = "MESSAGE_DELETE_BULK",
+      MessageReactionAdd = "MESSAGE_REACTION_ADD",
+      MessageReactionRemove = "MESSAGE_REACTION_REMOVE",
+      MessageReactionRemoveAll = "MESSAGE_REACTION_REMOVE_ALL",
+      MessageReactionRemoveEmoji = "MESSAGE_REACTION_REMOVE_EMOJI",
       GuildCreate = "GUILD_CREATE",
       GuildDelete = "GUILD_DELETE",
       GuildMemberUpdate = "GUILD_MEMBER_UPDATE",
@@ -174,6 +179,10 @@ names! {
       SpotifyFreeListenAlong = "spotify-free-listen-along",
       /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
       UnlockStreamQuality = "unlock-stream-quality",
+      /// Remove ads from newly opened `YouTube` embeds on x86-64 Windows and Linux.
+      YoutubeEmbedAds = "youtube-embed-ads",
+      /// Retry refused embeds on `youtube-nocookie.com` on x86-64 Windows and Linux.
+      YoutubeEmbedUnblock = "youtube-embed-unblock",
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
@@ -187,6 +196,8 @@ names! {
       /// New and deleted messages appear and disappear without fading.
       /// x86-64 only.
       NoAnimationMessageFade = "no-animation-message-fade",
+      /// Keep the native typing dots still. Windows x86-64 only.
+      NoAnimationTypingDots = "no-animation-typing-dots",
       /// User mentions in messages take the member's role color, text and pill, as
       /// Discord's own mentions of a role do. x86-64 and macOS.
       RoleColorMentions = "role-color-mentions",
@@ -199,6 +210,9 @@ names! {
       RoleColorReactors = "role-color-reactors",
       /// People in the dialog of who voted in a poll take their role color. x86-64 and macOS.
       RoleColorPollVoters = "role-color-poll-voters",
+      /// Jump goes straight to a blocked or ignored person's message without asking to unblock
+      /// or unignore them first. Spam keeps its prompt. Windows x86-64 only.
+      NoUnblockToJump = "no-unblock-to-jump",
       /// In a message box Enter starts a new line and Ctrl+Enter (Command+Enter on macOS)
       /// sends. x86-64 and macOS.
       CtrlEnterSend = "ctrl-enter-send",
@@ -207,6 +221,8 @@ names! {
       GifPaste = "gif-paste",
       /// Use the Shift layout for hovered messages. Windows x64 only.
       ExpandedMessageToolbar = "expanded-message-toolbar",
+      /// Limit the taskbar badge to the active account. Windows x64 only.
+      ActiveAccountBadge = "active-account-badge",
       /// A collapsed server folder shows the folder glyph an open one shows, in the folder's
       /// colour, in place of its servers' icons, and without its mention and voice badges.
       /// Desktop.
@@ -223,6 +239,11 @@ names! {
       /// Selecting a server in a closed folder, as switching channels does, opens that folder.
       /// Desktop.
       FolderForceOpen = "folder-force-open",
+      /// The bars of a voice message that plays are as tall as each pitch is loud, low ones on the
+      /// left. x86-64 Windows and Linux.
+      VoiceMessageSpectrum = "voice-message-spectrum",
+      /// The wave of a voice message that plays is a line over its bars. x86-64 Windows and Linux.
+      VoiceMessageWave = "voice-message-wave",
    }
 }
 
@@ -269,6 +290,14 @@ pub fn quick_reactions(count: u8) -> String {
 #[must_use]
 pub fn sound_volume(percent: u8) -> String {
    format!("sound-volume-{percent}")
+}
+
+/// Suppress a message's desktop alert on Windows x86-64.
+///
+/// Take this tweak in the message's `rewrite` handler, before Discord checks for alerts.
+#[must_use]
+pub fn silence_alert(message: u64) -> String {
+   format!("silence-alert-{message}")
 }
 
 /// Preferences for the next stream. The host validates the codec names.
@@ -365,13 +394,11 @@ names! {
       /// After the timestamp on phones. Desktop draws it after the author or below a
       /// headerless message.
       MessageHeader = "message-header",
-      /// A small mark on a message, like an icon that tells its state. Desktop draws it after
-      /// the author's name, and on a message that shows no name beside its text while the
-      /// pointer is over the message, so it takes no line: three icons fit there, and any past
-      /// them are left out. Where a row cannot tell the pointer is over it, as on arm64, such a
-      /// message's mark takes a line under the content instead.
-      /// Phones draw it after the timestamp, and on a message that shows none beside its text.
-      /// The id is the message's. Hosts from before it refuse it as `not-found-in-this-build`.
+      /// A mark on a message, identified by its message id.
+      ///
+      /// Desktop shows it after the author's name. Without a header, the first icon appears
+      /// beside the timestamp on hover. Text and marks on clients without hover support go
+      /// below the message. Phones show marks after the timestamp or beside the text.
       MessageMark = "message-mark",
       /// The tooltip of the icon on a timed out author, on Desktop. The id is the message's, and
       /// the pieces' text replaces Discord's. Hosts from before it refuse it as
@@ -416,6 +443,11 @@ names! {
       /// for the characters left. Over the limit Discord's own count stays. Hosts from before it
       /// refuse it as `not-found-in-this-build`.
       ComposerCount = "composer-count",
+      /// Draw avatars and text after reaction counts on x86-64 Windows and Linux.
+      ///
+      /// The id identifies the message. Each piece matches a reaction by index and draws the
+      /// icons' URIs as round pictures before its text. Duplicate emoji names are skipped.
+      MessageReactions = "message-reactions",
    }
 }
 

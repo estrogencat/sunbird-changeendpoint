@@ -88,6 +88,19 @@ pub fn play(ix: &Index<'_>) -> Found<usize> {
    }
 }
 
+/// What reads the next samples of a voice message at the speed it plays at, the
+/// one function that fails with this error:
+///
+/// ```text
+/// fn(out: &mut Result<usize, Error>, source, samples: &mut [f32])
+/// ```
+///
+/// `out` starts with the byte 0xFF when it is `Ok`, the number of frames 8
+/// bytes in.
+pub fn voice_read(ix: &Index<'_>) -> Found<usize> {
+   Ok(ix.literal(b"time stretch stalled").one("voice message read")?.start)
+}
+
 /// The sounds compiled into the executable: a table of `{name, bytes}` entries,
 /// both `(ptr, len)` and sorted by name, and the lookup the app's sound loader
 /// searches it through.

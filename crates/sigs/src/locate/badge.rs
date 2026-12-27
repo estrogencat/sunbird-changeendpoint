@@ -188,3 +188,56 @@ fn override_cmov(ix: &Index<'_>, window: &[Step]) -> Option<usize> {
    let at = second.at + usize::from(second.len) - 2;
    (cmp.op1_kind() == OpKind::Immediate8to32 && ix.image.read(at, 1)? == [0x45]).then_some(at)
 }
+
+/// Win64's per-account collector call and the enclosing badge apply function.
+///
+/// Check that apply takes the App in RCX, passes it in the iterator via RSI,
+/// and is called from a GPUI update that passes the same App to finish.
+pub fn collect_accounts(ix: &Index<'_>, apply: usize) -> Found<(usize, usize)> {
+   let func = ix.function(apply).ok_or("missing taskbar badge apply")?;
+   let callers = ix.call_sites(func.start);
+   let [call] = callers.as_slice() else {
+      return Err("expected one taskbar badge apply caller".into());
+   };
+   let app = [0x48, 0x8b, 0x4d, 0xf8]; // mov rcx,[rbp-8]
+   if ix.image.read(call - 4, 4) != Some(&app)
+      || ix.image.read(call + 6, 4) != Some(&app)
+      || ix.image.read(func.start + 0x26, 3) != Some(&[0x48, 0x89, 0xce])
+   {
+      return Err("unknown taskbar badge apply arguments".into());
+   }
+   let calls = func.calls_at();
+   let mut hits = Vec::new();
+   for pair in calls.windows(2) {
+      let [(site, collect), (next, sum)] = [pair[0], pair[1]];
+      if site >= apply || next - site != 10
+         || ix.image.read(site - 15, 15) != Some(&[
+            0x48, 0x89, 0x02, 0x48, 0x89, 0x4a, 8, 0x48, 0x89, 0x72, 16,
+            0x48, 0x8d, 0x4d, 0xf0,
+         ])
+         || ix.image.read(sum + 0x16, 4) != Some(&[0x48, 0xc1, 0xe1, 3])
+      {
+         continue;
+      }
+      let Ok(fill) = ix.func(collect)?.call(1) else { continue };
+      let Some((call, one)) = fill.calls_at().first().copied() else {
+         continue;
+      };
+      // The per-account lookup builds its key from the account at +0x30
+      // and its Client at +0x20 (mov rsi,[rcx+30h]; add rcx,20h).
+      let Ok(key) = ix.func(one)?.call(2) else { continue };
+      if ix.image.read(key.start + 5, 8) != Some(&[0x48, 0x8b, 0x71, 0x30, 0x48, 0x83, 0xc1, 0x20]) {
+         continue;
+      }
+      // mov [r14+r8*8],eax; mov [r14+r8*8+4],edx; inc r8; add rsi,0x38
+      if ix.image.read(call + 10, 16) != Some(&[
+         0x43, 0x89, 0x04, 0xc6, 0x43, 0x89, 0x54, 0xc6, 4, 0x49, 0xff, 0xc0, 0x48, 0x83, 0xc6, 0x38,
+      ]) {
+         continue;
+      }
+      if func.steps().iter().any(|s| s.at == site && super::rows::hookable(ix, s)) {
+         hits.push((site, func.start));
+      }
+   }
+   crate::one("taskbar account badges", &hits)
+}

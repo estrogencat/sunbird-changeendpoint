@@ -320,6 +320,12 @@ pub fn zoom_px(px: f32) -> f32 {
    )
 }
 
+/// `px` as is, on a build where Discord's zoom isn't located.
+#[cfg(not(x86_desktop))]
+pub const fn zoom_px(px: f32) -> f32 {
+   px
+}
+
 /// `Some(Hsla)` as the name producers take the name's color: a `u32` tag, then
 /// the color.
 #[repr(C)]

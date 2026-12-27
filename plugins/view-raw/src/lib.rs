@@ -23,11 +23,24 @@ use sunbird::plugin::{
       Text,
       TextStyle,
       add_message_action,
+      add_message_button,
       copy,
+      notify,
       open_page,
       toast,
    },
 };
+
+#[derive(sunbird_sdk::Settings)]
+struct Options {
+   #[setting(
+      key = "hoverButton",
+      title = "Hover button",
+      description = "Show View Raw over messages on desktop. Right-click to copy the raw text.",
+      default = true
+   )]
+   hover_button: bool,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, sunbird_sdk::Tag)]
 enum Hook {
@@ -47,6 +60,7 @@ struct Page {
 thread_local! {
    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
    static ACTION: RefCell<Option<Action>> = const { RefCell::new(None) };
+   static BUTTON: RefCell<Option<Action>> = const { RefCell::new(None) };
 }
 
 fn stack(gap: Space, align: Align) -> Stack {
@@ -154,30 +168,64 @@ fn show(message: &sunbird::plugin::json::Value) -> Result<(), String> {
    Ok(())
 }
 
+fn view_action(label: &str) -> MessageAction {
+   MessageAction {
+      row:         Choice {
+         label:  label.to_owned(),
+         icon:   Some(Icon::Mana("AngleBrackets".to_owned())),
+         danger: false,
+      },
+      priority:    0,
+      conditional: false,
+      children:    vec![],
+   }
+}
+
+fn show_button(on: bool) {
+   if !on {
+      BUTTON.set(None);
+   } else if BUTTON.with_borrow(Option::is_none) {
+      let mut action = view_action("View raw (right-click to copy)");
+      action.children.push(Choice {
+         label:  "Copy raw message".to_owned(),
+         icon:   None,
+         danger: false,
+      });
+      BUTTON.set(add_message_button(u32::from(Hook::Root), &action).ok());
+   }
+}
+
+fn copy_raw(raw: &str) {
+   if raw.is_empty() {
+      notify("No raw text to copy", None, false);
+   } else {
+      copy(raw);
+      notify("Copied raw message", None, false);
+   }
+}
+
 struct ViewRaw;
 
 #[sunbird_sdk::plugin(
    grants: [],
+   settings: Options,
    tags: Hook,
-   description: "Opens a message's raw text and JSON in a viewer",
-   version: "1.2.3",
+   description: "View a message's raw text and JSON, or right-click its hover button to copy the text",
+   version: "1.3.0",
+   min_sunbird: "2026.12.26.1508",
    author: "cmdr-chara",
 )]
 impl Plugin for ViewRaw {
    async fn init() -> Result<(), String> {
-      let action = add_message_action(u32::from(Hook::Root), &MessageAction {
-         row:         Choice {
-            label:  "View raw".to_owned(),
-            icon:   Some(Icon::Mana("AngleBrackets".to_owned())),
-            danger: false,
-         },
-         priority:    0,
-         conditional: false,
-         children:    vec![],
-      })
-      .map_err(|err| err.name())?;
+      let action = add_message_action(u32::from(Hook::Root), &view_action("View raw"))
+         .map_err(|err| err.name())?;
       ACTION.set(Some(action));
+      show_button(Options::load().hover_button);
       Ok(())
+   }
+
+   async fn setting_changed(_key: OptionsKey, options: Options) {
+      show_button(options.hover_button);
    }
 
    async fn ui_event(tag: Hook, event: Event, _place: sunbird::plugin::types::Place) {
@@ -195,8 +243,7 @@ impl Plugin for ViewRaw {
          match tag {
             Hook::CopyRaw => {
                if let Some(raw) = &page.raw {
-                  copy(raw);
-                  toast("Copied raw message");
+                  copy_raw(raw);
                }
             },
             Hook::CopyJson => {
@@ -212,7 +259,11 @@ impl Plugin for ViewRaw {
       });
    }
 
-   async fn message_action(_tag: Hook, _child: Option<u32>, message: &Message) {
+   async fn message_action(_tag: Hook, child: Option<u32>, message: &Message) {
+      if child == Some(0) {
+         copy_raw(&message.content().unwrap_or_default());
+         return;
+      }
       let found = message.json();
       if found.kind() != sunbird::plugin::json::Kind::Object {
          toast("Message is not cached, nothing to show");
