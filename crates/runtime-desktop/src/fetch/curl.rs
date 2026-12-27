@@ -137,10 +137,12 @@ impl Drop for Headers<'_> {
    }
 }
 
-struct Sink {
-   headers:   Vec<(String, String)>,
-   body:      Vec<u8>,
+struct Sink<'a> {
+   answer:    Response,
+   each:      Option<super::Each<'a>>,
    too_large: bool,
+   /// `each` had enough.
+   ended:     bool,
 }
 
 /// curl passes every response's header lines when it follows redirects, each
@@ -153,7 +155,7 @@ extern "C" fn write_header(
 ) -> usize {
    let len = size.saturating_mul(count);
    // SAFETY: `sink` is the `Sink` set as `CURLOPT_HEADERDATA` in `send`.
-   let sink = unsafe { &mut *sink.cast::<Sink>() };
+   let answer = unsafe { &mut (*sink.cast::<Sink<'_>>()).answer };
    if len == 0 {
       return 0;
    }
@@ -162,14 +164,15 @@ extern "C" fn write_header(
    let line = String::from_utf8_lossy(bytes);
    let line = line.trim_end_matches(['\r', '\n']);
    if line.starts_with("HTTP/") {
-      sink.headers.clear();
+      answer.headers.clear();
+      answer.status = line.split(' ').nth(1).and_then(|code| code.parse().ok()).unwrap_or(0);
    } else if line.starts_with([' ', '\t']) {
-      if let Some((_, value)) = sink.headers.last_mut() {
+      if let Some((_, value)) = answer.headers.last_mut() {
          value.push(' ');
          value.push_str(line.trim());
       }
    } else if let Some((name, value)) = line.split_once(':') {
-      sink
+      answer
          .headers
          .push((name.trim().to_owned(), value.trim().to_owned()));
    }
@@ -184,22 +187,26 @@ extern "C" fn write_body(
 ) -> usize {
    let len = size.saturating_mul(count);
    // SAFETY: `sink` is the `Sink` set as `CURLOPT_WRITEDATA` in `send`.
-   let sink = unsafe { &mut *sink.cast::<Sink>() };
-   if sink.body.len().saturating_add(len) > LIMIT {
+   let sink = unsafe { &mut *sink.cast::<Sink<'_>>() };
+   if len == 0 {
+      return 0;
+   }
+   // SAFETY: curl hands `len` readable bytes at `data`.
+   let piece = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) };
+   if let Some(each) = &mut sink.each {
+      sink.ended = !each(&sink.answer, piece);
+      return if sink.ended { 0 } else { len };
+   }
+   if sink.answer.body.len().saturating_add(len) > LIMIT {
       sink.too_large = true;
       return 0;
    }
-   if len > 0 {
-      // SAFETY: curl hands `len` readable bytes at `data`.
-      sink
-         .body
-         .extend_from_slice(unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len) });
-   }
+   sink.answer.body.extend_from_slice(piece);
    len
 }
 
 #[expect(clippy::too_many_lines, reason = "one curl request, opened to closed")]
-pub fn send(request: &Request) -> Result<Response, FetchError> {
+pub fn run(request: &Request, each: Option<super::Each<'_>>) -> Result<Response, FetchError> {
    let url = request.url.as_str();
    let fail = |message: String| {
       FetchError::Platform {
@@ -264,9 +271,14 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    };
 
    let mut sink = Sink {
-      headers:   Vec::new(),
-      body:      Vec::new(),
+      answer: Response {
+         status:  0,
+         headers: Vec::new(),
+         body:    Vec::new(),
+      },
+      each,
       too_large: false,
+      ended: false,
    };
    let empty: &[u8] = &[];
    let is_get = request.method.eq_ignore_ascii_case("GET");
@@ -335,6 +347,9 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
          url: url.to_owned(),
       });
    }
+   if sink.ended {
+      return Ok(sink.answer);
+   }
    match code {
       0 => {},
       CURLE_UNSUPPORTED_PROTOCOL | CURLE_URL_MALFORMAT => return Err(not_http()),
@@ -347,9 +362,6 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
    if code != 0 {
       return Err(curl_err(code));
    }
-   Ok(Response {
-      status:  i32::try_from(status).unwrap_or(0),
-      headers: sink.headers,
-      body:    sink.body,
-   })
+   sink.answer.status = i32::try_from(status).unwrap_or(0);
+   Ok(sink.answer)
 }

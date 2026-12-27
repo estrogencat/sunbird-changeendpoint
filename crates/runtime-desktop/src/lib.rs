@@ -181,6 +181,8 @@ mod unread_pills;
 mod user_link;
 mod user_panel;
 mod user_settings;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod video_source;
 #[cfg(windows)]
 #[path = "../../inject/src/channel.rs"]
 mod channel;
@@ -614,6 +616,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(any(windows, target_os = "linux"))]
    media_cache::trim_once(home);
    feature("audio", || audio::install(&image));
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   feature("videos", || video_source::install(&image, &ix));
    match config::read(home) {
       Some(config) if config.patch_build_expiry => {
          feature("build_expiry", || remove_build_expiry(&image, &ix));

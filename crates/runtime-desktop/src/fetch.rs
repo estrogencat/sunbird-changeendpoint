@@ -11,7 +11,22 @@ use phoenix_runtime::fetch::{
    Response,
 };
 
+/// Gets the next piece of an answer's body, with the answer so far, which has
+/// none. `false` ends the request.
+pub type Each<'a> = &'a mut dyn FnMut(&Response, &[u8]) -> bool;
+
 pub fn send(request: &Request) -> Result<Response, FetchError> {
+   run(request, None)
+}
+
+/// [`send`] for a body too long to hold, which `each` gets as it comes. The
+/// answer returned has none.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn stream(request: &Request, each: Each<'_>) -> Result<Response, FetchError> {
+   run(request, Some(each))
+}
+
+fn run(request: &Request, each: Option<Each<'_>>) -> Result<Response, FetchError> {
    // A line break would smuggle extra headers in. The value is never echoed,
    // it may be a token.
    if let Some((name, _)) = request.headers.iter().find(|(name, value)| {
@@ -25,7 +40,7 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       });
    }
    #[cfg(unix)]
-   return curl::send(request);
+   return curl::run(request, each);
    #[cfg(windows)]
-   return winhttp::send(request);
+   return winhttp::run(request, each);
 }

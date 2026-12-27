@@ -131,9 +131,9 @@ fn signed(url: &str) -> Option<(&str, &str)> {
       return None;
    }
    let (file, query) = url.split_once('?')?;
-   let rest = file.strip_prefix("https://")?;
+   let (scheme, rest) = file.split_once("://")?;
    let (host, path) = rest.split_once('/')?;
-   (path.starts_with("attachments/") && param(query, "hm").is_some() && server_of(host).is_some())
+   (matches!(scheme, "http" | "https") && path.starts_with("attachments/") && param(query, "hm").is_some() && server_of(host).is_some())
       .then_some((file, query))
 }
 
@@ -158,7 +158,7 @@ fn kept(file: &str) -> Option<String> {
 
 /// Keeps the signed attachment links in a Spacebar answer.
 pub fn remember(body: &[u8]) {
-   const START: &[u8] = b"\"https://";
+   const START: &[u8] = b"\"http";
    if !body.windows(13).any(|window| window == b"/attachments/") {
       return;
    }
@@ -340,7 +340,8 @@ fn refresh(files: &[String]) {
    let mut by_host: HashMap<&str, Vec<String>> = HashMap::new();
    for file in files {
       if let Some(host) = file
-         .strip_prefix("https://")
+         .split_once("://")
+         .map(|(_, rest)| rest)
          .and_then(|rest| rest.split('/').next())
       {
          by_host.entry(host).or_default().push(file.clone());

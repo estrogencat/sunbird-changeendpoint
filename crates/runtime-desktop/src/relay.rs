@@ -5,8 +5,10 @@
 //! presence payloads are trimmed to their schemas, and their gateway is read
 //! uncompressed so READY can be fixed up for Phoenix.
 
+pub mod film;
 mod media;
 mod shrink;
+mod still;
 #[cfg(windows)]
 mod upstream;
 #[cfg(target_os = "linux")]
@@ -111,9 +113,15 @@ static GATEWAY: OnceLock<Option<String>> = OnceLock::new();
 const FORWARDED: [&str; 2] = ["user-agent", "accept-language"];
 const FALLBACK_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) DiscordPhoenix";
 
-/// `url` through the relay when its host refuses Phoenix's referer.
+/// `url` through the relay when its host refuses Phoenix's referer, sends
+/// pictures too large or has none of a video.
 pub fn media(url: &str) -> Option<String> {
-   media::route(url)
+   still::route(url).or_else(|| media::route(url))
+}
+
+/// The video at `url` through the relay, when it is on another server.
+pub fn video(url: &str) -> Option<String> {
+   film::route(url)
 }
 
 /// Where Phoenix puts files that Fluxer wants in parts.
@@ -165,6 +173,16 @@ enum Incoming {
    /// An image fetched without Phoenix's Discord referer, and what else it
    /// sent along.
    Media(String, Vec<(String, String)>),
+   /// The picture of a video.
+   Still(String, Vec<(String, String)>),
+   /// A video, or a part of it.
+   Film {
+      target:  String,
+      headers: Vec<(String, String)>,
+      range:   Option<String>,
+      /// Only what comes ahead of it.
+      head:    bool,
+   },
    /// A file that goes on in parts: its name and length.
    Upload(String, usize),
 }
@@ -173,12 +191,14 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
    let mut line = String::new();
    reader.read_line(&mut line)?;
    let puts = line.starts_with("PUT ");
+   let head = line.starts_with("HEAD ");
    let target = line.split(' ').nth(1).unwrap_or("/").to_owned();
    let query = target.find('?').map_or("", |at| &target[at..]).to_owned();
    let path = target.split('?').next().unwrap_or(&target).to_owned();
    let mut key = None;
    let mut length = None;
    let mut asks = false;
+   let mut range = None;
    let mut headers = Vec::new();
    loop {
       line.clear();
@@ -198,6 +218,8 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
          key = Some(value);
       } else if name == "content-length" {
          length = value.parse().ok();
+      } else if name == "range" {
+         range = Some(value);
       } else if name == "expect" {
          asks = value.eq_ignore_ascii_case("100-continue");
       } else if FORWARDED.contains(&name.as_str()) {
@@ -208,6 +230,16 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
       && let Some(url) = target.strip_prefix(media::PREFIX)
    {
       return Ok(Incoming::Media(url.to_owned(), headers));
+   }
+   if key.is_none()
+      && let Some(target) = target.strip_prefix(still::PREFIX)
+   {
+      return Ok(Incoming::Still(target.to_owned(), headers));
+   }
+   if key.is_none()
+      && let Some(target) = target.strip_prefix(film::PREFIX)
+   {
+      return Ok(Incoming::Film { target: target.to_owned(), headers, range, head });
    }
    if puts
       && let Some(name) = path.strip_prefix(media::UPLOADS)
@@ -233,6 +265,24 @@ fn handshake(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>) -> io::R
       query,
       headers,
    }))
+}
+
+/// Answers what isn't a gateway connection.
+fn transfer(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, file: Incoming) -> io::Result<()> {
+   match file {
+      Incoming::Upgrade(_) => Ok(()),
+      Incoming::Media(url, headers) => media::serve(stream, &url, headers),
+      Incoming::Still(target, headers) => still::serve(stream, &target, headers),
+      Incoming::Film { target, headers, range, head } => {
+         let sent = film::serve(stream, &target, headers, range.as_deref(), head);
+         // Phoenix often has enough before the end
+         sent.or_else(|err| match err.kind() {
+            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted => Ok(()),
+            _ => Err(err),
+         })
+      },
+      Incoming::Upload(name, length) => media::upload(stream, reader, &name, length),
+   }
 }
 
 /// The token of an identify (op 2) or resume (op 6). Never logged.
@@ -314,8 +364,7 @@ fn relay(mut stream: TcpStream) -> io::Result<()> {
    let mut reader = BufReader::new(stream.try_clone()?);
    let upgrade = match handshake(&mut stream, &mut reader)? {
       Incoming::Upgrade(upgrade) => upgrade,
-      Incoming::Media(url, headers) => return media::serve(&mut stream, &url, headers),
-      Incoming::Upload(name, length) => return media::upload(&mut stream, &mut reader, &name, length),
+      file => return transfer(&mut stream, &mut reader, file),
    };
    let writer: Writer = Arc::new(Mutex::new(stream));
    if let Some(host) = upgrade.path.strip_prefix("/r/") {

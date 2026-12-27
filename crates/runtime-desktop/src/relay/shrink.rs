@@ -20,9 +20,28 @@ use image::{
 
 /// Past this on a side a picture is left alone.
 const LARGEST: u32 = 8192;
+/// How large the picture of a video is when no size is asked for.
+const VIDEO: u32 = 1280;
 /// How closely an animation's colors are picked, from 1 for the closest to 30
 /// for the fastest.
 const SPEED: i32 = 10;
+
+fn option<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+   query
+      .split('&')
+      .filter_map(|option| option.split_once('='))
+      .find_map(|(key, value)| (key == name).then_some(value))
+}
+
+/// The most `query` lets a picture measure.
+fn size(query: &str) -> Option<(u32, u32)> {
+   let pixels = |name| option(query, name)?.parse().ok().filter(|side| (1..=4096).contains(side));
+   match (pixels("size"), pixels("width"), pixels("height")) {
+      (Some(both), ..) => Some((both, both)),
+      (None, None, None) => None,
+      (None, wide, tall) => Some((wide.unwrap_or(LARGEST), tall.unwrap_or(LARGEST))),
+   }
+}
 
 /// What an address asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,21 +63,22 @@ impl Wanted {
       if !["gif", "jpeg", "jpg", "png", "webp"].contains(&kind.to_ascii_lowercase().as_str()) {
          return None;
       }
-      let option = |name: &str| {
-         query
-            .split('&')
-            .filter_map(|option| option.split_once('='))
-            .find_map(|(key, value)| (key == name).then_some(value))
-      };
-      let pixels = |name: &str| option(name)?.parse().ok().filter(|side| (1..=4096).contains(side));
-      let (wide, tall) = match (pixels("size"), pixels("width"), pixels("height")) {
-         (Some(both), ..) => (both, both),
-         (None, None, None) => return None,
-         (None, wide, tall) => (wide.unwrap_or(LARGEST), tall.unwrap_or(LARGEST)),
-      };
+      let (wide, tall) = size(query)?;
       // a GIF plays unless it's asked for as something else
-      let plays = kind.eq_ignore_ascii_case("gif") && option("format").is_none();
-      Some(Self { wide, tall, moving: plays || option("animated") == Some("true") })
+      let plays = kind.eq_ignore_ascii_case("gif") && option(query, "format").is_none();
+      Some(Self { wide, tall, moving: plays || option(query, "animated") == Some("true") })
+   }
+
+   /// What `address` asks for as the picture of a video.
+   pub fn of_still(address: &str) -> Self {
+      let query = address.split_once('?').map_or("", |(_, query)| query);
+      let (wide, tall) = size(query).unwrap_or((VIDEO, VIDEO));
+      Self { wide, tall, moving: false }
+   }
+
+   /// `picture` in this size as a file.
+   pub fn png(self, picture: &RgbaImage) -> Option<Vec<u8>> {
+      still(&self.fit(picture)).map(|(_, png)| png)
    }
 
    /// `body` in this size with its type, or `None` when it is fine as it is or

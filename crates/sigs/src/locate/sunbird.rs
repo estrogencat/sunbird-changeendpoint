@@ -606,6 +606,20 @@ pub fn login_page(ix: &Index<'_>) -> Found<LoginPage> {
    })
 }
 
+/// What opens a video by its address, `fn(url: &str) -> (_, _)`, and starts the
+/// thread that asks for its parts.
+#[cfg(desktop_locators)]
+pub fn video_open(ix: &Index<'_>) -> Found<usize> {
+   let playlists = ix.literal(b".m3u8");
+   let openers: Vec<usize> = ix
+      .literal(b"video-range-loader")
+      .iter()
+      .map(|func| func.start)
+      .filter(|&start| playlists.iter().any(|func| func.start == start))
+      .collect();
+   one("video opener", &openers)
+}
+
 /// The check every login form runs before it sends anything.
 ///
 /// `fn(login: &str, password: &str) -> u8`: 0 when the login is empty, 1 when

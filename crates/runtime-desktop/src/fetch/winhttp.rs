@@ -193,7 +193,7 @@ fn last_error() -> String {
    clippy::too_many_lines,
    reason = "one WinHTTP request, opened to closed"
 )]
-pub fn send(request: &Request) -> Result<Response, FetchError> {
+pub fn run(request: &Request, mut each: Option<super::Each<'_>>) -> Result<Response, FetchError> {
    let url = request.url.as_str();
    let wide_url = wide(url);
    let mut host_buf = vec![0u16; 256];
@@ -409,7 +409,13 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
       .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
       .collect();
 
+   let mut answer = Response {
+      status: i32::try_from(status).unwrap_or(0),
+      headers,
+      body: Vec::new(),
+   };
    let mut body = Vec::new();
+   let mut received = 0;
    loop {
       let mut available = 0u32;
       // SAFETY: `req.0` has a received response.
@@ -441,32 +447,37 @@ pub fn send(request: &Request) -> Result<Response, FetchError> {
          return Err(os_err(url, "WinHttpReadData"));
       }
       body.truncate(start + read as usize);
+      received += u64::from(read);
       if read == 0 {
          break;
+      }
+      if let Some(each) = &mut each {
+         if !each(&answer, &body) {
+            return Ok(answer);
+         }
+         body.clear();
       }
    }
 
    if !request.method.eq_ignore_ascii_case("HEAD")
       && !matches!(status, 204 | 304)
-      && !headers.iter().any(|(name, _)| {
+      && !answer.headers.iter().any(|(name, _)| {
          name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("content-encoding")
       })
-      && let Some((_, length)) = headers
+      && let Some((_, length)) = answer
+         .headers
          .iter()
          .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
       && let Ok(expected) = length.parse::<u64>()
-      && expected != body.len() as u64
+      && expected != received
    {
       return Err(FetchError::Platform {
          url:     url.to_owned(),
-         message: format!("expected {expected} bytes, received {}", body.len()),
+         message: format!("expected {expected} bytes, received {received}"),
       });
    }
 
-   Ok(Response {
-      status: i32::try_from(status).unwrap_or(0),
-      headers,
-      body,
-   })
+   answer.body = body;
+   Ok(answer)
 }

@@ -20,7 +20,7 @@ pub const PREFIX: &str = "/m/";
 pub const UPLOADS: &str = "/u/";
 
 /// The relay's own `http://` address.
-fn base() -> Option<String> {
+pub(super) fn base() -> Option<String> {
    let relay = super::gateway()?;
    Some(format!("http://{}", relay.strip_prefix("ws://")?.strip_suffix("/g")?))
 }
@@ -39,7 +39,7 @@ pub fn upload(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, name: &
 }
 
 /// Whether `host` refuses Discord's referer, like Fluxer's do with a 401.
-fn refuses(host: &str) -> bool {
+pub(super) fn refuses(host: &str) -> bool {
    // Links to it come up on other servers too.
    host == "fluxerusercontent.com" || phoenix_spacebar::fluxer::has_media(host)
 }
@@ -105,7 +105,7 @@ pub fn serve(stream: &mut TcpStream, target: &str, sent: Vec<(String, String)>) 
    }
 }
 
-fn answer(stream: &mut TcpStream, status: u16, kind: &str, body: &[u8]) -> io::Result<()> {
+pub(super) fn answer(stream: &mut TcpStream, status: u16, kind: &str, body: &[u8]) -> io::Result<()> {
    let kind = kind.replace(['\r', '\n'], "");
    write!(
       stream,
