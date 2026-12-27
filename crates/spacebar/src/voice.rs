@@ -32,7 +32,7 @@ use str0m::{
    change::{SdpAnswer, SdpPendingOffer},
    media::{Direction, KeyframeRequestKind, MediaKind, Mid, Pt},
    net::{Protocol, Receive},
-   rtp::{RtpPacket, RtpWrite, SeqNo, Ssrc},
+   rtp::{RtpPacket, RtpWrite, SeqNo, Ssrc, StreamTx},
 };
 
 use phoenix::{MODE, Opened, PHOENIX_OPUS, Phoenix, Taken};
@@ -74,6 +74,17 @@ const LOSSY_CHECKS: u8 = 3;
 const MOST_ROOM: Bitrate = Bitrate::mbps(10);
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 const IDLE: Duration = Duration::from_secs(1);
+/// How many packets late video may come when it had to be sent again. A stream
+/// sends hundreds in one round trip.
+const MOST_LATE: usize = 2048;
+/// How long our video can be sent again.
+const RESEND_FOR: Duration = Duration::from_secs(3);
+/// The part of our video that may be sent again. Without the missing packets a
+/// server holds up everything after them, so this only stops a flood.
+const MOST_RESENT: f32 = 0.5;
+/// Space for packets that come at once, as Phoenix gives its own sockets. The
+/// usual on Windows only holds about 50.
+const SOCKET_SPACE: usize = 1 << 20;
 /// Speakers are learned from their packets, so a flood can't grow this
 /// without end.
 const MAX_SPEAKERS: usize = 256;
@@ -243,6 +254,21 @@ pub fn voice_url(host: &str) -> String {
    });
    let scheme = if local { "ws" } else { "wss" };
    format!("{scheme}://{host}/?v=9")
+}
+
+/// Sets our video stream up for Phoenix's packets.
+fn ready_for_video(stream: &mut StreamTx) {
+   stream.set_rtx_cache(MOST_LATE, RESEND_FOR, Some(MOST_RESENT));
+   // Phoenix spreads its packets out already. Doing it again holds them up for
+   // as long as 2 seconds whenever the way seems slower than they come.
+   stream.set_unpaced(true);
+}
+
+/// Gives a socket more space, as far as the system allows.
+fn widen(socket: &UdpSocket) {
+   let socket = socket2::SockRef::from(socket);
+   let _ = socket.set_recv_buffer_size(SOCKET_SPACE);
+   let _ = socket.set_send_buffer_size(SOCKET_SPACE);
 }
 
 fn spawn(name: &str, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -747,6 +773,7 @@ impl Media {
       let local_ip = local_ip(&self.host).map_err(|err| format!("no route to {}: {err}", self.host))?;
       let socket = UdpSocket::bind((local_ip, 0)).map_err(|err| err.to_string())?;
       socket.set_read_timeout(Some(READ_TIMEOUT)).map_err(|err| err.to_string())?;
+      widen(&socket);
       let local = socket.local_addr().map_err(|err| err.to_string())?;
       let now = Instant::now();
       let mut config = Rtc::builder()
@@ -828,6 +855,7 @@ impl Media {
       if let Some((mid, _)) = webrtc.video
          && let Some(stream) = webrtc.rtc.direct_api().stream_tx_by_mid(mid, None)
       {
+         ready_for_video(stream);
          self.our_video = (*stream.ssrc(), stream.rtx().map_or(0, |rtx| *rtx));
       }
       self.drain();
@@ -1046,7 +1074,8 @@ impl Media {
             return Ok(());
          }
          direct.remove_stream_tx(Ssrc::from(old));
-         direct.declare_stream_tx(Ssrc::from(ssrc), (rtx != 0).then(|| Ssrc::from(rtx)), mid, None);
+         let rtx = (rtx != 0).then(|| Ssrc::from(rtx));
+         ready_for_video(direct.declare_stream_tx(Ssrc::from(ssrc), rtx, mid, None));
          changed = true;
          Ok(())
       });
@@ -1120,7 +1149,7 @@ impl Media {
          self.speakers.insert(video);
          let rtx = ssrc_field(d, "rtx_ssrc").map(Ssrc::from);
          self.mutate(|rtc| {
-            rtc.direct_api().expect_stream_rx(Ssrc::from(video), rtx, mid, None);
+            rtc.direct_api().expect_stream_rx(Ssrc::from(video), rtx, mid, None).set_nack_window(MOST_LATE);
             Ok(())
          });
       }

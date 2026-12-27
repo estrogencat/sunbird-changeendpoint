@@ -40,7 +40,7 @@ use self::{
    signal::{Person, Said, Side, Source},
 };
 use super::{
-   FIRST_ROOM, Frame, H264_PROFILE, IDLE, LEAST_ROOM, MOST_ROOM, OPUS, PHOENIX_HEARTBEAT_MS, SILENCE_LEN, Sockets,
+   FIRST_ROOM, Frame, H264_PROFILE, IDLE, LEAST_ROOM, MOST_LATE, MOST_ROOM, OPUS, PHOENIX_HEARTBEAT_MS, SILENCE_LEN, Sockets,
    now_ms,
    phoenix::{MODE, Opened, PHOENIX_OPUS, Phoenix, Taken},
    read_udp, spawn, ssrc_field, streams_active,
@@ -846,6 +846,9 @@ impl Room {
             let told = now.entry(user).or_default();
             if track.source.is_video() {
                (told.video, told.size) = (ssrc, track.size);
+               if let Some(stream) = self.down.rtc.direct_api().stream_rx(&Ssrc::from(*theirs)) {
+                  stream.set_nack_window(MOST_LATE);
+               }
             } else {
                told.audio = ssrc;
             }

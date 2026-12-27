@@ -14,6 +14,8 @@ use str0m::{
    net::{Protocol, Receive},
 };
 
+use crate::voice::widen;
+
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_WAYS: usize = 64;
 
@@ -42,6 +44,7 @@ impl Peer {
    pub fn new(config: RtcConfig) -> io::Result<Self> {
       let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
       socket.set_read_timeout(Some(READ_TIMEOUT))?;
+      widen(&socket);
       let rtc = config
          .set_rtp_mode(true)
          .set_crypto_provider(Arc::new(str0m_rust_crypto::default_provider()))

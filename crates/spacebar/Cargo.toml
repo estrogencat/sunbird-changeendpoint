@@ -14,6 +14,7 @@ phoenix-fluxer    = { workspace = true }
 phoenix-runtime   = { workspace = true }
 serde             = { workspace = true }
 serde_json        = { workspace = true }
+socket2           = { workspace = true }
 str0m             = { workspace = true }
 str0m-rust-crypto = { workspace = true }
 

@@ -78,6 +78,7 @@ impl Phoenix {
    pub fn socket() -> io::Result<UdpSocket> {
       let udp = UdpSocket::bind(("127.0.0.1", 0))?;
       udp.set_read_timeout(Some(READ_TIMEOUT))?;
+      super::widen(&udp);
       Ok(udp)
    }
 
