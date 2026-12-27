@@ -461,6 +461,76 @@ pub fn high_pass_coefficients(image: &Image<'_>) -> Found<usize> {
    one("high-pass coefficients", &image.find_bytes(&bytes))
 }
 
+/// What Discord divides by the frame rate for the least time between two
+/// pictures of a captured window or screen, in units of 100 ns. It is a second
+/// less 1%.
+pub const CAPTURE_SECOND: u32 = 9_900_000;
+
+/// How the Windows media core tells Windows about a stream's frame rate.
+pub struct CaptureLimit {
+   /// The two-byte jump past it, taken unless captures pace themselves.
+   pub skip:   usize,
+   /// Where `mov eax, CAPTURE_SECOND` keeps its number.
+   pub second: usize,
+}
+
+/// `cmp byte [capture + n], 1; jne skip`, then `mov eax, CAPTURE_SECOND; xor
+/// edx, edx; div fps` and the call that sets the least time.
+pub fn capture_limit(image: &Image<'_>) -> Found<CaptureLimit> {
+   const BEFORE: usize = 64;
+   let mut load = vec![0xB8];
+   load.extend(CAPTURE_SECOND.to_le_bytes());
+   let sites: Vec<usize> = image
+      .find_bytes(&load)
+      .into_iter()
+      .filter(|&at| {
+         // `xor edx, edx; div r32`, with or without a prefix
+         image.read(at + load.len(), 5).is_some_and(|next| {
+            next.starts_with(&[0x31, 0xD2]) && next[2..].windows(2).any(|op| op[0] == 0xF7 && op[1] & 0xF8 == 0xF0)
+         })
+      })
+      .collect();
+   let load = one("capture second", &sites)?;
+   let start = load - BEFORE;
+   let code = image.read(start, BEFORE).ok_or("no code in front of the capture second")?;
+   let skips: Vec<usize> = code
+      .windows(9)
+      .enumerate()
+      .filter(|(at, op)| {
+         let lands = start + at + 9 + usize::from(op[8]);
+         op[..2] == [0x80, 0xB9] && op[4..8] == [0, 0, 1, 0x75] && op[8] < 0x80 && lands < load
+      })
+      .map(|(at, _)| start + at + 7)
+      .collect();
+   Ok(CaptureLimit {
+      skip:   one("capture limit skip", &skips)?,
+      second: load + 1,
+   })
+}
+
+/// Where the Linux media core keeps the lowest frame rate that it offers the
+/// system as a stream's highest.
+///
+/// `cmp eax, 61; mov ecx, 60; cmovae ecx, eax`, the bigger of 60 and what the
+/// stream wants, in the function that logs what it offers.
+pub fn offered_frame_rate(image: &Image<'_>) -> Found<usize> {
+   let code = [0x83, 0xF8, 0x3D, 0xB9, 0x3C, 0, 0, 0, 0x0F, 0x43, 0xC8];
+   let leas = lea_index(image);
+   // the text's length comes first
+   let offers: Vec<usize> = image
+      .find_bytes(b"Offering max_framerate ")
+      .into_iter()
+      .flat_map(|text| leas.sites(text - 1).collect::<Vec<_>>())
+      .filter_map(|site| image.function_containing(site))
+      .collect();
+   let sites: Vec<usize> = image
+      .find_bytes(&code)
+      .into_iter()
+      .filter(|&at| image.function_containing(at).is_some_and(|func| offers.contains(&func)))
+      .collect();
+   one("offered frame rate", &sites).map(|at| at + 4)
+}
+
 /// The switch to another account, `fn(_, account: &Account, u8, _, _, _, _)`.
 ///
 /// The single caller of the function that logs "switched accounts in place".

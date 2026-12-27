@@ -62,6 +62,8 @@ fn flatten_media_core() {
             Ok(table) => flatten(&core, table),
             Err(err) => log::warn!("audio: {err}, the capture high-pass filter stays on"),
          }
+         #[cfg(x86_desktop)]
+         crate::capture::install(&core);
          #[cfg(windows)]
          crate::trim::release(&core);
          return;

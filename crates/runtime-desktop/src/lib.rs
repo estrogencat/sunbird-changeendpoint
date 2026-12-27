@@ -171,6 +171,8 @@ mod timestamps;
 #[cfg(target_os = "linux")]
 mod titlebar;
 mod toolbar;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod capture;
 #[cfg(windows)]
 mod trim;
 mod tween;

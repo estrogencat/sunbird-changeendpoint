@@ -478,6 +478,22 @@ fn high_pass(image: &Image<'_>) -> Found<String> {
       .map(|table| format!("{table:#x} in the media core"))
 }
 
+/// What limits the frame rate of streams, in the media core.
+fn capture(image: &Image<'_>) -> Found<String> {
+   let exe = std::path::Path::new(&image.path);
+   let core = match image.format {
+      Format::Pe => exe.with_file_name("discord_media_core.dll"),
+      _ => exe.with_file_name("../lib/discord-phoenix/libdiscord_media_core.so"),
+   };
+   let data = fs::read(&core).map_err(|err| format!("{}: {err}", core.display()))?;
+   let parsed = BinaryFile::parse(&core.to_string_lossy(), &data).map_err(|err| err.to_string())?;
+   match image.format {
+      Format::Pe => sunbird::capture_limit(parsed.image())
+         .map(|limit| format!("skip {:#x}, second {:#x} in the media core", limit.skip, limit.second)),
+      _ => sunbird::offered_frame_rate(parsed.image()).map(|at| format!("{at:#x} in the media core")),
+   }
+}
+
 /// Locators of one `check`, each on its own thread, printed in the order they
 /// started.
 struct Checks<'scope, 'env> {
@@ -671,6 +687,9 @@ fn check(
                      .map(|func| format!("{} ({} args)", at(func), args(func))),
                );
                checks.report("high-pass coefficients", || high_pass(image));
+               if machine == Machine::X86_64 {
+                  checks.report("capture frame rate", || capture(image));
+               }
             }
             if abi == x86::Abi::Win64 {
                checks.report(
