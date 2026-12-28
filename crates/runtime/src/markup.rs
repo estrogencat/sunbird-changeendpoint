@@ -516,6 +516,19 @@ fn closing(text: &str, at: usize, to: usize, mark: &str) -> Option<usize> {
    None
 }
 
+/// Whether `text` is one link, bare, masked or in `<>`, and nothing beside it.
+#[must_use]
+pub fn is_link(text: &str) -> bool {
+   let len = match text.as_bytes().first() {
+      Some(b'[') => masked_link(text).map(|(_, len)| len),
+      Some(b'<') => {
+         token(text).and_then(|(len, token)| matches!(token, Token::Link(_)).then_some(len))
+      },
+      _ => bare_link(text, 0, text.len()),
+   };
+   len == Some(text.len())
+}
+
 /// `[label](https://...)`: its label and length.
 fn masked_link(text: &str) -> Option<(&str, usize)> {
    let close = text.find("](")?;
@@ -1373,6 +1386,35 @@ mod tests {
       Span {
          item,
          style: Style::default(),
+      }
+   }
+
+   #[test]
+   fn one_link_and_nothing_beside_it() {
+      const LINK: &str = "https://example.com/a.png";
+      for link in [
+         LINK.to_owned(),
+         format!("<{LINK}>"),
+         format!("[a.png]({LINK})"),
+         format!("[**a**]({LINK})"),
+         format!("[\u{2065}]({LINK})"),
+      ] {
+         assert!(is_link(&link), "{link}");
+      }
+      for text in [
+         String::new(),
+         "<@1>".to_owned(),
+         format!(" {LINK}"),
+         format!("{LINK}."),
+         format!("{LINK} {LINK}"),
+         format!("[a]({LINK})[b]({LINK})"),
+         format!("||{LINK}||"),
+         format!("**{LINK}**"),
+         format!("> {LINK}"),
+         format!("- {LINK}"),
+         format!("{LINK}\nhola"),
+      ] {
+         assert!(!is_link(&text), "{text}");
       }
    }
 

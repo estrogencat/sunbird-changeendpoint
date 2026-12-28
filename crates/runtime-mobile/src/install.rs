@@ -219,6 +219,11 @@ pub fn open_in_app(url: &str) -> Result<(), String> {
 /// Starts Discord's launcher activity in a fresh task and ends this process,
 /// so Discord comes back as if relaunched. Returns only when that fails.
 pub fn restart() -> Result<(), String> {
+   // A plugin asks for this from wasmtime's own stack.
+   jvm::on_thread_stack(restart_here).unwrap_or_else(|| Err("no JNI env".to_owned()))
+}
+
+fn restart_here() -> Result<(), String> {
    let env = jvm::env().ok_or("no JNI env")?;
    // SAFETY: `env` is this thread's, and every reference made here is local
    // to the frame popped below. Each call's exception is checked before its

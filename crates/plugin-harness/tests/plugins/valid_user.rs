@@ -56,6 +56,7 @@ scenario!(fetches_someone_unknown_then_updates_the_message, |app| {
    assert!(mentioning(app, 901, &[STRANGER]).mentions().is_empty());
 
    let edited = app.edited().expect("the plugin updates the message");
+   assert_eq!(edited.channel_id(), Some(1));
    assert_eq!(edited.mentions(), [STRANGER]);
    assert_eq!(mentioning(app, 902, &[STRANGER]).mentions(), [STRANGER]);
    assert_eq!(app.requests(), [Api::Profile { user: STRANGER }]);

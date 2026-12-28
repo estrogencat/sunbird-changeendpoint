@@ -37,7 +37,7 @@ str0m-proto = { git = "https://github.com/estrogencat/str0m", rev = "8b6d0a20158
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.8.8"
+version = "0.8.9"
 
 [workspace.dependencies]
 aes-gcm                 = { features = [ "getrandom" ], version = "0.10" }
@@ -79,6 +79,7 @@ quote                   = "1"
 regress                 = "0.12"
 rquickjs                = { features = [ "parallel" ], version = "0.15" }
 rusqlite                = { default-features = false, features = [ "bundled" ], version = "0.44" }
+security-framework      = "3.7"
 serde                   = { features = [ "derive" ], version = "1" }
 serde_ignored           = "0.1"
 serde_json              = { features = [ "raw_value" ], version = "1" }

@@ -486,6 +486,11 @@ pub static VIEWER_OPENER: Locator<media_viewer::Opener> =
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 pub static VIEWER_ZOOM: Locator<usize> =
    Locator::new("media_viewer::set_zoom", |ix| media_viewer::set_zoom(ix));
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+pub static LENS_SOURCE: Locator<media_viewer::LensSource> =
+   Locator::new("media_viewer::lens_source", |ix| {
+      media_viewer::lens_source(ix)
+   });
 pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
    Locator::new("favorite_media::favorite_media", |ix| {
       favorite_media::favorite_media(ix)
@@ -664,6 +669,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VIEWER_OPENER,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &VIEWER_ZOOM,
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      &LENS_SOURCE,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       &HIDDEN_CURSOR,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]

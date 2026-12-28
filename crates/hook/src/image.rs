@@ -58,30 +58,33 @@ pub(crate) fn absolute_jump(to: usize) -> [u8; ABSOLUTE_JUMP_LEN] {
    jump
 }
 
-/// `len` fresh read-write-execute bytes at `at`, or anywhere when `at` is 0.
-#[cfg(windows)]
+#[cfg(any(windows, x86_desktop))]
 pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
+   alloc_code(at, len, true)
+}
+
+#[cfg(windows)]
+fn alloc_code(at: usize, len: usize, executable: bool) -> Option<usize> {
    // SAFETY: asks for a fresh mapping at a free address, or fails.
    let page = unsafe {
       win32::VirtualAlloc(
          at as *const c_void,
          len,
          win32::MEM_COMMIT_RESERVE,
-         win32::PAGE_EXECUTE_READWRITE,
+         if executable { win32::PAGE_EXECUTE_READWRITE } else { win32::PAGE_READWRITE },
       )
    };
    (!page.is_null()).then_some(page as usize)
 }
 
-/// `len` fresh read-write-execute bytes, near `at` when the kernel can.
-#[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
-pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
+#[cfg(all(unix, x86_desktop))]
+fn alloc_code(at: usize, len: usize, executable: bool) -> Option<usize> {
    // SAFETY: asks for a fresh anonymous mapping that replaces nothing.
    let page = unsafe {
       libc::mmap(
          at as *mut c_void,
          len,
-         libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+         libc::PROT_READ | libc::PROT_WRITE | if executable { libc::PROT_EXEC } else { 0 },
          libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
          -1,
          0,
@@ -90,14 +93,13 @@ pub(crate) fn alloc_exec(at: usize, len: usize) -> Option<usize> {
    (page != libc::MAP_FAILED).then_some(page as usize)
 }
 
-/// Releases a mapping [`alloc_exec`] made at the wrong place.
-#[cfg(all(windows, target_arch = "x86_64"))]
-const fn free_exec(_: usize, _: usize) {
-   // `VirtualAlloc` at an address places the memory there or fails.
+#[cfg(all(windows, x86_desktop))]
+fn free_exec(addr: usize, _: usize) {
+   // SAFETY: the unreferenced allocation is released in full at its base.
+   unsafe { win32::VirtualFree(addr as *mut c_void, 0, win32::MEM_RELEASE) };
 }
 
-/// Releases a mapping [`alloc_exec`] made at the wrong place: the kernel takes
-/// the address as a hint and maps elsewhere when it is taken.
+/// Release an unused island, including one mapped out of reach.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "x86_64"))]
 fn free_exec(addr: usize, len: usize) {
    // SAFETY: unmaps the fresh mapping nothing else uses.
@@ -525,9 +527,9 @@ impl Image<'static> {
          // page.
          return unsafe { swap_code(writes, page_size, &restore) };
       }
-      // SAFETY: forwarded from the caller, and `restore` holds each slot's
-      // page.
-      unsafe { swap_protected(writes, page_size, &restore) }
+      let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
+      // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
+      unsafe { swap_protected(writes, page_size, &restore, |_| {}) }
    }
 }
 
@@ -559,8 +561,9 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
       // page.
       return unsafe { swap_code(writes, page_size, &restore) };
    }
+   let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
    // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
-   unsafe { swap_protected(writes, page_size, &restore) }
+   unsafe { swap_protected(writes, page_size, &restore, |_| {}) }
 }
 
 /// [`swap_protected`] for code pages. A signed image's `__TEXT` never takes
@@ -751,39 +754,99 @@ fn region_protection(addr: usize) -> Option<c_int> {
    (status == 0 && start <= addr && addr - start < size).then_some(info[0])
 }
 
-/// Swaps each `(slot, value)` pair with every page in `restore` made writable,
-/// then gives each page its protection back. A page that stays writable after
-/// a failed restore is left that way, since the swap has already landed.
+/// Original permissions of a page whose write landed but whose restore failed.
+/// Only the writer can create one, and it cannot change the saved permissions.
+#[cfg(any(unix, windows))]
+pub struct PageProtection {
+   page: usize,
+   size: usize,
+   #[cfg(unix)]
+   prot: c_int,
+   #[cfg(windows)]
+   prot: u32,
+}
+
+#[cfg(any(unix, windows))]
+impl PageProtection {
+   fn apply(&self) -> Result<(), crate::Error> {
+      #[cfg(unix)]
+      // SAFETY: the writer or retry caller keeps the original page mapped.
+      let ok = unsafe { libc::mprotect(self.page as *mut c_void, self.size, self.prot) } == 0;
+      #[cfg(windows)]
+      let ok = {
+         let mut ignored = 0;
+         // SAFETY: as above. VirtualProtect writes the previous flags into ignored.
+         unsafe {
+            win32::VirtualProtect(
+               self.page as *mut c_void,
+               self.size,
+               self.prot,
+               &raw mut ignored,
+            ) != 0
+         }
+      };
+      if ok {
+         Ok(())
+      } else {
+         Err(crate::Error::Protect {
+            addr:   self.page,
+            source: std::io::Error::last_os_error(),
+         })
+      }
+   }
+
+   // Before any write, a failed rollback is the more urgent error. Still
+   // restore every page even when one refuses.
+   fn rollback(self, error: &mut crate::Error, failed: &mut impl FnMut(Self)) {
+      if let Err(err) = self.apply().or_else(|_| self.apply()) {
+         *error = err;
+         failed(self);
+      }
+   }
+
+   // A second write may see temporary permissions from the first. Only
+   // the first record for a page knows its original permissions.
+   #[cfg(all(x86_desktop, not(target_vendor = "apple")))]
+   fn remember(self, pending: &mut Vec<Self>) {
+      if !pending.iter().any(|saved| saved.page == self.page) {
+         pending.push(self);
+      }
+   }
+
+   /// Retry just the permission change, without rewriting the instruction.
+   ///
+   /// # Safety
+   /// The original mapping must still be live and require the same permissions.
+   pub unsafe fn retry(&self) -> Result<(), crate::Error> {
+      let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
+      self.apply()
+   }
+}
+
+/// Swaps each word while its page is writable. Report a failed restore
+/// separately, since returning an error would hide a successful swap.
 ///
 /// # Safety
-///
-/// Every slot is a pointer-aligned word on one of the pages in `restore`, and
-/// code that reads it accepts either value.
+/// The caller holds PROTECT. Every slot is an aligned word on one of the
+/// pages in `restore`, and code that reads it accepts either value.
 #[cfg(unix)]
 unsafe fn swap_protected(
    writes: &[(usize, usize)],
    page_size: usize,
    restore: &[(usize, c_int)],
+   mut failed: impl FnMut(PageProtection),
 ) -> Result<Vec<usize>, crate::Error> {
-   let protect = |page: usize, prot: c_int| {
-      // SAFETY: `page` is a mapped page the caller looked up.
-      if unsafe { libc::mprotect(page as *mut c_void, page_size, prot) } == 0 {
-         Ok(())
-      } else {
-         Err(crate::Error::Protect {
-            addr:   page,
-            source: std::io::Error::last_os_error(),
-         })
+   let protect = |page, prot| {
+      PageProtection {
+         page,
+         size: page_size,
+         prot,
       }
    };
-
-   let _serial = PROTECT
-      .lock()
-      .unwrap_or_else(std::sync::PoisonError::into_inner);
    for (done, &(page, prot)) in restore.iter().enumerate() {
-      if let Err(err) = protect(page, prot | libc::PROT_WRITE) {
+      if let Err(mut err) = protect(page, prot | libc::PROT_WRITE).apply() {
          for &(page, prot) in &restore[..done] {
-            let _ = protect(page, prot);
+            protect(page, prot).rollback(&mut err, &mut failed);
          }
          return Err(err);
       }
@@ -796,7 +859,10 @@ unsafe fn swap_protected(
       })
       .collect();
    for &(page, prot) in restore {
-      let _ = protect(page, prot);
+      let original = protect(page, prot);
+      if original.apply().is_err() {
+         failed(original);
+      }
    }
    Ok(previous)
 }
@@ -908,7 +974,7 @@ impl Image<'static> {
    }
 }
 
-#[cfg(all(unix, not(target_vendor = "apple")))]
+#[cfg(any(windows, all(unix, not(target_vendor = "apple"))))]
 /// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
 /// values the slots held. Read-only pages are made writable for the write and
 /// get their protection back afterwards.
@@ -918,6 +984,15 @@ impl Image<'static> {
 /// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
 /// either value.
 pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+   // SAFETY: forwarded from the caller.
+   unsafe { swap_tracking(writes, |_| {}) }
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+unsafe fn swap_tracking(
+   writes: &[(usize, usize)],
+   failed: impl FnMut(PageProtection),
+) -> Result<Vec<usize>, crate::Error> {
    // SAFETY: sysconf has no preconditions.
    let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
    let mut pages = writes
@@ -927,6 +1002,7 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    pages.sort_unstable();
    pages.dedup();
 
+   let _serial = PROTECT.lock().unwrap_or_else(PoisonError::into_inner);
    let maps = std::fs::read_to_string("/proc/self/maps")
       .map_err(|source| crate::Error::Protect { addr: 0, source })?;
    let restore = pages
@@ -939,7 +1015,7 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
          }
       })?;
    // SAFETY: forwarded from the caller, and `restore` holds each slot's page.
-   unsafe { swap_protected(writes, page_size, &restore) }
+   unsafe { swap_protected(writes, page_size, &restore, failed) }
 }
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -968,6 +1044,9 @@ fn protection(maps: &str, addr: usize) -> Option<c_int> {
 pub(crate) mod win32 {
    use std::ffi::c_void;
 
+   pub const PAGE_READWRITE: u32 = 0x04;
+   #[cfg(x86_desktop)] pub const PAGE_EXECUTE_READ: u32 = 0x20;
+   #[cfg(x86_desktop)] pub const MEM_RELEASE: u32 = 0x8000;
    pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
    pub const MEM_COMMIT_RESERVE: u32 = 0x3000;
    pub const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -996,6 +1075,8 @@ pub(crate) mod win32 {
       pub fn FlushInstructionCache(process: *mut c_void, addr: *const c_void, size: usize) -> i32;
       pub fn VirtualAlloc(addr: *const c_void, size: usize, kind: u32, protect: u32)
       -> *mut c_void;
+      #[cfg(x86_desktop)]
+      pub fn VirtualFree(addr: *mut c_void, size: usize, kind: u32) -> i32;
       pub fn VirtualProtect(
          addr: *mut c_void,
          size: usize,
@@ -1171,15 +1252,10 @@ impl Image<'static> {
 }
 
 #[cfg(windows)]
-/// Atomically swaps each `(slot, value)` pair in mapped memory and returns the
-/// values the slots held. Read-only pages are made writable for the write and
-/// get their protection back afterwards.
-///
-/// # Safety
-///
-/// Every slot is a mapped, pointer-aligned word, and code that reads it accepts
-/// either value.
-pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate::Error> {
+unsafe fn swap_tracking(
+   writes: &[(usize, usize)],
+   mut failed: impl FnMut(PageProtection),
+) -> Result<Vec<usize>, crate::Error> {
    let mut info = win32::SystemInfo {
       arch_or_oem: 0,
       page_size:   4096,
@@ -1199,7 +1275,7 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
    let _serial = PROTECT
       .lock()
       .unwrap_or_else(std::sync::PoisonError::into_inner);
-   let mut restore = Vec::with_capacity(pages.len());
+   let mut restore = Vec::<PageProtection>::with_capacity(pages.len());
    for page in pages {
       let mut old = 0u32;
       // SAFETY: `page` is a mapped page in this process.
@@ -1212,19 +1288,20 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
          )
       } == 0
       {
-         for &(done, prot) in &restore {
-            let mut ignored = 0u32;
-            // SAFETY: restoring previously changed page protection.
-            unsafe {
-               win32::VirtualProtect(done as *mut c_void, page_size, prot, &raw mut ignored);
-            }
-         }
-         return Err(crate::Error::Protect {
+         let mut err = crate::Error::Protect {
             addr:   page,
             source: std::io::Error::last_os_error(),
-         });
+         };
+         for original in restore {
+            original.rollback(&mut err, &mut failed);
+         }
+         return Err(err);
       }
-      restore.push((page, old));
+      restore.push(PageProtection {
+         page,
+         size: page_size,
+         prot: old,
+      });
    }
 
    let previous = writes
@@ -1235,12 +1312,10 @@ pub unsafe fn swap_words(writes: &[(usize, usize)]) -> Result<Vec<usize>, crate:
       })
       .collect();
 
-   // A page left writable after a failed restore stays that way: the swap
-   // has landed, and reporting an error would hide it from the caller.
-   for (page, prot) in restore {
-      let mut ignored = 0u32;
-      // SAFETY: restoring the page's original protection.
-      unsafe { win32::VirtualProtect(page as *mut c_void, page_size, prot, &raw mut ignored) };
+   for original in restore {
+      if original.apply().is_err() {
+         failed(original);
+      }
    }
    Ok(previous)
 }
@@ -1255,6 +1330,21 @@ impl Image<'static> {
    /// No thread runs or reads the bytes while they are written, which spans
    /// more than one atomic write when they cross a word boundary.
    pub unsafe fn write_code(&self, addr: usize, bytes: &[u8]) -> Result<(), crate::Error> {
+      let writes = self.code_words(addr, bytes)?;
+      // SAFETY: aligned words in this module, under the caller's guarantee.
+      unsafe { self.swap_words(&writes) }?;
+      // SAFETY: the range was just written and stays mapped.
+      #[cfg(any(
+         target_os = "android",
+         all(any(target_os = "linux", windows), target_arch = "aarch64")
+      ))]
+      unsafe {
+         flush_icache(addr, bytes.len());
+      }
+      Ok(())
+   }
+
+   fn code_words(&self, addr: usize, bytes: &[u8]) -> Result<Vec<(usize, usize)>, crate::Error> {
       const WORD: usize = size_of::<usize>();
       let span = addr..addr + bytes.len();
       let mut writes = Vec::new();
@@ -1270,17 +1360,25 @@ impl Image<'static> {
          }
          writes.push((word, usize::from_le_bytes(current)));
       }
-      // SAFETY: aligned words in this module, under the caller's guarantee.
-      unsafe { self.swap_words(&writes) }?;
-      // SAFETY: the range was just written and stays mapped.
-      #[cfg(any(
-         target_os = "android",
-         all(any(target_os = "linux", windows), target_arch = "aarch64")
-      ))]
-      unsafe {
-         flush_icache(addr, bytes.len());
-      }
-      Ok(())
+      Ok(writes)
+   }
+
+   /// Like `write_code` for a single byte. On success the byte has landed,
+   /// but a returned protection still needs to be restored.
+   ///
+   /// # Safety
+   /// As for [`Self::write_code`]. Keep the page live until any retry finishes.
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   pub unsafe fn write_code_byte(
+      &self,
+      addr: usize,
+      byte: u8,
+   ) -> Result<Option<PageProtection>, crate::Error> {
+      let writes = self.code_words(addr, &[byte])?;
+      let mut pending = None;
+      // SAFETY: one aligned word on one page in this image.
+      unsafe { swap_tracking(&writes, |page| pending = Some(page)) }?;
+      Ok(pending)
    }
 
    /// Refuses, since the call-site hook only rewrites x86 calls. The macOS
@@ -1322,6 +1420,30 @@ impl Image<'static> {
       site: usize,
       prefix: &[u8],
       detour: usize,
+   ) -> Result<usize, crate::Error> {
+      let mut pending = Vec::new();
+      // SAFETY: forwarded from the caller.
+      let result = unsafe { self.hook_call_tracked(site, prefix, detour, &mut pending) };
+      for page in pending {
+         // SAFETY: still in the caller's write scope.
+         let _ = unsafe { page.retry() };
+      }
+      result
+   }
+
+   /// Like [`Self::hook_call`], but record outstanding restores even on a
+   /// failed rollback. Reuse `pending` across writes to the same image.
+   /// A landed call always returns its original target for forwarding.
+   ///
+   /// # Safety
+   /// As for [`Self::hook_call`]. Keep the mapping live through all retries.
+   #[cfg(x86_desktop)]
+   pub unsafe fn hook_call_tracked(
+      &self,
+      site: usize,
+      prefix: &[u8],
+      detour: usize,
+      pending: &mut Vec<PageProtection>,
    ) -> Result<usize, crate::Error> {
       /// `call rel32`.
       const CALL: u8 = 0xE8;
@@ -1366,7 +1488,7 @@ impl Image<'static> {
          .filter_map(|k| low.checked_sub(k * STEP))
          .take_while(|&at| rel_to(at).is_some())
          .find_map(|at| {
-            let got = alloc_exec(at, code.len())?;
+            let got = alloc_code(at, code.len(), false)?;
             if rel_to(got).is_some() {
                return Some(got);
             }
@@ -1374,15 +1496,38 @@ impl Image<'static> {
             None
          })
          .ok_or_else(|| refuse("no memory within reach of the call"))?;
-      // SAFETY: `island` holds `code.len()` writable bytes.
-      unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
-      let rel = rel_to(island).ok_or_else(|| refuse("the island is out of reach"))?;
-      let mut patch = vec![CALL];
-      patch.extend(rel.to_le_bytes());
-      patch.resize(len, NOP);
-      // SAFETY: forwarded from the caller.
-      unsafe { self.write_code(site, &patch) }?;
-      Ok(target)
+      let install = |pending: &mut Vec<PageProtection>| {
+         // SAFETY: the fresh island is writable and not yet reachable.
+         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), island as *mut u8, code.len()) };
+         // Seal before publishing the call. No later writes use this mapping.
+         PageProtection {
+            page: island,
+            size: code.len(),
+            #[cfg(windows)]
+            prot: win32::PAGE_EXECUTE_READ,
+            #[cfg(unix)]
+            prot: libc::PROT_READ | libc::PROT_EXEC,
+         }
+         .apply()?;
+         let rel = rel_to(island).ok_or_else(|| refuse("the island is out of reach"))?;
+         let mut patch = vec![CALL];
+         patch.extend(rel.to_le_bytes());
+         patch.resize(len, NOP);
+         #[cfg(target_vendor = "apple")]
+         {
+            let _ = pending;
+            // SAFETY: forwarded from the caller. Mach-O uses its own writer.
+            unsafe { self.write_code(site, &patch) }?;
+         }
+         #[cfg(not(target_vendor = "apple"))]
+         {
+            let writes = self.code_words(site, &patch)?;
+            // SAFETY: aligned words in the call's image. Retry outside PROTECT.
+            unsafe { swap_tracking(&writes, |page| page.remember(pending)) }?;
+         }
+         Ok(target)
+      };
+      install(pending).inspect_err(|_| free_exec(island, code.len()))
    }
 }
 
@@ -2401,6 +2546,30 @@ fn last_at_or_below(
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[cfg(all(x86_desktop, not(target_vendor = "apple")))]
+   #[test]
+   fn repeated_failures_keep_the_first_permissions_for_each_page() {
+      let mut pending = Vec::new();
+      for (page, prot) in [(4096, 1), (8192, 2), (4096, 3)] {
+         PageProtection { page, size: 4096, prot }.remember(&mut pending);
+      }
+      assert_eq!(pending.len(), 2);
+      assert_eq!(pending[0].prot, 1);
+      assert_eq!(pending[1].prot, 2);
+   }
+
+   #[cfg(all(x86_desktop, not(target_vendor = "apple")))]
+   #[test]
+   fn failed_rollback_keeps_the_page_for_recovery() {
+      // Invalid on both platforms without touching any mapped page.
+      let mut pending = Vec::new();
+      let mut error = crate::Error::Unmapped { addr: 0 };
+      PageProtection { page: 1, size: 0, prot: 0 }
+         .rollback(&mut error, &mut |page| page.remember(&mut pending));
+      assert!(matches!(error, crate::Error::Protect { addr: 1, .. }));
+      assert_eq!(pending.len(), 1);
+   }
 
    // `mov w0, #1; ret` on a 16 KB page of its own, since the page loses
    // execute while it is written and must not hold the writer.

@@ -2,7 +2,7 @@ package sunbird:plugin@0.1.0;
 
 /// Needs the `messages` grant.
 interface messages {
-   use types.{place};
+   use types.{place, snowflake};
 
    resource send-hook;
    /// A message only this device has. Dropping it takes it out of the chat.
@@ -23,6 +23,10 @@ interface messages {
    /// None while no message box of the account in front is on screen, and where this build can't
    /// read one.
    composer-text: func() -> option<string>;
+   /// Read this visible box only during the plugin's composer button press for its channel.
+   composer-text-in: func(channel: snowflake) -> option<string>;
+   /// Confirm the pressed box is still visible without reading its draft.
+   composer-visible: func(channel: snowflake) -> bool;
    /// True inside a send or request hook run by sent-as. Keep one-shot state for a real send.
    is-preview: func() -> bool;
    /// What sending `text` from the message box at `place` would post: the text past every

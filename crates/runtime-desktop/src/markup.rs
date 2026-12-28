@@ -91,10 +91,15 @@ pub fn prepare_dialog(text: &str) -> Option<Arc<Prepared>> {
 
 /// The server of message `id` from the row that drew it last.
 fn live_guild(id: u64) -> Server {
-   live_server(id).unwrap_or(Server::Unknown)
+   live_server(id, |channel| {
+      let state = phoenix_runtime::state()?;
+      let database = phoenix_runtime::store::database(&state.files_dir()).ok()?;
+      Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+   })
+   .unwrap_or(Server::Unknown)
 }
 
-pub fn live_server(id: u64) -> Option<Server> {
+pub fn live_server(id: u64, resolve: impl FnOnce(u64) -> Option<Server>) -> Option<Server> {
    #[derive(serde::Deserialize)]
    struct Placed {
       channel_id: Option<String>,
@@ -105,10 +110,7 @@ pub fn live_server(id: u64) -> Option<Server> {
    if let Some(guild) = placed.guild_id.and_then(|guild| guild.parse().ok()) {
       return Some(Server::In(guild));
    }
-   let channel = placed.channel_id?.parse().ok()?;
-   let state = phoenix_runtime::state()?;
-   let database = phoenix_runtime::store::database(&state.files_dir()).ok()?;
-   Some(markup::channel_guild(&database, channel).map_or(Server::Direct, Server::In))
+   resolve(placed.channel_id?.parse().ok()?)
 }
 
 /// The local clock, its hour cycle read once.

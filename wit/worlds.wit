@@ -13,6 +13,7 @@ world base {
    import host;
    import log;
    import storage;
+   import secrets;
    import settings;
    import ui;
    import tweaks;

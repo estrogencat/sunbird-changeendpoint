@@ -19,7 +19,6 @@ mod call_timer;
 mod canary;
 mod character_counter;
 mod clear_urls;
-mod client_theme;
 mod clip_upload;
 mod collapse_channels;
 mod copy_user_urls;

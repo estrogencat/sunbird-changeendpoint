@@ -219,8 +219,8 @@ pub struct Grab {
 
 struct Slide {
    grab: Grab,
-   /// Pointer x when the press landed.
-   from: f32,
+   /// The press that grabbed the thumb.
+   from: phoenix_ui_desktop::Pointer,
    /// Where the thumbs are now.
    held:  Held,
    /// What the plugin was last told, so a still hand says nothing.
@@ -245,7 +245,7 @@ pub fn start(grab: Grab) {
    let held = grab.held;
    *slide() = Some(Slide {
       grab,
-      from: pointer.x,
+      from: pointer,
       held,
       sent: held.values,
       done: None,
@@ -324,7 +324,7 @@ pub fn step() -> bool {
    // Discord's window, and a system with no reader never starts a drag. The
    // value is not recomputed, since every step reads the grab's own start and
    // a missing pointer would snap the thumb back to it.
-   let Some(pointer) = phoenix_ui_desktop::pointer() else {
+   let Some(pointer) = live.from.during_drag() else {
       live.done = Some(Instant::now());
       let (report, at) = (Arc::clone(&live.grab.on_slide), live.held.values);
       live.sent = at;
@@ -332,7 +332,7 @@ pub fn step() -> bool {
       crate::modal::page_work(move || report(at.0, at.1));
       return true;
    };
-   let moved = (pointer.x - live.from) / live.grab.span.max(1.0);
+   let moved = (pointer.x - live.from.x) / live.grab.span.max(1.0);
    let grab = &live.grab;
    let start = match grab.thumb {
       Thumb::Low => grab.held.at.0,

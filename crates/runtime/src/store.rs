@@ -414,21 +414,25 @@ pub struct RoleColor {
 /// The RGB of a role header or the top colored role of a server member.
 /// Run off the UI thread. DMs and uncolored roles have no result.
 #[cfg(feature = "sqlite")]
-#[must_use]
-pub fn role_color(database: &Path, guild: u64, id: u64, is_role: bool) -> Option<RoleColor> {
+pub fn role_color(
+   database: &Path,
+   guild: u64,
+   id: u64,
+   is_role: bool,
+) -> Result<Option<RoleColor>, StoreError> {
    if guild == 0 || id == 0 {
-      return None;
+      return Ok(None);
    }
    let member = if is_role { String::new() } else { format!("{guild:020}:{id:020}") };
-   let rows = sqlite(database, ROLE_COLOR, &[format!("{guild:020}"), member, id.to_string()]).ok()?;
+   let rows = sqlite(database, ROLE_COLOR, &[format!("{guild:020}"), member, id.to_string()])?;
    let rgb = |name| {
       let Cell::Integer(value) = rows.first(name)? else { return None };
       u32::try_from(*value).ok().filter(|&value| value <= 0xFF_FFFF)
    };
-   Some(RoleColor {
-      primary: rgb("rgb")?,
+   Ok(rgb("rgb").map(|primary| RoleColor {
+      primary,
       stops:   [rgb("secondary"), rgb("tertiary")],
-   })
+   }))
 }
 
 // json_each handles roles stored either as an array or an object keyed by id.
@@ -617,21 +621,22 @@ mod tests {
             ('00000000000000000002:00000000000000000008','{"roles":[9]}');
       "#).unwrap();
       assert_eq!(
-         role_color(&db, 1, 8, false),
+         role_color(&db, 1, 8, false).unwrap(),
          Some(RoleColor { primary: 3, stops: [Some(0), Some(6)] })
       );
       assert_eq!(
-         role_color(&db, 2, 8, false),
+         role_color(&db, 2, 8, false).unwrap(),
          Some(RoleColor { primary: 5, stops: [None, None] })
       );
       assert_eq!(
-         role_color(&db, 1, 12, true),
+         role_color(&db, 1, 12, true).unwrap(),
          Some(RoleColor { primary: 4, stops: [Some(7), None] })
       );
-      assert_eq!(role_color(&db, 1, 11, true), None);
-      assert_eq!(role_color(&db, 1, 9, false), None);
-      assert_eq!(role_color(&db, 0, 8, false), None);
-      fs::remove_file(db).unwrap();
+      assert_eq!(role_color(&db, 1, 11, true).unwrap(), None);
+      assert_eq!(role_color(&db, 1, 9, false).unwrap(), None);
+      assert_eq!(role_color(&db, 0, 8, false).unwrap(), None);
+      fs::remove_file(&db).unwrap();
+      assert!(role_color(&db, 1, 8, false).is_err());
    }
 
    #[cfg(feature = "sqlite")]

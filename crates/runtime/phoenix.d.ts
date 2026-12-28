@@ -968,6 +968,29 @@ declare namespace Phoenix {
     keys(): string[];
   }
 
+  /// Small values in the system's own encrypted store: the Keystore on Android, the keychain on
+  /// iOS and macOS, Credential Manager on Windows, and on Linux the keyring, through
+  /// `secret-tool` from libsecret. Unlike `storage`, a plain file, this keeps them out of settings
+  /// backups, synced or shared files and other plugins' reach. It does not keep them from code
+  /// already running as the user or inside Discord, which can ask the store itself.
+  ///
+  /// Uninstalling a plugin leaves its secrets, as it leaves its `storage`, for the next plugin of
+  /// that name and format: `delete` one once it is no longer needed.
+  /// Calls made at startup run only after the plugin starts and its installation succeeds.
+  /// On unload, queued calls are dropped. A call already at the store can finish, and later
+  /// calls for the same secret in this process wait for it.
+  ///
+  /// `name` is up to 64 letters, digits, `-` and `_`. A call waits while the system asks the user
+  /// to unlock the store. It rejects when they don't, or when there is no store, such as on Linux
+  /// without a keyring or `secret-tool`, so a first `get` tells whether secrets work.
+  interface Secrets {
+    /// The value kept as `name`, or null.
+    get(name: string): Promise<string | null>;
+    /// Keeps 1 to 1024 bytes of text without NUL, in place of what was kept as `name`.
+    set(name: string, value: string): Promise<void>;
+    delete(name: string): Promise<void>;
+  }
+
   interface SpecBase {
     title: string;
     description?: string;
@@ -1088,6 +1111,8 @@ declare namespace Phoenix {
     readonly commands: Commands;
     readonly log: Log;
     readonly storage: Storage;
+    /// Small values in the system's own secret store.
+    readonly secrets: Secrets;
     readonly settings: Settings;
     /// Read-only SQL over Phoenix's own cache (`files/store/<account>/cache.sqlite`), at most
     /// 10000 rows. Arguments bind to `?` as text. Present with `gateway`.

@@ -355,13 +355,25 @@ unsafe fn lay_out_row(window: usize, div: *mut u8, edge: usize, px: f32) {
       unsafe { crate::rail_row::lay_out_area(div, id) };
    }
    // SAFETY: the caller's live window and Div.
-   let Some((interactivity, BODY, _)) = (unsafe { own_name(window, div) }) else {
+   let Some((interactivity, name, stack)) = (unsafe { own_name(window, div) }) else {
       return;
    };
+   let in_row = || {
+      stack
+         .names(0)
+         .any(|name| name == crate::rail_row::ID.as_bytes())
+   };
+   if name != BODY && !in_row() {
+      return;
+   }
    // SAFETY: own_name returned this Div's live Interactivity.
    let Some(style) = (unsafe { base_style(interactivity) }) else {
       return;
    };
+   if name != BODY {
+      crate::rail_row::fit_button(name, &style);
+      return;
+   }
    let field = style.at.padding[edge];
    let Some([unit, bits]) = style.read::<[u32; 2]>(field) else {
       return;

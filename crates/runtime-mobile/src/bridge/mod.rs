@@ -12,6 +12,7 @@
 #[cfg(target_os = "ios")] pub mod ios;
 #[cfg(target_os = "android")] pub mod jni;
 #[cfg(target_os = "android")] mod translated;
+#[cfg(target_os = "android")] pub mod youtube;
 use std::{
    panic::{
       AssertUnwindSafe,
@@ -33,6 +34,7 @@ use std::{
 #[cfg(target_os = "ios")] use ios as backend;
 #[cfg(target_os = "android")] use jni as backend;
 use phoenix_ui_mobile::{
+   DecodeError,
    Op,
    decode,
    encode,
@@ -46,6 +48,17 @@ pub enum Action {
    Pass,
    Drop,
    Replace(Vec<u8>),
+}
+
+/// Logs why a batch passes unread, and which Discord sent it: a new op shows
+/// up here first.
+pub fn undecodable(part: &str, err: &DecodeError) {
+   #[cfg(target_os = "android")]
+   if let Some(discord) = crate::discord_update::running() {
+      log::warn!("{part}: undecodable batch from Discord {discord}: {err}");
+      return;
+   }
+   log::warn!("{part}: undecodable batch: {err}");
 }
 
 /// Receives every UI-op batch Rust sends and every view event the host
@@ -202,6 +215,10 @@ fn named_call(head: &[u8], frame: impl Fn() -> Vec<u8>) -> Action {
    #[cfg(target_os = "android")]
    if crate::push::wants(head) {
       return crate::push::shows(&frame());
+   }
+   #[cfg(target_os = "android")]
+   if youtube::wants(head) {
+      return youtube::filter(&frame()).map_or(Action::Pass, Action::Replace);
    }
    if discord::wants(head) {
       discord::intercept_call(&frame())

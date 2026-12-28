@@ -583,9 +583,9 @@ impl Tab {
       }
    }
 
-   /// Whether the tab is listed: Themes only while a theme plugin is on.
+   /// Safe mode leaves the saved theme off for this session.
    pub(crate) fn shown(self) -> bool {
-      self != Self::Themes || crate::looks::themes_shown()
+      self != Self::Themes || !phoenix_runtime::safe_mode()
    }
 
    /// The tab, or General in place of one that is hidden.
@@ -676,10 +676,10 @@ impl Default for UiState {
 
 static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
 
-/// Turns every plugin this platform can run on or off.
-fn set_all_plugins(on: bool) {
+/// Turns every plugin in `names` this platform can run on or off.
+fn set_plugins(names: &[String], on: bool) {
    for plugin in phoenix_runtime::plugins() {
-      if plugin.state.supported() && plugin.state.is_on() != on {
+      if names.contains(&plugin.name) && plugin.state.supported() && plugin.state.is_on() != on {
          phoenix_runtime::set_enabled(&plugin.name, on);
       }
    }
@@ -706,7 +706,8 @@ enum Action {
    SetPrerelease,
    ChannelStep(ChannelStep),
    ReloadAll,
-   SetAllPlugins(bool),
+   /// Enable All or Disable All, with the names of the plugins listed.
+   SetPlugins(Arc<[String]>, bool),
    OpenDevTools,
    JoinServer,
    CheckUpdates,
@@ -962,7 +963,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          },
          Action::OpenPlugin(name) => plugin_page::open(&name, window, app),
          Action::ReloadAll => phoenix_runtime::reload_all(),
-         Action::SetAllPlugins(on) => set_all_plugins(on),
+         Action::SetPlugins(names, on) => set_plugins(&names, on),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
             if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {

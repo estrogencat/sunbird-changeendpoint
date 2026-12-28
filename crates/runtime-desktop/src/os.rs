@@ -143,6 +143,25 @@ mod windows {
 
    pub struct Windows;
 
+   fn is_zed_window(hwnd: isize) -> bool {
+      let mut cls = [0u16; 32];
+      // SAFETY: Windows checks the handle and writes at most 32 code units.
+      let n = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), 32) };
+      cls.get(..n.cast_unsigned() as usize)
+         .is_some_and(|name| name.iter().copied().eq("Zed::Window".encode_utf16()))
+   }
+
+   impl Windows {
+      pub fn hidden_gpui_window(hwnd: isize) -> bool {
+         let mut pid = 0;
+         // SAFETY: Windows validates the handle and pid points to a local DWORD.
+         unsafe {
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            pid == std::process::id() && IsWindowVisible(hwnd) == 0 && is_zed_window(hwnd)
+         }
+      }
+   }
+
    impl DesktopOs for Windows {
       fn tap_modifiers() -> phoenix_runtime::TapModifiers {
          // SAFETY: valid virtual keys, queried on the thread processing the
@@ -278,31 +297,26 @@ mod windows {
          if pid != want_pid || IsWindowVisible(hwnd) == 0 {
             return 1;
          }
-         if let Some(update) = update {
-            let mut cls = [0u16; 32];
-            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), 32).cast_unsigned() as usize;
-            if cls
-               .get(..n)
-               .is_some_and(|name| String::from_utf16_lossy(name) == "Zed::Window")
+         if let Some(update) = update
+            && is_zed_window(hwnd)
+         {
+            // This runs off GPUI's thread, which may be freeing the window,
+            // so the words behind the user data are copied, not
+            // dereferenced.
+            let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
+            let word = |at: usize| {
+               x86::read_memory(at, 8)
+                  .and_then(|bytes| bytes.try_into().ok())
+                  .map(usize::from_le_bytes)
+            };
+            let pointer =
+               |at: usize| word(at).filter(|&value| value != 0 && value != usize::MAX);
+            if let Some(rc) = pointer(user_data)
+               && pointer(rc).is_some()
+               && let Some(validation) = rc.checked_add(update.validation).and_then(word)
             {
-               // This runs off GPUI's thread, which may be freeing the window,
-               // so the words behind the user data are copied, not
-               // dereferenced.
-               let user_data = GetWindowLongPtrW(hwnd, GWLP_USERDATA).cast_unsigned();
-               let word = |at: usize| {
-                  x86::read_memory(at, 8)
-                     .and_then(|bytes| bytes.try_into().ok())
-                     .map(usize::from_le_bytes)
-               };
-               let pointer =
-                  |at: usize| word(at).filter(|&value| value != 0 && value != usize::MAX);
-               if let Some(rc) = pointer(user_data)
-                  && pointer(rc).is_some()
-                  && let Some(validation) = rc.checked_add(update.validation).and_then(word)
-               {
-                  PostMessageW(hwnd, update.message, validation, 0);
-                  return 1;
-               }
+               PostMessageW(hwnd, update.message, validation, 0);
+               return 1;
             }
          }
          InvalidateRect(hwnd, std::ptr::null(), 0);

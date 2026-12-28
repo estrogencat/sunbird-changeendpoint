@@ -15,7 +15,6 @@ use std::{
 use phoenix_runtime::{
    Chosen,
    Control,
-   PageEvent,
    PageNode,
 };
 
@@ -360,12 +359,12 @@ fn setting_section(
          )
       },
       Control::Color(value) => {
-         let swatch = themes::color(node, value.clone(), [0; 3]);
+         let picker = themes::color(node, value.clone(), [0; 3], 0);
          tree_section(
             &plugin,
             setting,
             tree,
-            labelled(setting.title.clone(), swatch),
+            labelled(setting.title.clone(), picker),
             |text| {
                let text = text.trim();
                let digits = text.strip_prefix('#').unwrap_or(text);
@@ -426,7 +425,7 @@ fn field_section(
    }
 }
 
-/// Slider and swatch events run on the page worker. A late drag must
+/// Slider and picker events run on the page worker. A late drag must
 /// leave a newly opened page alone, even if it belongs to the same plugin.
 fn tree_section(
    plugin: &str,
@@ -440,7 +439,7 @@ fn tree_section(
       page: tree,
       root,
       on_event: Arc::new(move |event| {
-         if let PageEvent::Typed(_, text) = event
+         if let Some((_, text)) = themes::input(event, 0)
             && page_id(&plugin).is_some_and(|(_, current)| current == tree)
             && let Some(value) = read(&text)
          {
@@ -689,7 +688,7 @@ mod tests {
    }
 
    #[test]
-   fn color_uses_the_theme_swatch_and_field() {
+   fn color_falls_back_to_the_theme_field_without_a_native_picker() {
       let setting = phoenix_runtime::Setting {
          key:         "accent".into(),
          title:       "Accent".into(),

@@ -583,6 +583,8 @@ type ModalChildDivFn =
    unsafe extern "C" fn(*mut RawModal, *mut RawModal, *mut RawDiv) -> *mut RawModal;
 type ModalFooterBtnFn =
    unsafe extern "C" fn(*mut RawModal, *mut RawModal, *mut RawButton) -> *mut RawModal;
+type DeferredIntoAnyFn =
+   unsafe extern "C" fn(*mut RawAnyElement, *mut RawDeferred) -> *mut RawAnyElement;
 type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
 
 type CxNewFieldFn =
@@ -657,6 +659,17 @@ type ScaleFadeIntoAnyFn = unsafe extern "C" fn(
    *const c_void,
 ) -> *mut RawAnyElement;
 
+/// GPUI's `Deferred`, drawn after everything that isn't, lowest priority first.
+#[repr(C)]
+struct RawDeferred {
+   child:    RawAnyElement,
+   priority: usize,
+}
+
+/// Over what Discord defers within a page, such as the unread messages bar at
+/// 2, and under its menus, tooltips and dialogs, which start at 0x400.
+const OVERLAY_PRIORITY: usize = 0x3FF;
+
 struct ScaleFadeSymbols {
    into_any:   ScaleFadeIntoAnyFn,
    caller_loc: *const c_void,
@@ -670,6 +683,7 @@ struct ModalSymbols {
    modal_child_div:     ModalChildDivFn,
    modal_footer_button: ModalFooterBtnFn,
    div_id:              DivIdFn,
+   deferred_into_any:   Option<DeferredIntoAnyFn>,
    layout:              ModalLayout,
 }
 
@@ -3389,6 +3403,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       let modal_footer_button = sret_wrap(found.modal_footer_button)?;
       DIV_ID.store(found.div_id, Ordering::Release);
       let div_id = sret_wrap(found.div_id)?;
+      let deferred_into_any = found.deferred_into_any.map(sret_wrap).transpose()?;
       // SAFETY: resolved and layout-verified against Discord.
       Ok(unsafe {
          ModalSymbols {
@@ -3400,6 +3415,8 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
                modal_footer_button,
             ),
             div_id:              std::mem::transmute::<usize, DivIdFn>(div_id),
+            deferred_into_any:   deferred_into_any
+               .map(|func| std::mem::transmute::<usize, DeferredIntoAnyFn>(func)),
             layout:              found.layout,
          }
       })
@@ -4084,10 +4101,20 @@ fn push_overlay(sret: *mut RawVecAny, div: RawDiv) {
    };
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
    gpui::write_any(div, any.as_mut_ptr());
-   // SAFETY: `any` was initialized by `div_into_any` and `vec_push_any`
-   // appends to Discord's `Vec<AnyElement>` the way its own builders do.
+   // SAFETY: `any` was initialized by `div_into_any`, `deferred_into_any` moves
+   // it into the element it initializes, and `vec_push_any` appends to
+   // Discord's `Vec<AnyElement>` the way its own builders do.
    unsafe {
       let mut any = any.assume_init();
+      if let Some(deferred_into_any) = msym.deferred_into_any {
+         let mut deferred = RawDeferred {
+            child:    any,
+            priority: OVERLAY_PRIORITY,
+         };
+         let mut out = MaybeUninit::<RawAnyElement>::uninit();
+         deferred_into_any(out.as_mut_ptr(), &raw mut deferred);
+         any = out.assume_init();
+      }
       msym
          .vec_push_any
          .push(sret.cast(), (&raw mut any).cast());

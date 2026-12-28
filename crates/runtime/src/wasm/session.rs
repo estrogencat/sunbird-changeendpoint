@@ -103,6 +103,9 @@ pub(crate) struct Live {
 
 impl Guest {
    fn cancel_pending(&mut self) {
+      if let Some(owner) = self.secret_owner.take() {
+         crate::secrets::unload_wasm(&owner);
+      }
       for entry in self.applying.drain(..) {
          crate::gateway::give_up(entry);
       }
@@ -356,7 +359,8 @@ impl Session {
    fn release(self: &Arc<Self>, mut live: Held<'_>, failed: Option<wasmtime::Error>) {
       let refused = live
          .as_mut()
-         .and_then(|live| live.store.data_mut().refused.take());
+         .and_then(|live| live.store.data_mut().init.take_if(|init| init.is_err()))
+         .and_then(Result::err);
       let dead = (failed.is_some() || refused.is_some())
          .then(|| live.take())
          .flatten();

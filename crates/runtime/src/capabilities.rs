@@ -73,6 +73,7 @@ impl PageControl {
 pub enum MobileTweak {
    StreamCodecs(Preferences),
    NoHaptics,
+   YoutubeEmbedAds,
    OpenUnloadedUsers,
    NoDeleteConfirm,
    FavoriteMedia,
@@ -85,6 +86,7 @@ impl TryFrom<Tweak> for MobileTweak {
       match tweak {
          Tweak::StreamCodecs(options) => Ok(Self::StreamCodecs(options)),
          Tweak::NoHaptics => Ok(Self::NoHaptics),
+         Tweak::YoutubeEmbedAds => Ok(Self::YoutubeEmbedAds),
          Tweak::OpenUnloadedUsers => Ok(Self::OpenUnloadedUsers),
          Tweak::NoDeleteConfirm => Ok(Self::NoDeleteConfirm),
          Tweak::FavoriteMedia => Ok(Self::FavoriteMedia),
@@ -123,7 +125,6 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::Folders(_)
          | Tweak::VoiceMessageSpectrum
          | Tweak::VoiceMessageWave
-         | Tweak::YoutubeEmbedAds
          | Tweak::YoutubeEmbedUnblock => Err(UiRefusal::NotOnThisPlatform),
       }
    }
@@ -240,7 +241,7 @@ mod tests {
    }
 
    #[test]
-   fn youtube_embed_tweaks_require_windows_or_linux_x64() {
+   fn only_the_ad_filter_is_available_on_mobile() {
       for name in ["youtube-embed-ads", "youtube-embed-unblock"] {
          let tweak = name.parse::<Tweak>().unwrap();
          for os in ["windows", "linux"] {
@@ -251,7 +252,7 @@ mod tests {
             assert!(tweak.check_desktop((os, "x86_64")).is_err());
             assert!(tweak.check_desktop((os, "aarch64")).is_err());
          }
-         assert!(MobileTweak::try_from(tweak).is_err());
+         assert_eq!(MobileTweak::try_from(tweak).is_ok(), name == "youtube-embed-ads");
       }
    }
 

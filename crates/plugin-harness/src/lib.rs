@@ -80,6 +80,8 @@ pub struct RawRequest {
    pub url:     String,
    pub headers: Vec<(String, String)>,
    pub body:    Vec<u8>,
+   /// The account a request to Discord's API went out as.
+   pub user:    Option<u64>,
 }
 
 /// A test of the plugin the enclosing module is named after.

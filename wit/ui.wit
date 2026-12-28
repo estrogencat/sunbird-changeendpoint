@@ -573,11 +573,13 @@ interface ui {
    /// `none` when dismissed.
    choose: async func(title: option<string>, message: option<string>, options: list<choice>) -> option<u32>;
 
-   /// The channel open on screen, which composer and header buttons act on.
+   /// The default open channel. A composer button's event identifies its own box, which may differ.
    current-place: func() -> place;
    /// Types `text` at the cursor in the open channel's message box on Desktop, and after its text
    /// on phones.
    insert-composer: func(text: string) -> result<_, ui-error>;
+   /// During a composer press, type into its box only while it remains visible.
+   insert-composer-in: func(channel: snowflake, text: string) -> result<_, ui-error>;
    /// Starts `gesture` on `message`, as a double tap that returns it does. It runs on the next input
    /// Discord's window handles, which after a shortcut is its key-up. Desktop only, and `failed`
    /// for a message Discord hasn't drawn.

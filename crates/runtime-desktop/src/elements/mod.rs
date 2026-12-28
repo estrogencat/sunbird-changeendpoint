@@ -103,6 +103,8 @@ pub mod sharp;
 #[cfg(all(windows, target_arch = "x86_64"))]
 mod win64;
 
+pub use layout::at_zoom;
+
 use std::{
    cell::RefCell,
    collections::BTreeMap,

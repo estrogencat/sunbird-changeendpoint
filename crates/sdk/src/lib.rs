@@ -179,7 +179,7 @@ names! {
       SpotifyFreeListenAlong = "spotify-free-listen-along",
       /// Go Live offers its Nitro and boost tiers (1080p, 1440p, Source, 60 FPS).
       UnlockStreamQuality = "unlock-stream-quality",
-      /// Remove ads from newly opened `YouTube` embeds on x86-64 Windows and Linux.
+      /// Remove ads from newly opened `YouTube` embeds on Android and x86-64 Windows and Linux.
       YoutubeEmbedAds = "youtube-embed-ads",
       /// Retry refused embeds on `youtube-nocookie.com` on x86-64 Windows and Linux.
       YoutubeEmbedUnblock = "youtube-embed-unblock",

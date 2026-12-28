@@ -103,7 +103,7 @@ struct Drawn {
 /// is used, so the OS origin never matters.
 struct Drag {
    panel: u64,
-   grab:  (f32, f32),
+   grab:  phoenix_ui_desktop::Pointer,
    from:  (f32, f32),
    moved: bool,
 }
@@ -112,29 +112,36 @@ impl Drag {
    /// A press alone must not replace the requested corner with the one a
    /// narrow window draws. Once moved, a drag can return to its starting point.
    fn target(&mut self, at: (f32, f32)) -> Option<(f32, f32)> {
-      if !self.moved && at == self.grab {
+      if !self.moved && at == (self.grab.x, self.grab.y) {
          return None;
       }
       self.moved = true;
       Some((
-         self.from.0 + (at.0 - self.grab.0),
-         self.from.1 + (at.1 - self.grab.1),
+         self.from.0 + (at.0 - self.grab.x),
+         self.from.1 + (at.1 - self.grab.y),
       ))
    }
 }
 
 #[test]
 fn a_press_alone_keeps_the_requested_panel_corner() {
+   let start = (640.4, 185.6);
    let mut drag = Drag {
       panel: 1,
-      grab:  (640.4, 185.6),
+      grab:  phoenix_ui_desktop::Pointer {
+         x:            start.0,
+         y:            start.1,
+         primary_down: true,
+         #[cfg(target_os = "linux")]
+         press:        1,
+      },
       from:  (600.0, 160.0),
       moved: false,
    };
-   assert_eq!(drag.target(drag.grab), None);
+   assert_eq!(drag.target(start), None);
    assert!(!drag.moved);
    assert_eq!(drag.target((620.4, 185.6)), Some((580.0, 160.0)));
-   assert_eq!(drag.target(drag.grab), Some(drag.from));
+   assert_eq!(drag.target(start), Some(drag.from));
 }
 
 static FLOATING_PANELS: Mutex<Vec<FloatingPanel>> = Mutex::new(Vec::new());
@@ -482,7 +489,7 @@ fn step_drag() -> bool {
    // A released button ends the drag, and so does a pointer that answers
    // nothing (Linux's reader goes quiet outside Discord's window). A release
    // still carries where the pointer let go, which may be past the last frame.
-   let pointer = phoenix_ui_desktop::pointer();
+   let pointer = live.grab.during_drag();
    let held = pointer.is_some_and(|at| at.primary_down);
    let (panel, from) = (live.panel, live.from);
    let to = pointer.and_then(|at| live.target((at.x, at.y)));
@@ -568,7 +575,7 @@ fn begin_drag(panel: u64) {
    };
    *drag() = Some(Drag {
       panel,
-      grab: (pointer.x, pointer.y),
+      grab: pointer,
       from,
       moved: false,
    });

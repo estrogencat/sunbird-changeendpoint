@@ -223,11 +223,18 @@ mod tests {
          ..Patches::default()
       };
       let _ = state.mirror.apply(
-         &[Op::Root { id: 1 }, Op::Create {
-            id:    1,
-            kind:  ViewKind::View,
-            props: Vec::new(),
-         }],
+         &[
+            Op::Root { id: 1 },
+            Op::Create {
+               id:    1,
+               kind:  ViewKind::View,
+               props: Vec::new(),
+            },
+            Op::Children {
+               id:  1,
+               ids: vec![2],
+            },
+         ],
          false,
       );
       let opened = state.open_mount(

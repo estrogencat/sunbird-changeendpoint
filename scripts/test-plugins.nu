@@ -63,3 +63,8 @@ def main [
       ^cargo test -p plugin-harness --test plugins -- ...$filter
    }
 }
+
+# Check the shared YouTube player filter without a Discord binary.
+def "main youtube" [] {
+   ^node --test ($env.FILE_PWD | path join test-youtube.mjs)
+}

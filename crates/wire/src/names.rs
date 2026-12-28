@@ -28,10 +28,11 @@ pub enum Method {
    PushShow,
    PushRequestToken,
    BackgroundUploadsForget,
+   WebFrameOpen,
 }
 
 impl Method {
-   pub const ALL: [Self; 23] = [
+   pub const ALL: [Self; 24] = [
       Self::NetworkingRequest,
       Self::LinkingOpenUrl,
       Self::SystemOverlayToast,
@@ -55,6 +56,7 @@ impl Method {
       Self::PushShow,
       Self::PushRequestToken,
       Self::BackgroundUploadsForget,
+      Self::WebFrameOpen,
    ];
 
    #[must_use]
@@ -83,6 +85,7 @@ impl Method {
          Self::PushShow => "Push.show",
          Self::PushRequestToken => "Push.requestToken",
          Self::BackgroundUploadsForget => "BackgroundUploads.forget",
+         Self::WebFrameOpen => "WebFrame.open",
       }
    }
 
@@ -168,10 +171,12 @@ pub enum Field {
    OsChannel,
    OsChannelId,
    Importance,
+   FrameScript,
+   FrameScriptOrigins,
 }
 
 impl Field {
-   pub const ALL: [Self; 38] = [
+   pub const ALL: [Self; 40] = [
       Self::Id,
       Self::Error,
       Self::Method,
@@ -210,6 +215,8 @@ impl Field {
       Self::OsChannel,
       Self::OsChannelId,
       Self::Importance,
+      Self::FrameScript,
+      Self::FrameScriptOrigins,
    ];
 
    #[must_use]
@@ -253,6 +260,8 @@ impl Field {
          Self::OsChannel => "os_channel",
          Self::OsChannelId => "os_channel_id",
          Self::Importance => "importance",
+         Self::FrameScript => "frameScript",
+         Self::FrameScriptOrigins => "frameScriptOrigins",
       }
    }
 }

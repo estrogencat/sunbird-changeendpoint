@@ -379,7 +379,7 @@ unsafe fn close_press(
 #[derive(Clone, Copy)]
 struct Swipe {
    id:     u64,
-   grab:   f32,
+   grab:   phoenix_ui_desktop::Pointer,
    offset: f32,
 }
 
@@ -426,7 +426,7 @@ unsafe fn swipe_press(
          let id = data as u64;
          *swipe() = Some(Swipe {
             id,
-            grab: at.x,
+            grab: at,
             offset: 0.0,
          });
          SWIPED_ID.store(id, Ordering::Release);
@@ -450,15 +450,15 @@ fn step_swipe() -> Option<Swipe> {
       clear_swipe(&mut swipe);
       return None;
    }
-   let pointer = phoenix_ui_desktop::pointer();
+   let pointer = live.grab.during_drag();
    if let Some(at) = pointer.filter(|at| at.primary_down) {
-      live.offset = (at.x - live.grab).max(0.0);
+      live.offset = (at.x - live.grab.x).max(0.0);
       return Some(*live);
    }
    // Use the release position when the OS still gives one (fast flicks between
    // frames), falling back to the last held frame when `None` (Wayland outside
    // the window).
-   let offset = pointer.map_or(live.offset, |at| (at.x - live.grab).max(0.0));
+   let offset = pointer.map_or(live.offset, |at| (at.x - live.grab.x).max(0.0));
    clear_swipe(&mut swipe);
    drop(swipe);
    if offset >= SWIPE_CLOSE {

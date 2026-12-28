@@ -59,11 +59,15 @@ pub struct Found {
    pub manifests: BTreeMap<String, (PathBuf, Manifest)>,
 }
 
+fn without_bom(bytes: &[u8]) -> &[u8] {
+   bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
 /// Whether `bytes` look like a JSON icon-pack manifest (an object with an
 /// `icons` object), leaving JSON themes on the theme import path.
 #[must_use]
 pub fn is_manifest(bytes: &[u8]) -> bool {
-   serde_json::from_slice::<serde_json::Value>(bytes)
+   serde_json::from_slice::<serde_json::Value>(without_bom(bytes))
       .is_ok_and(|value| value.get("icons").is_some_and(serde_json::Value::is_object))
 }
 
@@ -89,7 +93,7 @@ pub fn find(home: &Path, preview: impl Fn(&Path, &str) -> Option<String>) -> Fou
       let Ok(bytes) = std::fs::read(path.join(MANIFEST)) else {
          continue;
       };
-      let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
+      let Ok(manifest) = serde_json::from_slice::<Manifest>(without_bom(&bytes)) else {
          log::warn!("icon packs: {folder} has no readable {MANIFEST}");
          continue;
       };
@@ -147,8 +151,8 @@ pub fn install_with(
    manifest: &[u8],
    mut fetch_asset: impl FnMut(&str) -> Result<Vec<u8>, String>,
 ) -> Result<String, String> {
-   let parsed: Manifest =
-      serde_json::from_slice(manifest).map_err(|err| format!("Not an icon pack: {err}"))?;
+   let parsed: Manifest = serde_json::from_slice(without_bom(manifest))
+      .map_err(|err| format!("Not an icon pack: {err}"))?;
    if parsed.icons.is_empty() {
       return Err("The icon pack has no icons".to_owned());
    }
@@ -326,10 +330,7 @@ pub fn read_capped(path: &Path) -> Option<Vec<u8>> {
 /// extensionless files keep their real type, then falling back to `name`.
 #[must_use]
 pub fn sniff_mime(bytes: &[u8], name: Option<&str>) -> Option<&'static str> {
-   let trimmed = bytes
-      .strip_prefix(&[0xEF, 0xBB, 0xBF])
-      .unwrap_or(bytes)
-      .trim_ascii_start();
+   let trimmed = without_bom(bytes).trim_ascii_start();
    if trimmed.starts_with(b"<svg")
       || trimmed.starts_with(b"<?xml")
       || (trimmed.starts_with(b"<!--") && std::str::from_utf8(trimmed).is_ok_and(|s| s.contains("<svg")))

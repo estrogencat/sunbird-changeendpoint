@@ -18,11 +18,14 @@ use sunbird::plugin::{
       Outcome,
       declare_command,
    },
-   discord::Response,
+   discord::{
+      RequestError,
+      Response,
+   },
    discord_write::{
       Write,
       WriteMethod,
-      send,
+      send_as,
    },
    host::{
       current_user,
@@ -229,8 +232,8 @@ fn start(file: &File) -> Result<u64, String> {
    Ok(me)
 }
 
-/// Has Discord reserve an upload for `file`.
-async fn reserve(file: &File, channel: u64) -> Result<Slot, String> {
+/// Has Discord reserve an upload of account `me` for `file`.
+async fn reserve(file: &File, channel: u64, me: u64) -> Result<Slot, String> {
    let reservation = Reservation {
       files: vec![Reserved {
          filename:              &file.filename,
@@ -239,13 +242,21 @@ async fn reserve(file: &File, channel: u64) -> Result<Slot, String> {
          original_content_type: MP4,
       }],
    };
-   let slots = send(Write {
+   let slots = send_as(me, Write {
       method: WriteMethod::Post,
       path:   format!("/channels/{channel}/attachments"),
       body:   Some(reservation.to_json()),
    })
    .await
-   .map_err(|_| "Could not reach Discord".to_owned())
+   .map_err(|err| {
+      match err {
+         RequestError::NoSessionYet => {
+            "Discord has no session for this account, so nothing was sent"
+         },
+         _ => "Could not reach Discord",
+      }
+      .to_owned()
+   })
    .and_then(accepted)?;
    Slots::parse(&slots)
       .and_then(|slots| slots.attachments.into_iter().next())
@@ -326,7 +337,7 @@ async fn send_clip(picked: Picked) {
       me,
    } = picked;
    stamp_mp4(&mut file.bytes);
-   let (sent, slot) = match reserve(&file, channel).await {
+   let (sent, slot) = match reserve(&file, channel, me).await {
       Ok(slot) => {
          toast(&format!("Uploading {}", file.filename));
          let sent = deliver(file, title, &slot, channel, me).await;
@@ -340,13 +351,10 @@ async fn send_clip(picked: Picked) {
    };
    // Told before the cleanup, which a dead network can hold for 30 seconds.
    toast(&why);
-   // Never send cleanup for account `me` through a different account's session.
-   if let Some(slot) = slot
-      && current_user() == Some(me)
-   {
+   if let Some(slot) = slot {
       // An upload no message uses is the client's to delete
       // (<https://docs.discord.food/topics/cloud-uploads#delete-attachment>).
-      match send(Write {
+      match send_as(me, Write {
          method: WriteMethod::Delete,
          path:   format!("/attachments/{}", segment(&slot.upload_filename)),
          body:   None,
@@ -414,18 +422,19 @@ async fn deliver(
       }],
    };
    let body = message.to_json();
-   // Requests go out as whichever account is in front right before dispatch.
-   if current_user() != Some(me) {
-      return Err("You switched accounts during the upload, so nothing was sent".to_owned());
-   }
-   send(Write {
+   // The user may have another account in front by now.
+   send_as(me, Write {
       method: WriteMethod::Post,
       path:   format!("/channels/{channel}/messages"),
       body:   Some(body),
    })
    .await
-   .map_err(|_| {
-      "Discord didn't answer, so check whether the clip is there before trying again".to_owned()
+   .map_err(|err| {
+      match err {
+         RequestError::NoSessionYet => "You signed out during the upload, so nothing was sent",
+         _ => "Discord didn't answer, so check whether the clip is there before trying again",
+      }
+      .to_owned()
    })
    .and_then(accepted)
    .map(drop)
@@ -438,9 +447,9 @@ struct ClipUpload;
    grants: [discord_write, http],
    description: "Sends an MP4 of up to 25 MiB as a Discord clip with /clip, opening a file picker \
                  when run (Desktop)",
-   version: "0.1.0",
-   // The first release whose commands take files.
-   min_sunbird: "2026.12.10.1147",
+   version: "0.2.0",
+   // The first release that sends as an account that is not in front.
+   min_sunbird: "2026.12.25.1603",
    author: "DarkPhilosophy",
 )]
 impl Plugin for ClipUpload {

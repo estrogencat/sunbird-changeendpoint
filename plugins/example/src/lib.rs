@@ -33,6 +33,10 @@ use sunbird::plugin::{
       Payload,
       Subscription,
    },
+   log::{
+      Level,
+      write,
+   },
    messages::{
       SendHook,
       hook_send,
@@ -42,6 +46,10 @@ use sunbird::plugin::{
       PatternFlags,
    },
    rewrite::intercept,
+   secrets::{
+      self,
+      SecretError,
+   },
    storage,
    types::{
       Icon,
@@ -79,6 +87,7 @@ use sunbird::plugin::{
       add_profile_section,
       decorate,
       insert_composer,
+      insert_composer_in,
       mount,
       open_dialog,
       toast,
@@ -125,6 +134,7 @@ enum Hook {
    Profile,
    Echo,
    Notes,
+   Secret,
    Send,
    Dialog,
    Color,
@@ -147,6 +157,7 @@ struct Held {
    _profile:  Option<Decorator>,
    _echo:     Option<Command>,
    _notes:    Option<Command>,
+   _secret:   Option<Command>,
    _send:     SendHook,
    typo:      Pattern,
 }
@@ -364,25 +375,27 @@ fn open_demo() -> Result<Demo, UiError> {
    })
 }
 
+fn leaf(name: &str, description: &str, options: Vec<CommandOption>) -> Subcommand {
+   Subcommand {
+      name: name.to_owned(),
+      description: description.to_owned(),
+      options,
+   }
+}
+
+fn option(name: &str, kind: OptionKind) -> CommandOption {
+   CommandOption {
+      name: name.to_owned(),
+      description: format!("The {name}"),
+      kind,
+      required: true,
+      ..Default::default()
+   }
+}
+
 /// `/example-notes`, with every kind of option across its subcommands:
 /// `add`, `roll`, and the `about` group's `who` and `file`.
 fn notes() -> CommandShape {
-   let leaf = |name: &str, description: &str, options| {
-      Subcommand {
-         name: name.to_owned(),
-         description: description.to_owned(),
-         options,
-      }
-   };
-   let option = |name: &str, kind| {
-      CommandOption {
-         name: name.to_owned(),
-         description: format!("The {name}"),
-         kind,
-         required: true,
-         ..Default::default()
-      }
-   };
    let sides = [4, 6, 20].map(|sides| {
       OptionChoice {
          name:  format!("d{sides}"),
@@ -434,6 +447,36 @@ fn notes() -> CommandShape {
    ])
 }
 
+/// `/example-secret` demonstrates the secret store with disposable values.
+fn secret() -> CommandShape {
+   let name = || option("name", OptionKind::Text);
+   CommandShape::Subcommands(vec![
+      Branch::Subcommand(leaf("get", "Checks whether the secret is stored", vec![name()])),
+      Branch::Subcommand(leaf("set", "Store a disposable test value only", vec![
+         name(),
+         option("value", OptionKind::Text),
+      ])),
+      Branch::Subcommand(leaf("delete", "Forgets a secret", vec![name()])),
+   ])
+}
+
+// Desktop logs command replies. Report only whether a value exists.
+async fn change_secret(invocation: Invocation) -> Result<&'static str, SecretError> {
+   let mut args = invocation.arguments.into_iter().filter_map(|arg| match arg.value {
+      OptionValue::Text(text) => Some(text),
+      _ => None,
+   });
+   let name = args.next().ok_or(SecretError::BadName)?;
+   match invocation.path.first().map(String::as_str) {
+      Some("set") => {
+         let value = args.next().ok_or(SecretError::BadValue)?;
+         secrets::set(name, value).await.map(|()| "kept")
+      },
+      Some("delete") => secrets::delete(name).await.map(|()| "forgotten"),
+      _ => Ok(if secrets::get(name).await?.is_some() { "present" } else { "(nothing)" }),
+   }
+}
+
 fn button(tag: Hook, label: &str, icon: &str) -> Result<(Node, Mounted), String> {
    let node = Node::create(tag.into(), &Component::Button(Button {
       label:    label.to_owned(),
@@ -469,7 +512,8 @@ struct Example;
    settings: Options,
    grants: [rewrite, messages],
    description: "Demo plugin covering settings, UI, gateway rewrites and slash commands",
-   version: "0.3.0",
+   version: "0.3.2",
+   min_sunbird: "2026.12.27.1727",
    author: "amaanq",
    enabled: false,
    unlisted: true,
@@ -521,6 +565,15 @@ impl Plugin for Example {
             None,
             &notes(),
          )
+         .ok(),
+         _secret:   declare_command(
+            Hook::Secret.into(),
+            "example-secret",
+            "Keeps a value in the system's secret store",
+            None,
+            &secret(),
+         )
+         .inspect_err(|err| write(Level::Warn, &format!("/example-secret: {err:?}")))
          .ok(),
          _send:     hook_send(Hook::Send.into()),
          typo:      Pattern::parse(r"\bteh\b", PatternFlags::GLOBAL)?,
@@ -616,7 +669,11 @@ impl Plugin for Example {
             }
          },
          Hook::Shrug => {
-            let _ = insert_composer(r"¯\_(ツ)_/¯");
+            if let Some(channel) = place.channel {
+               let _ = insert_composer_in(channel, r"¯\_(ツ)_/¯");
+            } else {
+               let _ = insert_composer(r"¯\_(ツ)_/¯");
+            }
          },
          _ => {},
       }
@@ -649,7 +706,12 @@ impl Plugin for Example {
       Outcome::Reply(text.unwrap_or_else(|| "(nothing)".to_owned()))
    }
 
-   async fn invoked(_tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
+   async fn invoked(tag: Hook, invocation: Invocation, _place: Place) -> Outcome {
+      if let Hook::Secret = tag {
+         // Unlocking the keyring can outlast the command's reply timeout.
+         toast(change_secret(invocation).await.unwrap_or_else(|err| err.name()));
+         return Outcome::None;
+      }
       let values = invocation
          .arguments
          .into_iter()

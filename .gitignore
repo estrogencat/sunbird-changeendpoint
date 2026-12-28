@@ -32,6 +32,7 @@
 !crates/*/
 !crates/*/Cargo.toml
 !crates/*/build.rs
+!crates/keychain.rs
 !crates/platform.rs
 !crates/loader/winres.rs
 !crates/*/src/
@@ -43,6 +44,8 @@
 !crates/inject/testdata/
 !crates/inject/testdata/*.bin
 !crates/runtime/phoenix.d.ts
+!crates/runtime/src/youtube.js
+!scripts/test-youtube.mjs
 !crates/ui-desktop/src/dashboard.html
 !crates/ui-desktop/src/tools.sunbird.Sunbird.png
 !crates/themes/src/mobile/*.in

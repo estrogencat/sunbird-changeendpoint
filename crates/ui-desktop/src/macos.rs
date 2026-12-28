@@ -1,7 +1,9 @@
 //! macOS desktop backend. Clipboard, links, notifications and the file picker
 //! go through the system's own command-line tools, and the tray is an
 //! `NSStatusItem` made through the Objective-C runtime on Discord's main
-//! thread, so the crate links nothing beyond libSystem.
+//! thread, and plugin secrets use the system keychain.
+
+#[path = "../../keychain.rs"] mod keychain;
 
 use std::{
    ffi::{
@@ -196,6 +198,14 @@ impl DesktopHost for Host {
       } else {
          Err(fail("pbcopy failed".to_owned()))
       }
+   }
+
+   fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+      keychain::get(owner, name).map_err(platform)
+   }
+
+   fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+      keychain::set(owner, name, value).map_err(platform)
    }
 
    fn open(target: &str) -> Result<(), Error> {

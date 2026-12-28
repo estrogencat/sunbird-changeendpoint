@@ -1446,7 +1446,7 @@ impl Tools<'_> {
 fn modal_line(found: &locate::modal::Modal) -> String {
    format!(
       "overlay {:#x} ({} args, hook {:x?}), push {:x?}, new {:#x}, into_any {:#x}, child {:#x}, \
-       footer {:#x}, div_id {:#x}, {:x?}, {:x?}",
+       footer {:#x}, div_id {:#x}, deferred {:x?}, {:x?}, {:x?}",
       found.overlay_render,
       found.overlay_args,
       found.overlay_hook,
@@ -1456,6 +1456,7 @@ fn modal_line(found: &locate::modal::Modal) -> String {
       found.modal_child_div,
       found.modal_footer_button,
       found.div_id,
+      found.deferred_into_any,
       found.dismiss,
       found.layout,
    )

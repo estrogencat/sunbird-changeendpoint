@@ -28,6 +28,7 @@ pub mod json;
 pub mod pages;
 pub mod picks;
 pub mod regex;
+mod secrets;
 pub mod session;
 pub mod tabs;
 
@@ -166,12 +167,13 @@ impl Manifest {
 }
 
 /// One interface a plugin may import, and the grant that allows it.
-const GRANTED: [(&str, Option<Permission>); 27] = [
+const GRANTED: &[(&str, Option<Permission>)] = &[
    ("types", None),
    ("entities", None),
    ("host", None),
    ("log", None),
    ("storage", None),
+   ("secrets", None),
    ("settings", None),
    ("ui", None),
    ("tweaks", None),
@@ -201,6 +203,8 @@ pub struct Guest {
    plugin:   Arc<Shared>,
    /// The session that owns this store, which registrations hold.
    session:  Weak<Session>,
+   /// A fresh allocation per session. Taken before the stopping handler runs.
+   secret_owner: Option<Arc<str>>,
    table:    ResourceTable,
    /// Gateway entries awaiting acknowledgement in this store only.
    applying: Vec<u64>,
@@ -219,14 +223,16 @@ pub struct Guest {
    /// the call may use.
    cpu_at:   Duration,
    allowed:  Duration,
-   /// Why `init` refused, which the executor turns into the failed state.
-   refused:  Option<String>,
+   /// `None` until `init` returns. The executor turns a refusal into the failed state.
+   init:     Option<Result<(), String>>,
    /// While `on-request` runs on a request that can be held: the token the
    /// plugin asked to hold it under, if it did.
    hold:     imports::HoldAsk,
    /// While `message-clicked` runs: where the click landed.
    clicked:       bindings::sunbird::plugin::ui::ClickSpot,
    clicked_piece: Option<bindings::sunbird::plugin::ui::ClickedPiece>,
+   /// One entry per in-flight composer press. Async handlers can overlap.
+   composers:     Vec<crate::ComposerTarget>,
 }
 
 /// A plugin's state that outlives its store across restarts.
@@ -916,6 +922,7 @@ impl Host {
       let guest = Guest {
          plugin:   Arc::clone(&plugin.shared),
          session:  Arc::downgrade(&session),
+         secret_owner: Some(crate::secrets::owner(crate::update::Format::Wasm, &plugin.shared.name)),
          table:    ResourceTable::new(),
          applying: Vec::new(),
          recording: None,
@@ -927,10 +934,11 @@ impl Host {
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
          allowed:  Duration::ZERO,
-         refused:  None,
+         init:     None,
          hold:     imports::HoldAsk::Closed,
          clicked:       bindings::sunbird::plugin::ui::ClickSpot::Message,
          clicked_piece: None,
+         composers:     Vec::new(),
       };
       let mut store = session::store(&self.engine, guest);
       session::arm(&mut store, INSTANTIATE_BUDGET);
@@ -964,9 +972,7 @@ impl Host {
       session.run(Box::new(move |accessor, instance| {
          Box::pin(async move {
             let started = instance.lifecycle.call_init(accessor).await?;
-            if let Err(message) = started {
-               accessor.with(|mut access| access.get().refused = Some(message));
-            }
+            accessor.with(|mut access| access.get().init = Some(started));
             Ok(())
          })
       }));
@@ -1122,8 +1128,16 @@ impl Host {
       choices_path: &Path,
       bundled: BTreeMap<String, Vec<u8>>,
    ) -> Vec<String> {
+      // Client Theme moved to the desktop Themes tab. Old copies would
+      // clear the user's saved theme when they start.
+      let retired = |name: &str| {
+         name == "client-theme" || crate::js::RETIRED.iter().any(|(old, _)| *old == name)
+      };
       let mut found = BTreeMap::new();
       for (name, bytes) in bundled {
+         if retired(&name) {
+            continue;
+         }
          let source = self.store_bundled(&bytes);
          lock(&self.bundled).insert(name.clone(), source.clone());
          found.insert(name, Ok((source, bytes)));
@@ -1138,7 +1152,7 @@ impl Host {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .filter(|_| path.extension().is_some_and(|ext| ext == "wasm"))
-            .filter(|name| !crate::js::RETIRED.iter().any(|(old, _)| old == name))
+            .filter(|name| !retired(name))
             .map(str::to_owned)
          else {
             continue;
@@ -1524,6 +1538,14 @@ pub struct Choices {
    chosen:             BTreeMap<String, Chosen>,
 }
 
+impl Choices {
+   /// A saved setting, before the plugin applies its defaults.
+   #[must_use]
+   pub fn setting(&self, key: &str) -> Option<&Chosen> {
+      self.chosen.get(key)
+   }
+}
+
 #[derive(Default, serde::Deserialize)]
 struct SavedChoices {
    #[serde(default)]
@@ -1716,6 +1738,20 @@ mod platform_tests {
       bytes.push(u8::try_from(section.len()).unwrap());
       bytes.extend(section);
       bytes
+   }
+
+   #[test]
+   fn old_client_theme_is_skipped_on_disk_and_in_bundles() {
+      let dir = std::env::temp_dir().join(format!("sunbird-retired-{}", std::process::id()));
+      std::fs::create_dir_all(&dir).unwrap();
+      let host = start(&dir).unwrap();
+      let bytes = foreign_component("retired");
+      std::fs::write(dir.join("client-theme.wasm"), &bytes).unwrap();
+      let bundled = BTreeMap::from([("client-theme".to_owned(), bytes)]);
+      host.load_installed(&dir, &dir.join("plugins.json"), bundled);
+      assert!(host.plugin("client-theme").is_none());
+      assert!(host.bundled("client-theme").is_none());
+      let _ = std::fs::remove_dir_all(dir);
    }
 
    #[test]

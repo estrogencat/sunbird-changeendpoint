@@ -1097,6 +1097,7 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
    let mut errors = vec![
       quote!(#imports::ui::UiError),
       quote!(#imports::storage::StorageError),
+      quote!(#imports::secrets::SecretError),
       quote!(#imports::commands::CommandError),
    ];
    if gateway {

@@ -51,6 +51,7 @@ use phoenix_runtime::{
    PanelSpec,
    Picker,
    Platform,
+   SecretError,
    Share,
    ShareSources,
    ShortcutSpec,
@@ -130,8 +131,8 @@ struct State {
    copied:   Vec<String>,
    /// Text the plugins typed into the message box, oldest first.
    composed: Vec<String>,
-   /// What the user typed into the open channel's message box and has not sent.
-   draft:    String,
+   /// Unsent drafts survive closing their message boxes.
+   drafts:   BTreeMap<u64, String>,
    /// The banners the plugins showed, as title and body.
    banners:  Vec<(String, String)>,
    /// The themes and fonts the plugins have on.
@@ -174,6 +175,8 @@ struct State {
    pressing: VecDeque<ShortcutSpec>,
    /// The plugin's own settings page is on screen, which a recording needs.
    settings: bool,
+   /// The system's secret store, by owner and name.
+   secrets:  BTreeMap<(String, String), String>,
    discord:  Discord,
 }
 
@@ -211,7 +214,9 @@ impl Host {
       Self::Windows,
    ];
 
-   const fn desktop(self) -> bool {
+   /// Whether this client can show two composers side by side.
+   #[must_use]
+   pub const fn desktop(self) -> bool {
       match self {
          Self::Linux | Self::Macos | Self::Windows => true,
          Self::Android | Self::Ios => false,
@@ -314,7 +319,7 @@ impl Recorder {
             voice:    Vec::new(),
             copied:   Vec::new(),
             composed: Vec::new(),
-            draft:    String::new(),
+            drafts:   BTreeMap::new(),
             banners:  Vec::new(),
             looks:    Vec::new(),
             sounds:   Vec::new(),
@@ -340,6 +345,7 @@ impl Recorder {
             global:   Vec::new(),
             pressing: VecDeque::new(),
             settings: false,
+            secrets:  BTreeMap::new(),
             discord:  Discord::default(),
          }
       }))
@@ -552,8 +558,22 @@ impl Recorder {
       self.with(|state| state.composed.clone())
    }
 
+   pub fn draft(&self, channel: Option<u64>) -> Option<String> {
+      self.with(|state| {
+         let channel = channel.or_else(|| state.discord.open())?;
+         state
+            .discord
+            .shows_composer(channel, state.host.desktop())
+            .then(|| state.drafts.get(&channel).cloned().unwrap_or_default())
+      })
+   }
+
    pub fn type_message(&self, text: &str) {
-      self.with(|state| text.clone_into(&mut state.draft));
+      self.with(|state| {
+         if let Some(channel) = state.discord.open() {
+            state.drafts.insert(channel, text.to_owned());
+         }
+      });
    }
 
    /// Whether a picker or a recording has an answer waiting.
@@ -641,6 +661,7 @@ impl Platform for Recorder {
             url:     request.url.clone(),
             headers: request.headers.clone(),
             body:    request.body.clone().unwrap_or_default(),
+            user:    None,
          });
          if let Some(user) = state.switch.take() {
             state.front = user;
@@ -716,6 +737,22 @@ impl Platform for Recorder {
       headers: Vec<(String, String)>,
       body: Vec<u8>,
    ) -> Result<Response, DiscordError> {
+      let front = self.with(|state| state.front);
+      self.discord_as(front, method, path, headers, body)
+   }
+
+   fn discord_as(
+      &self,
+      user: u64,
+      method: &str,
+      path: &str,
+      headers: Vec<(String, String)>,
+      body: Vec<u8>,
+   ) -> Result<Response, DiscordError> {
+      // A phone runs the account in front alone.
+      if self.with(|state| !state.host.desktop() && state.front != user) {
+         return Err(DiscordError::NoSession);
+      }
       record(format!(
          "discord {method} {path} {}",
          String::from_utf8_lossy(&body)
@@ -727,6 +764,7 @@ impl Platform for Recorder {
             url: path.to_owned(),
             headers,
             body,
+            user: Some(user),
          });
       });
       if let Some(deliver) = self.with(|state| state.answer.take()) {
@@ -778,6 +816,27 @@ impl Platform for Recorder {
 
    fn authorize(&self, _request: &Authorization) -> Result<String, DiscordError> {
       Err(DiscordError::Unsupported)
+   }
+
+   fn secret(&self, plugin: &str, name: &str) -> Result<Option<String>, SecretError> {
+      let key = (plugin.to_owned(), name.to_owned());
+      Ok(self.with(|state| state.secrets.get(&key).cloned()))
+   }
+
+   fn set_secret(
+      &self,
+      plugin: &str,
+      name: &str,
+      value: Option<&str>,
+   ) -> Result<(), SecretError> {
+      let key = (plugin.to_owned(), name.to_owned());
+      self.with(|state| {
+         match value {
+            Some(value) => state.secrets.insert(key, value.to_owned()),
+            None => state.secrets.remove(&key),
+         }
+      });
+      Ok(())
    }
 
    fn mark_read(&self, guilds: &[u64]) -> Result<(), DiscordError> {
@@ -1211,15 +1270,38 @@ impl Platform for Recorder {
       Ok(())
    }
 
-   fn insert_composer(&self, text: &str) -> Result<(), UiRefusal> {
+   fn insert_composer(
+      &self,
+      target: Option<phoenix_runtime::ComposerTarget>,
+      text: &str,
+   ) -> Result<(), UiRefusal> {
       record(format!("insert_composer {text:?}"));
-      self.with(|state| state.composed.push(text.to_owned()));
-      Ok(())
+      self.with(|state| {
+         let id = target
+            .map(|t| t.channel)
+            .or_else(|| state.discord.open())
+            .ok_or(UiRefusal::Failed)?;
+         if !state.discord.shows_composer(id, state.host.desktop()) {
+            return Err(UiRefusal::Failed);
+         }
+         state.drafts.entry(id).or_default().push_str(text);
+         state.composed.push(text.to_owned());
+         Ok(())
+      })
    }
 
-   fn composer_text(&self) -> Option<String> {
+   fn composer_visible(&self, target: phoenix_runtime::ComposerTarget) -> bool {
+      self.with(|state| {
+         !std::mem::take(&mut state.discord.miss_composer_check)
+            && state
+               .discord
+               .shows_composer(target.channel, state.host.desktop())
+      })
+   }
+
+   fn composer_text(&self, target: Option<phoenix_runtime::ComposerTarget>) -> Option<String> {
       record("composer_text".to_owned());
-      self.with(|state| state.discord.open().map(|_| state.draft.clone()))
+      self.draft(target.map(|t| t.channel))
    }
 
    fn start_gesture(&self, message: u64, gesture: Gesture) -> Result<(), UiRefusal> {
@@ -1440,6 +1522,9 @@ impl Platform for Recorder {
             return tweak.check_desktop(host.names());
          }
 
+         if matches!(host, Host::Ios) && tweak == Tweak::YoutubeEmbedAds {
+            return Err(UiRefusal::NotOnThisPlatform);
+         }
          MobileTweak::try_from(tweak).map(drop)
       })?;
 

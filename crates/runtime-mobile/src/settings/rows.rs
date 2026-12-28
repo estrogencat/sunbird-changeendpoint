@@ -296,16 +296,22 @@ pub fn slider_row(title: &str, value: u16, steps: u16, slot: Slot) -> Tree {
 fn configure_switch(track: &mut Tree, on: bool, toggle: Press) {
    let layouts = templates();
    track.press = Some(toggle);
-   let (track_worklet, knob_worklet) = super::batch::switch_worklets();
-   animate(track, track_worklet, &layouts.track_off, on);
+   let worklets = super::batch::switch_worklets();
+   animate(
+      track,
+      worklets.map(|(track, _)| track),
+      &layouts.track_off,
+      on,
+   );
    if let Some(knob) = track.kids.first_mut() {
-      animate(knob, knob_worklet, &layouts.knob_off, on);
+      animate(knob, worklets.map(|(_, knob)| knob), &layouts.knob_off, on);
    }
 }
 
-/// Gives a switch part built from the "on" template the props for `on` and a
-/// worklet to spring between both states.
-fn animate(node: &mut Tree, worklet: &'static Worklet, off: &Props, on: bool) {
+/// Gives a switch part built from the "on" template the props for `on` and the
+/// worklet to spring between both states. Without one the props alone show a
+/// change, at once.
+fn animate(node: &mut Tree, worklet: Option<&'static Worklet>, off: &Props, on: bool) {
    let mut off = off.clone();
    template_props(&mut off);
    // Track, border and thumb share stock colors with unrelated controls.
@@ -339,11 +345,13 @@ fn animate(node: &mut Tree, worklet: &'static Worklet, off: &Props, on: bool) {
    } else {
       std::mem::replace(&mut node.props, off)
    };
-   node.animate = Some(Animate {
-      worklet,
-      other,
-      flipped: false,
-      spring: Spring::SWITCH,
+   node.animate = worklet.map(|worklet| {
+      Animate {
+         worklet,
+         other,
+         flipped: false,
+         spring: Spring::SWITCH,
+      }
    });
 }
 

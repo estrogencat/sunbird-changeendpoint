@@ -403,6 +403,16 @@ impl Mirror {
          .map(|(input, text)| (*input, text.as_str()))
    }
 
+   /// The sole composer, when a press can be attributed to an input
+   /// unambiguously.
+   #[must_use]
+   pub fn sole_composer(&self) -> Option<(i32, &str)> {
+      let [(id, text)] = self.composer.as_slice() else {
+         return None;
+      };
+      Some((*id, text))
+   }
+
    #[must_use]
    pub fn is_composer(&self, id: i32) -> bool {
       self.composer.iter().any(|(input, _)| *input == id)
@@ -454,6 +464,24 @@ mod tests {
       inspect::TreeJson,
       prop,
    };
+
+   #[test]
+   fn a_press_needs_one_unchanged_composer() {
+      let mut mirror = Mirror::default();
+      let input = |id| {
+         Op::Create {
+            id,
+            kind: ViewKind::Input,
+            props: vec![(Prop::ACCESSIBILITY_ID, Value::Str("composer".to_owned()))],
+         }
+      };
+      mirror.apply(&[input(1)], true);
+      let pressed = mirror.sole_composer().unwrap().0;
+      mirror.apply(&[input(2)], true);
+      assert_eq!(mirror.sole_composer(), None);
+      mirror.apply(&[Op::Delete { ids: vec![1] }], true);
+      assert_ne!(mirror.sole_composer().unwrap().0, pressed);
+   }
 
    #[test]
    fn tracks_root_children_edits_and_deletes() {

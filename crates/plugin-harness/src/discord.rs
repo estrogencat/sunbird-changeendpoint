@@ -104,8 +104,11 @@ pub struct Discord {
    users:     Vec<u64>,
    /// The display names of the users who set one.
    shown_as:  Vec<(u64, String)>,
-   /// The channel on screen.
+   /// The default channel and any other message box shown beside it.
    open:      Option<u64>,
+   beside:    Option<u64>,
+   /// Simulate losing the visible box while the last selected channel stays cached.
+   pub miss_composer_check: bool,
    /// The other devices the account is signed in on.
    devices:   Vec<Device>,
    /// The URLs of the account's favorite GIFs, in the picker's order.
@@ -223,8 +226,13 @@ fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
 }
 
 impl Discord {
-   pub const fn open_channel(&mut self, channel: u64) {
+   pub const fn open_channel(&mut self, channel: u64, beside: Option<u64>) {
       self.open = Some(channel);
+      self.beside = beside;
+   }
+
+   pub fn shows_composer(&self, channel: u64, desktop: bool) -> bool {
+      self.open == Some(channel) || (desktop && self.beside == Some(channel))
    }
 
    pub const fn open(&self) -> Option<u64> {

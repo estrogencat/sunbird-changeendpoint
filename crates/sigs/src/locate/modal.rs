@@ -65,6 +65,7 @@ pub struct Modal {
    pub modal_child_div:     usize,
    pub modal_footer_button: usize,
    pub div_id:              usize,
+   pub deferred_into_any:   Option<usize>,
    pub dismiss:             Dismiss,
    pub layout:              ModalLayout,
 }
@@ -183,6 +184,10 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       ));
    }
    let div_id = div_id(ix)?;
+   let deferred_into_any = deferred_into_any(&overlay);
+   if let Some(func) = deferred_into_any {
+      Abi::sret(&[Ptr]).check(ix, "Deferred::into_any", func)?;
+   }
    Abi::sret(&[Ptr]).check(ix, "Modal::new", modal_new)?;
    Abi::sret(&[Ptr]).check(ix, "Modal::into_any", modal_into_any)?;
    Abi::sret(&[Ptr, Ptr]).check(ix, "Modal::child<Div>", modal_child_div)?;
@@ -198,6 +203,7 @@ pub fn modal(ix: &Index<'_>, div_into_any: usize, div: &DivLayout) -> Found<Moda
       modal_child_div,
       modal_footer_button,
       div_id,
+      deferred_into_any,
       dismiss: dismiss(ix, div)?,
       layout: ModalLayout {
          size,
@@ -444,6 +450,32 @@ fn overlay_draw<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       &ix.text(b"nav-overlay-popout-layer"),
    )?;
    ix.loaders(text..text + 1).one("overlay draw")
+}
+
+/// `Deferred::into_any_element(out, &mut deferred)`, which the overlay render
+/// calls right after choosing the priority of Discord's topmost layer. Builds
+/// before 2.0.101652 have no such layers.
+fn deferred_into_any(overlay: &Func<'_>) -> Option<usize> {
+   const TOPMOST: u64 = 0x5000_0000;
+   let steps = overlay.flat_steps();
+   let mut calls = steps
+      .iter()
+      .enumerate()
+      .filter(|(_, step)| matches!(step.op, Op::Imm { value: TOPMOST, .. }))
+      .filter_map(|(at, _)| {
+         steps[at..].iter().find_map(|step| {
+            match step.op {
+               Op::Call(callee) => Some(callee),
+               _ => None,
+            }
+         })
+      })
+      .collect::<Vec<_>>();
+   calls.dedup();
+   match calls[..] {
+      [callee] => Some(callee),
+      _ => None,
+   }
 }
 
 /// `Modal::new` shares `mana-modal` with the large `Modal::render`. ELF

@@ -191,7 +191,7 @@ impl Sink for PatchSink {
       let mut ops = match decode(batch) {
          Ok(ops) => ops,
          Err(err) => {
-            log::warn!("patches: undecodable batch: {err}");
+            crate::bridge::undecodable("patches", &err);
             return Action::Pass;
          },
       };

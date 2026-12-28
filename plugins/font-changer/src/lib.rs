@@ -1,4 +1,7 @@
-use std::cell::RefCell;
+use std::cell::{
+   Cell,
+   RefCell,
+};
 
 use sunbird::plugin::{
    appearance::{
@@ -11,6 +14,7 @@ use sunbird::plugin::{
       set_face,
       set_fonts,
    },
+   host::sleep,
    log::{
       Level,
       write,
@@ -35,9 +39,15 @@ use sunbird::plugin::{
 /// The two font slots desktop has, by setting and storage key.
 const SLOTS: [(&str, &str); 2] = [("main", "Main font"), ("mono", "Code font")];
 
+/// A text setting changes with every letter, and the list of matches takes
+/// the keyboard, so a search waits this long for the next one.
+const TYPING_MS: u32 = 700;
+
 thread_local! {
    static FAMILIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
    static SHOWN: RefCell<Option<Look>> = const { RefCell::new(None) };
+   /// How often each slot's text changed.
+   static TYPED: Cell<[u32; 2]> = const { Cell::new([0; 2]) };
 }
 
 fn failed(err: &LookError) {
@@ -70,6 +80,10 @@ fn show_fonts() {
       storage::get(slot)
          .as_deref()
          .and_then(unquoted)
+         // Discord draws a font it can't find as its UI font, code too.
+         .filter(|font| {
+            FAMILIES.with_borrow(|families| families.is_empty() || families.contains(font))
+         })
          .unwrap_or_default()
    };
    let look = set_fonts(&picked("main"), &picked("mono"));
@@ -80,8 +94,21 @@ fn show_fonts() {
    }
 }
 
+/// Whether the slot's text is left alone for [`TYPING_MS`].
+async fn typing_ended(slot: &str) -> bool {
+   let at = usize::from(slot == "mono");
+   let mut typed = TYPED.get();
+   typed[at] += 1;
+   TYPED.set(typed);
+   sleep(TYPING_MS).await;
+   TYPED.get()[at] == typed[at]
+}
+
 /// The setting holds the search, and the family picked from its matches is stored.
 async fn search(slot: &str, query: &str) {
+   if !typing_ended(slot).await {
+      return;
+   }
    let wanted = query.trim().to_lowercase();
    if wanted.is_empty() {
       storage::delete(slot);
@@ -209,7 +236,7 @@ struct FontChanger;
    platform: ["android", "desktop"],
    grants: [],
    description: "Change Discord's fonts on desktop or import a font on Android",
-   version: "0.2.0",
+   version: "0.2.1",
    author: "klfnn",
 )]
 impl Plugin for FontChanger {

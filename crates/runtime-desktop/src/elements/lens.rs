@@ -32,12 +32,16 @@ use std::{
    },
 };
 
-use phoenix_hook::image::Image;
+use phoenix_hook::image::{
+   Image,
+   PageProtection,
+};
 use phoenix_runtime::{
    ImageLens,
    UiRefusal,
 };
 use phoenix_sigs::locate::{
+   CodePatch,
    mouse_input::MouseInput,
    paint::Picture,
 };
@@ -101,6 +105,9 @@ const ARROW: u8 = 0;
 
 /// `fn(viewer, scale, anchor, cx)`.
 type SetZoomFn = unsafe extern "C" fn(*mut c_void, f32, *const c_void, *mut c_void);
+/// `fn(out, item, width, height, previous) -> out`.
+type ChooseFn =
+   unsafe extern "C" fn(*mut c_void, *const c_void, f32, f32, *const c_void) -> *mut c_void;
 
 struct Found {
    picture: Picture,
@@ -110,18 +117,28 @@ struct Found {
 
 static LOCATED: OnceLock<Found> = OnceLock::new();
 static SET_ZOOM: OnceLock<SetZoomFn> = OnceLock::new();
+static SOURCE: OnceLock<(ChooseFn, CodePatch)> = OnceLock::new();
 static LENS: Mutex<Option<(u64, ImageLens)>> = Mutex::new(None);
 /// Whether `LENS` holds one, read without its lock as each `Div` is laid out.
 static WANTED: AtomicBool = AtomicBool::new(false);
+/// Selecting A again after B must not resume a press from A's first turn.
+static SELECTION: AtomicUsize = AtomicUsize::new(0);
 static PRESS: RcFnVtbl = RcFnVtbl::zst(press as *const c_void);
 
 struct Hold {
    /// The registration the press was on.
-   id:      u64,
-   lens:    ImageLens,
-   at:      (f32, f32),
+   id:        u64,
+   selection: usize,
+   lens:      ImageLens,
+   at:        (f32, f32),
    /// What shows of the viewer's picture, once it was painted.
-   picture: Option<[f32; 4]>,
+   picture:   Option<[f32; 4]>,
+}
+
+impl Hold {
+   fn current(&self) -> bool {
+      self.selection == SELECTION.load(Ordering::Acquire)
+   }
 }
 
 /// A call of `paint_image`, with a count of its picture.
@@ -151,6 +168,8 @@ impl Taken {
 }
 
 thread_local! {
+   // The viewer branch can still need restoring after the lens is gone.
+   static ZOOMED: Cell<bool> = const { Cell::new(false) };
    static HOLD: RefCell<Option<Hold>> = const { RefCell::new(None) };
    static TAKEN: RefCell<Option<Taken>> = const { RefCell::new(None) };
    /// Whether the lens was laid out and waits for its picture.
@@ -205,6 +224,55 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       },
       Err(err) => log::warn!("image lens: {err}"),
    }
+   match crate::located::LENS_SOURCE.get(ix) {
+      Ok(source) => {
+         // SAFETY: runs before Discord's threads, and `sigs` found the call,
+         // whose target takes what `ChooseFn` spells.
+         let original = unsafe {
+            crate::hook_call::<ChooseFn>(
+               image,
+               source.choose,
+               choose as *const () as usize,
+               "viewer picture source",
+            )
+         };
+         if let Some(original) = original {
+            let _ = SOURCE.set((original, source.zoomed));
+         }
+      },
+      Err(err) => log::warn!("image lens: {err}, it magnifies the viewer's small copy"),
+   }
+}
+
+/// Asks for a source as big as the lens draws the picture while it is held,
+/// and for Discord's own otherwise.
+unsafe extern "C" fn choose(
+   out: *mut c_void,
+   item: *const c_void,
+   width: f32,
+   height: f32,
+   previous: *const c_void,
+) -> *mut c_void {
+   let zoom = source_scale();
+   // SAFETY: Discord's own arguments but for the size.
+   unsafe { SOURCE.wait().0(out, item, width * zoom, height * zoom, previous) }
+}
+
+/// A registration can change before the UI task clearing its press runs.
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "zoom is limited to 1 through 50"
+)]
+fn source_scale() -> f32 {
+   HOLD.with(|hold| {
+      let Ok(held) = hold.try_borrow() else {
+         return 1.0;
+      };
+      held
+         .as_ref()
+         .filter(|h| h.current())
+         .map_or(1.0, |h| h.lens.zoom as f32)
+   })
 }
 
 /// Keeps the picture at its whole size while a plugin has a lens for it.
@@ -244,9 +312,17 @@ pub fn set(lens: Option<(u64, ImageLens)>) -> Result<(), UiRefusal> {
          return Err(UiRefusal::NotFoundInThisBuild);
       }
    }
-   *LENS.lock().unwrap_or_else(PoisonError::into_inner) = lens;
+   let mut selected = LENS.lock().unwrap_or_else(PoisonError::into_inner);
+   let before = std::mem::replace(&mut *selected, lens);
+   SELECTION.fetch_add(1, Ordering::Release);
    WANTED.store(lens.is_some(), Ordering::Release);
+   drop(selected);
    crate::mana_theme::request_apply();
+   if before.is_some() {
+      // A press lives on the UI thread. Where this can't get there, the next
+      // input ends it.
+      recheck_hold();
+   }
    Ok(())
 }
 
@@ -284,7 +360,7 @@ pub unsafe fn lay_out(window: usize, div: *mut u8, interactivity: *mut u8, name:
    }
    // SAFETY: the caller's live window, inside the render of the viewer's view.
    unsafe { redraw::capture(Target::Lens, window as *mut c_void) };
-   let lens = HOLD.with_borrow(|hold| glass(hold.as_ref()?));
+   let lens = HOLD.with_borrow(|hold| glass(hold.as_ref().filter(|h| h.current())?));
    LAID.set(lens.is_some());
    #[cfg(windows)]
    super::sharp::painted(false);
@@ -365,6 +441,103 @@ fn glass(hold: &Hold) -> Option<RawAnyElement> {
    gpui::div_any(lens)
 }
 
+// Only the permission restore can run off the UI thread. Keep the saved
+// flags until it succeeds, even when the UI queue is unavailable.
+static PROTECTION: Mutex<Option<PageProtection>> = Mutex::new(None);
+
+fn restore_protection() -> bool {
+   let mut pending = PROTECTION.lock().unwrap_or_else(PoisonError::into_inner);
+   if let Some(page) = pending.as_ref()
+      // SAFETY: the viewer belongs to the main image for the process lifetime.
+      && unsafe { page.retry() }.is_err()
+   {
+      return false;
+   }
+   *pending = None;
+   true
+}
+
+fn retry_protection(page: PageProtection) {
+   *PROTECTION.lock().unwrap_or_else(PoisonError::into_inner) = Some(page);
+   if restore_protection() {
+      return;
+   }
+   let worker = std::thread::Builder::new().spawn(|| {
+      for delay in [10, 50, 250, 1000] {
+         std::thread::sleep(std::time::Duration::from_millis(delay));
+         if restore_protection() {
+            // A press or release may have been waiting for the page.
+            recheck_hold();
+            return;
+         }
+      }
+      log::warn!("image lens: permission retries exhausted, further writes blocked");
+   });
+   if let Err(err) = worker {
+      log::warn!("image lens: could not start permission retries: {err}");
+      recheck_hold();
+   }
+}
+
+/// Use the viewer's zoomed source only during a press.
+fn zoomed_source(on: bool) {
+   if !restore_protection() || ZOOMED.get() == on {
+      return;
+   }
+   let (Some((_, patch)), Some(state)) = (SOURCE.get(), phoenix_runtime::state()) else {
+      return;
+   };
+   let byte = if on {
+      patch.patched[0]
+   } else {
+      patch.shipped[0]
+   };
+   // SAFETY: a short jump's one-byte displacement, on the viewer's UI
+   // thread. Both paths belong to Discord.
+   match unsafe { state.image.write_code_byte(patch.site, byte) } {
+      Ok(pending) => {
+         ZOOMED.set(on);
+         if let Some(page) = pending {
+            retry_protection(page);
+         }
+      },
+      Err(err) => log::warn!("image lens: {err}"),
+   }
+}
+
+/// Run once on the UI thread. Input also checks if the queue is unavailable.
+fn recheck_hold() {
+   if !redraw::with_app(Box::new(|_| {
+      check_hold();
+   })) {
+      log::warn!("image lens: UI recheck unavailable, will retry on input");
+   }
+}
+
+/// Whether the press still belongs to a registered lens.
+fn check_hold() -> bool {
+   HOLD
+      .try_with(|hold| {
+         let Ok(slot) = hold.try_borrow() else {
+            return false;
+         };
+         let Some(held) = slot.as_ref() else {
+            drop(slot);
+            zoomed_source(false);
+            return false;
+         };
+         if held.current() {
+            drop(slot);
+            zoomed_source(true);
+            return true;
+         }
+         drop(slot);
+         let_go();
+         false
+      })
+      .unwrap_or(false)
+}
+
 /// `(self, &MouseDownEvent, phase, &Hitbox, &mut Window, &mut App)`.
 unsafe fn press(
    _data: *const u8,
@@ -383,16 +556,27 @@ unsafe fn press(
       {
          return;
       }
-      let lens = *LENS.lock().unwrap_or_else(PoisonError::into_inner);
-      if let (Some((id, lens)), Some(at)) = (lens, press_position(event)) {
-         HOLD.set(Some(Hold {
-            id,
-            lens,
-            at,
-            picture: None,
-         }));
-         redraw::invalidate_or_fallback(&[Target::Lens]);
+      let Some(at) = press_position(event) else {
+         return;
+      };
+      let selected = LENS.lock().unwrap_or_else(PoisonError::into_inner);
+      let Some((id, lens)) = *selected else {
+         return;
+      };
+      let selection = SELECTION.load(Ordering::Acquire);
+      drop(selected);
+      HOLD.set(Some(Hold {
+         id,
+         selection,
+         lens,
+         at,
+         picture: None,
+      }));
+      zoomed_source(true);
+      if SOURCE.get().is_some() && !ZOOMED.get() {
+         recheck_hold();
       }
+      redraw::invalidate_or_fallback(&[Target::Lens]);
    });
 }
 
@@ -405,18 +589,7 @@ pub unsafe fn input(event: *mut u8) -> Input {
    let Some(found) = LOCATED.get() else {
       return Input::Pass;
    };
-   let held = HOLD.try_with(|hold| Some(hold.try_borrow().ok()?.as_ref()?.id));
-   let Ok(Some(held)) = held else {
-      return Input::Pass;
-   };
-   if event.is_null() {
-      return Input::Pass;
-   }
-   let shown = *LENS.lock().unwrap_or_else(PoisonError::into_inner);
-   if shown.map(|(id, _)| id) != Some(held) {
-      // Its plugin took it back while the button was down.
-      HOLD.take();
-      redraw::invalidate_or_fallback(&[Target::Lens]);
+   if event.is_null() || !check_hold() {
       return Input::Pass;
    }
    let at = &found.input;
@@ -505,12 +678,19 @@ fn turn(lens: &mut ImageLens, delta: f64, shift: bool) {
 }
 
 /// Takes the lens away. Whether there was one, whose release is no click.
-fn let_go() -> bool {
+pub fn let_go() -> bool {
    let Some(hold) = HOLD.take() else {
       return false;
    };
+   zoomed_source(false);
+   if ZOOMED.get() {
+      // Retry once even if release was the last input. A new press wins.
+      recheck_hold();
+   }
    redraw::invalidate_or_fallback(&[Target::Lens]);
-   phoenix_runtime::wasm_lens_changed(hold.id, hold.lens.zoom, hold.lens.size);
+   if hold.current() {
+      phoenix_runtime::wasm_lens_changed(hold.id, hold.lens.zoom, hold.lens.size);
+   }
    true
 }
 
@@ -556,8 +736,18 @@ pub(super) unsafe fn paint(kind: usize, call: &Call) -> bool {
       return false;
    }
    LAID.set(false);
-   let held = HOLD.with_borrow(|hold| hold.as_ref().map(|hold| (hold.at, hold.lens)));
-   if let (Some(taken), Some((at, lens))) = (TAKEN.take(), held) {
+   if let Some(taken) = TAKEN.take() {
+      let held = HOLD.with_borrow(|hold| {
+         hold
+            .as_ref()
+            .filter(|h| h.current())
+            .map(|h| (h.at, h.lens))
+      });
+      let Some((at, lens)) = held else {
+         // SAFETY: the lens went away after layout. Give the picture's count back.
+         unsafe { again(&taken, [0.0; 4], [0.0; 4], picture, corners, call.x[0]) };
+         return true;
+      };
       #[expect(clippy::cast_possible_truncation, reason = "a factor for pixels")]
       let all = magnified(taken.all, at, lens.zoom as f32);
       let square = [if lens.nearest { NEAREST } else { 0.0 }; 4];
@@ -627,6 +817,25 @@ mod tests {
       square:   false,
       nearest:  false,
    };
+
+   #[test]
+   fn reselecting_the_same_lens_requires_a_new_press() {
+      let selection = SELECTION.load(Ordering::Acquire);
+      let make_hold = |generation| {
+         Hold {
+            id:        1,
+            selection: generation,
+            lens:      START,
+            at:        (0.0, 0.0),
+            picture:   None,
+         }
+      };
+      HOLD.set(Some(make_hold(selection.wrapping_sub(2))));
+      assert_eq!(source_scale(), 1.0);
+      HOLD.set(Some(make_hold(selection)));
+      assert_eq!(source_scale(), 2.0);
+      HOLD.set(None);
+   }
 
    #[test]
    fn the_point_under_the_pointer_stays() {

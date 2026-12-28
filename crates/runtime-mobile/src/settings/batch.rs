@@ -19,9 +19,11 @@ use phoenix_ui_mobile::{
    decode,
    encode,
    get_prop,
-   motion::Worklet,
+   motion::{
+      self,
+      Worklet,
+   },
    prop,
-   resolve_word_patches,
    templates,
 };
 use phoenix_wire::{
@@ -61,75 +63,58 @@ use crate::{
 
 const LOGOUT_ROW: &str = "settings.row.logout";
 
+/// The template's track and knob programs as the running build takes them.
 static SWITCH_WORKLETS: OnceLock<(Worklet, Worklet)> = OnceLock::new();
 
-pub(super) fn switch_worklets() -> (&'static Worklet, &'static Worklet) {
-   SWITCH_WORKLETS.get().map_or_else(
-      || {
-         let layouts = templates();
-         (&layouts.track_worklet, &layouts.knob_worklet)
-      },
-      |(track, knob)| (track, knob),
-   )
+/// `None` until Discord has drawn a program they can be fitted to.
+pub(super) fn switch_worklets() -> Option<&'static (Worklet, Worklet)> {
+   SWITCH_WORKLETS.get()
 }
 
-/// The slot table is stable, but the descriptor after it changed on 358202.
-/// Take both complete programs from one of Phoenix's switches. Binding them
-/// replaces only its slot numbers and leaves its native descriptor intact.
-fn observe_switch(
-   creates: &HashMap<i32, (&ViewKind, &Props)>,
-   parents: &HashMap<i32, i32>,
-) -> Option<(Worklet, Worklet)> {
+/// Fits the switch's programs to one that Discord draws itself. Most views
+/// with a background carry a plain one, so its first screen has many.
+fn learn_motion(ops: &[Op]) {
    let layouts = templates();
-   let observed = |props: &Props, reference: &Worklet| {
+   let found = ops.iter().find_map(|op| {
+      let (Op::Create { props, .. } | Op::Update { props, .. }) = op else {
+         return None;
+      };
       let Value::Words(words) = get_prop(props, prop!("worklet"))? else {
          return None;
       };
-      let program = Worklet::try_from(words.clone()).ok()?;
-      program.same_channels(reference).then_some(program)
-   };
-   creates.iter().find_map(|(&id, &(kind, knob_props))| {
-      if id >= super::FIRST_ID || *kind != ViewKind::View {
-         return None;
-      }
-      let knob = observed(knob_props, &layouts.knob_worklet)?;
-      let track_id = parents.get(&id)?;
-      let (_, track_props) = creates.get(track_id)?;
-      let track = observed(track_props, &layouts.track_worklet)?;
-      std::iter::successors(Some(track_id), |id| parents.get(id))
-         .take(8)
-         .any(|id| {
-            creates
-               .get(id)
-               .and_then(|(_, p)| get_prop(p, Prop::ROLE))
-               .and_then(Value::as_str)
-               == Some("switch")
-         })
-         .then_some((track, knob))
-   })
+      let live = Worklet::try_from(words.clone()).ok()?;
+      Some((
+         layouts.track_worklet.for_build_of(&live)?,
+         layouts.knob_worklet.for_build_of(&live)?,
+      ))
+   });
+   if let Some(pair) = found {
+      let _ = SWITCH_WORKLETS.set(pair);
+   }
 }
 
 /// Splices phoenix's nodes into a Rust-to-Java UI batch.
 pub fn rewrite_ops(batch: &[u8]) -> Action {
    // Most batches carry neither the Settings list nor a navigator, so they
    // pass without being decoded.
-   let learn_switch = SWITCH_WORKLETS.get().is_none() && memmem::find(batch, b"switch").is_some();
-   let relevant = learn_switch
+   let learn = SWITCH_WORKLETS.get().is_none()
+      && memmem::find(batch, &motion::MAGIC.to_le_bytes()).is_some();
+   let relevant = learn
       || settings().screen.is_some()
       || memmem::find(batch, LOGOUT_ROW.as_bytes()).is_some()
       || memmem::find(batch, ViewKind::Navigator.as_str().as_bytes()).is_some();
    if !relevant {
       return Action::Pass;
    }
-   let mut ops = match decode(batch) {
+   let ops = match decode(batch) {
       Ok(ops) => ops,
       Err(err) => {
-         log::warn!("settings: undecodable batch: {err}");
+         crate::bridge::undecodable("settings", &err);
          return Action::Pass;
       },
    };
-   if learn_switch && !resolve_word_patches(&mut ops) {
-      return Action::Pass;
+   if learn {
+      learn_motion(&ops);
    }
    let theme_changed = theme::observe(&ops);
    if theme_changed
@@ -139,7 +124,7 @@ pub fn rewrite_ops(batch: &[u8]) -> Action {
       let _ = worker.send(Job::ThemeChanged);
    }
    settings()
-      .rewrite(ops, learn_switch)
+      .rewrite(ops)
       .map_or(Action::Pass, |ops| Action::Replace(encode(&ops)))
 }
 
@@ -286,7 +271,7 @@ impl Settings {
       )
    }
 
-   fn rewrite(&mut self, ops: Vec<Op>, learn_switch: bool) -> Option<Vec<Op>> {
+   fn rewrite(&mut self, ops: Vec<Op>) -> Option<Vec<Op>> {
       let mut creates = HashMap::new();
       let mut parents = HashMap::new();
       for op in &ops {
@@ -303,16 +288,6 @@ impl Settings {
                }
             },
             _ => {},
-         }
-      }
-      if learn_switch && let Some(pair) = observe_switch(&creates, &parents) {
-         let _ = SWITCH_WORKLETS.set(pair);
-         if self
-            .screen
-            .as_ref()
-            .is_some_and(|screen| !screen.stack.is_empty())
-         {
-            super::refresh();
          }
       }
       let mut retired = Vec::new();

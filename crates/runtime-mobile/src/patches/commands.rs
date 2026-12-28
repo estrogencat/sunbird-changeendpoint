@@ -119,33 +119,58 @@ pub fn remove_wasm_command(id: u64) {
 
 /// Queues appending `text` to the open message box on the patches worker and
 /// waits for whether a message box was open.
-pub fn queue_insert_composer(text: &str) -> Result<(), phoenix_runtime::UiRefusal> {
+pub fn queue_insert_composer(
+   target: Option<phoenix_runtime::ComposerTarget>,
+   text: &str,
+) -> Result<(), phoenix_runtime::UiRefusal> {
    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-   queue(Job::InsertComposer {
-      text:   text.to_owned(),
-      answer: tx,
-   });
+   queue(Job::InsertComposer(target, text.to_owned(), tx));
    match rx.recv_timeout(std::time::Duration::from_secs(2)) {
       Ok(true) => Ok(()),
       Ok(false) | Err(_) => Err(phoenix_runtime::UiRefusal::Failed),
    }
 }
 
-/// The open message box's text as the mirror last saw it change.
-pub fn composer_text() -> Option<String> {
-   patches()
-      .mirror
-      .composer()
-      .map(|(_, text)| text.to_owned())
+pub fn composer_input() -> Option<i32> {
+   patches().mirror.sole_composer().map(|(id, _)| id)
+}
+
+/// Resolve the screen outside the lock, then check the input captured at
+/// press time and use its text or ID under the same mirror lock.
+fn composer<T>(
+   target: Option<phoenix_runtime::ComposerTarget>,
+   read: impl FnOnce((i32, &str)) -> T,
+) -> Option<T> {
+   let Some(target) = target else {
+      return patches().mirror.composer().map(read);
+   };
+   let channel = press_context(&Place::Screen).channel_id?;
+   let input = target.input?;
+   if channel.parse::<u64>().ok()? != target.channel {
+      return None;
+   }
+   let state = patches();
+   if state.channel.as_ref()? != &channel {
+      return None;
+   }
+   state.mirror.sole_composer().filter(|&(id, _)| id == input).map(read)
+}
+
+pub fn composer_visible(target: phoenix_runtime::ComposerTarget) -> bool {
+   composer(Some(target), |_| ()).is_some()
+}
+
+pub fn composer_text(target: Option<phoenix_runtime::ComposerTarget>) -> Option<String> {
+   composer(target, |(_, text)| text.to_owned())
 }
 
 /// Appends `text` to the open message box and sends whether one was open.
-pub(super) fn insert_composer(text: &str, answer: &std::sync::mpsc::SyncSender<bool>) -> Vec<Op> {
-   let current = patches()
-      .mirror
-      .composer()
-      .map(|(input, current)| (input, current.to_owned()));
-   let Some((input, current)) = current else {
+pub(super) fn insert_composer(
+   target: Option<phoenix_runtime::ComposerTarget>,
+   text: &str,
+   answer: &std::sync::mpsc::SyncSender<bool>,
+) -> Vec<Op> {
+   let Some((input, current)) = composer(target, |(id, text)| (id, text.to_owned())) else {
       let _ = answer.send(false);
       return Vec::new();
    };

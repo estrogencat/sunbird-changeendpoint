@@ -143,6 +143,9 @@ fn desktop() {
    }
    phoenix_runtime::native::load_early(&home());
    log::info!("hooked Discord in {:?}", started.elapsed());
+   // Publish the clean-quit marker before Discord's main thread can call _exit.
+   #[cfg(target_os = "linux")]
+   phoenix_runtime_desktop::begin_safe_mode(&home());
    let _ = std::thread::Builder::new()
       .name("sunbird-init".to_owned())
       .spawn(run);

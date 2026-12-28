@@ -283,6 +283,92 @@ pub fn set_zoom(ix: &Index<'_>) -> Found<usize> {
    Ok(zoom.start)
 }
 
+/// The viewer's choice between the fitted and zoomed picture, and the call
+/// that asks for a source at the zoomed size.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct LensSource {
+   pub zoomed: super::CodePatch,
+   pub choose: usize,
+}
+
+/// The media box skips the zoomed path at zoom <= 1.001. Its short jump
+/// skips one call. In that function each dimension is multiplied by both
+/// zoom and window scale before the source is chosen.
+pub fn lens_source(ix: &Index<'_>) -> Found<LensSource> {
+   use iced_x86::{
+      Mnemonic,
+      Register,
+   };
+
+   let Isa::X86_64 { win64 } = ix.isa else {
+      return Err("the lens needs x86-64".to_owned());
+   };
+   let media = ix.literal(b"media-viewer-media").one("viewer media box")?;
+   let steps = media.steps();
+   let mut gates = Vec::new();
+   for (at, pair) in steps.windows(2).enumerate() {
+      let [cmp, jump] = pair else { continue };
+      if let Op::Global { target, .. } = cmp.op
+         && matches!(cmp.native, Native::X86(Mnemonic::Ucomiss))
+         && ix.image.read(target, 4) == Some(&1.001_f32.to_le_bytes())
+         && let Op::Branch(end) = jump.op
+         && jump.len == 2
+         && matches!(jump.native, Native::X86(Mnemonic::Jbe))
+      {
+         let mut skipped = steps[at + 2..].iter().take_while(|step| step.at < end);
+         if let Some(Op::Call(func)) = skipped.find(|step| flow::calls(step)).map(|step| step.op)
+            && let Some(last) = skipped.last()
+            && matches!(last.op, Op::Jump(to) if to > end)
+         {
+            gates.push((jump.at + 1, func));
+         }
+      }
+   }
+   let (gate, zoomed) = crate::one("viewer zoom threshold", &gates)?;
+   let mut choices = Vec::new();
+   let mut products = 0;
+   for step in ix.func(zoomed)?.steps() {
+      if matches!(step.native, Native::X86(Mnemonic::Mulss)) {
+         products += 1;
+      }
+      if flow::calls(&step) {
+         if products == 4
+            && let Op::Call(to) = step.op
+            && super::rows::hookable(ix, &step)
+         {
+            choices.push((step.at, to));
+         }
+         products = 0;
+      }
+   }
+   let (choose, target) = crate::one("zoomed picture source", &choices)?;
+   // (out, item, width, height, previous). The fifth argument is on the
+   // stack only on Windows, where the floats take the third and fourth slots.
+   let chooser = ix.func(target)?;
+   let floats = if win64 {
+      [Register::XMM2, Register::XMM3]
+   } else {
+      [Register::XMM0, Register::XMM1]
+   };
+   let body = chooser.steps();
+   let saved = |reg| {
+      body
+         .iter()
+         .take_while(|step| !flow::calls(step))
+         .any(|step| {
+            matches!(step.native, Native::X86(Mnemonic::Movss | Mnemonic::Movaps))
+               && super::rows::decode(ix, step).is_some_and(|insn| insn.op1_register() == reg)
+         })
+   };
+   if !floats.into_iter().all(saved) || super::stack_arity(ix, &chooser) != win64.then_some(5) {
+      return Err("the viewer's choice of source takes other arguments".to_owned());
+   }
+   Ok(LensSource {
+      zoomed: super::CodePatch::at(ix, gate, &[0])?,
+      choose,
+   })
+}
+
 const RSI: Reg = 6;
 
 /// `ViewerStart::hide_media_options` and `ViewerItem::can_copy_image` from the

@@ -9,6 +9,15 @@ scenario!(opens_the_recorder_in_the_open_channel, |app| {
    assert_eq!(app.toasts(), [""; 0]);
 });
 
+scenario!(opens_the_recorder_in_the_message_box_it_is_in, |app| {
+   let thread = app.dm();
+   let _channel = app.dm().open_beside(thread);
+   app.button(MountSlot::ComposerActions).press_in(thread);
+
+   assert_eq!(app.recorders(), [thread.id()]);
+   assert_eq!(app.toasts(), [""; 0]);
+});
+
 scenario!(says_so_where_no_channel_is_open, |app| {
    app.button(MountSlot::ComposerActions).press();
 

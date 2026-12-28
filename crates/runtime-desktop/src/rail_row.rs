@@ -11,8 +11,12 @@
 //! An entry's tooltip opens to its right, where the row has the next entry. The
 //! hooks on what gives it one open it away from the row's edge ([`install`]).
 //!
-//! An entry paints its marker itself, at the left of a box as wide as the
-//! rail. The hook on GPUI's `paint_quad` moves it ([`turned`]).
+//! An entry's button is as wide as the rail too, and would take clicks meant
+//! for the icons beside it, so it is cut to its own share of the row as it is
+//! laid out ([`fit_button`]).
+//!
+//! An entry paints its marker itself, at the left of its button. The hook on
+//! GPUI's `paint_quad` moves it ([`turned`]).
 //!
 //! The channel column takes the width the rail left ([`crate::sidebar`]), so
 //! the sidebar's edge, its resize handle and the user panel stay where they
@@ -75,6 +79,8 @@ pub const SIDE: f32 = 12.0 / 72.0;
 const GAP: f32 = 8.0 / 72.0;
 /// The widest a marker's own box may be. It is 8 of 72 pixels wide.
 const MARKER: f32 = 12.0 / 72.0;
+/// The ID of the box in an entry's button that opens its tooltip.
+const TOOLTIP: &[u8] = b"mana-tooltip-hover";
 /// `AlignItems::Center`.
 const ALIGN_CENTER: u8 = 4;
 const OVERFLOW_HIDDEN: u8 = 2;
@@ -276,11 +282,64 @@ pub fn next_to_home(s: &Style) {
    s.length(s.at.margin[ends()[0]], gpui_px(-height() * SIDE));
 }
 
+/// Cuts the button of an entry, a `Div` with the ID `name` laid out by `s` in
+/// the row, to the icon and half the gap at each side of it. The cut goes into
+/// its margins, so the entry stays as wide as it was.
+pub fn fit_button(name: &[u8], s: &Style) {
+   let side = height() * SIDE;
+   if side <= 0.0 {
+      return;
+   }
+   let px = |field| s.read::<u64>(field).and_then(pixels);
+   if name == TOOLTIP {
+      // It lies over the icon, placed from the button's edges.
+      for field in [s.at.inset[1], s.at.inset[3]] {
+         if let Some(inset) = px(field).filter(|&inset| inset >= side) {
+            s.length(field, gpui_px(inset - side));
+         }
+      }
+      return;
+   }
+   if let Some(cut) = px(s.at.size[0]).and_then(|width| cut(height(), width)) {
+      s.length(s.at.size[0], gpui_px(cut));
+      // Margins too wide for the entry would shrink the button, and the marker
+      // goes by its width.
+      s.float(s.at.flex_shrink, 0.0);
+      for field in [s.at.margin[1], s.at.margin[3]] {
+         let own = s
+            .read::<u64>(field)
+            .map_or(0.0, |length| margin(length, height()));
+         s.length(field, gpui_px(own + side));
+      }
+   }
+}
+
+/// The pixels of the margin `length`, which a theme may have set, on a button
+/// that fills an entry `entry` pixels wide.
+fn margin(length: u64, entry: f32) -> f32 {
+   const REMS: u64 = 1;
+   const SHARE: u64 = W_FULL & 0xFFFF_FFFF;
+   let value = f32::from_bits((length >> 32) as u32);
+   match length & 0xFFFF_FFFF {
+      PIXELS => value,
+      REMS => elements::at_zoom(value * 16.0),
+      SHARE => value * entry,
+      // Unset, or `auto`, which finds no room left in the entry.
+      _ => 0.0,
+   }
+}
+
+/// How wide a button `width` wide gets in a row `row` high, when it is as wide
+/// as the rail, which `row` rounds.
+fn cut(row: f32, width: f32) -> Option<f32> {
+   ((width - row).abs() < 1.0).then(|| (2.0 * SIDE).mul_add(-row, width))
+}
+
 /// Where a quad painted at `bounds` (left, top, width and height) inside
 /// `clip` goes when it is the marker of an entry: along the row's bottom edge
 /// under the icon, as in a rail turned to the left. The marker slides in from
 /// behind the left edge of its own narrow box, which is the edge of its
-/// entry's box, as wide as the rail, and level with the row's middle.
+/// entry's button as [`fit_button`] cuts it, and level with the row's middle.
 pub fn turned(bounds: [f32; 4], clip: [f32; 4]) -> Option<[f32; 4]> {
    turned_in(height(), bounds, clip)
 }
@@ -298,7 +357,7 @@ fn turned_in(
       && shown > 0.0
       && shown <= clip_width;
    marker.then(|| {
-      let middle = clip + row / 2.0;
+      let middle = (0.5 - SIDE).mul_add(row, clip);
       let bottom = top + f32::midpoint(height, row);
       [middle - height / 2.0, bottom - shown, height, width]
    })
@@ -832,14 +891,39 @@ fn icons_follow_their_servers() {
 }
 
 #[test]
+fn buttons_end_where_the_next_begin() {
+   // Entries are 72 wide and overlap by 12 at each side, so 48 apart.
+   assert_eq!(cut(72.0, 72.0), Some(48.0));
+   // At a zoom that leaves the rail a fraction wide.
+   assert!(cut(79.0, 79.2).is_some());
+   // An icon, a folder's tile and a line between entries.
+   for width in [40.0, 48.0, 33.0] {
+      assert_eq!(cut(72.0, width), None);
+   }
+}
+
+#[test]
+fn a_button_s_margin_is_read_in_every_unit() {
+   let close = |length, px: f32| (margin(length, 72.0) - px).abs() < 0.001;
+   // As Discord leaves it: `Option<Length>`'s `None`, its value left over.
+   assert!(close(gpui_px(4.0) | 0xFFFF_FFFE, 0.0));
+   assert!(close(LENGTH_AUTO, 0.0));
+   // `4dpx`, `4px`, `25%`, and the pull of the first button after Home.
+   assert!(close(gpui_px(4.0), 4.0));
+   assert!(close(crate::gpui::zoomed(4.0), 4.0));
+   assert!(close(crate::gpui::fraction(0.25), 18.0));
+   assert!(close(gpui_px(-12.0), -12.0));
+}
+
+#[test]
 fn a_marker_turns_to_the_row_s_edge() {
-   // The marker of the selected server whose box starts at 100, in a row
+   // The marker of the selected server whose button starts at 100, in a row
    // from 30 down. Of its 16 pixels 4 show.
    let clip = [100.0, 46.0, 8.0, 40.0];
    let selected = [88.0, 46.0, 16.0, 40.0];
    assert_eq!(
       turned_in(72.0, selected, clip),
-      Some([116.0, 98.0, 40.0, 16.0])
+      Some([104.0, 98.0, 40.0, 16.0])
    );
    // One of a server without any news, and an icon.
    assert_eq!(turned_in(72.0, [84.0, 62.0, 16.0, 8.0], clip), None);

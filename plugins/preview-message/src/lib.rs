@@ -8,7 +8,8 @@ use sunbird::plugin::{
    host::current_user,
    messages::{
       LocalMessage,
-      composer_text,
+      composer_text_in,
+      composer_visible,
       sent_as,
       show_local,
    },
@@ -22,7 +23,6 @@ use sunbird::plugin::{
       Component,
       Mounted,
       Node,
-      current_place,
       mount,
       toast,
    },
@@ -51,8 +51,8 @@ struct PreviewMessage;
 #[sunbird_sdk::plugin(
    grants: [messages],
    description: "Adds a button that shows how the message you are typing will look, as your other plugins would send it",
-   version: "1.0.0",
-   min_sunbird: "2026.12.21.2048",
+   version: "1.0.1",
+   min_sunbird: "2026.12.27.1610",
    author: "DarkPhilosophy",
 )]
 impl Plugin for PreviewMessage {
@@ -78,14 +78,10 @@ impl Plugin for PreviewMessage {
          return;
       }
       let user = current_user();
-      let here = || place.channel == current_place().channel && current_user() == user;
-      if !here() {
-         return;
-      }
       let press = PRESS.get().wrapping_add(1);
       PRESS.set(press);
       drop(PREVIEW.take());
-      let Some(text) = composer_text() else {
+      let Some(text) = place.channel.and_then(composer_text_in) else {
          toast("No message box to preview");
          return;
       };
@@ -93,12 +89,20 @@ impl Plugin for PreviewMessage {
          toast("Nothing to preview yet");
          return;
       }
-      if !here() {
+      if current_user() != user {
          return;
       }
       let sent = sent_as(place, text).await;
       // Slow hooks can finish after a newer press or a channel switch.
-      if PRESS.get() != press || !here() {
+      if PRESS.get() != press || current_user() != user {
+         return;
+      }
+      let visible = place.channel.is_some_and(composer_visible);
+      if current_user() != user {
+         return;
+      }
+      if !visible {
+         toast("Could not confirm the message box is still open");
          return;
       }
       let Some(sent) = sent else {

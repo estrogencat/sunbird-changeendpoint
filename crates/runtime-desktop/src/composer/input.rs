@@ -2,7 +2,10 @@
 //! box.
 
 use std::{
-   cell::Cell,
+   cell::{
+      Cell,
+      RefCell,
+   },
    ffi::c_void,
    ptr,
    sync::{
@@ -41,6 +44,8 @@ use crate::{
 };
 
 thread_local! {
+   /// Message boxes by pane, most recently drawn first. Presses run on this same UI thread.
+   static BOXES: RefCell<Vec<(usize, u64)>> = const { RefCell::new(Vec::new()) };
    pub(super) static FIELD_DRAWN: Cell<bool> = const { Cell::new(false) };
    /// Whether this thread is inside the message box's own render.
    static IN_FIELD: Cell<bool> = const { Cell::new(false) };
@@ -77,7 +82,12 @@ enum Action {
       front: Option<u64>,
       done:  mpsc::Sender<String>,
    },
+   Visible {
+      front: Option<u64>,
+      done:  mpsc::Sender<()>,
+   },
    Insert {
+      front: Option<u64>,
       text:  String,
       focus: bool,
       done:  mpsc::Sender<()>,
@@ -181,9 +191,10 @@ unsafe extern "C" fn field_detour(
    out
 }
 
-pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
-   request(desktop, |done| {
+pub fn insert(desktop: &Desktop, channel: Option<u64>, text: &str) -> Result<(), UiRefusal> {
+   request(desktop, channel, |done| {
       Action::Insert {
+         front: phoenix_runtime::account::current_user(),
          text: text.to_owned(),
          focus: false,
          done,
@@ -191,9 +202,16 @@ pub fn insert(desktop: &Desktop, text: &str) -> Result<(), UiRefusal> {
    })
 }
 
-pub fn text(desktop: &Desktop) -> Option<String> {
+pub fn text(desktop: &Desktop, channel: Option<u64>) -> Option<String> {
    let front = phoenix_runtime::account::current_user();
-   request(desktop, |done| Action::Read { front, done }).ok()
+   request(desktop, channel, |done| Action::Read { front, done }).ok()
+}
+
+/// A matching render confirms the pane is still present, even if the editor
+/// cannot lend out its text. The last drawn channel can outlive its pane.
+pub fn visible(desktop: &Desktop, channel: u64) -> bool {
+   let front = phoenix_runtime::account::current_user();
+   request(desktop, Some(channel), |done| Action::Visible { front, done }).is_ok()
 }
 
 pub fn located() -> bool {
@@ -205,6 +223,7 @@ pub fn located() -> bool {
 /// waits on that draw.
 pub fn queue(channel: u64, text: &str) {
    enqueue(channel, Action::Insert {
+      front: None,
       text:  text.to_owned(),
       focus: true,
       done:  mpsc::channel().0,
@@ -219,6 +238,26 @@ pub fn tracks_channel() -> bool {
 /// [`DRAWN`], once a message box was drawn.
 pub fn drawn_channel() -> Option<u64> {
    Some(DRAWN.load(Ordering::Relaxed)).filter(|&channel| channel != 0)
+}
+
+/// The channel of `pane`'s message box as it was drawn last. A press can be
+/// what brings the window to the front, so unlike [`drawn_channel`] this
+/// follows one in the background too.
+pub(super) fn channel_in(pane: usize) -> Option<u64> {
+   BOXES.with_borrow(|boxes| {
+      boxes
+         .iter()
+         .find_map(|&(at, channel)| (at == pane && channel != 0).then_some(channel))
+   })
+}
+
+fn remember(pane: usize, channel: u64) {
+   BOXES.with_borrow_mut(|boxes| {
+      boxes.retain(|&(at, _)| at != pane);
+      boxes.insert(0, (pane, channel));
+      // Keep more than fit on screen without retaining every closed pane.
+      boxes.truncate(16);
+   });
 }
 
 /// [`PANE`], 0 before one was drawn. It may have closed since, so only
@@ -243,6 +282,7 @@ fn enqueue(channel: u64, action: Action) -> u64 {
 
 fn request<T>(
    desktop: &Desktop,
+   channel: Option<u64>,
    make: impl FnOnce(mpsc::Sender<T>) -> Action,
 ) -> Result<T, UiRefusal> {
    INPUT.get().ok_or(UiRefusal::NotFoundInThisBuild)?;
@@ -252,10 +292,8 @@ fn request<T>(
    {
       return Err(UiRefusal::Failed);
    }
-   let channel = desktop
-      .here()
-      .channel
-      .and_then(|id| id.parse().ok())
+   let channel = channel
+      .or_else(|| desktop.here().channel.and_then(|id| id.parse().ok()))
       .ok_or(UiRefusal::Failed)?;
    let (done, reply) = mpsc::channel();
    let action = make(done);
@@ -363,6 +401,7 @@ unsafe fn insert_text(insert: Insert, entity: *const u8, app: *mut c_void, text:
 /// Called after the message box was drawn, with this render's pane, channel,
 /// Window and Context still live on GPUI's thread.
 pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize) {
+   remember(pane, channel as u64);
    let Some(input) = INPUT.get() else { return };
    UI_THREAD.get_or_init(|| thread::current().id());
    let window = ptr::with_exposed_provenance::<*const usize>(window);
@@ -394,8 +433,12 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
       .extract_if(.., |request| {
          request.channel == channel as u64
             && match &request.action {
-               Action::Read { front, .. } => crate::clients::reads_as(pane.addr(), *front),
-               Action::Insert { .. } => true,
+               Action::Insert { focus: true, .. } => true,
+               Action::Read { front, .. }
+               | Action::Visible { front, .. }
+               | Action::Insert { front, .. } => {
+                  crate::clients::reads_as(pane.addr(), *front)
+               },
             }
       })
       .map(|request| request.action)
@@ -419,6 +462,9 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    let mut focus = false;
    for action in requests {
       match action {
+         Action::Visible { done, .. } => {
+            let _ = done.send(());
+         },
          Action::Read { done, .. } => {
             if let Some(text) = &text {
                let _ = done.send(text.clone());
@@ -428,6 +474,7 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
             text,
             focus: take_focus,
             done,
+            ..
          } => {
             // SAFETY: as above, on GPUI's thread.
             if unsafe { insert_text(input.insert, editor, app, &text) } {
@@ -451,4 +498,14 @@ pub(super) unsafe fn apply(pane: usize, channel: usize, window: usize, cx: usize
    // Linux arm64 has no rich text focus to give.
    #[cfg(not(any(x86_desktop, target_os = "macos")))]
    let _ = focus;
+}
+
+#[test]
+fn buttons_follow_their_pane_when_the_other_box_redraws() {
+   remember(1, 10);
+   remember(2, 20);
+   remember(1, 30);
+   assert_eq!(channel_in(1), Some(30));
+   assert_eq!(channel_in(2), Some(20));
+   assert_eq!(channel_in(0), None);
 }

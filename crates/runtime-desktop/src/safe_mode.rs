@@ -3,7 +3,14 @@
 //! exits within [`STEADY`] of starting or its window stops answering for
 //! [`HUNG_POLLS`] polls, which covers crashes and the freezes users kill.
 
+#[cfg(target_os = "linux")]
 use std::{
+   ffi::c_int,
+   os::fd::AsRawFd as _,
+};
+use std::{
+   fs::File,
+   io::Write as _,
    path::{
       Path,
       PathBuf,
@@ -46,6 +53,12 @@ pub enum Reason {
 static HOME: OnceLock<PathBuf> = OnceLock::new();
 static REASON: OnceLock<Reason> = OnceLock::new();
 
+/// Only the original process's main thread may clear this marker in `_exit`.
+/// Keep it open so the exit path needs neither a path lookup nor a writable
+/// directory.
+#[cfg(target_os = "linux")]
+static CLEAN_QUIT: OnceLock<(libc::pid_t, File)> = OnceLock::new();
+
 /// Counts this start as a bad session until it proves healthy, and turns safe
 /// mode on for the runtime when it should be. Runs before plugins load.
 pub fn begin(home: &Path) {
@@ -67,7 +80,13 @@ pub fn begin(home: &Path) {
       let _ = REASON.set(reason);
       phoenix_runtime::set_safe_mode(true);
    }
-   write_streak(streak.saturating_add(1));
+   let marker = write_streak(streak.saturating_add(1));
+   #[cfg(target_os = "linux")]
+   if let Some(file) = marker {
+      let _ = CLEAN_QUIT.set((std::process::id().cast_signed(), file));
+   }
+   #[cfg(not(target_os = "linux"))]
+   drop(marker);
    // SAFETY: `clean_exit` takes no locks and only writes a file.
    unsafe { atexit(clean_exit) };
    let _ = std::thread::Builder::new()
@@ -116,13 +135,14 @@ fn watch(streak: u32) {
    }
 }
 
-fn write_streak(streak: u32) {
-   let Some(home) = HOME.get() else {
-      return;
-   };
-   if let Err(err) = std::fs::write(home.join(STREAK_FILE), streak.to_string()) {
-      log::warn!("safe mode: {STREAK_FILE}: {err}");
-   }
+fn write_streak(streak: u32) -> Option<File> {
+   File::create(HOME.get()?.join(STREAK_FILE))
+      .and_then(|mut file| {
+         write!(file, "{streak}")?;
+         Ok(file)
+      })
+      .inspect_err(|err| log::warn!("safe mode: {STREAK_FILE}: {err}"))
+      .ok()
 }
 
 /// A process that exits on its own ended well, however early.
@@ -132,4 +152,27 @@ extern "C" fn clean_exit() {
 
 unsafe extern "C" {
    fn atexit(callback: extern "C" fn()) -> i32;
+}
+
+/// Linux quits through `_exit`, which skips `atexit`. A watchdog can also
+/// exit with status zero when the main thread hangs. Its thread ID and a
+/// forked child's ID both differ from Discord's original process ID.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn _exit(code: c_int) -> ! {
+   unsafe extern "C" {
+      /// libc's `_exit` under its C name, which this library doesn't replace.
+      fn _Exit(code: c_int) -> !;
+   }
+   if code == 0
+      && let Some((main, file)) = CLEAN_QUIT.get()
+      // SAFETY: gettid takes no arguments and reads this thread's ID.
+      && unsafe { libc::gettid() } == *main
+   {
+      // An empty file reads back as zero. Do not allocate or log while exiting.
+      // SAFETY: the descriptor stays open for the lifetime of the process.
+      unsafe { libc::ftruncate(file.as_raw_fd(), 0) };
+   }
+   // SAFETY: the caller's own exit.
+   unsafe { _Exit(code) }
 }

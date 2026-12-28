@@ -87,6 +87,7 @@ let
         ]
         ++ map files selected
         ++ lib.optional config ../.cargo
+        ++ lib.optional (has "phoenix-ui-desktop" || has "phoenix-runtime-mobile") ../crates/keychain.rs
         ++ lib.optional (has "phoenix-hook") ../crates/platform.rs
         ++ lib.optional (has "phoenix-runtime") ../wit
         ++ lib.optional (has "phoenix-runtime-desktop") ../crates/inject

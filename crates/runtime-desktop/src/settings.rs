@@ -939,7 +939,10 @@ unsafe extern "C" fn sidebar_detour(
 ) -> *mut RawAnyElement {
    #[cfg(any(x86_desktop, target_os = "macos"))]
    // SAFETY: the Settings sidebar receives the live Window on GPUI's UI thread.
-   unsafe { crate::redraw::capture(crate::redraw::Target::Settings, window) };
+   unsafe {
+      crate::redraw::capture(crate::redraw::Target::Settings, window);
+      crate::redraw::capture_parent(crate::redraw::Target::SettingsPane, window);
+   }
    let Some(orig) = ORIG_SIDEBAR.get().copied() else {
       return sret;
    };
@@ -1158,7 +1161,10 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
    gpui::select_tab(Tab::ALL[PAGE]);
    open();
    // The Settings redraw target is the page body's view, and the header
-   // showing the tab's title is Discord's own.
+   // showing the tab's title is Discord's own. On macOS a forced redraw draws
+   // only views that changed, so the header's is told too.
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   crate::redraw::invalidate(&[crate::redraw::Target::SettingsPane]);
    crate::modal::force_redraw();
 }
 

@@ -581,6 +581,46 @@ mod tests {
    }
 
    #[test]
+   fn imports_and_reloads_themes_and_icon_packs_with_a_utf8_bom() {
+      use crate::{
+         icon_packs,
+         import,
+      };
+
+      let home = temp_dir("bom");
+      let themes = home.join("themes");
+      for (name, content) in [
+         ("ink.css", ":root { --text-default: #123456; }"),
+         ("ink.json", r##"{"tokens":{"text-default":"#123456"}}"##),
+      ] {
+         let source = format!("\u{feff}{content}");
+         assert!(!icon_packs::is_manifest(source.as_bytes()));
+         let theme = import::prepare(name, source.as_bytes()).expect("import theme");
+         import::save(&themes, &theme).expect("save theme");
+         assert_eq!(fs::read(themes.join(&theme.file)).unwrap(), source.as_bytes());
+         let config = ThemeConfig {
+            active: Some(theme.file),
+            ..ThemeConfig::default()
+         };
+         let spec = load_active_spec(&themes, &config).expect("reload theme");
+         assert_eq!(
+            spec.resolve(ThemeMode::Dark).tokens["text-default"],
+            Color::rgb(0x12, 0x34, 0x56)
+         );
+      }
+
+      let pack =
+         b"\xEF\xBB\xBF{\"name\":\"Ink\",\"icons\":{\"home\":\"data:image/svg+xml,<svg/>\"}}";
+      assert!(icon_packs::is_manifest(pack));
+      icon_packs::install_self_contained(&home, "pack", pack).expect("install pack");
+      let found = icon_packs::find(&home, |_, _| None);
+      let (dir, manifest) = &found.manifests["ink"];
+      assert_eq!(manifest.name, "Ink");
+      assert_eq!(fs::read(dir.join("manifest.json")).unwrap(), pack);
+      let _ = fs::remove_dir_all(home);
+   }
+
+   #[test]
    fn editing_distinguishes_a_missing_config_from_a_broken_one() {
       let dir = temp_dir("read-config");
       let path = dir.join("themes.json");

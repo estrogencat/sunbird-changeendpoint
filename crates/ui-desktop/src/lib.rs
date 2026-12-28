@@ -211,6 +211,23 @@ pub struct Pointer {
    pub x:            f32,
    pub y:            f32,
    pub primary_down: bool,
+   /// X11 starts a new sequence on a new press or a missed release.
+   #[cfg(target_os = "linux")]
+   pub press: u64,
+}
+
+impl Pointer {
+   /// The pointer while dragging from this press, including its release.
+   /// A later press or a missed release ends the drag at its last held position.
+   #[must_use]
+   pub fn during_drag(self) -> Option<Self> {
+      #[cfg(target_os = "linux")]
+      {
+         SOURCE.get()?(Some(self.press))
+      }
+      #[cfg(not(target_os = "linux"))]
+      pointer()
+   }
 }
 
 /// The OS primitives a desktop backend provides. The defaults are what a
@@ -245,6 +262,17 @@ trait DesktopHost {
 
    /// A suggested name switches the native picker from Open to Save As.
    fn pick_path(_pick: &Pick, _save: Option<&str>) -> Result<Option<PathBuf>, Error> {
+      Err(Error::Unsupported)
+   }
+
+   /// The secret kept as `name` for `owner`. Blocks, also while the system asks
+   /// the user to unlock its store.
+   fn secret(_owner: &str, _name: &str) -> Result<Option<String>, Error> {
+      Err(Error::Unsupported)
+   }
+
+   /// Keeps `value`, or removes what was kept when `None`. Blocks.
+   fn set_secret(_owner: &str, _name: &str, _value: Option<&str>) -> Result<(), Error> {
       Err(Error::Unsupported)
    }
 
@@ -455,9 +483,10 @@ impl Pick {
       extensions: &["js", "wasm"],
    };
    pub const THEME: Self = Self {
-      title:      "Import Sunbird Theme (.css, .json)",
-      label:      "Themes",
-      extensions: &["css", "json"],
+      title:      "Import Theme (.css, .json, .zip) or Icon Pack (.json)",
+      label:      "Themes and Icon Packs",
+      // The macOS panel has no All Files fallback. Keep extensionless imports selectable.
+      extensions: if cfg!(target_os = "macos") { &[] } else { &["css", "json", "zip"] },
    };
    pub const PLUGIN_LIST: Self = Self {
       title:      "Import Sunbird Plugin List (.json)",
@@ -502,6 +531,17 @@ pub fn save_path(suggested: &str) -> Result<Option<PathBuf>, Error> {
    Os::pick_path(&pick, Some(suggested))
 }
 
+/// The secret kept as `name` for `owner` in the user's keyring. Both hold only
+/// ASCII letters, digits, `-` and `_`. Blocks.
+pub fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+   Os::secret(owner, name)
+}
+
+/// Keeps `value` there, or removes what was kept when `None`. Blocks.
+pub fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+   Os::set_secret(owner, name, value)
+}
+
 /// The pointer now, or `None` where this OS has no reader yet.
 #[must_use]
 pub fn pointer() -> Option<Pointer> {
@@ -526,17 +566,19 @@ pub fn has_pointer() -> bool {
 /// reader of its own. The runtime hooks libwayland-client and libxcb for its
 /// shortcuts and keeps the pointer from the same events, so it hands that
 /// reader in rather than this crate linking a display library.
-static SOURCE: OnceLock<fn() -> Option<Pointer>> = OnceLock::new();
+/// A press asks for its drag endpoint, while None asks for the live pointer.
+type PointerSource = fn(Option<u64>) -> Option<Pointer>;
+static SOURCE: OnceLock<PointerSource> = OnceLock::new();
 
 /// Sets what [`pointer`] answers on Linux. Only the first source counts, and
 /// every other OS asks its own API and ignores it.
-pub fn set_pointer_source(source: fn() -> Option<Pointer>) {
+pub fn set_pointer_source(source: PointerSource) {
    let _ = SOURCE.set(source);
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn pointer_source() -> Option<Pointer> {
-   SOURCE.get().and_then(|source| source())
+   SOURCE.get()?(None)
 }
 
 /// Discord's own window in points, or `None` where this OS has no reader yet.

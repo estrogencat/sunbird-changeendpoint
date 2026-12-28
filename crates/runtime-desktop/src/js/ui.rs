@@ -3150,7 +3150,7 @@ pub fn unload_composer_buttons(registry: &Desktop<'_>, plugin: &str) {
 }
 
 /// Runs the `onPress` of composer or account button `id`.
-pub fn press_composer_button(engine: &Engine, id: u64, side: Option<&str>) {
+pub fn press_composer_button(engine: &Engine, id: u64, channel: Option<u64>, side: Option<&str>) {
    engine.with(|ctx| {
       let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
          return;
@@ -3165,7 +3165,7 @@ pub fn press_composer_button(engine: &Engine, id: u64, side: Option<&str>) {
       let Some((plugin, press)) = found else {
          return;
       };
-      let Ok(arg) = build_message_context(&ctx, 0, 0, false) else {
+      let Ok(arg) = build_message_context(&ctx, 0, channel.unwrap_or_default(), false) else {
          return;
       };
       let result = match side {

@@ -14,7 +14,6 @@ members  = [
   "canary",
   "character-counter",
   "clear-urls",
-  "client-theme",
   "clip-upload",
   "collapse-channels",
   "copy-user-urls",

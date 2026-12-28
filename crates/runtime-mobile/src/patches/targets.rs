@@ -1185,12 +1185,27 @@ fn place_without_text(mirror: &Mirror, row: i32) -> Option<Placement> {
          place:  Place::Message(id.to_owned()),
       });
    }
-   // row > [flash, line > [gutter, column > [media]]]
    let list = mirror.parent(row)?;
    let place = row_place(mirror, list, mirror.row_index(list, row)?)?;
    let plain =
       |id: i32| mirror.kind(id) == Some(&ViewKind::View) && mirror.accessibility_id(id).is_none();
-   let line = mirror.kids(row).iter().copied().find(|kid| plain(*kid))?;
+   let only = |id: i32| {
+      match *mirror.kids(id) {
+         [kid] => Some(kid),
+         _ => None,
+      }
+   };
+   // row > [flash, line > [gutter, column > [media]]]
+   let line = mirror.kids(row).iter().copied().find(|kid| plain(*kid));
+   // The highlight of a message that mentions you wraps the line:
+   // row > [bar, flash, stack > view > view > [edge, view > line]]
+   let line = line.or_else(|| {
+      let highlight = *mirror.kids(row).last()?;
+      let [_, beside] = *mirror.kids(only(only(highlight)?)?) else {
+         return None;
+      };
+      only(beside)
+   })?;
    let [gutter, column] = *mirror.kids(line) else {
       return None;
    };
@@ -1633,5 +1648,60 @@ mod tests {
       assert_eq!(gutter.parent, 21);
       assert_eq!(gutter.before, None);
       assert_eq!(gutter.place, Place::Message("100000000000000002".to_owned()));
+   }
+
+   #[test]
+   fn places_the_line_of_a_grouped_mention_without_text() {
+      const FIRST: &str = "100000000000000001";
+      let mut mirror = Mirror::default();
+      mirror.apply(
+         &[
+            Op::Root { id: 1 },
+            view(1),
+            Op::Create {
+               id:    2,
+               kind:  ViewKind::List,
+               props: vec![(prop!("first"), Value::I32(0))],
+            },
+            create(10, ViewKind::View, Some(aids::MESSAGE_ROW)),
+            create(11, ViewKind::Text, Some(&format!("message.author:{FIRST}"))),
+            // row > [bar, flash, highlight > view > view > [edge, view > line]]
+            create(20, ViewKind::View, Some(aids::MESSAGE_ROW)),
+            create(21, ViewKind::Stack, None),
+            create(22, ViewKind::Stack, Some("jump-flash")),
+            create(23, ViewKind::Stack, None),
+            view(24),
+            view(25),
+            view(26),
+            view(27),
+            // line > [gutter, column]
+            view(28),
+            view(29),
+            view(30),
+            kids(28, &[29, 30]),
+            kids(27, &[28]),
+            kids(25, &[26, 27]),
+            kids(24, &[25]),
+            kids(23, &[24]),
+            kids(20, &[21, 22, 23]),
+            kids(10, &[11]),
+            kids(2, &[10, 20]),
+            kids(1, &[2]),
+         ],
+         true,
+      );
+      let place = |mirror: &Mirror| {
+         let placed = Target::Content.place(mirror, 20, aids::MESSAGE_ROW, &Seen::default())?;
+         Some((placed.parent, placed.before, placed.place))
+      };
+      let second = Place::MessageNear {
+         anchor: FIRST.to_owned(),
+         offset: 1,
+      };
+      assert_eq!(place(&mirror), Some((30, None, second.clone())));
+
+      // Ahead of media still shown.
+      mirror.apply(&[view(31), kids(30, &[31])], true);
+      assert_eq!(place(&mirror), Some((30, Some(31), second)));
    }
 }

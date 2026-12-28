@@ -146,7 +146,7 @@ enum HoveredRow {
 struct DragState {
    owner:        u64,
    source:       DragSource,
-   grab_screen:  Option<(f32, f32)>,
+   grab_screen:  Option<phoenix_ui_desktop::Pointer>,
    grab_window:  Option<(f32, f32)>,
    active:       bool,
    target:       Option<DropTarget>,
@@ -528,13 +528,13 @@ pub fn step_drag() -> bool {
    if !DRAG_TRACKING.load(Ordering::Acquire) {
       return false;
    }
-   let pointer = phoenix_ui_desktop::pointer();
    let mut guard = drag_lock();
    let Some(state) = guard.as_mut() else {
       drop(guard);
       DRAG_TRACKING.store(false, Ordering::Release);
       return false;
    };
+   let pointer = state.grab_screen.and_then(phoenix_ui_desktop::Pointer::during_drag);
    if !pointer.is_some_and(|at| at.primary_down) {
       let finished = guard.take();
       drop(guard);
@@ -548,7 +548,7 @@ pub fn step_drag() -> bool {
       && state
          .grab_screen
          .zip(pointer)
-         .is_some_and(|((gx, gy), at)| (at.x - gx).hypot(at.y - gy) >= DRAG_THRESHOLD_PX);
+         .is_some_and(|(grab, at)| (at.x - grab.x).hypot(at.y - grab.y) >= DRAG_THRESHOLD_PX);
    if activated {
       state.active = true;
    }
@@ -1064,7 +1064,7 @@ fn compute_drop_target(
 }
 
 fn begin_drag(owner: u64, source: DragSource) {
-   let grab_screen = phoenix_ui_desktop::pointer().map(|at| (at.x, at.y));
+   let grab_screen = phoenix_ui_desktop::pointer();
    *drag_lock() = Some(DragState {
       owner,
       source,
@@ -1209,6 +1209,15 @@ unsafe fn row_move(
          DRAG_TRACKING.store(false, Ordering::Release);
          return;
       };
+      // A later press may deliver a move before step_drag finishes this one.
+      #[cfg(target_os = "linux")]
+      if state
+         .grab_screen
+         .and_then(phoenix_ui_desktop::Pointer::during_drag)
+         .is_none()
+      {
+         return;
+      }
       let (gx, gy) = *state.grab_window.get_or_insert((x, y));
       let mut changed = if !state.active && (x - gx).hypot(y - gy) >= DRAG_THRESHOLD_PX {
          state.active = true;

@@ -742,10 +742,10 @@ pub mod buttons {
       let orig = *ORIG_EMOJI
          .get()
          .expect("the detour only runs once ORIG_EMOJI is set");
-      let in_bar = IN_BAR.replace(true);
+      let previous_pane = PANE.replace(a0);
       // SAFETY: forwards every argument to the render.
       let out = unsafe { orig(a0, a1, a2, a3, a4) };
-      IN_BAR.set(in_bar);
+      PANE.set(previous_pane);
       out
    }
 
@@ -754,8 +754,27 @@ pub mod buttons {
    static ORIG_ID: OnceLock<DivIdFn> = OnceLock::new();
 
    thread_local! {
-      /// Whether this thread is inside the chat bar's render.
-      static IN_BAR: Cell<bool> = const { Cell::new(false) };
+      /// The pane whose chat bar is being drawn, or zero outside its render.
+      static PANE: Cell<usize> = const { Cell::new(0) };
+   }
+
+   /// A plugin button as it is drawn in one place.
+   #[derive(Clone, Copy)]
+   struct Spot {
+      button: u64,
+      /// The pane it is in, by address, 0 outside of a chat bar. Two are on
+      /// screen while a thread is open beside its channel.
+      pane:   usize,
+   }
+
+   impl Spot {
+      /// The channel a press on it is about, `None` where that isn't known.
+      fn channel(self) -> Option<u64> {
+         #[cfg(any(x86_desktop, arm64_desktop))]
+         return super::input::channel_in(self.pane);
+         #[cfg(not(any(x86_desktop, arm64_desktop)))]
+         None
+      }
    }
 
    /// The emoji button's wrapper, which the plugin buttons join.
@@ -820,7 +839,7 @@ pub mod buttons {
          // SAFETY: `out` holds the div `Div::id` just returned.
          style_div(unsafe { &mut *out }, |s| s.set(s.at.display, DISPLAY_NONE));
       }
-      let in_bar = IN_BAR.get();
+      let in_bar = PANE.get() != 0;
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]
       let in_box = in_bar || super::input::in_field();
@@ -889,7 +908,7 @@ pub mod buttons {
          s.length(s.at.padding[3], gpui_rems(LEAD_REMS));
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, 0.0) {
+         if let Some(cell) = icon_button(button, 0.0, PANE.get()) {
             ours = push_cell(ours, cell, button, "sunbird-composer");
          }
       }
@@ -917,7 +936,7 @@ pub mod buttons {
          }
       });
       for button in buttons.iter() {
-         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS) {
+         if let Some(cell) = icon_button(button, ACCOUNT_PAD_REMS, 0) {
             ours = push_cell(ours, cell, button, "sunbird-account");
          }
       }
@@ -1058,7 +1077,7 @@ pub mod buttons {
    /// `button` drawn like the chat bar's own, with its label as a tooltip
    /// where Mana's `Clickable` was found.
    pub fn element(button: &Button) -> Option<RawAnyElement> {
-      let cell = icon_button(button, 0.0)?;
+      let cell = icon_button(button, 0.0, 0)?;
       match CLICKABLE.get() {
          Some(found) => {
             let id = format!("sunbird-gif-{}", button.id);
@@ -1079,8 +1098,8 @@ pub mod buttons {
 
    /// A button drawn like the chat bar's own: its icon in Discord's
    /// interactive icon color, or the plugin's tint while it has one, with
-   /// `pad_rems` around it.
-   fn icon_button(button: &Button, pad_rems: f32) -> Option<RawDiv> {
+   /// `pad_rems` around it, in the chat bar of `pane` if it is in one.
+   fn icon_button(button: &Button, pad_rems: f32, pane: usize) -> Option<RawDiv> {
       let color = button.tint.map_or_else(
          || crate::mana_theme::color_to_hsla(crate::mana_theme::sunbird_palette().icon, None),
          gpui::argb_to_hsla,
@@ -1112,15 +1131,22 @@ pub mod buttons {
          push_any(&mut label, &mut text);
          cell = push_div(cell, label);
       }
-      // The id is never 0, so the data pointer is never null.
-      modal::listen_mouse_down(&mut cell, button.id as *mut u8, &MOUSE_VTBL);
+      let spot = Box::into_raw(Box::new(Spot {
+         button: button.id,
+         pane,
+      }));
+      if !modal::listen_mouse_down(&mut cell, spot.cast(), &MOUSE_VTBL) {
+         // SAFETY: no listener took it.
+         drop(unsafe { Box::from_raw(spot) });
+      }
       Some(cell)
    }
 
-   /// A press on a plugin button. It is zero-sized, so the button's id rides in
-   /// its data pointer, which GPUI never reads or frees.
+   /// A press on a plugin button. Its data pointer is the [`Spot`] of
+   /// [`icon_button`], from our own heap, so the closure is zero-sized to GPUI,
+   /// which only drops it.
    static MOUSE_VTBL: RcFnVtbl = RcFnVtbl {
-      drop_in_place: noop_drop as *const c_void,
+      drop_in_place: drop_spot as *const c_void,
       size:          0,
       align:         1,
       call_once:     mouse_press as *const c_void,
@@ -1131,9 +1157,14 @@ pub mod buttons {
 
    const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
+   unsafe extern "C" fn drop_spot(spot: *mut Spot) {
+      // SAFETY: GPUI drops the listener that owns it once.
+      drop(unsafe { Box::from_raw(spot) });
+   }
+
    /// Rust ABI like the `Fn::call` slot it fills, see `modal::scrim_press`.
    unsafe fn mouse_press(
-      data: *const u8,
+      spot: *const Spot,
       event: *mut u8,
       phase: u8,
       hitbox: *const c_void,
@@ -1142,7 +1173,9 @@ pub mod buttons {
    ) {
       let _ = panic::catch_unwind(|| {
          if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
-            let id = data as u64;
+            // SAFETY: the listener's `Spot`, which lives as long as it does.
+            let spot = unsafe { *spot };
+            let id = spot.button;
             // GPUI draws the picker over the toast a press may raise, so it
             // closes through Discord's own Ctrl+G, as `gif_menu` does.
             #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -1176,7 +1209,8 @@ pub mod buttons {
             } else {
                None
             };
-            let _ = worker().send((id, side));
+            // Resolve on the UI thread before another draw can reuse the pane.
+            let _ = worker().send((id, spot.channel(), side));
          }
       });
    }
@@ -1190,7 +1224,7 @@ pub mod buttons {
    ) -> RawAnyElement {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
       // The emoji button's wrapper is named while the bar renders.
-      let in_bar = IN_BAR.replace(true);
+      let previous_pane = PANE.replace(a0);
       #[cfg(any(x86_desktop, arm64_desktop))]
       let previous_field = super::input::FIELD_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -1214,7 +1248,7 @@ pub mod buttons {
       if let Some(previous) = drawing {
          super::room::DRAWING.set(previous);
       }
-      IN_BAR.set(in_bar);
+      PANE.set(previous_pane);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if super::input::FIELD_DRAWN.replace(previous_field) && draws_field {
          // SAFETY: the render has released its child borrows. Its pane,
@@ -1319,10 +1353,11 @@ pub mod buttons {
       // SAFETY: GPUI passes a pointer to the `u64` payload of the `Rc` that
       // `build_raw_button` allocated.
       let id = unsafe { *id };
-      let _ = worker().send((id, None));
+      // Without the Div::id hook there is no message box tracking.
+      let _ = worker().send((id, None, None));
    }
 
-   type Press = (u64, Option<&'static str>);
+   type Press = (u64, Option<u64>, Option<&'static str>);
 
    fn worker() -> &'static mpsc::Sender<Press> {
       static WORKER: OnceLock<mpsc::Sender<Press>> = OnceLock::new();
@@ -1331,11 +1366,11 @@ pub mod buttons {
          let _ = std::thread::Builder::new()
             .name("sunbird-composer".to_owned())
             .spawn(move || {
-               while let Ok((id, side)) = rx.recv() {
+               while let Ok((id, channel, side)) = rx.recv() {
                   if id & OWNED != 0 {
-                     imports::pressed(id);
+                     imports::pressed(id, channel);
                   } else if let Some(engine) = phoenix_runtime::engine() {
-                     js::ui::press_composer_button(&engine, id, side);
+                     js::ui::press_composer_button(&engine, id, channel, side);
                   }
                }
             });

@@ -125,8 +125,8 @@ struct Bar {
    handle:  Handle,
    /// The nodes last drawn in it, whose height GPUI knows a frame later.
    content: u64,
-   /// The pointer's `y` and the box's offset when its thumb was pressed.
-   drag:    Option<(f32, f32)>,
+   /// The pointer and the box's offset when its thumb was pressed.
+   drag:    Option<(phoenix_ui_desktop::Pointer, f32)>,
 }
 
 #[derive(Default)]
@@ -213,11 +213,11 @@ pub fn attach(
    let mut at = bar.handle.position()?;
    let drawn = thumb(height, at.offset[1], at.range[1]);
    if let Some((from, offset)) = bar.drag {
-      match (phoenix_ui_desktop::pointer(), drawn) {
+      match (from.during_drag(), drawn) {
          (Some(pointer), Some(drawn)) if pointer.primary_down => {
             let travel = (height - drawn.height).max(1.0);
             at.offset[1] =
-               (offset - (pointer.y - from) * at.range[1] / travel).clamp(-at.range[1], 0.0);
+               (offset - (pointer.y - from.y) * at.range[1] / travel).clamp(-at.range[1], 0.0);
             bar.handle.scroll_to(at.offset);
          },
          _ => bar.drag = None,
@@ -246,7 +246,7 @@ pub fn grab(id: &str) {
    if let Some(bar) = bars().open.get_mut(id)
       && let Some(at) = bar.handle.position()
    {
-      bar.drag = Some((pointer.y, at.offset[1]));
+      bar.drag = Some((pointer, at.offset[1]));
    }
    // Nothing repaints while the pointer rests, so the first frame of the drag
    // is asked for here.

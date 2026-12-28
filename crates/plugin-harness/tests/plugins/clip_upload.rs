@@ -102,6 +102,14 @@ fn sent(app: &App) -> Vec<(String, String)> {
       .collect()
 }
 
+/// The account each request to Discord went out as.
+fn senders(app: &App) -> Vec<u64> {
+   app.raw_requests()
+      .into_iter()
+      .filter_map(|request| request.user)
+      .collect()
+}
+
 /// What a clip that failed once its upload was reserved leaves behind: no
 /// message, and the upload deleted.
 fn cleaned_up(channel: Channel) -> [(String, String); 3] {
@@ -150,6 +158,7 @@ scenario!(sends_a_marked_mp4_as_a_clip, |app| {
       url:     UPLOAD.to_owned(),
       headers: vec![("Content-Type".to_owned(), "video/mp4".to_owned())],
       body:    marked,
+      user:    None,
    });
    assert_eq!(message.method, "POST");
    assert_eq!(message.url, format!("/channels/{}/messages", channel.id()));
@@ -331,18 +340,54 @@ scenario!(says_when_the_channel_takes_no_files, |app| {
    assert_eq!(sent(app), cleaned_up(channel)[..1]);
 });
 
-scenario!(sends_nothing_as_an_account_switched_to_meanwhile, |app| {
+scenario!(says_when_the_account_has_no_session, |app| {
+   let channel = app.server().channel().open();
+
+   // The harness gives a request with no answer set up as one without a session.
+   clip(app, video("isom"), None);
+
+   assert_eq!(app.toasts(), [
+      "Discord has no session for this account, so nothing was sent"
+   ]);
+   assert_eq!(app.requests(), [reservation(channel)]);
+});
+
+scenario!(never_retries_as_the_front_account_when_the_sender_signs_out, |app| {
+   let channel = reserving(app);
+   app.web(UPLOAD, 200, &"");
+   app.switch_on_fetch(42);
+
+   // No session for the message after the upload succeeds.
+   clip(app, video("isom"), None);
+
+   assert_eq!(app.toasts(), [
+      UPLOADING,
+      "You signed out during the upload, so nothing was sent"
+   ]);
+   assert_eq!(senders(app), [app.me(); 3]);
+   assert_eq!(app.requests()[1], message(channel));
+   assert_eq!(sent(app).last(), cleaned_up(channel).last());
+});
+
+scenario!(sends_as_who_picked_the_file_after_a_switch, |app| {
    let channel = accepting(app, 200);
    app.switch_on_fetch(42);
 
    clip(app, video("isom"), None);
 
-   assert_eq!(app.toasts(), [
-      UPLOADING,
-      "You switched accounts during the upload, so nothing was sent"
-   ]);
-   // Neither the message nor cleanup DELETE goes out under the switched account.
-   assert_eq!(sent(app), cleaned_up(channel)[..2]);
+   assert_eq!(app.toasts(), [UPLOADING]);
+   assert_eq!(app.requests(), [reservation(channel), message(channel)]);
+   assert_eq!(senders(app), [app.me(); 2]);
+});
+
+scenario!(cleans_up_as_who_picked_the_file_after_a_switch, |app| {
+   let channel = accepting(app, 403);
+   app.switch_on_fetch(42);
+
+   clip(app, video("isom"), None);
+
+   assert_eq!(sent(app), cleaned_up(channel));
+   assert_eq!(senders(app), [app.me(); 2]);
 });
 
 scenario!(says_it_is_uploading_before_the_upload_ends, |app| {
@@ -387,10 +432,6 @@ scenario!(takes_another_clip_however_the_last_one_ended, |app| {
    app.reply(message(accepting(app, 200)), 400);
    goes_out();
    accepting(app, 200);
-   app.switch_on_fetch(42);
-   goes_out();
-
-   app.accounts(app.me(), false);
    goes_out();
 });
 
@@ -401,11 +442,18 @@ scenario!(lets_an_account_switched_to_send_its_own_meanwhile, |app| {
 
    clip(app, video("isom"), None);
 
-   let senders = app
+   let mut clips = app
       .raw_requests()
       .iter()
       .filter(|request| request.url.ends_with("/messages"))
-      .map(|request| body(request)["attachments"][0]["clip_participant_ids"].take())
+      .map(|request| {
+         let who = body(request)["attachments"][0]["clip_participant_ids"].take();
+         (request.user, who)
+      })
       .collect::<Vec<_>>();
-   assert_eq!(senders, [json!(["42"])]);
+   clips.sort_unstable_by_key(|&(user, _)| user);
+   assert_eq!(
+      clips,
+      [app.me(), 42].map(|user| (Some(user), json!([user.to_string()])))
+   );
 });

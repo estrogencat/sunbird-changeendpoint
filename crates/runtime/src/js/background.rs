@@ -36,6 +36,7 @@ use crate::{
       saw,
    },
    permissions::Links,
+   platform::SecretError,
    store,
 };
 
@@ -77,13 +78,14 @@ impl Engine {
                   .map(Ok)
             },
             Settlement::Json(Ok(Some(json))) => ctx.json_parse(json).map(Ok),
-            Settlement::Json(Ok(None)) | Settlement::Saved(Ok(None)) => {
-               Ok(Ok(Value::new_null(ctx.clone())))
-            },
-            Settlement::Saved(Ok(Some(name))) => {
-               rquickjs::String::from_str(ctx.clone(), &name).map(|name| Ok(name.into_value()))
+            Settlement::Json(Ok(None))
+            | Settlement::Saved(Ok(None))
+            | Settlement::Secret(Ok(None)) => Ok(Ok(Value::new_null(ctx.clone()))),
+            Settlement::Saved(Ok(Some(text))) | Settlement::Secret(Ok(Some(text))) => {
+               rquickjs::String::from_str(ctx.clone(), &text).map(|text| Ok(text.into_value()))
             },
             Settlement::Saved(Err(err)) => Ok(Err(err.to_owned())),
+            Settlement::Secret(Err(err)) => Ok(Err(err.to_string())),
             Settlement::Fetch(Err(err)) => Ok(Err(err.reason())),
             Settlement::Unit(Ok(())) => Ok(Ok(Value::new_undefined(ctx.clone()))),
             Settlement::Discord(Err(err))
@@ -119,6 +121,8 @@ pub enum Settlement {
    Json(Result<Option<String>, store::StoreError>),
    /// The name a file was saved under, `null` when the user cancelled.
    Saved(Result<Option<String>, &'static str>),
+   /// `null` for a secret that isn't kept.
+   Secret(Result<Option<String>, SecretError>),
 }
 
 /// Runs `work` on its own thread and returns a promise it settles.

@@ -65,6 +65,15 @@ scenario!(keeps_the_punctuation_around_a_link, |app| {
    );
 });
 
+scenario!(keeps_the_marks_closing_after_a_link, |app| {
+   for mark in ["\"", "'", "*", "***"] {
+      assert_eq!(
+         app.send(&format!("{mark}https://youtu.be/abc?si=xyz{mark}")),
+         Some(format!("{mark}https://youtu.be/abc{mark}"))
+      );
+   }
+});
+
 scenario!(strips_an_escaped_tracker_and_keeps_the_fragment, |app| {
    assert_eq!(
       app.send("https://example.com/a?utm%5Fsource=x&si=1#part")

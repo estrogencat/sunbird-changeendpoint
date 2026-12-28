@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "better-youtube-embeds"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -119,21 +119,14 @@ dependencies = [
 
 [[package]]
 name = "clear-urls"
-version = "0.4.0"
-dependencies = [
- "sunbird-sdk",
-]
-
-[[package]]
-name = "client-theme"
-version = "0.1.0"
+version = "0.4.1"
 dependencies = [
  "sunbird-sdk",
 ]
 
 [[package]]
 name = "clip-upload"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -237,7 +230,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "example"
-version = "0.2.0"
+version = "0.3.2"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -596,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "preview-message"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -689,7 +682,7 @@ dependencies = [
 
 [[package]]
 name = "send-timestamps"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -809,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -818,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.8.8"
+version = "0.8.9"
 dependencies = [
  "proc-macro2",
  "quote",

@@ -16,6 +16,7 @@ use std::{
       Child,
       ChildStdin,
       Command,
+      Output,
       Stdio,
    },
    sync::{
@@ -284,6 +285,36 @@ fn spawn_reaped(command: &mut Command) -> Result<(), Error> {
    Ok(())
 }
 
+/// Runs `secret-tool`, libsecret's client for the keyring Discord itself signs
+/// in with, on one secret. `input` goes to its stdin, since anyone can read a
+/// command line.
+fn secret_tool(action: &[&str], owner: &str, name: &str, input: &str) -> Result<Output, Error> {
+   let failed = |err: std::io::Error| platform(format!("secret-tool: {err}"));
+   let mut child = Command::new("secret-tool")
+      .args(action)
+      .args(["--", "sunbird-plugin", owner, "name", name])
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .map_err(failed)?;
+   if let Some(mut stdin) = child.stdin.take() {
+      // Only `store` reads it, and says itself when it could not.
+      let _ = stdin.write_all(input.as_bytes());
+   }
+   child.wait_with_output().map_err(failed)
+}
+
+/// Why `secret-tool` failed. It says nothing about a keyring the user left
+/// locked.
+fn secret_failure(output: &Output) -> Error {
+   let said = String::from_utf8_lossy(&output.stderr);
+   platform(match said.trim() {
+      "" => "the keyring is locked".to_owned(),
+      said => said.to_owned(),
+   })
+}
+
 /// Runs a dialog to its end, `None` when the tool isn't installed.
 fn dialog(program: &str, args: &[&str]) -> Option<bool> {
    Command::new(program)
@@ -398,6 +429,17 @@ const fn platform(message: String) -> Error {
 
 pub struct Host;
 
+fn add_file_filters(pick: &Pick, zenity: &mut Command, kdialog: &mut Command) {
+   if pick.extensions.is_empty() {
+      kdialog.arg("All Files (*)");
+   } else {
+      let patterns = pick.patterns().join(" ");
+      zenity.arg(format!("--file-filter={} | {patterns}", pick.label));
+      kdialog.arg(format!("{} ({patterns})|All Files (*)", pick.label));
+   }
+   zenity.arg("--file-filter=All Files | *");
+}
+
 impl DesktopHost for Host {
    fn pointer() -> Option<Pointer> {
       crate::pointer_source()
@@ -496,6 +538,41 @@ impl DesktopHost for Host {
       })
    }
 
+   fn secret(owner: &str, name: &str) -> Result<Option<String>, Error> {
+      let output = secret_tool(&["lookup"], owner, name, "")?;
+      if output.status.success() {
+         return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+      }
+      if output.status.code() != Some(1) || !output.stderr.is_empty() {
+         return Err(secret_failure(&output));
+      }
+      // `lookup` fails the same way for a secret it may not read and for none.
+      // `search` lists the former too.
+      let found = secret_tool(&["search"], owner, name, "")?;
+      if found.status.success() && found.stdout.is_empty() && found.stderr.is_empty() {
+         return Ok(None);
+      }
+      Err(secret_failure(&output))
+   }
+
+   fn set_secret(owner: &str, name: &str, value: Option<&str>) -> Result<(), Error> {
+      let output = if let Some(value) = value {
+         let label = format!("--label=Sunbird plugin {owner}: {name}");
+         secret_tool(&["store", &label], owner, name, value)?
+      } else {
+         // `clear` skips what is locked, and reading it asks the user to unlock.
+         if Self::secret(owner, name)?.is_none() {
+            return Ok(());
+         }
+         secret_tool(&["clear"], owner, name, "")?
+      };
+      if output.status.success() {
+         Ok(())
+      } else {
+         Err(secret_failure(&output))
+      }
+   }
+
    fn open(target: &str) -> Result<(), Error> {
       spawn_reaped(Command::new("xdg-open").arg(target))
    }
@@ -507,16 +584,11 @@ impl DesktopHost for Host {
    fn pick_path(pick: &Pick, save: Option<&str>) -> Result<Option<PathBuf>, Error> {
       use std::os::unix::ffi::OsStrExt as _;
 
-      let patterns = pick.patterns().join(" ");
       let mut zenity = Command::new("zenity");
       zenity.args([
          "--file-selection".to_owned(),
          format!("--title={}", pick.title),
       ]);
-      if !pick.extensions.is_empty() {
-         zenity.arg(format!("--file-filter={} | {patterns}", pick.label));
-      }
-      zenity.arg("--file-filter=All Files | *");
       let mut kdialog = Command::new("kdialog");
       kdialog.args(["--title", pick.title]);
       if let Some(name) = save {
@@ -525,7 +597,7 @@ impl DesktopHost for Host {
       } else {
          kdialog.args(["--getopenfilename", "."]);
       }
-      kdialog.arg(format!("{patterns}|{}", pick.label));
+      add_file_filters(pick, &mut zenity, &mut kdialog);
       // The first dialog that starts decides; a cancel there is final.
       let output = [zenity, kdialog]
          .into_iter()
@@ -703,7 +775,24 @@ fn start_indicator() -> Result<(u64, ChildStdin), Error> {
 
 #[cfg(test)]
 mod tests {
-   use super::with_icon;
+   use super::{
+      Command,
+      Pick,
+      add_file_filters,
+      with_icon,
+   };
+
+   #[test]
+   fn theme_pickers_keep_extensionless_files_selectable() {
+      let mut zenity = Command::new("zenity");
+      let mut kdialog = Command::new("kdialog");
+      add_file_filters(&Pick::THEME, &mut zenity, &mut kdialog);
+      assert!(zenity.get_args().eq([
+         "--file-filter=Themes and Icon Packs | *.css *.json *.zip",
+         "--file-filter=All Files | *",
+      ]));
+      assert!(kdialog.get_args().eq(["Themes and Icon Packs (*.css *.json *.zip)|All Files (*)"]));
+   }
 
    const ENTRY: &str =
       "[Desktop Entry]\nName=Sunbird\nIcon=tools.sunbird.Sunbird\nTerminal=false\n";

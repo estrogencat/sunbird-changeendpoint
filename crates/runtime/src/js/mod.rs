@@ -6,6 +6,7 @@ pub mod http;
 mod intercept;
 mod lockdown;
 pub mod messages;
+mod secrets;
 mod settings;
 mod source_error;
 mod storage;
@@ -97,6 +98,7 @@ use crate::{
       },
       lockdown::lockdown,
       messages::messages_object,
+      secrets::secrets_object,
       settings::{
          Definition,
          settings_object,
@@ -716,6 +718,7 @@ impl Engine {
          registry.switches.borrow_mut().remove(name);
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
+         crate::secrets::unload_js(name);
          registry
             .pending
             .borrow_mut()
@@ -880,15 +883,20 @@ impl Engine {
          crate::Uninstalled::RestoredBundled
       } else {
          self.plugins.remove(name);
-         self.with(|ctx| {
-            if let Some(registry) = ctx.userdata::<Registry<'_>>() {
-               registry.chosen.borrow_mut().remove(name);
-            }
-         });
+         self.forget_settings(name);
          crate::Uninstalled::Removed
       };
       self.save_choices();
       outcome
+   }
+
+   /// Drops what the user set in `name`, also when it is a wasm plugin.
+   pub fn forget_settings(&self, name: &str) {
+      self.with(|ctx| {
+         if let Some(registry) = ctx.userdata::<Registry<'_>>() {
+            registry.chosen.borrow_mut().remove(name);
+         }
+      });
    }
 
    /// Unloads `name` for its wasm build, which keeps its settings and replaces
@@ -1204,6 +1212,7 @@ fn api<'js>(
    )?;
    api.set("log", log_object(ctx, plugin)?)?;
    api.set("storage", storage(ctx, plugin)?)?;
+   api.set("secrets", secrets_object(ctx, plugin, permissions)?)?;
    api.set("settings", settings_object(ctx, plugin)?)?;
    let name = plugin.to_owned();
    api.set(

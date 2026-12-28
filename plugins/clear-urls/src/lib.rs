@@ -350,13 +350,16 @@ fn link_length(text: &str) -> usize {
    at
 }
 
-/// The punctuation after a link that belongs to the sentence.
+/// The punctuation after a link that belongs to the sentence. An underscore
+/// stays with the link, since a real value can end in one.
 fn trailing(link: &str) -> usize {
    let mut rest = link;
    loop {
-      if let Some(stripped) = rest.strip_suffix("**").or_else(|| rest.strip_suffix("~~")) {
+      if let Some(stripped) = rest.strip_suffix("~~") {
          rest = stripped;
-      } else if let Some(stripped) = rest.strip_suffix(['.', ',', '!', '?', ';', ':', ']']) {
+      } else if let Some(stripped) =
+         rest.strip_suffix(['.', ',', '!', '?', ';', ':', ']', '"', '\'', '*'])
+      {
          rest = stripped;
       } else {
          return link.len() - rest.len();
@@ -401,7 +404,7 @@ struct ClearUrls;
 #[sunbird_sdk::plugin(
    grants: [rewrite, messages],
    description: "Removes tracking parameters from links you send and receive",
-   version: "0.4.0",
+   version: "0.4.1",
    author: "amaanq",
 )]
 impl Plugin for ClearUrls {
