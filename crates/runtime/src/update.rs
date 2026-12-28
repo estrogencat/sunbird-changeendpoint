@@ -43,7 +43,8 @@ use crate::{
 };
 /// This build's version, `<UTC commit date>-<short hash>` (`build.rs`).
 pub const VERSION: &str = env!("PHOENIX_VERSION");
-pub const SITE: &str = "https://github.com/estrogencat/sunbird-changeendpoint/releases/latest";
+/// The page that makes the phone apps (`web/patcher`).
+pub const SITE: &str = ASSETS;
 /// The stable channel's assets. Every channel's URL is built from this by
 /// [`Channel::assets`]; use [`assets`] for the running install's.
 pub const ASSETS: &str = "https://estrogencat.github.io/sunbird-changeendpoint/";

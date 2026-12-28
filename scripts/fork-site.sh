@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Puts together the site this fork's Sunbird updates from, laid out like
-# upstream's, out of the `latest` release's files in <assets> and this
-# checkout. Also writes web/version.json, which the release carries too.
+# upstream's, and the page people get it from (web/patcher), out of the
+# `latest` release's files in <assets> and this checkout. Also writes
+# web/version.json, which the release carries too.
 #
 #   bash scripts/fork-site.sh <assets> <dist>
 #
@@ -21,9 +22,11 @@ loaders=(
    libphoenix-linux-x86_64.so
    libphoenix-android-arm64.so
    libphoenix-android-armv7.so
+   libphoenix-ios.dylib
 )
+probes=(libshadowhook_nothing-arm64.so libshadowhook_nothing-armv7.so)
 launcher=sunbird-windows-x86_64.exe
-for name in "${loaders[@]}" "$launcher" plugins.tar.gz; do
+for name in "${loaders[@]}" "${probes[@]}" "$launcher" plugins.tar.gz patcher.tar.gz; do
    if [ ! -f "$assets/$name" ]; then
       echo "The latest release has no $name yet, so there is no site to put together."
       exit 0
@@ -40,7 +43,7 @@ fi
 packed=$(mktemp -d)
 trap 'rm -rf "$packed"' EXIT
 tar xzf "$assets/plugins.tar.gz" -C "$packed"
-for name in "${loaders[@]}" "$launcher"; do
+for name in "${loaders[@]}" "${probes[@]}" "$launcher"; do
    cp "$assets/$name" web/plugins/
 done
 cp "$packed"/*.wasm scripts/sunbird-linux.sh scripts/install-discord.sh web/plugins/
@@ -60,5 +63,12 @@ rm -f "$dist/plugins/$launcher" "$dist"/plugins/frida-*
 repo=(account-switcher-pings lift-account-limit spacebar)
 node web/tools/bundle-plugins.ts --out "$dist" "${repo[@]}"
 node web/tools/fork-index.ts "$dist" "${repo[@]}"
+
+# the page, with the patcher beside its scripts
+mkdir "$dist/patcher"
+cp web/patcher/index.html "$dist/"
+cp web/patcher/*.js "$dist/patcher/"
+tar xzf "$assets/patcher.tar.gz" -C "$dist/patcher"
+
 versions=${versions#phoenix-version:}
 echo "Put together ${versions%;} in $dist ($(du -sm "$dist" | cut -f1) MB)"

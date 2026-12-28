@@ -1,12 +1,14 @@
 name: publish fork site
-# Deploys the site this fork's Sunbird updates from. It builds nothing: it
-# takes the loaders and plugins the other two workflows put on the `latest`
-# release (scripts/fork-site.sh), so any run publishes the current state.
+# Deploys the site this fork's Sunbird updates from and people get it from
+# (web/patcher). It builds nothing: it takes the loaders and plugins the other
+# two workflows put on the `latest` release (scripts/fork-site.sh), so any run
+# publishes the current state.
 on:
   push:
     branches: [main]
     paths:
       - web/fork-discord.json
+      - web/patcher/**
       - web/tools/**
       - scripts/fork-site.sh
       - scripts/install-discord.sh

@@ -67,9 +67,9 @@ use std::{
 };
 
 use phoenix_hook::image::Image;
-use phoenix_runtime::update::LoaderUpdates;
 #[cfg(target_os = "android")]
 use phoenix_runtime::update::{
+   LoaderUpdates,
    Slot,
    Update,
 };
@@ -554,12 +554,6 @@ impl Platform for Mobile {
       }
    }
 
-   /// this fork has no page that patches an IPA, so only plugins update
-   #[cfg(target_os = "ios")]
-   fn loader_updates(&self) -> LoaderUpdates {
-      LoaderUpdates::Development(None)
-   }
-
    #[cfg(target_os = "android")]
    fn loader_update_hint(&self) -> &'static str {
       loader::REPATCH
@@ -567,7 +561,7 @@ impl Platform for Mobile {
 
    #[cfg(target_os = "ios")]
    fn loader_update_hint(&self) -> &'static str {
-      "patch a new IPA on sunbird.tools and install it over this one"
+      "patch a new IPA on the site and install it over this one"
    }
 
    #[cfg(target_os = "android")]

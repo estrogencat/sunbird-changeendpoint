@@ -36,11 +36,11 @@ trap 'rm -f "$notes"' EXIT
 {
    echo "## Sunbird with this fork's changes"
    echo
-   echo "Installing it this way keeps it up to date by itself, and works over a Sunbird you already have:"
+   echo "The easiest way is $site, which has it for every device. Installing it this way keeps it up to date, and works over a Sunbird you already have:"
    echo
    echo "- Windows: download and open [sunbird-windows-x86_64.exe]($base/sunbird-windows-x86_64.exe)"
    echo "- Linux: run \`curl -fsSL $site/plugins/sunbird-linux.sh | sh\`"
-   echo "- Android: once the app has this fork's changes, it offers new versions by itself"
+   echo "- Android and iPhone: open $site on your phone"
    echo
    echo "If you turned off \"Auto-update Sunbird on launch\" for this fork before, you can turn it back on after that."
    echo
@@ -57,7 +57,7 @@ trap 'rm -f "$notes"' EXIT
    echo "Only needed to swap the file by hand:"
    echo
    for name in "${assets[@]}"; do
-      case $name in *.dll | *.so) link "$name" ;; esac
+      case $name in *.dll | libphoenix-*) link "$name" ;; esac
    done
 } > "$notes"
 gh release edit latest --title "$title" --notes-file "$notes" --latest

@@ -1,6 +1,6 @@
 name: publish fork loaders
-# Builds the loaders and the Windows launcher apart from the plugins, puts them
-# on the same release and deploys the site Sunbird updates from.
+# Builds the loaders, the Windows launcher and the patcher the site runs apart
+# from the plugins, puts them on the same release and deploys the site.
 on:
   push:
     branches: [main]
@@ -84,10 +84,10 @@ jobs:
         include:
           - abi: arm64-v8a
             target: aarch64-linux-android
-            asset: libphoenix-android-arm64.so
+            arch: arm64
           - abi: armeabi-v7a
             target: armv7-linux-androideabi
-            asset: libphoenix-android-armv7.so
+            arch: armv7
     runs-on: ubuntu-latest
     env:
       API: 28
@@ -104,23 +104,78 @@ jobs:
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK" > /dev/null
           cargo +stable install cargo-ndk --locked --version 4.1.2
-      # the same command as scripts/site.nu.
+      # the same commands as scripts/site.nu. A cached build of sunhook-sys leaves
+      # out the libshadowhook_nothing.so it copies next to the loader.
       - name: build
         run: |
           export ANDROID_NDK_ROOT="$ANDROID_HOME/ndk/$NDK" ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$NDK"
           sysroot="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+          cargo +stable clean --release --target ${{ matrix.target }} -p sunhook-sys
           env "BINDGEN_EXTRA_CLANG_ARGS_${{ matrix.target }}=--target=${{ matrix.target }}$API --sysroot=$sysroot" \
             cargo +stable ndk -t ${{ matrix.abi }} -P "$API" --link-builtins build --locked --release -p phoenix-loader
           mkdir -p out
-          cp "target/${{ matrix.target }}/release/libphoenix.so" "out/${{ matrix.asset }}"
+          for name in libphoenix-android libshadowhook_nothing; do
+            cp "target/${{ matrix.target }}/release/${name%-android}.so" "out/$name-${{ matrix.arch }}.so"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.asset }}
+          name: android-${{ matrix.arch }}
+          path: out
+          if-no-files-found: error
+
+  # The site puts this one into the iPhone app. iOS's SDK only comes with Xcode.
+  ios:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-loader-ios
+      - run: |
+          cargo +stable build --locked --release --target aarch64-apple-ios -p phoenix-loader
+          mkdir -p out
+          cp target/aarch64-apple-ios/release/libphoenix.dylib out/libphoenix-ios.dylib
+          codesign --force --sign - out/libphoenix-ios.dylib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios
+          path: out
+          if-no-files-found: error
+
+  # Makes the phone apps in the visitor's browser (web/patcher).
+  patcher:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fork-patcher
+      # the bindings have to come from the version the crate was built with.
+      - run: |
+          version=$(sed -n 's/^wasm-bindgen *= *"=\(.*\)"$/\1/p' crates/patcher-web/Cargo.toml)
+          cargo +stable install wasm-bindgen-cli --locked --version "$version"
+          cargo +stable build --locked --profile wasm --target wasm32-unknown-unknown -p patcher-web
+          wasm-bindgen --target web --no-typescript --out-dir pkg target/wasm32-unknown-unknown/wasm/patcher_web.wasm
+          mkdir -p out
+          tar czf out/patcher.tar.gz pkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: patcher
           path: out
           if-no-files-found: error
 
   publish:
-    needs: [build, android]
+    needs: [build, android, ios, patcher]
     runs-on: ubuntu-latest
     permissions:
       contents: write

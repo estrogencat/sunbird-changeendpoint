@@ -133,6 +133,9 @@
 !web/fork-discord.json
 !web/tools/
 !web/tools/*.ts
+!web/patcher/
+!web/patcher/*.html
+!web/patcher/*.js
 !web/plugins/
 !web/plugins/frida-*.js
 !web/plugins/frida-gadget-*.so.gz
