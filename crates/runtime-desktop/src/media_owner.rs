@@ -4,10 +4,14 @@
 //! windows open no single account is the one on screen. Their addresses name
 //! people, servers, channels, emoji and stickers by id, which an account's
 //! cache has if it knows them. What none has, as someone's new avatar, goes by
-//! what else the same fetcher loads, since each account has its own.
+//! what else the same fetcher loads, since each account has its own. So does
+//! who is in several, as Phoenix puts some people in every account's.
 
 use std::{
-   collections::HashMap,
+   collections::{
+      HashMap,
+      hash_map::Entry,
+   },
    path::Path,
    sync::{
       Mutex,
@@ -44,9 +48,32 @@ const LEAST_ID: u64 = 1 << 32;
 
 struct Known {
    read:     Option<Instant>,
-   owners:   Option<HashMap<u64, Identity>>,
+   owners:   Option<Owners>,
    /// How many pictures of each server a fetcher loaded.
    fetchers: Option<HashMap<usize, Vec<(Identity, u32)>>>,
+}
+
+#[derive(Default)]
+struct Owners {
+   first: HashMap<u64, Identity>,
+   /// Every account that knows an id, when it isn't only one.
+   all:   HashMap<u64, Vec<Identity>>,
+}
+
+impl Owners {
+   fn add(&mut self, id: u64, identity: Identity) {
+      match self.first.entry(id) {
+         Entry::Vacant(entry) => {
+            entry.insert(identity);
+         },
+         Entry::Occupied(entry) => {
+            let all = self.all.entry(id).or_insert_with(|| vec![*entry.get()]);
+            if !all.contains(&identity) {
+               all.push(identity);
+            }
+         },
+      }
+   }
 }
 
 static KNOWN: Mutex<Known> = Mutex::new(Known {
@@ -61,11 +88,11 @@ fn known() -> MutexGuard<'static, Known> {
 
 /// The account whose server has the picture at `url`, which `fetcher` loads.
 pub fn owner(url: &str, fetcher: usize) -> Option<Identity> {
-   known().owner(&ids_in(url), fetcher)
+   known().owner(&ids_in(url), fetcher, servers::viewing())
 }
 
 impl Known {
-   fn owner(&mut self, ids: &[u64], fetcher: usize) -> Option<Identity> {
+   fn owner(&mut self, ids: &[u64], fetcher: usize, viewer: Option<Identity>) -> Option<Identity> {
       let mut found = self.find(ids);
       let old = self.read.is_none_or(|at| at.elapsed() >= REREAD);
       if found.is_none() && !ids.is_empty() && old {
@@ -78,6 +105,10 @@ impl Known {
       let Some(found) = found else {
          return mostly(loads);
       };
+      if let Some(all) = ids.iter().find_map(|id| self.owners.as_ref()?.all.get(id)) {
+         let held = loads.iter().copied().filter(|(held, _)| all.contains(held)).collect::<Vec<_>>();
+         return mostly(&held).or_else(|| viewer.filter(|viewer| all.contains(viewer))).or(Some(found));
+      }
       match loads.iter_mut().find(|(held, _)| *held == found) {
          Some((_, count)) => *count = count.saturating_add(1),
          None => loads.push((found, 1)),
@@ -87,7 +118,7 @@ impl Known {
 
    fn find(&self, ids: &[u64]) -> Option<Identity> {
       let owners = self.owners.as_ref()?;
-      ids.iter().find_map(|id| owners.get(id).copied())
+      ids.iter().find_map(|id| owners.first.get(id).copied())
    }
 }
 
@@ -113,14 +144,14 @@ fn ids_in(url: &str) -> Vec<u64> {
       .collect()
 }
 
-fn read() -> Option<HashMap<u64, Identity>> {
+fn read() -> Option<Owners> {
    let (_, accounts) = account_servers::signed_in()?;
-   let mut owners = HashMap::new();
+   let mut owners = Owners::default();
    for (user, db) in accounts {
       let identity = servers::identity_of_user(user).unwrap_or(Identity::Discord);
       for sql in IDS {
          for id in ids_of(&db, sql) {
-            owners.entry(id).or_insert(identity);
+            owners.add(id, identity);
          }
       }
    }
@@ -141,6 +172,8 @@ fn ids_of(db: &Path, sql: &str) -> Vec<u64> {
 mod tests {
    use super::{
       Identity,
+      Known,
+      Owners,
       ids_in,
       mostly,
    };
@@ -154,6 +187,26 @@ mod tests {
       assert_eq!(ids(&format!("guilds/{one}/users/{two}/avatars/a.png")), [one, two]);
       assert_eq!(ids("embed/avatars/3.png"), [] as [u64; 0]);
       assert_eq!(ids_in(&format!("https://example.org/avatars/{one}/a.png")), [] as [u64; 0]);
+   }
+
+   #[test]
+   fn who_is_in_several_accounts_goes_by_the_fetcher() {
+      let (one, two) = (Identity::Jwt(1), Identity::Jwt(2));
+      let mut owners = Owners::default();
+      for (id, identity) in [(71, one), (72, two), (73, one), (73, two), (73, two)] {
+         owners.add(id, identity);
+      }
+      let mut known = Known {
+         read:     Some(std::time::Instant::now()),
+         owners:   Some(owners),
+         fetchers: None,
+      };
+      // nothing to go by yet but the account on screen
+      assert_eq!(known.owner(&[73], 9, Some(two)), Some(two));
+      assert_eq!(known.owner(&[73], 9, Some(Identity::Discord)), Some(one));
+      assert_eq!(known.owner(&[72], 9, Some(one)), Some(two));
+      assert_eq!(known.owner(&[73], 9, Some(one)), Some(two));
+      assert_eq!(known.owner(&[73], 8, Some(one)), Some(one));
    }
 
    #[test]
