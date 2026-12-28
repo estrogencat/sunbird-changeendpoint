@@ -3,9 +3,9 @@
 //! tens of MB, and building it held up startup by about 450 ms on a 358202
 //! phone, since the main thread waits on it in the loader's constructor.
 //!
-//! The results are keyed to the stamp of the file the library is mapped from:
-//! the library and the loader (with these locators) both ship in that APK, so
-//! every install locates again. Addresses are saved with the library's base and
+//! The results are keyed to the locators' own sources ([`phoenix_sigs::SOURCE`]),
+//! as the loader updates without an install, and to the stamp of the APK the
+//! library is mapped from. Addresses are saved with the library's base and
 //! moved to the new one on load, since ASLR picks a fresh base each start.
 
 use std::{
@@ -176,12 +176,11 @@ fn load(image: &Image<'_>) -> Option<Cache> {
    let home = &phoenix_runtime::state()?.home;
    let (base, end) = span(image)?;
    // An APK path ends `.apk!/lib/<abi>/<name>.so`.
-   let key = stamp(
-      image
-         .path
-         .split_once("!/")
-         .map_or(&*image.path, |(apk, _)| apk),
-   )?;
+   let apk = image
+      .path
+      .split_once("!/")
+      .map_or(&*image.path, |(apk, _)| apk);
+   let key = format!("{}:{}", phoenix_sigs::SOURCE, stamp(apk)?);
    let path = home.join(FILE);
    let results = fs::read(&path)
       .ok()
