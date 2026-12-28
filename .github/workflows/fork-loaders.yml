@@ -124,9 +124,11 @@ jobs:
           if-no-files-found: error
 
   # The site puts this one into the iPhone app. iOS's SDK only comes with Xcode.
+  # On an Intel Mac for now, as no arm64 one was free (2026-12-28). GitHub drops
+  # them in fall 2027, macos-15 or newer without -intel is the way back.
   ios:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-15
+    runs-on: macos-15-intel
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
     steps:
@@ -176,6 +178,9 @@ jobs:
 
   publish:
     needs: [build, android, ios, patcher]
+    # GitHub runs out of Macs at times. Everyone else's update goes out without
+    # one, and running the failed job again brings the iPhone's.
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.android.result == 'success' && needs.patcher.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -199,6 +204,7 @@ jobs:
 
   site:
     needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' }}
     permissions:
       contents: write
       pages: write

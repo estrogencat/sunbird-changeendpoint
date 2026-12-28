@@ -22,11 +22,12 @@ loaders=(
    libphoenix-linux-x86_64.so
    libphoenix-android-arm64.so
    libphoenix-android-armv7.so
-   libphoenix-ios.dylib
 )
+# can be from an earlier build, when GitHub had no Mac for this one
+iphone=libphoenix-ios.dylib
 probes=(libshadowhook_nothing-arm64.so libshadowhook_nothing-armv7.so)
 launcher=sunbird-windows-x86_64.exe
-for name in "${loaders[@]}" "${probes[@]}" "$launcher" plugins.tar.gz patcher.tar.gz; do
+for name in "${loaders[@]}" "$iphone" "${probes[@]}" "$launcher" plugins.tar.gz patcher.tar.gz; do
    if [ ! -f "$assets/$name" ]; then
       echo "The latest release has no $name yet, so there is no site to put together."
       exit 0
@@ -43,7 +44,7 @@ fi
 packed=$(mktemp -d)
 trap 'rm -rf "$packed"' EXIT
 tar xzf "$assets/plugins.tar.gz" -C "$packed"
-for name in "${loaders[@]}" "${probes[@]}" "$launcher"; do
+for name in "${loaders[@]}" "$iphone" "${probes[@]}" "$launcher"; do
    cp "$assets/$name" web/plugins/
 done
 cp "$packed"/*.wasm scripts/sunbird-linux.sh scripts/install-discord.sh web/plugins/
