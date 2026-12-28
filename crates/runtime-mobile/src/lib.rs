@@ -4,6 +4,7 @@
 
 #![cfg(any(target_os = "android", target_os = "ios"))]
 
+#[cfg(target_os = "android")] mod account_limit;
 #[cfg(target_os = "android")] mod alive;
 #[cfg(target_os = "android")] mod app_icon;
 mod bridge;
@@ -265,6 +266,8 @@ impl Platform for Mobile {
       #[cfg(target_os = "android")]
       phoenix_runtime::initial_plugins::start_downloads();
       settings::start();
+      #[cfg(target_os = "android")]
+      account_limit::lift();
       patches::start();
       patches::commands::add_command(patches::commands::Command {
          name:        phoenix_runtime::debug::COMMAND.to_owned(),

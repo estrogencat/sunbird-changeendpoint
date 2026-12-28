@@ -446,11 +446,10 @@ pub fn ui_object<'js>(ctx: &Ctx<'js>, plugin: &str, tree: bool) -> rquickjs::Res
       })?,
    )?;
    add_settings_entry(ctx, plugin, &ui)?;
-   // Go Live is Desktop Phoenix only.
-   ui.set(
-      "unlockStreamQuality",
-      Function::new(ctx.clone(), |ctx: Ctx<'js>| remover(&ctx, |_| {}, None))?,
-   )?;
+   // Go Live is Desktop Phoenix only, and phones never have the account limit.
+   for name in ["unlockStreamQuality", "liftAccountLimit"] {
+      ui.set(name, Function::new(ctx.clone(), |ctx: Ctx<'js>| remover(&ctx, |_| {}, None))?)?;
+   }
    // The account row's buttons are drawn on Desktop Phoenix only.
    ui.set(
       "addAccountButton",

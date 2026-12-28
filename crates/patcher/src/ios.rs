@@ -385,9 +385,9 @@ fn offer_switch(data: &mut [u8]) {
 /// evaluators are patched because they share a lock and patching one crashes
 /// the client. A canary build otherwise disconnects and shows "Build expired"
 /// 14 days after it was built. The media viewer's favorite star patches, the
-/// one that lets voice go without DAVE and the detour for color themes go in
-/// too, since signed iOS code cannot be patched at runtime, and a build they
-/// miss on is left without them.
+/// ones that lift the account limit, the one that lets voice go without DAVE
+/// and the detour for color themes go in too, since signed iOS code cannot be
+/// patched at runtime, and a build they miss on is left without them.
 fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
    let writes = {
       let file = MachOFile::parse(path, data).map_err(Error::Elf)?;
@@ -395,6 +395,7 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
       let gates = locate::mobile::access_gate(&ix).map_err(Error::Host)?;
       let expiry = locate::mobile::build_expiry(&ix).map_err(Error::Host)?;
       let star = locate::mobile::viewer_star(&ix).map_or_else(|_| Vec::new(), Vec::from);
+      let limit = locate::mobile::account_limit(&ix).map_or_else(|_| Vec::new(), Vec::from);
       let dave = locate::mobile::dave_downgrade_allow(&file.image).ok();
       [
          ("access gate", gates[0], &RETURN_TRUE[..]),
@@ -406,6 +407,11 @@ fn patch_framework(path: &str, data: &mut [u8]) -> Result<(), Error> {
          star
             .iter()
             .map(|patch| ("viewer star", patch.site, &patch.patched[..patch.len])),
+      )
+      .chain(
+         limit
+            .iter()
+            .map(|patch| ("account limit", patch.site, &patch.patched[..patch.len])),
       )
       .chain(dave.map(|check| ("voice without DAVE", check, &NOP[..])))
       .map(|(what, vaddr, code)| {

@@ -2,7 +2,10 @@
 
 use memchr::memmem;
 use phoenix_hook::{
-   arm64::Insn,
+   arm64::{
+      Insn,
+      cond,
+   },
    image::Image,
    pattern::Pattern,
 };
@@ -17,6 +20,7 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
       flow,
    },
    locate::CodePatch,
@@ -49,6 +53,122 @@ pub fn dave_downgrade_allow_arm32(image: &Image<'_>) -> Found<usize> {
       "?? 04 ?? D1 ?? 46 ?? 46 ?? 06 ?? D1 ?? F8 ?? ?? ?? 07 ?? D0 FF ?? ?? 70",
    );
    Ok(one("DAVE version check", &image.scan(CHECK))? + 2)
+}
+
+/// The most accounts Phoenix keeps signed in.
+const MOST_SIGNED_IN: u64 = 5;
+/// The page that adds an account.
+const ACCOUNTS_PAGE: &str = "settings/accounts.rs";
+/// How many instructions the split spans until it has cut the list.
+const SPLIT_HEAD: usize = 24;
+/// How many instructions Thumb code puts between a compare and its use.
+const FLAG_REACH: usize = 24;
+
+/// What keeps Phoenix at five accounts, in the order to patch it.
+///
+/// Saving the accounts splits off those past the fifth, which are then signed
+/// out, so the split always takes the way out it has for fewer:
+///
+/// ```text
+/// ldr x9, [x0, #0x10]; subs x22, x9, #5; b.ls none
+/// ```
+///
+/// And the page is told that there is no room for another:
+///
+/// ```text
+/// cmp x0, #4; cset w25, hi
+/// ```
+pub fn account_limit(ix: &Index<'_>) -> Found<[CodePatch; 2]> {
+   let split = ix
+      .heads(SPLIT_HEAD, |head| splits_accounts(ix, head).is_some())
+      .one("account overflow split")?;
+   let skip = splits_accounts(ix, &split.head(SPLIT_HEAD)).ok_or("no account overflow split")?;
+   let full = ix
+      .source(ACCOUNTS_PAGE)
+      .iter()
+      .filter_map(|page| full_flag(&page.steps()))
+      .collect::<Vec<_>>();
+   let (flag, set) = one("no room for another account", &full)?;
+   let word = ix
+      .image
+      .read_u32(skip)
+      .ok_or_else(|| format!("{skip:#x} is unmapped"))?;
+   Ok(if ix.isa == Isa::Thumb2 {
+      // `b`, which has the same offset, and `movhi rD, #0`.
+      [
+         CodePatch::at(ix, skip, &[word.to_le_bytes()[0], 0xE0])?,
+         CodePatch::at(ix, flag, &[0, 0x20 | set])?,
+      ]
+   } else {
+      // `b.al` and `mov wD, wzr`.
+      [
+         CodePatch::at(ix, skip, &((word & !0xF) | 0xE).to_le_bytes())?,
+         CodePatch::at(ix, flag, &(0x2A1F_03E0 | u32::from(set)).to_le_bytes())?,
+      ]
+   })
+}
+
+/// The branch a split off a `Vec`'s entries past the fifth skips it with.
+fn splits_accounts(ix: &Index<'_>, head: &[Step]) -> Option<usize> {
+   let width = ix.image.pointer_width;
+   let len = 2 * width.cast_signed();
+   let at = head.windows(2).position(|pair| {
+      let compared = match (pair[0].op, pair[0].native) {
+         (Op::Cmp { reg, value: MOST_SIGNED_IN }, _) => reg,
+         // `subs xD, xN, #5`, which keeps how many are too many.
+         (_, Native::Arm64(Insn::Other(word))) if word & 0xFFFF_FC00 == 0xF100_1400 => {
+            ((word >> 5) & 0x1F) as Reg
+         },
+         _ => return false,
+      };
+      let below = match pair[1].native {
+         Native::Arm64(insn) => matches!(insn, Insn::BCond { cond: cond::LS, .. }),
+         Native::Thumb(word) => word & 0xFFFF_FF00 == 0xD900,
+         #[cfg(desktop_locators)]
+         Native::X86(_) => false,
+      };
+      below
+         && head.iter().any(|step| {
+            matches!(step.op, Op::Load { reg, offset, size, .. }
+               if reg == compared && offset == len && usize::from(size) == width)
+         })
+   })?;
+   let cut = &head[at + 2..];
+   cut.iter()
+      .enumerate()
+      .any(|(at, step)| {
+         let Op::Imm { reg: most, value: MOST_SIGNED_IN } = step.op else {
+            return false;
+         };
+         cut[at + 1..].iter().take(3).any(|step| {
+            matches!(step.op, Op::Store { value: Value::Reg(reg), offset, .. }
+               if reg == most && offset == len)
+         })
+      })
+      .then_some(head[at + 1].at)
+}
+
+/// Where a page sets that five accounts or more are signed in, and the
+/// register it sets.
+fn full_flag(page: &[Step]) -> Option<(usize, Reg)> {
+   page.iter().enumerate().find_map(|(at, step)| {
+      if !matches!(step.op, Op::Cmp { value, .. } if value == MOST_SIGNED_IN - 1) {
+         return None;
+      }
+      page[at + 1..]
+         .windows(2)
+         .take(FLAG_REACH)
+         .find_map(|pair| {
+            match (pair[0].native, pair[1].native) {
+               (Native::Arm64(Insn::Cset { rd, cond: cond::HI }), _) => Some((pair[0].at, rd)),
+               // `it hi; movhi rD, #1`.
+               (Native::Thumb(0xBF88), Native::Thumb(set)) if set & 0xFFFF_F8FF == 0x2001 => {
+                  Some((pair[1].at, ((set >> 8) & 7) as Reg))
+               },
+               _ => None,
+            }
+         })
+   })
 }
 
 /// The access gate's two evaluators, which open it when both return

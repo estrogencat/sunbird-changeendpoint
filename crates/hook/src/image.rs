@@ -1273,7 +1273,10 @@ impl Image<'static> {
       // SAFETY: aligned words in this module, under the caller's guarantee.
       unsafe { self.swap_words(&writes) }?;
       // SAFETY: the range was just written and stays mapped.
-      #[cfg(all(any(target_os = "linux", windows), target_arch = "aarch64"))]
+      #[cfg(any(
+         target_os = "android",
+         all(any(target_os = "linux", windows), target_arch = "aarch64")
+      ))]
       unsafe {
          flush_icache(addr, bytes.len());
       }
@@ -1707,12 +1710,12 @@ pub(crate) fn jit_copy(code: &[u8]) -> Option<usize> {
 }
 
 /// Makes `len` bytes of code just written at `addr` visible to instruction
-/// fetch, since arm64 does not keep the instruction cache coherent with stores.
+/// fetch, since ARM does not keep the instruction cache coherent with stores.
 ///
 /// # Safety
 ///
 /// `addr..addr + len` is mapped.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(target_os = "android", all(target_os = "linux", target_arch = "aarch64")))]
 unsafe fn flush_icache(addr: usize, len: usize) {
    unsafe extern "C" {
       fn __clear_cache(start: *mut std::ffi::c_char, end: *mut std::ffi::c_char);

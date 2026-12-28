@@ -1354,6 +1354,14 @@ pub const LOCATORS: &[Locator] = &[
       },
    },
    Locator {
+      name:     "phone account limit",
+      families: MOBILE,
+      run:      |ix| {
+         mobile::account_limit(ix)
+            .map(|patches| patches.map(|patch| format!("{:#x}", patch.site)).join(", "))
+      },
+   },
+   Locator {
       name:     "own message delete",
       families: MOBILE,
       run:      |ix| {

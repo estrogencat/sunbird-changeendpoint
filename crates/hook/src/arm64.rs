@@ -168,6 +168,8 @@ pub enum Insn {
 pub mod cond {
    pub const EQ: u8 = 0;
    pub const NE: u8 = 1;
+   pub const HI: u8 = 8;
+   pub const LS: u8 = 9;
 }
 
 const fn sign_extend(value: u32, bits: u32) -> isize {

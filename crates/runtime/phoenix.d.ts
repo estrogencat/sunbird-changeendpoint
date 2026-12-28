@@ -2143,7 +2143,8 @@ declare namespace Phoenix {
     /// account switcher.
     showAccountPings?(): Remover;
     /// Lets you sign in to more than five accounts at once, until the returned function runs.
-    /// Available on Windows Desktop Phoenix builds with a recognized account switcher.
+    /// Available on Windows and Linux Desktop Phoenix builds with a recognized account switcher.
+    /// A no-op on mobile, where Sunbird always allows it.
     liftAccountLimit?(): Remover;
     /// Keeps the current channel open after forwarding a message to one channel or user, the
     /// way forwarding to several does, until the returned function runs. Discord shows its
