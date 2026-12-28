@@ -994,7 +994,9 @@ pub fn route(method: &str, url: &str, authorization: Option<&str>) -> Route {
       },
    };
    let moved = match who {
-      Some(Identity::Jwt(id)) => crate::profile::moved(id, method, rest),
+      Some(Identity::Jwt(id)) => {
+         crate::profile::moved(id, method, rest).or_else(|| crate::reactions::moved(rest))
+      },
       _ => None,
    };
    let next = format!("{base}{}", moved.as_deref().unwrap_or(rest));

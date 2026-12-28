@@ -5,6 +5,8 @@
 //! description on the server itself, and has the discovery splash for the
 //! card's banner. So both go to the server. A banner color, traits and games
 //! have no place to go.
+//!
+//! And the theme colors of a person's profile, see [`numbers`].
 
 use std::{
    collections::BTreeSet,
@@ -63,6 +65,23 @@ pub fn moved(user: u64, method: &str, rest: &str) -> Option<String> {
 #[must_use]
 pub fn is(url: &str) -> bool {
    url.ends_with(MARK)
+}
+
+/// Makes the theme colors of `user` numbers. Older servers have them as text
+/// after an edit of something else, and Phoenix takes that as a failed one.
+pub fn numbers(user: &mut Value) -> bool {
+   let Some(colors) = user.get_mut("theme_colors") else {
+      return false;
+   };
+   let read = |color: &Value| color.as_u64().or_else(|| color.as_str()?.parse().ok());
+   let shown = colors
+      .as_array()
+      .and_then(|colors| colors.iter().map(read).collect::<Option<Vec<u64>>>())
+      .filter(|colors| colors.len() == 2)
+      .map_or(Value::Null, Value::from);
+   let changed = *colors != shown;
+   *colors = shown;
+   changed
 }
 
 fn fields(body: &[u8]) -> Option<Map<String, Value>> {
@@ -140,8 +159,24 @@ mod tests {
       is,
       moved,
       note,
+      numbers,
       shown,
    };
+
+   #[test]
+   fn theme_colors_are_numbers() {
+      for (sent, shown, changes) in [
+         (json!(["1118481", "3355443"]), json!([1_118_481, 3_355_443]), true),
+         (json!([1, 2]), json!([1, 2]), false),
+         (json!([]), Value::Null, true),
+         (Value::Null, Value::Null, false),
+      ] {
+         let mut user = json!({"bio": "hi", "theme_colors": sent});
+         assert_eq!(numbers(&mut user), changes);
+         assert_eq!(user, json!({"bio": "hi", "theme_colors": shown}));
+      }
+      assert!(!numbers(&mut json!({"bio": "hi"})));
+   }
 
    #[test]
    fn moves_profiles_to_their_server() {

@@ -28,6 +28,8 @@ pub enum Fix {
    Gifs,
    /// The account, shown verified, and claimed when it's a bot.
    Me,
+   /// The account's profile after an edit.
+   Colors,
    /// A server, shown boosted.
    Guild,
    /// A server standing in for its profile card, and the color just picked.
@@ -62,6 +64,9 @@ impl Fix {
       if matches!(method, "GET" | "PATCH") && path.ends_with("/users/@me") {
          return Some(Self::Me);
       }
+      if method == "PATCH" && path.contains("/users/") && path.ends_with("/profile") {
+         return Some(Self::Colors);
+      }
       if method == "POST" && path.ends_with("/attachments/refresh-urls") {
          let refresh = serde_json::from_slice::<Refresh>(body).ok()?;
          return Some(Self::RefreshUrls(refresh.attachment_urls));
@@ -95,6 +100,11 @@ impl Fix {
          Self::Me => {
             reshaped(body, |user| {
                crate::tweaks::account(user, crate::servers::routes().tweaks());
+            })
+         },
+         Self::Colors => {
+            reshaped(body, |user| {
+               crate::profile::numbers(user);
             })
          },
          Self::Guild => reshaped(body, crate::tweaks::boost),
@@ -331,7 +341,8 @@ fn is_webp_media(media: &Value) -> bool {
          .any(is_webp_url)
 }
 
-/// Flags the webp attachments and embeds of a message and the one it replies to.
+/// Flags the webp attachments and embeds of a message and the one it replies
+/// to, and mends their reactions.
 ///
 /// Spacebar's `components: null` becomes a list, since Phoenix can't read it
 /// and shows a send as failed until the gateway's copy arrives.
@@ -341,6 +352,7 @@ pub fn flag_message(message: &mut Value) -> bool {
    if changed {
       message["components"] = Value::Array(Vec::new());
    }
+   changed |= crate::reactions::mend(message);
    if let Some(Value::String(content)) = message.get_mut("content")
       && let Some(shown) = crate::invites::shown(content)
    {

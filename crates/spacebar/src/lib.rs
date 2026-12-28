@@ -19,6 +19,7 @@ pub mod members;
 pub mod notify;
 pub mod page;
 pub mod profile;
+pub mod reactions;
 pub mod sanitise;
 pub mod servers;
 pub mod session;

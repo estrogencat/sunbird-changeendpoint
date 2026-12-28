@@ -562,28 +562,33 @@ pub fn is_ready(frame: &[u8]) -> bool {
    is(frame, b"\"t\":\"READY\"")
 }
 
+/// The dispatches that [`dispatch`] has something to fix in.
+const FIXED: [&[u8]; 18] = [
+   b"\"t\":\"READY\"",
+   b"\"t\":\"READY_SUPPLEMENTAL\"",
+   b"\"t\":\"GUILD_CREATE\"",
+   b"\"t\":\"GUILD_UPDATE\"",
+   b"\"t\":\"GUILD_ROLE_CREATE\"",
+   b"\"t\":\"GUILD_ROLE_UPDATE\"",
+   b"\"t\":\"USER_UPDATE\"",
+   b"\"t\":\"MESSAGE_CREATE\"",
+   b"\"t\":\"MESSAGE_UPDATE\"",
+   b"\"t\":\"MESSAGE_REACTION_ADD\"",
+   b"\"t\":\"MESSAGE_REACTION_REMOVE\"",
+   b"\"t\":\"MESSAGE_REACTION_REMOVE_EMOJI\"",
+   b"\"t\":\"RELATIONSHIP_ADD\"",
+   b"\"t\":\"CHANNEL_CREATE\"",
+   b"\"t\":\"CHANNEL_UPDATE\"",
+   b"\"t\":\"CHANNEL_DELETE\"",
+   b"\"t\":\"GUILD_DELETE\"",
+   b"\"t\":\"VOICE_STATE_UPDATE\"",
+];
+
 /// A server dispatch fixed up for Phoenix (guild versions, friends and DMs,
 /// attachment flags, and the Servers page's tweaks), or `None` to pass it as
 /// it is.
 pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
-   let names: [&[u8]; 15] = [
-      b"\"t\":\"READY\"",
-      b"\"t\":\"READY_SUPPLEMENTAL\"",
-      b"\"t\":\"GUILD_CREATE\"",
-      b"\"t\":\"GUILD_UPDATE\"",
-      b"\"t\":\"GUILD_ROLE_CREATE\"",
-      b"\"t\":\"GUILD_ROLE_UPDATE\"",
-      b"\"t\":\"USER_UPDATE\"",
-      b"\"t\":\"MESSAGE_CREATE\"",
-      b"\"t\":\"MESSAGE_UPDATE\"",
-      b"\"t\":\"RELATIONSHIP_ADD\"",
-      b"\"t\":\"CHANNEL_CREATE\"",
-      b"\"t\":\"CHANNEL_UPDATE\"",
-      b"\"t\":\"CHANNEL_DELETE\"",
-      b"\"t\":\"GUILD_DELETE\"",
-      b"\"t\":\"VOICE_STATE_UPDATE\"",
-   ];
-   if !names.into_iter().any(|name| is(frame, name)) {
+   if !FIXED.into_iter().any(|name| is(frame, name)) {
       return None;
    }
    let mut payload = serde_json::from_slice::<Payload>(frame).ok()?;
@@ -636,7 +641,7 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
          }
       },
       Some("USER_UPDATE") => {
-         if !crate::tweaks::account(&mut payload.d, tweaks) {
+         if !crate::tweaks::account(&mut payload.d, tweaks) & !crate::profile::numbers(&mut payload.d) {
             return None;
          }
       },
@@ -647,6 +652,11 @@ pub fn dispatch(frame: &[u8], tweaks: Tweaks) -> Option<Vec<u8>> {
       },
       Some("MESSAGE_CREATE" | "MESSAGE_UPDATE") => {
          if !crate::attachments::flag_message(&mut payload.d) {
+            return None;
+         }
+      },
+      Some("MESSAGE_REACTION_ADD" | "MESSAGE_REACTION_REMOVE" | "MESSAGE_REACTION_REMOVE_EMOJI") => {
+         if !crate::reactions::mend_event(&mut payload.d) {
             return None;
          }
       },
