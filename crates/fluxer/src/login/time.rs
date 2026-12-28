@@ -4,7 +4,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const DAY: i64 = 86_400;
 
-/// Milliseconds since 1970, now.
 #[must_use]
 pub fn now_ms() -> u64 {
    SystemTime::now()

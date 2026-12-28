@@ -76,7 +76,6 @@ static VIEWS: Mutex<Views> = Mutex::new(Views {
    others:  Vec::new(),
    roots:   Vec::new(),
 });
-/// Whether a thread looks for closed windows.
 static LOOKING: AtomicBool = AtomicBool::new(false);
 
 fn views() -> MutexGuard<'static, Views> {
@@ -148,7 +147,6 @@ fn look() {
    }
 }
 
-/// Forgets the windows whose main view is gone.
 fn forget_closed(app: *mut c_void) {
    let mut views = views();
    // SAFETY: the live App of an update on the UI thread.

@@ -59,7 +59,6 @@ const CHANNEL: [(&str, Kind); 15] = [
 #[derive(Default)]
 pub(super) struct Around<'a> {
    pub guild:  Option<u64>,
-   /// Its category.
    pub parent: Option<&'a Value>,
    /// Whether the whole server is for adults.
    pub nsfw:   bool,
@@ -69,7 +68,6 @@ fn flag(value: &Value, key: &str) -> Option<bool> {
    value.get(key)?.as_bool()
 }
 
-/// A role's or member's overwrite, without its id.
 fn overwrite(kind: u64, allow: u64, deny: u64) -> Map<String, Value> {
    let mut out = Map::new();
    put(&mut out, "type", kind);

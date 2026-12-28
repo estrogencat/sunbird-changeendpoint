@@ -83,7 +83,6 @@ enum Socket {
       fixes:  Option<Fixes>,
    },
    Fluxer {
-      /// Whether Phoenix already took this one as open.
       opened: bool,
       line:   Line,
       /// What goes out once Fluxer lets the account connect again. The host
@@ -522,12 +521,10 @@ fn outgoing(call: &mut HostCall, fixes: &Fixes) -> Action {
    }
 }
 
-/// Gives Phoenix a socket event of its own.
 pub fn tell(id: i32, event: &str, code: Option<i32>) {
    deliver(socket_event(id, event, code, &[]));
 }
 
-/// Gives Phoenix a message on socket `id`.
 pub fn tell_text(id: i32, text: &[u8]) {
    deliver(socket_event(id, "text", None, text));
 }

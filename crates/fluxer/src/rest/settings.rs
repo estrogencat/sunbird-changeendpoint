@@ -84,7 +84,6 @@ fn keep(ask: &Ask, all: Option<Value>) -> Option<Value> {
    })
 }
 
-/// Settings of a kind that Fluxer doesn't have.
 fn edit_other(ask: &Ask) -> Answer {
    let patch = text(&ask.call.body, "settings").unwrap_or_default();
    wrapped(&ask.with(|state| {

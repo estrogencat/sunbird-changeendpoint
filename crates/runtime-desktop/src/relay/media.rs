@@ -29,7 +29,6 @@ pub fn uploads() -> Option<String> {
    Some(format!("{}{}", base()?, UPLOADS.trim_end_matches('/')))
 }
 
-/// Takes in the file `name` and sends it on.
 pub fn upload(stream: &mut TcpStream, reader: &mut BufReader<TcpStream>, name: &str, length: usize) -> io::Result<()> {
    let status = phoenix_spacebar::fluxer::upload(name, length, |wanted| {
       let mut part = vec![0; wanted];
@@ -63,8 +62,6 @@ pub fn route(url: &str) -> Option<String> {
    Some(format!("{}{PREFIX}{rest}", base()?))
 }
 
-/// Answers Phoenix with the image at `https://<target>`, which it asked for
-/// with `sent`.
 pub fn serve(stream: &mut TcpStream, target: &str, sent: Vec<(String, String)>) -> io::Result<()> {
    let host = target.split(['/', '?']).next().unwrap_or_default();
    let wanted = oversized(target).then(|| shrink::Wanted::of(target)).flatten();

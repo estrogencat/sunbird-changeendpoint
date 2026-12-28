@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use super::serve;
 use crate::{Answer, Api, Call, Told, state::Account};
 
-/// Phoenix's request for `rest`, which may hold a query.
 pub fn call(method: &str, rest: &str, body: &Value) -> Call {
    let body = if body.is_null() { String::new() } else { body.to_string() };
    Call::of(method, rest, body.as_bytes())
@@ -73,12 +72,10 @@ impl Fake {
       serve(self, &self.account, call)
    }
 
-   /// What went out, in order.
    pub fn asked(&self) -> Vec<(String, Value)> {
       self.asked.lock().unwrap().clone()
    }
 
-   /// The only thing that went out.
    pub fn only(&self) -> (String, Value) {
       let asked = self.asked();
       assert_eq!(asked.len(), 1, "{asked:?}");

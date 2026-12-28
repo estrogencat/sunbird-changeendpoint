@@ -3045,7 +3045,6 @@ pub fn open_install_url() {
    }));
 }
 
-/// Opens the one-line field on a Servers tab field.
 pub fn open_server_editor(field: ServerField) {
    resolve_pending_choice();
    let under = page_shown();

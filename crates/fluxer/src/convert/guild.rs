@@ -196,7 +196,6 @@ const STAGE: [(&str, Kind); 7] = [
    ("guild_scheduled_event_id", Kind::MaybeId),
 ];
 
-/// A live stage, `None` for one that isn't whole.
 #[must_use]
 pub fn stage(held: &Value) -> Option<Value> {
    let out = fit(held, &STAGE);

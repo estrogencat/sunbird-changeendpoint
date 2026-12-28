@@ -66,7 +66,6 @@ pub fn typed(body: &[u8]) -> Result<Bot, String> {
    }
 }
 
-/// Asks `server` whose token this is.
 pub fn ask(bot: Bot, server: &str) -> Result<Bot, String> {
    let routes = servers::routes();
    let Some(found) = routes.server(server) else {
@@ -118,7 +117,6 @@ fn verdict(status: i32, body: &[u8], bot: Bot, name: &str) -> Result<Bot, String
    Ok(bot)
 }
 
-/// The answer to a login as `bot`, or why it can't be.
 #[must_use]
 pub fn answer(bot: Result<Bot, String>) -> (u16, Value) {
    match bot {

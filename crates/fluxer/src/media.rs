@@ -39,7 +39,6 @@ const QUALITIES: [&str; 4] = ["low", "high", "lossless", "auto"];
 const MOVING: [&str; 3] = ["gif", "webp", "apng"];
 const VIDEOS: [&str; 5] = ["mp4", "webm", "mov", "m4v", "mkv"];
 
-/// What Phoenix asked of a picture.
 #[derive(Default)]
 struct Asked<'a> {
    size:     Option<u32>,
@@ -153,7 +152,6 @@ pub fn on_server(url: &str, instance: &Instance) -> Option<String> {
    }
 }
 
-/// Whether `url` is below `base`.
 fn below(url: &str, base: &str) -> bool {
    let base = base.trim_end_matches('/');
    !base.is_empty()
@@ -207,7 +205,6 @@ pub fn tidied(url: &str) -> String {
    format!("{base}?{}", kept.join("&"))
 }
 
-/// Whether `url` leads to a video.
 #[must_use]
 pub fn is_video(url: &str) -> bool {
    let path = url.split(['?', '#']).next().unwrap_or(url);

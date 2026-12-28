@@ -106,7 +106,6 @@ fn expiry(query: &str) -> Option<u64> {
    })
 }
 
-/// The hosts of a server's CDN, with their ports.
 fn cdn_hosts(server: &Server) -> impl Iterator<Item = &str> {
    [&server.cdn, &server.media]
       .into_iter()
@@ -114,7 +113,6 @@ fn cdn_hosts(server: &Server) -> impl Iterator<Item = &str> {
       .filter_map(|url| url.split_once("://")?.1.split('/').next())
 }
 
-/// The server whose CDN is `host`.
 pub(crate) fn server_of(host: &str) -> Option<Server> {
    let routes = servers::routes();
    routes
@@ -145,7 +143,6 @@ fn expired(url: &str) -> Option<(&str, &str)> {
       .then_some((file, query))
 }
 
-/// The newest kept link of `file`, while it still works.
 fn kept(file: &str) -> Option<String> {
    let limit = now_ms() + MARGIN_MS;
    LINKS
@@ -156,7 +153,6 @@ fn kept(file: &str) -> Option<String> {
       .map(|(kept, _)| kept.clone())
 }
 
-/// Keeps the signed attachment links in a Spacebar answer.
 pub fn remember(body: &[u8]) {
    const START: &[u8] = b"\"http";
    if !body.windows(13).any(|window| window == b"/attachments/") {
@@ -302,7 +298,6 @@ pub fn working(url: &str) -> Option<String> {
    Some(format!("{file}?{}", signature.join("&")))
 }
 
-/// Whether a server is being asked to sign `url` again.
 #[must_use]
 pub fn asking(url: &str) -> bool {
    let file = url.split('?').next().unwrap_or(url);
@@ -313,7 +308,6 @@ pub fn asking(url: &str) -> bool {
       .is_some_and(|ask| !ask.done)
 }
 
-/// Marks `files` as answered and wakes the requests waiting for them.
 fn finished(files: &[String]) {
    let mut wakers = Vec::new();
    {

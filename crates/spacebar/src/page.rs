@@ -73,13 +73,11 @@ impl Tweak {
 }
 
 
-/// What `server` is called.
 #[must_use]
 pub fn label(key: &str, server: &Server) -> String {
    server.name.clone().unwrap_or_else(|| key.to_owned())
 }
 
-/// The host and port in `url`.
 #[must_use]
 pub fn host(url: &str) -> &str {
    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);

@@ -25,7 +25,6 @@ pub(super) const ROUTES: &[Route] = &[
 const NO_PICTURE: &str = "A sticker on Fluxer has to be a picture (PNG, APNG, GIF or WebP) of up to 512 KB.";
 /// For when nothing of Phoenix's form arrives.
 const NOT_HERE: &str = "Stickers can't be added to Fluxer from here yet. Add it on the Fluxer website instead.";
-/// The biggest sticker Fluxer takes.
 const STICKER_BYTES: usize = 512 << 10;
 
 fn create_emoji(ask: &Ask) -> Reply {

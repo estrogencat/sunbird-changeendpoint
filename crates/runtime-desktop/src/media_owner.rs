@@ -127,7 +127,6 @@ fn mostly(loads: &[(Identity, u32)]) -> Option<Identity> {
    loads.iter().max_by_key(|(_, count)| *count).map(|&(held, _)| held)
 }
 
-/// The ids in the path of a picture on Discord's CDN, in order.
 fn ids_in(url: &str) -> Vec<u64> {
    let path = ["https://cdn.discordapp.com/", "https://media.discordapp.net/"]
       .into_iter()

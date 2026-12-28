@@ -41,7 +41,6 @@ pub const SINGLE_UPLOAD_LIMIT: u64 = 10 << 20;
 /// Suppressed embeds, silent and voice message: the flags a sender may set.
 const SENDABLE: u64 = 1 << 2 | 1 << 12 | 1 << 13;
 const SPOILER: u64 = 1 << 3;
-/// The name Discord covers a file by.
 const SPOILER_PREFIX: &str = "SPOILER_";
 /// How many uploads are remembered, far more than wait for a message at once.
 const REMEMBERED: usize = 512;
@@ -85,7 +84,6 @@ pub fn lost_upload(message: &Value) -> bool {
       .any(|name| recalled(name).is_none())
 }
 
-/// A message to send.
 #[must_use]
 pub fn message_up(message: &Value) -> Value {
    let mut out = picked(message, &[("content", Kind::Text), ("tts", Kind::Bool)]);
@@ -129,7 +127,6 @@ pub fn message_up(message: &Value) -> Value {
    Value::Object(out)
 }
 
-/// A change to a message.
 #[must_use]
 pub fn edit_up(change: &Value) -> Value {
    let mut out = picked(change, &[("content", Kind::Text)]);
@@ -225,7 +222,6 @@ fn kept_up(file: &Value) -> Value {
    Value::Object(out)
 }
 
-/// A file a message brings along.
 fn attachment_up(file: &Value) -> Value {
    let mut out = described(file);
    out.extend(picked(file, &[("filename", Kind::Text), ("waveform", Kind::Text)]));
@@ -253,7 +249,6 @@ fn attachment_up(file: &Value) -> Value {
    Value::Object(out)
 }
 
-/// The type a file's name says it is.
 fn type_of(name: &str) -> &'static str {
    const TYPES: &[(&str, &str)] = &[
       ("apng", "image/apng"),
@@ -338,7 +333,6 @@ pub fn uploads(answer: &Value, relay: Option<&str>) -> Value {
 /// A file that Fluxer takes in parts, while its bytes are still to come.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Multipart {
-   /// Whose upload it is, and for which channel.
    pub user:         u64,
    pub channel:      u64,
    /// Fluxer's name for the file, the last part of the relay's address.
@@ -373,7 +367,6 @@ impl Multipart {
       self.request("complete")
    }
 
-   /// The request that throws them away.
    #[must_use]
    pub fn abort(&self) -> (String, Value) {
       self.request("abort")
@@ -458,7 +451,6 @@ static WAITING: Mutex<VecDeque<Multipart>> = Mutex::new(VecDeque::new());
 /// Far more than one message can hold.
 const WAIT_FOR: usize = 64;
 
-/// Keeps `upload` until its bytes reach the relay.
 pub fn await_upload(upload: Multipart) {
    let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
    waiting.retain(|held| held.name != upload.name);
@@ -468,13 +460,11 @@ pub fn await_upload(upload: Multipart) {
    waiting.push_back(upload);
 }
 
-/// The upload the relay was asked to take as `name`.
 #[must_use]
 pub fn waiting_upload(name: &str) -> Option<Multipart> {
    WAITING.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|held| held.name == name).cloned()
 }
 
-/// `name` is done with.
 pub fn forget_upload(name: &str) {
    WAITING.lock().unwrap_or_else(PoisonError::into_inner).retain(|held| held.name != name);
 }
@@ -619,7 +609,6 @@ mod tests {
       let put = |url: &str, part: &[u8], kind: &str| {
          let mut sent = sent.lock().unwrap();
          sent.push((url.to_owned(), part.to_vec(), kind.to_owned()));
-         // the first try of all fails
          if sent.len() == 1 { Err("reset".to_owned()) } else { Ok(200) }
       };
       let from = || {

@@ -98,7 +98,6 @@ pub fn presence_up(presence: &Value) -> Option<Value> {
    Some(Value::Object(out))
 }
 
-/// One of the account's sessions, for READY and `SESSIONS_REPLACE`.
 #[must_use]
 pub fn session(session: &Value) -> Value {
    let name = text(session, "session_id").unwrap_or_default();
@@ -184,7 +183,6 @@ pub fn guild_settings_up(change: &Value, held: Option<&Value>) -> Value {
    Value::Object(out)
 }
 
-/// Someone's profile, for `GET /users/{id}/profile`.
 #[must_use]
 pub fn profile(profile: &Value, state: &State) -> Value {
    let null = Value::Null;
@@ -235,7 +233,6 @@ fn put(out: &mut Map<String, Value>, key: &str, value: impl Into<Value>) {
    out.insert(key.to_owned(), value.into());
 }
 
-/// `said` when it is one of `known`.
 fn one_of<'a>(said: Option<&'a str>, known: &[&str]) -> Option<&'a str> {
    said.filter(|said| known.contains(said))
 }
@@ -253,7 +250,6 @@ fn color(value: &Value, key: &str) -> Option<u32> {
    u32::try_from(number(value, key)?).ok()
 }
 
-/// What a profile says about its owner.
 fn metadata(about: &Value) -> Value {
    json!({
       "bio": text(about, "bio").unwrap_or_default(),

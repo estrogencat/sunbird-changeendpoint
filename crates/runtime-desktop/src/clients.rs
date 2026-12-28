@@ -181,7 +181,6 @@ pub fn runs(user: u64) -> bool {
       .any(|arc| !credentials_in(arc, user).is_empty())
 }
 
-/// Whether the client `arc` is signed in as `user`.
 pub fn signed_in_as(arc: usize, user: u64) -> bool {
    !credentials_in(arc, user).is_empty()
 }

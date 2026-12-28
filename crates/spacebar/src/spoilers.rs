@@ -35,13 +35,11 @@ use phoenix_runtime::fetch::{
 use serde::Deserialize;
 use serde_json::Value;
 
-/// What Discord names files with that show covered.
 pub const PREFIX: &str = "SPOILER_";
 /// How long a file waits for its message.
 const LIFETIME: Duration = Duration::from_mins(30);
 /// The most the kept files take in memory together.
 pub const MOST: usize = 256 << 20;
-/// Why a message wasn't sent.
 const FAILED: &str = "Couldn't hide the spoiler, so your message wasn't sent. Attach the file again, or send it \
                       without the spoiler.";
 
@@ -87,7 +85,6 @@ fn id(value: &Value) -> String {
    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
 }
 
-/// The files a request to open uploads names.
 #[must_use]
 pub fn files(body: &[u8]) -> Option<Vec<Value>> {
    #[derive(Deserialize)]
@@ -122,7 +119,6 @@ pub fn note(opened: &str, files: &[Value], answer: &[u8]) {
    });
 }
 
-/// The open uploads whose file hasn't come by yet.
 #[must_use]
 pub fn awaited() -> Vec<String> {
    with(|uploads| {
@@ -176,7 +172,6 @@ fn attachments(body: &mut Value) -> Option<&mut Vec<Value>> {
    body.pointer_mut(path)?.as_array_mut()
 }
 
-/// The upload of an attachment that has to be covered first.
 fn uncovered(attachment: &Value) -> Option<&str> {
    let name = attachment.get("uploaded_filename")?.as_str()?;
    let covered = name.rsplit('/').next().is_some_and(|name| name.starts_with(PREFIX));
@@ -249,7 +244,6 @@ pub fn cover(fetch: &Fetch<'_>, url: &str, authorization: &str, body: &[u8]) -> 
    serde_json::to_vec(&message).map_err(|err| err.to_string())
 }
 
-/// Says why a message can't go.
 fn held_back(why: &str) {
    log::warn!("spoilers: a message was held back: {why}");
    phoenix_runtime::toast(FAILED);
@@ -265,7 +259,6 @@ fn start(url: &str, authorization: &str, body: &[u8]) -> Result<Vec<u8>, String>
    cover(&crate::host().ok_or("not started")?.fetch, url, authorization, body)
 }
 
-/// Opens an upload for `file` at `opened`.
 fn open(fetch: &Fetch<'_>, opened: String, authorization: &str, file: &Value) -> Result<Slot, String> {
    let request = Request {
       url:              opened,
@@ -354,12 +347,10 @@ struct State {
    waker:   Option<Waker>,
 }
 
-/// A message on its way once its spoilers are covered.
 #[derive(Default)]
 pub struct Covering(Mutex<State>);
 
 impl Covering {
-   /// Covers the spoilers of `body` on a thread of its own.
    #[must_use]
    pub fn start(url: &str, authorization: &str, body: &[u8]) -> Arc<Self> {
       let covering = Arc::new(Self::default());

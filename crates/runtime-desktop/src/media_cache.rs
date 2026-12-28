@@ -80,7 +80,6 @@ fn start_of(path: &Path) -> Option<Vec<u8>> {
    Some(start)
 }
 
-/// Whether the picture in a saved `file` is larger than it may be.
 fn oversized(file: &[u8]) -> bool {
    let head = &file[..file.len().min(HEAD)];
    let start = head.windows(4).position(|bytes| STARTS.iter().any(|start| bytes.starts_with(start)));

@@ -90,7 +90,6 @@ fn front() -> Option<Identity> {
    (user != 0).then(|| servers::identity_of_user(user).unwrap_or(Identity::Discord))
 }
 
-/// Whether `who` is on a server other than Discord's.
 const fn elsewhere(who: Identity) -> bool {
    matches!(who, Identity::Jwt(_) | Identity::Fluxer(_))
 }
@@ -209,7 +208,6 @@ fn refused(what: &str, status: i32, body: &[u8]) {
    log::warn!("servers: {what} was refused with {status}, code {}, fields {fields:?}", value["code"]);
 }
 
-/// A request as it should leave.
 #[derive(Default)]
 pub struct Outgoing {
    pub url:           Option<String>,
@@ -238,12 +236,10 @@ fn note(url: &str, signed_in: bool) {
    }
 }
 
-/// Whether `authorization` is a Fluxer account's.
 pub fn of_fluxer(authorization: &str) -> bool {
    matches!(servers::identity(authorization), Identity::Fluxer(_))
 }
 
-/// Where Phoenix's request goes and what changes about it.
 pub fn outgoing(
    method: &str,
    url: &str,
@@ -307,7 +303,6 @@ pub fn forget(id: i32) {
    ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
 }
 
-/// Whether any request waits for an answer that needs something.
 pub fn expecting() -> bool {
    !ANSWERS.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
 }

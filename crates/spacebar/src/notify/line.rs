@@ -39,7 +39,6 @@ const CLOSE: u8 = 8;
 const PING: u8 = 9;
 const PONG: u8 = 10;
 
-/// An open TLS connection.
 pub trait Stream: Send {
    /// Reads what there is, waiting at most `wait` for the first of it, which
    /// is [`ErrorKind::TimedOut`] then. 0 is the end.
@@ -51,7 +50,6 @@ pub enum Heard {
    Text(Vec<u8>),
    /// The code and what the server wrote with it.
    Closed(u16, Vec<u8>),
-   /// Nothing in the time given.
    Silence,
 }
 
@@ -168,7 +166,6 @@ impl Line {
       Ok(Some((first & 0x80 != 0, first & 0x0F, body)))
    }
 
-   /// The next message, waiting at most `wait` for it.
    pub fn hear(&mut self, wait: Duration) -> io::Result<Heard> {
       let until = Instant::now() + wait;
       loop {
@@ -240,7 +237,6 @@ impl Line {
       self.send(TEXT, text.as_bytes())
    }
 
-   /// Tells the server this ends here.
    pub fn close(&mut self) {
       let _ = self.send(CLOSE, &1000_u16.to_be_bytes());
    }

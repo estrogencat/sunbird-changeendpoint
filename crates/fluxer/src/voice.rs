@@ -31,7 +31,6 @@ pub struct Grant {
    pub line:     String,
    pub endpoint: String,
    pub token:    String,
-   /// Whether the voice server let us in.
    pub joined:   bool,
 }
 
@@ -64,14 +63,12 @@ pub fn renew(key: &str, token: String) {
    }
 }
 
-/// Notes whether the call with the grant `key` is running.
 pub fn note_joined(key: &str, joined: bool) {
    if let Some((_, Pass::Call(grant))) = passes().iter_mut().find(|(held, _)| held == key) {
       grant.joined = joined;
    }
 }
 
-/// Whether the call of our connection `line` is running.
 fn runs(line: &str) -> bool {
    passes().iter().any(|(_, pass)| matches!(pass, Pass::Call(grant) if grant.line == line && grant.joined))
 }
@@ -203,7 +200,6 @@ impl Lines {
       self.0.iter().find(|(number, line)| id_at(line, "user_id") == Some(user) && self.shares(number, channel)).map(|(number, _)| number.as_str())
    }
 
-   /// Whether the connection `number` shares a screen in `channel`.
    fn shares(&self, number: &str, channel: u64) -> bool {
       self.line(number).is_some_and(|line| {
          id_at(line, "channel_id") == Some(channel) && line.get("self_stream").and_then(Value::as_bool) == Some(true)
@@ -266,7 +262,6 @@ pub fn screen_of(key: &str, held: &State) -> Option<(String, u64)> {
    Some((Wish { guild, channel, ..Wish::default() }.screen(line), channel))
 }
 
-/// Everyone in the voice channels of `guild`.
 #[must_use]
 pub fn states(guild: u64, held: &State, session: &str) -> Vec<Value> {
    held.voices.there(Place::Guild(guild), session).into_iter().map(|line| state(line, held)).collect()
@@ -295,7 +290,6 @@ struct Wish {
    mute:     bool,
    deaf:     bool,
    video:    bool,
-   /// Whether our screen is shared.
    shares:   bool,
    /// Fluxer's names for the screens we watch.
    watching: Vec<String>,
@@ -315,7 +309,6 @@ impl Wish {
    }
 }
 
-/// A screen that Phoenix has open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Screen {
    /// Discord's name for it.
@@ -504,7 +497,6 @@ impl Own {
       self.settle()
    }
 
-   /// Whether `line` is this session's connection.
    #[must_use]
    pub fn is(&self, line: &str) -> bool {
       self.line.as_ref().is_some_and(|(own, _)| own == line)

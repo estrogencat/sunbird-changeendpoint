@@ -47,14 +47,12 @@ pub struct Filler {
    pub fill:   fn(&Laid<'_>) -> Option<Insert>,
 }
 
-/// Every filler there is.
 const FILLERS: &[Filler] = &[super::channel_pictures::FILLER];
 
 /// Whether the layout hook is in for the fillers.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CHANGED: AtomicBool = AtomicBool::new(false);
 
-/// What goes into a `Div`.
 pub struct Insert {
    pub element:  RawAnyElement,
    pub among:    Among,

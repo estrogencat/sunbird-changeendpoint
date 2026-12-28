@@ -19,7 +19,6 @@ const DISCORD_APIS: [&str; 6] = [
    "https://discord.com/api",
 ];
 
-/// What a server runs.
 #[derive(serde::Deserialize, serde::Serialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -83,14 +82,12 @@ pub struct Config {
 }
 
 impl Config {
-   /// Takes away the account's link to its server.
    pub fn unlink(&mut self, account: &str) {
       if self.accounts.remove(account).is_some() {
          self.unlinked.insert(account.to_owned());
       }
    }
 
-   /// Forgets a server added by address, and the links to it.
    pub fn remove_server(&mut self, key: &str) {
       self.custom.remove(key);
       let on_it: Vec<String> = self
@@ -258,7 +255,6 @@ pub struct Routes {
    servers: BTreeMap<String, Server>,
    accounts: HashMap<u64, String>,
    linked: Vec<(u64, String)>,
-   /// Accounts whose server is gone.
    homeless: HashSet<u64>,
    lost: bool,
    login: Option<String>,
@@ -320,7 +316,6 @@ impl Routes {
       self.servers.get(key)
    }
 
-   /// Accounts and the server each one is on, by user ID.
    #[must_use]
    pub fn linked(&self) -> &[(u64, String)] {
       &self.linked
@@ -383,13 +378,11 @@ impl Routes {
       )
    }
 
-   /// The Fluxer server account `id` is on.
    #[must_use]
    pub fn fluxer_home(&self, id: u64) -> Option<&Server> {
       self.of_user(id).filter(|server| server.kind == Kind::Fluxer)
    }
 
-   /// The accounts on Fluxer servers.
    #[must_use]
    pub fn on_fluxer(&self) -> Vec<u64> {
       self.accounts.keys().copied().filter(|&id| self.fluxer_home(id).is_some()).collect()
@@ -600,7 +593,6 @@ fn front() -> Option<Identity> {
    (crate::host()?.front)()
 }
 
-/// The account on screen.
 #[must_use]
 pub fn viewing() -> Option<Identity> {
    viewer()
@@ -661,7 +653,6 @@ pub fn discord_user_id(token: &str) -> Option<u64> {
    std::str::from_utf8(&base64url(first.as_bytes())?).ok()?.parse().ok()
 }
 
-/// The account `user`, by what its server runs.
 fn linked_as(user: u64) -> Identity {
    if routes().fluxer_home(user).is_some() {
       Identity::Fluxer(user)
@@ -683,7 +674,6 @@ const DISGUISE: &str = "sunbird";
 /// The same for a Fluxer token, which on every platform is only ever kept
 /// with it: the token alone tells nobody whose it is.
 const FLUXER_DISGUISE: &str = "sunbird-fluxer";
-/// What Fluxer's own tokens start with.
 const FLUXER_TOKEN: &str = "flx_";
 
 fn to_base64url(bytes: &[u8]) -> String {
@@ -723,7 +713,6 @@ pub fn disguise_fluxer(user: u64, token: &str) -> String {
    format!("{user}.{FLUXER_DISGUISE}.{}", token.replace('.', "~"))
 }
 
-/// The account and token inside a [`disguise_fluxer`]d one.
 #[must_use]
 pub fn fluxer_token(authorization: &str) -> Option<(u64, String)> {
    let token = bare_token(authorization);
@@ -743,7 +732,6 @@ fn bare_fluxer(token: &str) -> bool {
          .is_some_and(|(id, _)| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// The token inside a [`disguise`]d one.
 #[must_use]
 pub fn undisguised(token: &str) -> Option<String> {
    let mut parts = token.splitn(3, '.');
@@ -764,7 +752,6 @@ pub fn undisguised_payload(payload: &[u8]) -> Option<Vec<u8>> {
    serde_json::to_vec(&value).ok()
 }
 
-/// Whether `url` is on a known Spacebar server's API.
 #[must_use]
 pub fn is_spacebar(url: &str) -> bool {
    routes()
@@ -929,7 +916,6 @@ fn follow(method: &str, rest: &str, authorization: Option<&str>) -> Option<Ident
    Some(who)
 }
 
-/// Who asks Fluxer for something.
 pub struct FluxerAsk {
    pub key:     String,
    pub server:  Server,

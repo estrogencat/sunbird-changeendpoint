@@ -77,7 +77,6 @@ pub fn run() {
    }
 }
 
-/// Reads one server of an account that isn't on screen.
 pub fn read_server(user: u64, guild: u64) {
    read_one(user, "Couldn't mark this server as read", move || {
       let (_, accounts) = account_servers::signed_in()?;
@@ -86,7 +85,6 @@ pub fn read_server(user: u64, guild: u64) {
    });
 }
 
-/// Reads one DM of an account that isn't on screen.
 pub fn read_dm(user: u64, channel: u64) {
    read_one(user, "Couldn't mark this DM as read", move || {
       Some(vec![(channel, account_dms::newest(user, channel)?)])
@@ -189,7 +187,6 @@ fn read_account(user: u64, db: &Path, front: bool, options: &Options) -> Result<
    Ok(unread.len())
 }
 
-/// Sends the reads as `user`, to the server the account is on.
 fn acknowledge(user: u64, unread: &BTreeMap<u64, Vec<(u64, u64)>>) -> Result<(), String> {
    let own = clients::credentials_of(&user.to_string());
    let credential = own

@@ -60,7 +60,6 @@ pub struct State {
    /// Everyone seen so far, as partial users.
    pub users:          HashMap<u64, Value>,
    pub guilds:         HashMap<u64, Guild>,
-   /// The server each server channel and thread is in.
    pub channel_guilds: HashMap<u64, u64>,
    /// DMs and groups.
    pub dms:            HashMap<u64, Value>,
@@ -452,7 +451,6 @@ impl State {
       }
    }
 
-   /// People came into a thread or left it.
    fn thread_members(&mut self, data: &Value) {
       for user in items(data, "added_members").filter_map(|held| held.get("member")?.get("user")) {
          self.meet(user);
@@ -506,7 +504,6 @@ impl State {
    }
 }
 
-/// Puts the fields of `from` over those of `into`.
 pub fn merge(into: &mut Value, from: &Value) {
    match (into, from) {
       (Value::Object(into), Value::Object(from)) => {
@@ -518,7 +515,6 @@ pub fn merge(into: &mut Value, from: &Value) {
    }
 }
 
-/// A signed-in account.
 #[derive(Default)]
 pub struct Account {
    pub user: u64,

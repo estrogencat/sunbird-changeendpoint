@@ -38,7 +38,6 @@ const GONE_AT_ONCE: usize = 10;
 pub struct Gif {
    /// What a message sends. Phoenix tells GIFs apart by it.
    pub url:    String,
-   /// The file that is shown.
    pub src:    String,
    pub format: u64,
    pub width:  u64,
@@ -349,7 +348,6 @@ impl State {
       self.favorites.sent.remove(nonce);
    }
 
-   /// What Fluxer says about its list.
    pub fn follow_gifs(&mut self, event: &str, data: &Value) {
       match self.favorites.reading {
          Reading::Never => return,
@@ -391,7 +389,6 @@ impl State {
       self.favorites.version = now;
    }
 
-   /// Notes that Phoenix has the GIFs in the settings.
    pub fn told_gifs(&mut self) {
       self.favorites.told = self.gifs().into_iter().map(|gif| gif.url).collect();
    }

@@ -10,7 +10,6 @@ pub struct Instance {
    /// With `/v1`.
    pub api:        String,
    pub gateway:    String,
-   /// Pictures and files.
    pub media:      String,
    /// Default avatars and badges.
    pub static_cdn: String,
@@ -39,7 +38,6 @@ fn endpoint(endpoints: &Value, keys: &[&str], schemes: [&str; 2]) -> Option<Stri
    })
 }
 
-/// Reads that list. `None` when it isn't one.
 #[must_use]
 pub fn read(list: &Value) -> Option<Instance> {
    let endpoints = list.get("endpoints")?;

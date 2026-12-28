@@ -15,10 +15,8 @@ use crate::{
    voice::{self, Own},
 };
 
-/// An event for Phoenix.
 pub type Event = (&'static str, Value);
 
-/// What comes of a dispatch.
 #[derive(Default)]
 pub struct Sent {
    pub events: Vec<Event>,
@@ -48,7 +46,6 @@ const NOTES: u64 = 999;
 /// A message that Fluxer's own client makes up.
 const MADE_UP: u64 = 99;
 
-/// Whether Phoenix never hears of `channel`.
 pub fn hidden(channel: u64, state: &State) -> bool {
    id_at(&state.me, "id") == Some(channel)
       || state
@@ -164,7 +161,6 @@ const SPLIT: &[(&str, &str, &str)] = &[
    ("MESSAGE_POLL_VOTE_REMOVE_MANY", "votes", "MESSAGE_POLL_VOTE_REMOVE"),
 ];
 
-/// Takes Fluxer's `event` in and says what Phoenix gets for it.
 pub fn dispatch(
    event: &str,
    data: &Value,
@@ -599,7 +595,6 @@ fn thread_members(data: &Value, state: &State) -> Option<Value> {
    Some(out)
 }
 
-/// How many messages are new in the posts Phoenix asked about.
 fn forum_unreads(data: &Value, _: &State) -> Option<Value> {
    let posts = items(data, "threads").filter_map(|post| {
       let mut out = json!({ "thread_id": id_at(post, "thread_id")?.to_string() });

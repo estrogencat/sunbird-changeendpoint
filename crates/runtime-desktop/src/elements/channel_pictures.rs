@@ -63,7 +63,6 @@ pub const FILLER: Filler = Filler { wanted, fill };
 /// What the IDs of an older row and the parts of it start with, each beside
 /// the channel.
 const OLD_ROW: &[u8] = b"ch-";
-/// The ID of our picture.
 const ID: &str = "sunbird-channel-picture";
 /// The picture's side as it is laid out, of which only the shape is used.
 const SIDE: f32 = 20.0;

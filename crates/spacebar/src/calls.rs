@@ -34,7 +34,6 @@ struct State {
    began:  HashMap<String, u64>,
 }
 
-/// One connection's calls.
 #[derive(Default)]
 pub struct Calls(Mutex<State>);
 
@@ -97,7 +96,6 @@ impl Calls {
       run(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
    }
 
-   /// What Phoenix hears after `frame`.
    pub fn follow(&self, frame: &[u8]) -> Vec<Vec<u8>> {
       let is = |name: &str| sanitise::is(frame, format!("\"t\":\"{name}\"").as_bytes());
       if is("VOICE_STATE_UPDATE") {

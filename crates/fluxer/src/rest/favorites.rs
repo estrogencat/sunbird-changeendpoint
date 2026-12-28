@@ -17,7 +17,6 @@ const PAGES: usize = 10;
 /// How many GIFs that Fluxer hasn't heard of go out at once.
 const AT_ONCE: usize = 25;
 
-/// The settings that hold them.
 pub(super) fn settings(ask: &Ask) -> Answer {
    let _editing = ask.account.editing();
    if up_to_date(ask).is_ok() {
@@ -171,7 +170,6 @@ mod tests {
       json!({ "id": id, "kind": "gif", "url": url, "is_gifv": true, "source": { "url": url } })
    }
 
-   /// What Phoenix sends when these are its favourites.
    fn patch(links: &[(&str, u64)]) -> Value {
       let words = |text: &str| Field::Bytes(text.as_bytes().to_vec());
       let entries = links.iter().map(|(url, order)| {

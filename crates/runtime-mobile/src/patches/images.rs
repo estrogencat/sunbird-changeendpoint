@@ -218,7 +218,6 @@ fn waits(value: &Value) -> bool {
    })
 }
 
-/// Whether any text in `value` is one `what` looks for.
 fn any_text(value: &Value, what: &mut impl FnMut(&str) -> bool) -> bool {
    match value {
       Value::Str(text) => text.starts_with("https://") && what(text),

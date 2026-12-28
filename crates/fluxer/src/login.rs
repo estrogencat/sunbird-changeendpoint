@@ -22,7 +22,6 @@ pub struct Handoff {
    pub code:   String,
    /// What proves that the login is ours. Never logged.
    pub secret: String,
-   /// The page to open.
    pub page:   String,
    /// For how many seconds from now it can be approved.
    pub lasts:  u64,
@@ -33,9 +32,7 @@ pub struct Handoff {
 pub enum Outcome {
    Waiting,
    Done { user: u64, token: String },
-   /// Cancelled on the page.
    Denied,
-   /// Not approved in time.
    Expired,
 }
 
@@ -95,7 +92,6 @@ pub fn check(api: &dyn Api, handoff: &Handoff) -> Result<Outcome, String> {
    }
 }
 
-/// Takes it back, when the person gave up here.
 pub fn cancel(api: &dyn Api, handoff: &Handoff) {
    let path = format!("/auth/handoff/{}", escape(&handoff.code));
    if api.ask("DELETE", &path, Some(&json!({ "poll_secret": handoff.secret }))).is_err() {
@@ -112,7 +108,6 @@ pub fn is_token(text: &str) -> bool {
    })
 }
 
-/// Phoenix's answer to a login as `user` with `token`.
 #[must_use]
 pub fn answer(user: u64, token: &str) -> Value {
    serde_json::json!({ "user_id": user.to_string(), "token": token })
@@ -151,7 +146,6 @@ fn done(body: &Value) -> Result<Outcome, String> {
    }
 }
 
-/// Why Fluxer refused, for people.
 fn failed(told: &Told) -> String {
    let why = match text(&told.body, "code").unwrap_or_default() {
       "GLOBAL_IP_BANNED" | "GLOBAL_IP_TEMPORARILY_BANNED" | "GLOBAL_NETWORK_NOT_ALLOWED" => {

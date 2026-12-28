@@ -60,7 +60,6 @@ const AREAS: [&[Route]; 13] = [
    account::ROUTES,
 ];
 
-/// One request while it is worked on.
 struct Ask<'a> {
    api:     &'a dyn Api,
    account: &'a Account,
@@ -130,7 +129,6 @@ const fn ok(body: Value) -> Answer {
    Answer::of(200, body)
 }
 
-/// Each item of a list Fluxer answered with.
 fn each(list: &Value, change: impl FnMut(&Value) -> Value) -> Value {
    list.as_array().into_iter().flatten().map(change).collect()
 }

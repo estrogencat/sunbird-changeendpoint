@@ -2118,7 +2118,6 @@ impl Label {
    }
 }
 
-/// An [`ItemMenu`] item with an id and a label.
 fn plain_item(layout: &ItemMenu, id: &str, label: &str) -> RawMenuItem {
    let text = text_of(layout, label);
    let mut item = RawMenuItem::zeroed();

@@ -55,14 +55,12 @@ pub type SendAs = fn(
 
 /// What the platform does for this crate.
 pub struct Host {
-   /// Sunbird's folder.
    pub home:           fn() -> PathBuf,
    /// Phoenix's `session.json`, which names the account it opens with.
    pub session:        fn() -> Option<PathBuf>,
    pub fetch:          fn(&Request) -> Result<Response, FetchError>,
    /// The account on screen, when the platform can tell.
    pub front:          fn() -> Option<Identity>,
-   /// An account loaded message history.
    pub history_loaded: fn(Identity),
    /// The servers, or the account on screen, changed.
    pub changed:        fn(),
@@ -71,7 +69,6 @@ pub struct Host {
    pub send_as:        SendAs,
    /// A server described a channel.
    pub channel:        fn(&Value),
-   /// Opens a page in the person's browser.
    pub open:           fn(&str),
 }
 

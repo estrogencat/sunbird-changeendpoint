@@ -43,7 +43,6 @@ fn size(query: &str) -> Option<(u32, u32)> {
    }
 }
 
-/// What an address asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Wanted {
    /// The most it may measure.
@@ -69,14 +68,12 @@ impl Wanted {
       Some(Self { wide, tall, moving: plays || option(query, "animated") == Some("true") })
    }
 
-   /// What `address` asks for as the picture of a video.
    pub fn of_still(address: &str) -> Self {
       let query = address.split_once('?').map_or("", |(_, query)| query);
       let (wide, tall) = size(query).unwrap_or((VIDEO, VIDEO));
       Self { wide, tall, moving: false }
    }
 
-   /// `picture` in this size as a file.
    pub fn png(self, picture: &RgbaImage) -> Option<Vec<u8>> {
       still(&self.fit(picture)).map(|(_, png)| png)
    }

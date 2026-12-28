@@ -27,7 +27,6 @@ const MOST: u64 = 64 << 20;
 const SMALL: u64 = 16 << 20;
 /// Discord's options for a picture, which the video's address goes without.
 const OPTIONS: [&str; 5] = ["format", "quality", "width", "height", "animated"];
-/// Stands in for a picture that can't be had.
 const BLANK: Rgba<u8> = Rgba([17, 18, 20, 255]);
 
 /// `url` through the relay, when it asks a Spacebar server for the picture of
@@ -43,7 +42,6 @@ pub fn route(url: &str) -> Option<String> {
    asks.then(|| Some(format!("{}{PREFIX}{}", base()?, film::as_path(url)?)))?
 }
 
-/// Answers Phoenix with the picture of the video at `target`.
 pub fn serve(stream: &mut TcpStream, target: &str, sent: Vec<(String, String)>) -> io::Result<()> {
    let Some(url) = film::address(target).map(|url| plain(&url)) else {
       return answer(stream, 403, "text/plain", b"");
@@ -403,7 +401,6 @@ mod media_foundation {
       }
    }
 
-   /// What `make` puts out, when it succeeds.
    fn made(make: impl FnOnce(*mut *mut c_void) -> Hr) -> Option<Object> {
       let mut out = ptr::null_mut();
       (make(&raw mut out) >= 0 && !out.is_null()).then(|| Object(out))

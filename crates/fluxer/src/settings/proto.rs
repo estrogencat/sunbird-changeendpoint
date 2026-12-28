@@ -66,7 +66,6 @@ impl Message {
       out
    }
 
-   /// Every occurrence of field `number`.
    pub fn all(&self, number: u32) -> impl Iterator<Item = &Field> {
       self.0.iter().filter(move |(found, _)| *found == number).map(|(_, field)| field)
    }

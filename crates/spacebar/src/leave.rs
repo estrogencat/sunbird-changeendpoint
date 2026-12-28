@@ -31,9 +31,7 @@ struct State {
    generation: u64,
 }
 
-/// One connection's stream and leave.
 pub struct Leave {
-   /// Sends a frame that was held.
    send: Box<dyn Fn(Vec<u8>) + Send + Sync>,
    state: Mutex<State>,
 }

@@ -13,7 +13,6 @@ use crate::{
    json::{items, text},
 };
 
-/// Whether webm is of no use here.
 pub const MP4_ONLY: bool = cfg!(target_os = "ios");
 
 /// How many videos are remembered.
@@ -114,7 +113,6 @@ pub fn meet(embed: &Value) {
    }
 }
 
-/// The MP4 for the webm at `url`, once it is known.
 #[must_use]
 pub fn mp4(url: &str) -> Option<String> {
    (MP4_ONLY && is_webm(url)).then(|| held(|films| films.mp4(url).map(ToOwned::to_owned)))?
@@ -126,7 +124,6 @@ pub fn ask(url: &str) -> bool {
    MP4_ONLY && is_webm(url) && held(|films| films.ask(url))
 }
 
-/// Whether Fluxer is being asked for the one for `url`.
 #[must_use]
 pub fn asking(url: &str) -> bool {
    MP4_ONLY && is_webm(url) && held(|films| matches!(films.0.get(bare(url)), Some(Film::Asked(_))))

@@ -59,7 +59,6 @@ pub struct Track {
    pub codec:  String,
 }
 
-/// Someone in the call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Person {
    pub sid:    String,
@@ -188,7 +187,6 @@ fn candidate(object: &str) -> Option<String> {
    object.get("candidate")?.as_str().filter(|line| !line.is_empty()).map(str::to_owned)
 }
 
-/// Reads one message of the server.
 #[must_use]
 pub fn read(frame: &[u8]) -> Said {
    let Some(message) = Message::read(frame) else {
@@ -295,7 +293,6 @@ pub fn mute(sid: &str, muted: bool) -> Vec<u8> {
    request(5, vec![(1, text(sid)), (2, Field::Varint(muted.into()))])
 }
 
-/// Starts or stops getting `tracks`.
 #[must_use]
 pub fn subscribe<'a>(tracks: impl IntoIterator<Item = &'a str>, wanted: bool) -> Vec<u8> {
    let mut fields: Vec<_> = tracks.into_iter().map(|sid| (1, text(sid))).collect();
@@ -314,7 +311,6 @@ pub fn track_quality(sid: &str, quality: Option<u64>) -> Vec<u8> {
    request(7, vec![(1, text(sid)), how])
 }
 
-/// Says that we leave on our own account.
 #[must_use]
 pub fn leave() -> Vec<u8> {
    request(8, vec![(2, Field::Varint(1))])
@@ -325,7 +321,6 @@ pub fn ping(now: u64, rtt: u64) -> Vec<u8> {
    request(16, vec![(1, Field::Varint(now)), (2, Field::Varint(rtt))])
 }
 
-/// What the server at `endpoint` is asked for.
 #[must_use]
 pub fn address(endpoint: &str, token: &str) -> String {
    // 15 is the last that needs nothing more than what is here

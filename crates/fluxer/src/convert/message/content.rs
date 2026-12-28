@@ -118,7 +118,6 @@ pub(super) fn embed(embed: &Value) -> Option<Value> {
    Some(Value::Object(out))
 }
 
-/// The picture or video of an embed.
 fn media(media: &Value) -> Option<Value> {
    text(media, "url")?;
    let mut out = picked(media, &[
@@ -155,7 +154,6 @@ pub(super) fn emoji(emoji: &Value) -> Option<Value> {
    Some(Value::Object(out))
 }
 
-/// One emoji's reactions on a message.
 pub(super) fn reaction(reaction: &Value) -> Option<Value> {
    let emoji = reaction.get("emoji").and_then(emoji)?;
    let count = reaction.get("count").filter(|count| Kind::Small.fits(count))?;

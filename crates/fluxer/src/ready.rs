@@ -13,7 +13,6 @@ use crate::{
    voice,
 };
 
-/// Whether Fluxer can't reach a server at the moment.
 fn unreachable(guild: &Value) -> bool {
    guild.get("unavailable").and_then(Value::as_bool) == Some(true)
 }
@@ -198,7 +197,6 @@ fn users(ready: &Value, me: Option<u64>) -> Vec<Value> {
       .collect()
 }
 
-/// The account's sessions, with this one among them.
 fn sessions(ready: &Value, own: &str) -> Vec<Value> {
    let mut sessions: Vec<Value> = items(ready, "sessions")
       .filter(|session| text(session, "session_id").is_some())

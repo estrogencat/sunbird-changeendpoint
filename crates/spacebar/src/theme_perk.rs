@@ -31,7 +31,6 @@ pub fn start(field: usize, user: (usize, usize)) {
    refresh();
 }
 
-/// Reads the accounts again.
 pub(crate) fn refresh() {
    if PERK.get().is_some() {
       let accounts = servers::routes().on_fluxer();

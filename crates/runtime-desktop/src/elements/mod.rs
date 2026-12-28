@@ -414,7 +414,6 @@ pub fn pads_body() -> bool {
    PADS.load(Ordering::Acquire)
 }
 
-/// Whether something of ours goes into Discord's containers.
 #[cfg_attr(not(x86_desktop), expect(clippy::missing_const_for_fn, reason = "only x86 has any"))]
 fn filling() -> bool {
    #[cfg(x86_desktop)]

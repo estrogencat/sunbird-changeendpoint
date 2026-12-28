@@ -11,14 +11,11 @@ use serde_json::json;
 use super::{ok, said};
 use crate::{Answer, Call};
 
-/// What a request gets.
 #[derive(Clone, Copy)]
 enum Shape {
-   /// Done, with nothing to say.
    Done,
    /// An empty list.
    List,
-   /// This JSON.
    Json(&'static str),
    /// Discord's own "not found".
    Missing,
@@ -195,7 +192,6 @@ const STUBS: &[(&str, &str, Shape)] = &[
 const REGISTER: Shape = Say("Make your account on the Fluxer website, then sign in here.");
 const FORGOT: Shape = Say("Reset your password on the Fluxer website, then sign in here.");
 
-/// Those from the login screen.
 const SIGNED_OUT: &[(&str, &str, Shape)] = &[
    ("POST", "/auth/register", REGISTER),
    ("POST", "/auth/forgot", FORGOT),
@@ -265,7 +261,6 @@ pub fn answer(call: &Call) -> Answer {
    find(STUBS, call).map_or_else(|| unknown(call), shaped)
 }
 
-/// The answer to a request from the login screen.
 pub fn signed_out(call: &Call) -> Answer {
    find(SIGNED_OUT, call).map_or_else(|| answer(call), shaped)
 }

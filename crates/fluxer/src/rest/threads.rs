@@ -117,7 +117,6 @@ fn search(ask: &Ask) -> Reply {
    })))
 }
 
-/// How loud a thread is for the account.
 fn settings(ask: &Ask) -> Reply {
    /// All, only mentions, or nothing. The other flag is Fluxer's to set.
    const LOUDNESS: u64 = 0b1110;

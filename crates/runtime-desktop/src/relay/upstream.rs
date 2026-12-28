@@ -365,7 +365,6 @@ impl Socket {
       }
    }
 
-   /// The next whole message from the server.
    pub fn receive(&self) -> io::Result<Message> {
       let mut data = Vec::new();
       let mut chunk = vec![0u8; 64 << 10];

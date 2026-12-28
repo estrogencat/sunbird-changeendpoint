@@ -420,7 +420,6 @@ fn cover(mut call: HostCall, keys: Numbers, method: String, message: Vec<u8>) {
    });
 }
 
-/// Sends `call` to `url` instead.
 fn point_at(call: &mut HostCall, keys: Numbers, url: &str) {
    if let Value::Obj(ref mut fields) = call.args {
       for (key, value) in fields.iter_mut() {
@@ -607,7 +606,6 @@ fn replace_body(call: &mut HostCall, keys: Numbers, body: Vec<u8>) {
    drop_headers(call, keys, &["content-length"]);
 }
 
-/// Takes the headers named in `gone` out of `call`.
 fn drop_headers(call: &mut HostCall, keys: Numbers, gone: &[&str]) {
    let matches = |pair: &Value| {
       matches!(pair, Value::Arr(parts) if matches!(parts.first(), Some(Value::Str(name)) if gone.iter().any(|gone| name.eq_ignore_ascii_case(gone))))

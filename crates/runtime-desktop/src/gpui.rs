@@ -2532,7 +2532,6 @@ pub struct LoginServers<'a> {
    pub bot:     Option<bool>,
 }
 
-/// Where the picker for [`LoginServers`] goes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LoginPlace {
    /// Above the form, in its column.
@@ -2617,7 +2616,6 @@ fn login_bar(b: &Builder, mut picker: RawDiv, more: Vec<RawDiv>) -> RawDiv {
    bar
 }
 
-/// The label and the dropdown.
 fn login_picker(b: &Builder, servers: &LoginServers<'_>) -> RawDiv {
    const LABEL: [f32; 4] = [0.0, 0.0, 0.95, 1.0];
    // Discord's rows don't wrap, and a wider one pushes the form into the QR code

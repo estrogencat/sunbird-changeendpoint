@@ -49,7 +49,6 @@ static REGISTER: OnceLock<RegisterFn> = OnceLock::new();
 static CANCEL: OnceLock<CancelFn> = OnceLock::new();
 static CALLBACK: OnceLock<usize> = OnceLock::new();
 static CONNECTION: OnceLock<ConnectionFn> = OnceLock::new();
-/// Makes the adapter check answer offline.
 static GO_OFFLINE: AtomicBool = AtomicBool::new(false);
 static CHECKS: AtomicUsize = AtomicUsize::new(0);
 

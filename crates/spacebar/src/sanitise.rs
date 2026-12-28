@@ -334,7 +334,6 @@ fn flags(fields: &mut Value) {
    afk_timeout(fields);
 }
 
-/// What Phoenix reads from a guild's `properties`.
 const GUILD_PROPERTIES: [&str; 25] = [
    "name",
    "description",

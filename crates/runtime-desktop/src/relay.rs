@@ -121,7 +121,6 @@ pub fn media(url: &str) -> Option<String> {
    still::route(url).or_else(|| media::route(url))
 }
 
-/// The video at `url` through the relay, when it is on another server.
 pub fn video(url: &str) -> Option<String> {
    film::route(url)
 }
@@ -169,7 +168,6 @@ struct Upgrade {
    headers: Vec<(String, String)>,
 }
 
-/// What Phoenix opened a connection for.
 enum Incoming {
    Upgrade(Upgrade),
    /// An image fetched without Phoenix's Discord referer, and what else it
@@ -177,7 +175,6 @@ enum Incoming {
    Media(String, Vec<(String, String)>),
    /// The picture of a video.
    Still(String, Vec<(String, String)>),
-   /// A video, or a part of it.
    Film {
       target:  String,
       headers: Vec<(String, String)>,

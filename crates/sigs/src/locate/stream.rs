@@ -79,7 +79,6 @@ const NEEDS_NITRO: &[u8] = b"client themes need Nitro";
 const USER_BEFORE: usize = 0x100;
 const USER_AFTER: usize = 0x300;
 
-/// The color theme perk.
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThemePerk {
    /// `perks(out, store) -> out`, as in [`StreamQuality`].

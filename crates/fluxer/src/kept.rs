@@ -37,7 +37,6 @@ fn file() -> Option<&'static File> {
    Some(FILE.get_or_init(|| File::open(folder().join("fluxer-settings.json"))))
 }
 
-/// The settings of `kind` that `user` had the last time.
 #[must_use]
 pub fn read(user: u64, kind: u64) -> Option<String> {
    file()?.read(user, &kind.to_string())

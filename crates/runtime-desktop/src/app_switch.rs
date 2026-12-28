@@ -60,7 +60,6 @@ static OPEN: OnceLock<OpenFn> = OnceLock::new();
 static PENDING: AtomicU64 = AtomicU64::new(0);
 /// The window to switch in, or 0 for whichever draws next.
 static PENDING_IN: AtomicUsize = AtomicUsize::new(0);
-/// What to open once switched.
 static WANTED: Mutex<Option<Place>> = Mutex::new(None);
 /// The switch whose place has not been settled yet.
 static ARRIVING: Mutex<Option<Arriving>> = Mutex::new(None);
@@ -73,7 +72,6 @@ static SKIP_CHANNEL: AtomicUsize = AtomicUsize::new(0);
 /// Set while the select runs, so its own opens go through.
 static SELECTING: AtomicBool = AtomicBool::new(false);
 
-/// A place on another account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
    Guild(u64),

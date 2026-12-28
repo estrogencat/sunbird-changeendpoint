@@ -46,7 +46,6 @@ fn flatten(image: &Image<'static>, table: usize) {
    }
 }
 
-/// Waits for the media core to load and flattens its table.
 #[cfg(any(windows, target_os = "linux"))]
 fn flatten_media_core() {
    const TRIES: u32 = 240;

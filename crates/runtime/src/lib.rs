@@ -826,7 +826,6 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
-/// The wasm plugin that placed button `id`.
 #[must_use]
 pub fn wasm_button_owner(id: u64) -> Option<String> {
    wasm::imports::placed_by(id)

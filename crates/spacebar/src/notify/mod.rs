@@ -64,7 +64,6 @@ const MOST_MISSED: usize = 20;
 /// The start of Discord's snowflakes, which Spacebar shares.
 const EPOCH: u64 = 1_420_070_400_000;
 
-/// An account to follow.
 pub struct Account {
    pub user:   u64,
    pub token:  String,
@@ -85,9 +84,7 @@ pub trait Platform {
 pub enum End {
    /// Everything missed was shown, for a watch that doesn't stay.
    Done,
-   /// The platform wants no more.
    Stopped,
-   /// The server doesn't know the account any more.
    SignedOut,
    /// The connection was lost, or never made.
    Lost(String),
@@ -168,7 +165,6 @@ pub struct Follower {
    world: Option<World>,
 }
 
-/// What a dispatch comes to.
 pub enum News {
    Nothing,
    Ready,
@@ -178,7 +174,6 @@ pub enum News {
 }
 
 impl Follower {
-   /// Takes one gateway message.
    pub fn hear(&mut self, text: &[u8]) -> News {
       serde_json::from_slice::<Frame<'_>>(text).map_or(News::Nothing, |frame| self.take(&frame))
    }
@@ -262,7 +257,6 @@ impl Follower {
    }
 }
 
-/// The newest messages in `channel` after `after`.
 fn messages(account: &Account, channel: u64, after: u64) -> Result<Vec<Message>, String> {
    let api = account.server.api.trim_end_matches('/');
    let request = Request {

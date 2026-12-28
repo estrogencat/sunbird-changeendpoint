@@ -102,7 +102,6 @@ pub struct View {
    home: bool,
 }
 
-/// Trades what is held here for `view`'s.
 pub fn swap(view: &mut View) {
    view.seen = SEEN.replace(view.seen.take());
    view.home = HOME.swap(view.home, Ordering::AcqRel);

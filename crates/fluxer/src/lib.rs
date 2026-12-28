@@ -86,7 +86,6 @@ impl Call {
       }
    }
 
-   /// The first value of `key` in the query.
    #[must_use]
    pub fn param(&self, key: &str) -> Option<&str> {
       self.query.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
@@ -99,7 +98,6 @@ impl Call {
    }
 }
 
-/// What Phoenix gets for a [`Call`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Answer {
    pub status: u16,
@@ -113,13 +111,11 @@ impl Answer {
       Self { status, body }
    }
 
-   /// Done, with nothing to say.
    #[must_use]
    pub const fn empty() -> Self {
       Self::of(204, Value::Null)
    }
 
-   /// For something Fluxer doesn't have.
    #[must_use]
    pub fn unknown() -> Self {
       Self::of(404, serde_json::json!({ "message": "404: Not Found", "code": 0 }))

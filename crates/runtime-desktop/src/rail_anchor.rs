@@ -74,7 +74,6 @@ impl Default for View {
    }
 }
 
-/// Trades the place held here for `view`'s.
 pub fn swap(view: &mut View) {
    std::mem::swap(&mut *SEEN.lock().unwrap_or_else(PoisonError::into_inner), &mut view.seen);
    std::mem::swap(&mut *HOLD.lock().unwrap_or_else(PoisonError::into_inner), &mut view.hold);

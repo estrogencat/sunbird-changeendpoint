@@ -179,13 +179,11 @@ const FILMS: &[&str] = &["mp4", "mediummp4", "tinymp4", "loopedmp4"];
 /// Small ones first, for a picker full of them.
 const PICTURES: &[&str] = &["tinywebp", "mediumwebp", "webp", "tinygif", "mediumgif", "gif", "nanowebp", "nanogif"];
 
-/// The film of a GIF and what is said of its size.
 #[must_use]
 pub fn film(gif: &Value) -> Option<(&str, &Value)> {
    format_of(gif, FILMS)
 }
 
-/// The same for a picture that moves.
 #[must_use]
 pub fn picture(gif: &Value) -> Option<(&str, &Value)> {
    format_of(gif, PICTURES)

@@ -16,7 +16,6 @@ pub struct Tween {
 }
 
 impl Tween {
-   /// A value resting at `value`.
    pub const fn resting(value: f32, now: Instant) -> Self {
       Self {
          from:    value,

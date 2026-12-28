@@ -93,7 +93,6 @@ pub struct AccountPings {
    pub global:      usize,
    /// Where in the global its `Vec` of records sits.
    pub records:     usize,
-   /// How many bytes each record takes.
    #[serde(default = "record_size")]
    pub record_size: usize,
    /// `fn(out: &mut Option<String>, account: &Account, hide: bool)`, which
@@ -595,7 +594,6 @@ const SWITCH_HEAD: usize = 24;
 const SELECT_HEAD: usize = 16;
 /// How many steps before its call opening a server sets its kind.
 const KIND_REACH: usize = 4;
-/// The kind of place that is a server.
 const GUILD_KIND: u64 = 1;
 
 /// The app's render and the switch the account switcher's event reaches, and

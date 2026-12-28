@@ -52,7 +52,6 @@ unsafe extern "C" fn detour(
    unsafe { ORIGINAL.wait()(login, login_len, password, password_len) }
 }
 
-/// Whether the password can stay empty.
 pub fn skips_password() -> bool {
    ORIGINAL.get().is_some()
 }

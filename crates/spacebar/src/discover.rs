@@ -67,7 +67,6 @@ fn get<T: DeserializeOwned>(url: &str) -> Option<T> {
    serde_json::from_slice(&response.body).ok()
 }
 
-/// The bare host of an address, without scheme or path.
 #[must_use]
 pub fn host_of(address: &str) -> &str {
    let address = address.trim();

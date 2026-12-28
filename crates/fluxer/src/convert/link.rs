@@ -20,7 +20,6 @@ pub fn is_link(held: &Value) -> bool {
    id_at(held, "type") == Some(KIND)
 }
 
-/// Where the link `held` leads.
 fn address(held: &Value) -> Option<&str> {
    text(held, "url").filter(|url| ["https://", "http://"].iter().any(|scheme| url.starts_with(scheme)))
 }

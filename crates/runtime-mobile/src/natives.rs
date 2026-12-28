@@ -127,7 +127,6 @@ pub unsafe fn swap(
    on_thread_stack(work).unwrap_or_else(|| Err("no Java".to_owned()))
 }
 
-/// Whether `address` is in the library whose path ends with `library`.
 fn is_in(library: &[u8], address: usize) -> bool {
    // SAFETY: `dladdr` takes any address and fills `info` when it finds one.
    unsafe {

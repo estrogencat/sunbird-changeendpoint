@@ -33,7 +33,6 @@ const COLOR: &str = "brand_color_primary";
 /// server.
 static KNOWN: Mutex<BTreeSet<(u64, String)>> = Mutex::new(BTreeSet::new());
 
-/// Notes the servers of a `READY`.
 pub fn note(ready: &Value) {
    let user = ready.pointer("/user/id").and_then(Value::as_str).and_then(|id| id.parse().ok());
    let (Some(user), Some(guilds)) = (user, ready.get("guilds").and_then(Value::as_array)) else {
@@ -88,13 +87,11 @@ fn fields(body: &[u8]) -> Option<Map<String, Value>> {
    serde_json::from_slice(body).ok()
 }
 
-/// The color a profile edit picks.
 #[must_use]
 pub fn color(body: &[u8]) -> Option<Value> {
    fields(body)?.remove(COLOR).filter(|color| !color.is_null())
 }
 
-/// A profile edit as an edit of the server.
 #[must_use]
 pub fn as_server(body: &[u8]) -> Option<Vec<u8>> {
    let mut fields = fields(body)?;

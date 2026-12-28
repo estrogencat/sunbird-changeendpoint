@@ -153,7 +153,6 @@ unsafe fn lengthen(perks: *mut u8, length: u32) {
    }
 }
 
-/// Picks the limit for the account on screen again.
 pub fn refresh() {
    if ORIGINAL.get().is_none() {
       return;

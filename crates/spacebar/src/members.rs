@@ -41,13 +41,11 @@ struct Open {
 #[derive(Default)]
 struct State {
    open:   Option<Open>,
-   /// Who was last known to be online.
    online: HashMap<String, bool>,
    due:    bool,
    asked:  Option<Instant>,
 }
 
-/// One connection's member list.
 pub struct Members {
    say:   Box<dyn Fn(Vec<u8>) + Send + Sync>,
    state: Mutex<State>,

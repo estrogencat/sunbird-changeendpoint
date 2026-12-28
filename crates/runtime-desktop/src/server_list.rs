@@ -129,7 +129,6 @@ pub struct View {
    retried:  u8,
 }
 
-/// Trades the state held here for `view`'s.
 pub fn swap(view: &mut View) {
    view.measured = MEASURED.swap(view.measured, Ordering::AcqRel);
    view.squeezed = SQUEEZED.swap(view.squeezed, Ordering::Relaxed);

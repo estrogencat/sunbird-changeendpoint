@@ -125,12 +125,10 @@ pub fn rows(guild: u64) -> Vec<Vec<String>> {
    labels
 }
 
-/// The id of the row at `at` among ours.
 pub fn row_id(at: usize) -> String {
    format!("{ROW_ID}{at}")
 }
 
-/// Which of our rows `id` is.
 pub fn row_at(id: &str) -> Option<u64> {
    id.strip_prefix(ROW_ID)?.parse().ok()
 }

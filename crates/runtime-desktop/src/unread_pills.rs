@@ -75,7 +75,6 @@ impl Default for View {
    }
 }
 
-/// Trades the entries held here for `view`'s.
 pub fn swap(view: &mut View) {
    for (held, section) in SECTION.iter().zip(&mut view.0) {
       *section = held.swap(*section, Ordering::AcqRel);

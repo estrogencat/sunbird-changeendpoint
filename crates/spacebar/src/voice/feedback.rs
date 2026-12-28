@@ -52,7 +52,6 @@ impl Feedback {
       self.room = room;
    }
 
-   /// Notes a packet of `len` bytes.
    pub fn record(&mut self, seq: u16, len: usize, at: Instant) {
       let seq = extend(self.max, seq);
       if self.next.is_some_and(|next| seq < next) || self.arrivals.len() >= MAX_PENDING {

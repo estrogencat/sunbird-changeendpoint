@@ -29,7 +29,6 @@ impl Place {
       (self.parent, self.kind == CATEGORY)
    }
 
-   /// Where Phoenix shows it within its group.
    fn rank(&self) -> (bool, i64, u64) {
       (VOICE.contains(&self.kind), self.position, self.id)
    }

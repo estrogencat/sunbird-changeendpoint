@@ -43,7 +43,6 @@ use crate::{
    },
 };
 
-/// What a websocket is for.
 #[derive(Clone)]
 enum Goal {
    /// The Spacebar server at this host.
@@ -52,7 +51,6 @@ enum Goal {
    Fluxer(String),
 }
 
-/// Who speaks for one.
 #[derive(Clone)]
 enum Voice {
    Spacebar(Call),

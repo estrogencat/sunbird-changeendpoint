@@ -91,7 +91,6 @@ const FOLDER_OPEN_TINT: f32 = 0.15;
 const BLURPLE: u32 = 0x58_65F2;
 /// The list's width before a move measures it.
 const RAIL_PX: f32 = 72.0;
-/// The divider before each account's servers.
 const DIVIDER_PX: f32 = 2.0;
 const PILL_WIDTH: f32 = 4.0;
 /// The pill's height for an unread server, and one under the pointer.
@@ -121,7 +120,6 @@ const FOLDER_SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 
                           1 2 17.5Z\"/></svg>";
 /// How wide a tooltip's text gets before it wraps.
 const TIP_WIDTH: f32 = 190.0;
-/// Discord's server badge in a tooltip.
 const TIP_BADGE_PX: f32 = 18.0;
 
 #[derive(PartialEq, Eq)]
@@ -232,7 +230,6 @@ static SHOWN: Mutex<Shown> = Mutex::new(Shown::NONE);
 static AROUND: Mutex<[Carrier; 3]> = Mutex::new([None; 3]);
 /// Since when the list has no servers, which a new one has none of at first.
 static EMPTY: Mutex<Option<Instant>> = Mutex::new(None);
-/// Whether the list drawn is in its first frame.
 static FIRST_FRAME: AtomicBool = AtomicBool::new(false);
 /// The server pressed last, which opens with a switch to its account.
 static PRESSED: Mutex<Option<(Spot, Instant)>> = Mutex::new(None);
@@ -326,7 +323,6 @@ impl Default for View {
    }
 }
 
-/// Trades the state held here for `view`'s.
 pub fn swap(view: &mut View) {
    fn trade<T>(held: &Mutex<T>, view: &mut T) {
       std::mem::swap(&mut *held.lock().unwrap_or_else(PoisonError::into_inner), view);
@@ -412,14 +408,12 @@ pub enum Target {
    Dm { user: u64, channel: u64 },
 }
 
-/// What a row of a menu does.
 #[derive(Clone, Copy)]
 pub enum Action {
    /// Opens the server with `user`, or where it is without a switch.
    Open { user: Option<u64>, guild: u64 },
    OpenDm { user: u64, channel: u64 },
    Copy(u64),
-   /// Marks an account's server read.
    Read { user: u64, guild: u64 },
    ReadDm { user: u64, channel: u64 },
    Folder(u64),
@@ -507,7 +501,6 @@ pub fn owner(guild: u64) -> Option<u64> {
       .copied()
 }
 
-/// The account the list drawn last is of.
 pub fn shown_account() -> u64 {
    SHOWN.lock().unwrap_or_else(PoisonError::into_inner).user
 }
@@ -821,7 +814,6 @@ pub unsafe fn match_folders(rail: *mut u8, cx: *mut c_void, fresh: bool) {
    drop((open, motion));
 }
 
-/// Whether any tile still moves, once they were drawn.
 pub fn moving() -> bool {
    let motion = MOTION.lock().unwrap_or_else(PoisonError::into_inner);
    let now = motion.frame.unwrap_or_else(Instant::now);
@@ -911,7 +903,6 @@ fn spacing() -> (f32, f32) {
    }
 }
 
-/// The gap between the list's tiles.
 pub fn gap() -> f32 {
    spacing().0
 }
@@ -945,7 +936,6 @@ pub fn placed(at: [Option<(f64, f64)>; 3]) {
    });
 }
 
-/// Notes how far the list is scrolled as it draws them.
 pub fn scrolled(to: Option<f64>) {
    for place in PLACE.lock().unwrap_or_else(PoisonError::into_inner).iter_mut() {
       match (to, place.as_mut()) {
@@ -1042,11 +1032,9 @@ struct Laid {
    height: f32,
    /// Where the tiles with a ping start.
    pinged: Vec<f32>,
-   /// Where each server and folder starts.
    starts: Vec<(Spot, f32)>,
 }
 
-/// What a part holds, top to bottom.
 enum Row<'known> {
    Divider,
    Entry(&'known Account, &'known Entry),
@@ -1301,7 +1289,6 @@ pub fn section(part: Part, window: *mut c_void) -> Option<RawDiv> {
    Some(column)
 }
 
-/// `stack` with `gap` between what it holds.
 fn spaced(stack: Option<RawDiv>, gap: f32) -> Option<RawDiv> {
    let mut stack = stack?;
    style_div(&mut stack, |s| s.lengths(&s.at.gap, zoomed(gap)));
@@ -1515,7 +1502,6 @@ fn own_tile(content: RawDiv, target: Target, px: f32, unread: bool) -> Option<Ra
    Some(tile)
 }
 
-/// What a tile shows.
 struct Face<'tip> {
    icon:     RawDiv,
    px:       f32,
@@ -1636,7 +1622,6 @@ struct Folding {
 }
 
 impl Folding {
-   /// How tall it stands as it is drawn.
    fn height(&self, servers: &[Server]) -> f32 {
       self.share.mul_add(servers_height(servers), FOLDER_PX)
    }
@@ -1744,7 +1729,6 @@ impl Folding {
       Some(header)
    }
 
-   /// As much of its servers as shows.
    fn servers(&self, user: u64, servers: &[Server], drawing: &mut Drawing) -> Option<RawDiv> {
       let full = servers_height(servers);
       let (gap, top) = spacing();
@@ -1778,7 +1762,6 @@ impl Folding {
    }
 }
 
-/// Has a div cut off what reaches out of it.
 fn clip(s: &gpui::Style) {
    s.set(s.at.overflow_x, gpui::OVERFLOW_HIDDEN);
    s.set(s.at.overflow_y, gpui::OVERFLOW_HIDDEN);
@@ -1908,7 +1891,6 @@ fn initials(name: &str) -> String {
    letters
 }
 
-/// Takes the accounts read since the last frame.
 fn take_read() {
    let read = READ.lock().unwrap_or_else(PoisonError::into_inner).take();
    if let Some((accounts, user)) = read {
@@ -2071,7 +2053,6 @@ fn move_account(user: u64, up: bool) {
    crate::server_list::remeasure();
 }
 
-/// What the list calls account `user`.
 fn account_name(user: u64) -> Option<String> {
    KNOWN
       .lock()
@@ -2164,7 +2145,6 @@ fn newest_first(mut servers: Vec<(u64, u64)>, order: &[u64]) -> Vec<u64> {
    servers.into_iter().map(|(id, _)| id).collect()
 }
 
-/// Where the pictures `user` sees come from.
 pub fn cdn_of(user: u64) -> String {
    servers::identity_of_user(user)
       .and_then(servers::media_server_of)
@@ -2409,7 +2389,6 @@ struct Access {
    base:  u64,
 }
 
-/// A channel's permission overwrite, for a role or a member.
 #[derive(serde::Deserialize)]
 struct Overwrite {
    id:    String,
@@ -2532,7 +2511,6 @@ const CHANNEL_UNREADS_MENTIONS: u32 = 1 << 9;
 const CHANNEL_UNREADS_ALL: u32 = 1 << 10;
 const OPTED_IN: u32 = 1 << 12;
 
-/// An account's notification settings for a server.
 #[derive(Default)]
 struct Notify {
    muted:    bool,
@@ -2541,7 +2519,6 @@ struct Notify {
    channels: BTreeMap<u64, ChannelNotify>,
 }
 
-/// A channel or category's override.
 #[derive(Default)]
 struct ChannelNotify {
    muted: bool,
@@ -2943,7 +2920,6 @@ pub fn act(action: Action) {
 /// A menu's rows, by label, in the groups its separators make.
 type Rows = Vec<Vec<(String, Action)>>;
 
-/// The menu of `target`.
 pub fn menu_of(target: Target) -> Rows {
    rows_of(&KNOWN.lock().unwrap_or_else(PoisonError::into_inner), target)
 }

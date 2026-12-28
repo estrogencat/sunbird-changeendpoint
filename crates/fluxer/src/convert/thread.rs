@@ -15,13 +15,11 @@ use crate::{
 const FORUM: u64 = 15;
 const GALLERY: u64 = 16;
 
-/// Whether channels of this `kind` are threads.
 #[must_use]
 pub const fn is_thread(kind: u64) -> bool {
    matches!(kind, 10..=12)
 }
 
-/// Whether channels of this `kind` hold posts instead of messages.
 #[must_use]
 pub const fn is_forum(kind: u64) -> bool {
    matches!(kind, FORUM | GALLERY)
@@ -59,7 +57,6 @@ const MEMBER: [(&str, Kind); 5] = [
    ("muted", Kind::Bool),
 ];
 
-/// The ids at `key`, when there is a list of them.
 fn ids(from: &Value, key: &str) -> Option<Vec<Value>> {
    from.get(key).filter(|list| list.is_array())?;
    Some(items(from, key).filter_map(id).map(|id| Value::from(id.to_string())).collect())
@@ -286,7 +283,6 @@ mod tests {
       assert_eq!((&out["thread_metadata"]["locked"], &out["thread_metadata"]["archived"]), (&json!(false), &json!(false)));
       assert_eq!((&out["member"]["id"], &out["member"]["user_id"]), (&json!("50"), &json!("1")));
       assert!(out.get("permission_overwrites").is_none());
-      // the same through the door for channels
       assert_eq!(channel(&post(), &state()).unwrap(), out);
       assert!(thread(&json!({ "id": "50", "type": 11 }), &state()).is_none());
       let bare = thread(&json!({ "id": "50", "type": 11, "parent_id": "11" }), &state()).unwrap();

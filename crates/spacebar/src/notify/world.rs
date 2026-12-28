@@ -310,19 +310,16 @@ pub struct World {
    quiet:    bool,
    guilds:   HashMap<u64, Guild>,
    channels: HashMap<u64, Channel>,
-   /// Names the account gave its friends.
    nicks:    HashMap<u64, String>,
    blocked:  HashSet<u64>,
    /// By server, 0 for direct messages.
    settings: HashMap<u64, Settings>,
    /// The newest message read in each channel.
    read:     HashMap<u64, u64>,
-   /// Channels with unread mentions.
    pinged:   HashSet<u64>,
 }
 
 impl World {
-   /// The account as its `READY` has it.
    pub fn ready(data: &str) -> Result<Self, serde_json::Error> {
       let ready = serde_json::from_str::<Ready>(data)?;
       let mut world = Self {
@@ -498,7 +495,6 @@ impl World {
       news
    }
 
-   /// The newest message in any channel.
    #[must_use]
    pub fn newest(&self) -> u64 {
       self.channels.values().map(|channel| channel.last).max().unwrap_or(0)
@@ -575,7 +571,6 @@ impl World {
       Some(if muted { level.max(MENTIONS) } else { level })
    }
 
-   /// Whether `message` mentions the account.
    fn mentioned(&self, message: &Message, guild: u64) -> bool {
       let settings = self.settings.get(&guild);
       let roles = self.guilds.get(&guild).map_or(&[][..], |guild| &guild.mine);
@@ -585,7 +580,6 @@ impl World {
             && message.mention_roles.iter().any(|role| roles.contains(&role.0)))
    }
 
-   /// The notification `message` is worth at `now`, if any.
    #[must_use]
    pub fn push(&self, message: &Message, now: &str) -> Option<Push> {
       let (author, id) = (message.author.id.0, message.channel_id.0);

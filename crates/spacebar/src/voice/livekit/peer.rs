@@ -27,13 +27,11 @@ pub struct Peer {
    ways:          HashMap<IpAddr, IpAddr>,
    /// What the server named before the first description came.
    early:         Vec<Candidate>,
-   /// Whether the server said yet what it is.
    described:     bool,
    pub due:       Option<Instant>,
    pub connected: bool,
 }
 
-/// What became of the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Turn {
    Connected,
@@ -116,14 +114,12 @@ impl Peer {
          .collect()
    }
 
-   /// Answers the server's offer.
    pub fn answer(&mut self, sdp: &str) -> Result<(String, Vec<String>), String> {
       let offer = SdpOffer::from_sdp_string(sdp).map_err(|err| err.to_string())?;
       let answer = self.rtc.sdp_api().accept_offer(offer).map_err(|err| err.to_string())?;
       Ok((answer.to_sdp_string(), self.reach_all(sdp)))
    }
 
-   /// Takes the server's answer to `pending`.
    pub fn accept(&mut self, pending: str0m::change::SdpPendingOffer, sdp: &str) -> Result<Vec<String>, String> {
       let answer = SdpAnswer::from_sdp_string(sdp).map_err(|err| err.to_string())?;
       self.rtc.sdp_api().accept_answer(pending, answer).map_err(|err| err.to_string())?;
@@ -161,7 +157,6 @@ impl Peer {
       let _ = self.rtc.handle_input(Input::Timeout(now));
    }
 
-   /// Sends what waits and hands on what came.
    pub fn drain(&mut self, mut take: impl FnMut(Event)) -> Option<Turn> {
       let mut turn = None;
       loop {

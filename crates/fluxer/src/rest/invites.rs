@@ -41,7 +41,6 @@ fn channel(held: &Value) -> Option<Value> {
    Some(out)
 }
 
-/// An invite as Phoenix knows it.
 fn invite(held: &Value) -> Value {
    let mut out = Map::new();
    let mut put = |key: &str, value: Value| out.insert(key.to_owned(), value);

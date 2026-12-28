@@ -101,7 +101,6 @@ pub fn refused(told: &Told) -> Answer {
    Answer::of(status, body)
 }
 
-/// The answer when Fluxer couldn't be reached.
 #[must_use]
 pub fn unreachable() -> Answer {
    Answer::of(503, serde_json::json!({ "code": 0, "message": "Couldn't reach Fluxer. Try again in a bit." }))

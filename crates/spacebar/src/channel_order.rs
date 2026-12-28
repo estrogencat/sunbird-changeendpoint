@@ -56,7 +56,6 @@ fn note(channel: &Value) {
    }
 }
 
-/// Remembers the channels of a server from `READY` or `GUILD_CREATE`.
 pub fn remember_guild(guild: &Value) {
    let Some(id) = guild
       .get("id")
@@ -73,7 +72,6 @@ pub fn remember_guild(guild: &Value) {
    with_guilds(|guilds| guilds.insert(id.to_owned(), channels));
 }
 
-/// Follows a gateway event that changes a server's channels.
 pub fn follow(event: &str, data: &Value) {
    match event {
       "GUILD_DELETE" => {

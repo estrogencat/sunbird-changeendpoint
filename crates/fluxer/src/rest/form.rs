@@ -40,7 +40,6 @@ fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
    hay.windows(needle.len()).position(|found| found == needle)
 }
 
-/// The `name` in a part's headers.
 fn part_name(head: &[u8]) -> Option<&str> {
    std::str::from_utf8(head)
       .ok()?

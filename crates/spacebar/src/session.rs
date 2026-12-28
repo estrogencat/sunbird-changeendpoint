@@ -14,7 +14,6 @@ pub struct Session {
    calls:   Calls,
 }
 
-/// What a frame from the server becomes.
 #[derive(Default)]
 pub struct Down {
    /// The frame to give Phoenix instead, which needs no other fix.

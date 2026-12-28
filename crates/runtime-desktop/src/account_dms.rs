@@ -57,7 +57,6 @@ pub struct Dm {
    /// Whose id that address has, the person's or the group's.
    pub pictured: u64,
    pub unread:   u32,
-   /// Its newest message.
    pub newest:   u64,
 }
 
@@ -84,7 +83,6 @@ pub struct View {
    tiles: Vec<Tile>,
 }
 
-/// Trades the tiles held here for `view`'s.
 pub fn swap(view: &mut View) {
    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
    std::mem::swap(&mut known.front, &mut view.front);
@@ -173,7 +171,6 @@ pub fn shares(now: Instant) -> Vec<f32> {
       .collect()
 }
 
-/// Whether any DM still comes or goes.
 pub fn moving(now: Instant) -> bool {
    KNOWN
       .lock()
@@ -195,7 +192,6 @@ pub fn picture_owner(id: u64) -> Option<u64> {
       .map(|dm| dm.user)
 }
 
-/// The newest message of an account's unread DM.
 pub fn newest(user: u64, channel: u64) -> Option<u64> {
    KNOWN
       .lock()
@@ -214,7 +210,6 @@ pub fn reread() {
    }
 }
 
-/// The thread that reads the DMs, started the first time.
 fn reader() -> Option<&'static Thread> {
    static READER: OnceLock<Option<Thread>> = OnceLock::new();
    READER
@@ -240,7 +235,6 @@ fn reader() -> Option<&'static Thread> {
       .as_ref()
 }
 
-/// Every account's unread DMs, newest first.
 fn read_all() -> Option<Vec<Dm>> {
    let (_, accounts) = account_servers::signed_in()?;
    let mut dms: Vec<Dm> = accounts

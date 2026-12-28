@@ -71,7 +71,6 @@ pub fn stay() -> Result<(), String> {
    service(if api() >= 26 { c"startForegroundService" } else { c"startService" })
 }
 
-/// Ends it.
 pub fn leave() -> Result<(), String> {
    framed(|env| {
       // SAFETY: `env` is this thread's in a local frame, and each call gets the
@@ -185,7 +184,6 @@ pub fn vault(bytes: &[u8], seal: bool) -> Result<Vec<u8>, String> {
    })
 }
 
-/// Whether the app is on screen.
 pub fn visible() -> bool {
    framed(|env| {
       // SAFETY: as in `leave`, and `importance` is an `int` field.
@@ -207,7 +205,6 @@ pub fn visible() -> bool {
    .unwrap_or(false)
 }
 
-/// Android's API level.
 fn api() -> u32 {
    crate::discord_update::property(c"ro.build.version.sdk")
       .and_then(|sdk| sdk.parse().ok())

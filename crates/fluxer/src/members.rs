@@ -94,7 +94,6 @@ impl Followed {
       }
    }
 
-   /// Shows the list of `channel` and lets go of the one before.
    fn show(&mut self, channel: Option<u64>, ask: &mut Map<String, Value>) {
       let mut lists = Map::new();
       if let Some(old) = self.shown.filter(|old| Some(*old) != channel) {
@@ -132,7 +131,6 @@ impl Followed {
 }
 
 impl Members {
-   /// Takes in the number of the next frame.
    pub fn heard(&mut self, seq: Option<u64>) {
       if let Some(seq) = seq {
          self.again = seq <= self.seq;
@@ -303,7 +301,6 @@ impl Members {
       }
    }
 
-   /// Forgets a server that the account left.
    pub fn forget(&mut self, guild: u64) {
       self.told.remove(&guild);
       self.guilds.remove(&guild);
@@ -318,7 +315,6 @@ impl Members {
       followed.active = true;
    }
 
-   /// Forgets everything, for a new session.
    pub fn reset(&mut self) {
       *self = Self::default();
    }

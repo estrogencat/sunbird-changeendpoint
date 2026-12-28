@@ -97,7 +97,6 @@ fn basic(ask: &Ask) -> Reply {
    })
 }
 
-/// The card with a server's name, pictures and numbers.
 fn card(ask: &Ask) -> Reply {
    known(ask, |held| {
       let shown = flat(&held.fields);

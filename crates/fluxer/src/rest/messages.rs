@@ -104,7 +104,6 @@ fn only_discords_stickers(ask: &Ask, body: &Value) -> bool {
    bare && stickers.peek().is_some() && !stickers.any(known)
 }
 
-/// `body` as a waving hand in words.
 fn waved(body: &Value) -> Value {
    let mut up = message::message_up(body);
    if let Value::Object(up) = &mut up {
@@ -167,7 +166,6 @@ fn typing(ask: &Ask) -> Reply {
    Ok(if told.is_object() { ok(told) } else { Answer::empty() })
 }
 
-/// Fluxer's path to an emoji below a message.
 fn reaction(ask: &Ask) -> String {
    format!("/channels/{}/messages/{}/reactions/{}", ask.part(0), ask.part(1), ask.part(2))
 }

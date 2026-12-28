@@ -26,7 +26,6 @@ fn with_icons<T>(f: impl FnOnce(&HashMap<u64, String>) -> T) -> Option<T> {
       .map(f)
 }
 
-/// Notes whether a channel the gateway described has a picture.
 pub fn note(channel: &Value) {
    if record(channel) {
       crate::elements::insert::changed();
@@ -57,7 +56,6 @@ fn record(channel: &Value) -> bool {
    old.as_deref() != icon
 }
 
-/// Whether any channel has a picture.
 pub fn any() -> bool {
    with_icons(|icons| !icons.is_empty()).unwrap_or(false)
 }

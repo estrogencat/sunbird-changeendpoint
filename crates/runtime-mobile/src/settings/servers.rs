@@ -144,7 +144,6 @@ fn save(change: impl FnOnce(&mut Config)) -> bool {
    }
 }
 
-/// The key of the server at `index` of the page.
 fn key(index: usize) -> Option<String> {
    servers::routes().servers().nth(index).map(|(key, _)| key.to_owned())
 }

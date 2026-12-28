@@ -167,7 +167,6 @@ pub fn upload(name: &str, length: usize, next: impl FnMut(usize) -> Option<Vec<u
    status
 }
 
-/// Whether `user` has Fluxer's paid perks.
 #[must_use]
 pub fn paid(user: u64) -> bool {
    phoenix_fluxer::convert::user::paid(&state::account(user).state().me).unwrap_or(false)
@@ -211,7 +210,6 @@ fn sessions() -> std::sync::MutexGuard<'static, BTreeMap<u64, (String, String)>>
    SESSIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Has `server` sign the links to `files` again.
 #[must_use]
 pub fn signed_again(server: &Server, files: &[String]) -> Option<Vec<u8>> {
    let asked = serde_json::json!({ "attachment_urls": files });
@@ -338,7 +336,6 @@ fn described(call: &Call) -> String {
 }
 
 impl Claim {
-   /// Asks Fluxer, which takes as long as it does.
    #[must_use]
    pub fn serve(self) -> Answer {
       let what = described(&self.call);
@@ -371,7 +368,7 @@ impl Claim {
       }
    }
 
-   /// The same as a plain response, for requests that aren't Phoenix's.
+   /// [`Self::serve`] as a plain response, for requests that aren't Phoenix's.
    #[must_use]
    pub fn respond(self) -> Response {
       let answer = self.serve();
@@ -397,12 +394,10 @@ pub fn link(user: u64, relay: &str, say: impl Fn(Vec<u8>) + Send + Sync + 'stati
 /// Until when Fluxer wants no more connections of an account.
 static RESTING: Mutex<BTreeMap<u64, Instant>> = Mutex::new(BTreeMap::new());
 
-/// Keeps `user` from connecting again for `wait`.
 pub fn rest_for(user: u64, wait: Duration) {
    RESTING.lock().unwrap_or_else(PoisonError::into_inner).insert(user, Instant::now() + wait);
 }
 
-/// How long `user` still has to wait before connecting.
 #[must_use]
 pub fn rests(user: u64) -> Duration {
    RESTING
@@ -433,7 +428,6 @@ pub fn with_token(payload: &[u8], token: &str) -> Option<Vec<u8>> {
    serde_json::to_vec(&value).ok()
 }
 
-/// `server` as Fluxer's crate knows one.
 #[must_use]
 pub fn instance(server: &Server) -> Instance {
    let site = server.origin.clone().unwrap_or_default();
@@ -461,7 +455,6 @@ fn server(instance: Instance) -> Server {
    }
 }
 
-/// What the Fluxer server at `origin` says about itself.
 fn listed(origin: &str) -> Option<Value> {
    let answer = (crate::host()?.fetch)(&Request {
       url:              discovery::address(origin),
@@ -477,13 +470,11 @@ fn listed(origin: &str) -> Option<Value> {
    (200..300).contains(&answer.status).then(|| serde_json::from_slice(&answer.body).ok())?
 }
 
-/// What it says its addresses are.
 #[must_use]
 pub fn discover(origin: &str) -> Option<Server> {
    discovery::read(&listed(origin)?).map(server)
 }
 
-/// Whether `host` has some Fluxer server's pictures and files.
 #[must_use]
 pub fn has_media(host: &str) -> bool {
    servers::routes().servers().any(|(_, server)| {
@@ -546,7 +537,6 @@ const KEPT: Duration = Duration::from_secs(120);
 /// How often Fluxer is asked whether the person is done.
 const EVERY: Duration = Duration::from_secs(2);
 
-/// A sign-in in the browser.
 struct Signing {
    server: String,
    code:   String,
@@ -645,7 +635,6 @@ impl Signing {
       }
    }
 
-   /// Whether another login can still use it.
    fn usable(&self, server: &str) -> bool {
       self.server == server
          && match *self.state.lock().unwrap_or_else(PoisonError::into_inner) {
@@ -697,7 +686,6 @@ fn begin(ask: &FluxerAsk) -> Result<Arc<Signing>, String> {
    Ok(signing)
 }
 
-/// Whose `token` this is, for one that was pasted.
 fn whose(server: &Server, token: &str) -> Result<(u64, String), String> {
    let wire = Wire {
       base:  server.api.clone(),

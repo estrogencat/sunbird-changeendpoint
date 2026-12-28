@@ -99,7 +99,6 @@ fn picked(from: &Value, keys: &[(&str, Kind)]) -> Map<String, Value> {
       .collect()
 }
 
-/// The ids in a list, dropping what isn't one.
 fn ids(list: &Value) -> Value {
    list.as_array().into_iter().flatten().filter(|item| id(item).is_some()).cloned().collect()
 }
@@ -264,7 +263,6 @@ fn snapshot(held: &Value, message: &Value, state: &State) -> Value {
    Value::Object(out)
 }
 
-/// The `call` of a call message.
 fn ongoing_or_past(call: &Value) -> Value {
    let mut out = Map::new();
    if let Some(joined) = call.get("participants").filter(|list| list.is_array()) {
@@ -276,7 +274,6 @@ fn ongoing_or_past(call: &Value) -> Value {
    Value::Object(out)
 }
 
-/// `MESSAGE_REACTION_ADD` and the other reaction dispatches.
 #[must_use]
 pub fn reaction(event: &Value, state: &State) -> Value {
    let mut out = picked(event, &[

@@ -57,13 +57,11 @@ impl Answer {
       }
    }
 
-   /// When something of ours went wrong.
    fn failed() -> Self {
       Self::of(500, &json!({ "code": 0, "message": "Something went wrong. Try again in a bit." }))
    }
 }
 
-/// A request to answer here.
 pub enum Own {
    Fluxer(Box<Claim>),
    Bot {
@@ -74,7 +72,6 @@ pub enum Own {
       server:  String,
       request: Request,
    },
-   /// One thing Discord knows.
    Lookup(String),
    /// Several apps by id, in one list.
    Apps(Vec<String>),
@@ -125,7 +122,6 @@ fn sign_up(url: &str, headers: &[(String, String)], body: &[u8]) -> Option<Own> 
    })
 }
 
-/// What Discord is asked for at `rest` of its API.
 fn lookup(rest: &str) -> Option<Own> {
    let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
    let is_id = |id: &str| !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit());
@@ -266,12 +262,10 @@ struct State {
    waker:  Option<Waker>,
 }
 
-/// An answer on its way.
 #[derive(Default)]
 pub struct Coming(Mutex<State>);
 
 impl Coming {
-   /// Answers `own` on a thread of its own.
    #[must_use]
    pub fn start(own: Own) -> Arc<Self> {
       let coming = Arc::new(Self::default());

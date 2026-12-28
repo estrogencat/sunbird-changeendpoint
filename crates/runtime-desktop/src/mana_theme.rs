@@ -1076,7 +1076,6 @@ pub fn sunbird_palette() -> SunbirdPalette {
    }
 }
 
-/// Whether Discord shows a gradient of its own.
 #[must_use]
 pub fn has_gradient() -> bool {
    GRADIENT_TINT.load(Ordering::Relaxed) != 0 && !SUNBIRD_THEMED.load(Ordering::Relaxed)

@@ -55,7 +55,6 @@ const _: () = assert!(INJECTED.len() == REPLACED.len());
 /// experiment table whose first entry is `{"2026-11-phoenix-app-access", 26}`.
 const EXPERIMENT: &str = "2026-11-phoenix-app-access";
 
-/// arm64's `nop`.
 pub const NOP: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
 
 pub struct Patched {

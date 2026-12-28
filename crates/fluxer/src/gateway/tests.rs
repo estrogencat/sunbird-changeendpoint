@@ -154,7 +154,6 @@ fn ready_comes_in_two() {
    assert_eq!(sent[0]["d"]["private_channels"].as_array().unwrap().len(), 1);
 }
 
-/// A thread as Fluxer's events hold it.
 fn thread(id: &str) -> Value {
    json!({
       "id": id, "type": 11, "guild_id": "10", "parent_id": "11", "owner_id": "2", "name": "a thread", "flags": 0,

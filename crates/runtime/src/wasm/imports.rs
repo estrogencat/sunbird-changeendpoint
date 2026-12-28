@@ -4206,7 +4206,6 @@ pub fn slots(plugin: &str) -> Vec<MountSlot> {
       .collect()
 }
 
-/// The plugin that placed button `id`.
 #[must_use]
 pub fn placed_by(id: u64) -> Option<String> {
    let owner = lock(&MOUNTS).get(&id)?.placed.as_ref()?.0.clone();

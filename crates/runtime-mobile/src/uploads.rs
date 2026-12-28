@@ -32,7 +32,6 @@ use crate::{
    },
 };
 
-/// How long an upload may take.
 const TIMEOUT: Duration = Duration::from_mins(10);
 
 /// An upload's call, and the releases of its file that wait for it.
@@ -49,7 +48,6 @@ impl Drop for Kept {
    }
 }
 
-/// The picked files of kept uploads.
 static FILES: Mutex<Vec<(String, Weak<Kept>)>> = Mutex::new(Vec::new());
 
 fn files<T>(run: impl FnOnce(&mut Vec<(String, Weak<Kept>)>) -> T) -> T {
@@ -122,7 +120,6 @@ fn names(value: &Value, file: &str) -> bool {
    }
 }
 
-/// Sends the file of `call` to `to`.
 fn again(call: &HostCall, to: &str) -> Result<(), String> {
    let host = host::table().ok_or("the host's names aren't read yet")?;
    let (url, key) = (host.key(Field::Url), host.key(Field::Key));

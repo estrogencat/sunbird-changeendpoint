@@ -48,7 +48,6 @@ const SESSIONS: usize = 16;
 
 const NO_SESSION: &[u8] = b"{\"op\":9,\"d\":false}";
 
-/// What becomes of a close.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Closed {
    /// Frames for Phoenix ahead of it.
@@ -80,10 +79,8 @@ enum Start {
 #[derive(Default)]
 struct Inner {
    start:    Start,
-   /// Whether Fluxer took it.
    ready:    bool,
    session:  Session,
-   /// The status that was last sent.
    presence: Value,
    /// The last change to the favourite GIFs that Phoenix heard of here.
    gifs:     u64,
@@ -109,7 +106,6 @@ pub struct Link {
    relay:  String,
 }
 
-/// The open connections.
 static LIVE: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
 /// What each session asked for, as Fluxer remembers it when one is resumed.
@@ -139,7 +135,6 @@ impl Shared {
       self.flush();
    }
 
-   /// Sends what waits, once there is a way to.
    fn flush(&self) {
       if let Some(say) = self.say.get() {
          let _turn = lock(&self.turn);
@@ -232,7 +227,6 @@ impl Inner {
       self.answers.clear();
    }
 
-   /// Remembers what this session asks for.
    fn remember(&self, session: &str) {
       let mut known = lock(&KNOWN);
       known.retain(|(held, _)| held != session);
@@ -541,13 +535,12 @@ impl Link {
       sent.events.iter().map(|(name, data)| framed(name, frame.s, data)).chain(self.favorites()).collect()
    }
 
-   /// What Phoenix gets when Fluxer closes with `code`.
    #[must_use]
    pub fn closed(&self, code: u16) -> Closed {
       self.closed_over(code, "")
    }
 
-   /// The same with Fluxer's `reason`, which tells limits apart.
+   /// [`Self::closed`] with Fluxer's `reason`, which tells limits apart.
    #[must_use]
    pub fn closed_over(&self, code: u16, reason: &str) -> Closed {
       let inner = lock(&self.shared.inner);

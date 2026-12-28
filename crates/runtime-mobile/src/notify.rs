@@ -205,7 +205,6 @@ fn wake_to(task: Task) {
    }
 }
 
-/// Starts deciding.
 pub fn start() {
    let (sender, receiver) = mpsc::channel();
    if WAKER.set(sender).is_err() {
@@ -251,7 +250,6 @@ pub fn opens(socket: i32, user: u64, token: &str) {
    }
 }
 
-/// Phoenix's gateway `socket` ended.
 pub fn left(socket: i32) {
    let known = with(|state| {
       let (user, _) = state.phoenix.remove(&socket)?;
@@ -327,7 +325,6 @@ fn show(push: Push, only_away: bool) {
    let _ = shower.send((push, only_away));
 }
 
-/// One watched account.
 struct Watch {
    user:    u64,
    stopped: AtomicBool,
@@ -602,7 +599,6 @@ fn remember() {
    }
 }
 
-/// Keeps `token` for `user`, or forgets it.
 fn learn(user: u64, token: Option<String>) {
    let changed = with(|state| {
       match token {

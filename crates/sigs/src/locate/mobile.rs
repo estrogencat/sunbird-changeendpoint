@@ -55,9 +55,7 @@ pub fn dave_downgrade_allow_arm32(image: &Image<'_>) -> Found<usize> {
    Ok(one("DAVE version check", &image.scan(CHECK))? + 2)
 }
 
-/// The most accounts Phoenix keeps signed in.
 const MOST_SIGNED_IN: u64 = 5;
-/// The page that adds an account.
 const ACCOUNTS_PAGE: &str = "settings/accounts.rs";
 /// How many instructions the split spans until it has cut the list.
 const SPLIT_HEAD: usize = 24;

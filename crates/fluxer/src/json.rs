@@ -8,7 +8,6 @@ pub fn id(value: &Value) -> Option<u64> {
    value.as_str().map_or_else(|| value.as_u64(), |text| text.parse().ok())
 }
 
-/// The id at `key` of `value`.
 #[must_use]
 pub fn id_at(value: &Value, key: &str) -> Option<u64> {
    id(value.get(key)?)
@@ -19,12 +18,10 @@ pub fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
    value.get(key)?.as_str()
 }
 
-/// The items of the list at `key`, none when there is no list.
 pub fn items<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
    value.get(key).and_then(Value::as_array).into_iter().flatten()
 }
 
-/// The items of the list at `key`, each through `change`.
 #[must_use]
 pub fn mapped(value: &Value, key: &str, change: impl FnMut(&Value) -> Value) -> Value {
    Value::Array(items(value, key).map(change).collect())
@@ -50,7 +47,6 @@ pub fn given(value: &Value, keys: &[&str]) -> Map<String, Value> {
       .collect()
 }
 
-/// A decoded part of a query.
 #[must_use]
 pub fn unescape(text: &str) -> String {
    let bytes = text.as_bytes();
@@ -72,7 +68,6 @@ pub fn unescape(text: &str) -> String {
    String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `text` for a query or a part of a path.
 #[must_use]
 pub fn escape(text: &str) -> String {
    use std::fmt::Write as _;

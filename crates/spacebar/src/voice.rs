@@ -92,7 +92,6 @@ const HAS_PANEL: bool = cfg!(not(any(target_os = "android", target_os = "ios")))
 /// without end.
 const MAX_SPEAKERS: usize = 256;
 
-/// The websockets of one voice connection.
 pub trait Sockets: Send + Sync {
    fn to_phoenix(&self, text: Vec<u8>);
    fn close_phoenix(&self, code: u16, reason: &str);
@@ -259,7 +258,6 @@ pub fn voice_url(host: &str) -> String {
    format!("{scheme}://{host}/?v=9")
 }
 
-/// Sets our video stream up for Phoenix's packets.
 fn ready_for_video(stream: &mut StreamTx) {
    stream.set_rtx_cache(MOST_LATE, RESEND_FOR, Some(MOST_RESENT));
    // Phoenix spreads its packets out already. Doing it again holds them up for
@@ -267,7 +265,6 @@ fn ready_for_video(stream: &mut StreamTx) {
    stream.set_unpaced(true);
 }
 
-/// Gives a socket more space, as far as the system allows.
 fn widen(socket: &UdpSocket) {
    let socket = socket2::SockRef::from(socket);
    let _ = socket.set_recv_buffer_size(SOCKET_SPACE);
@@ -497,7 +494,6 @@ struct Webrtc {
    keeps_tracks: bool,
 }
 
-/// Someone else in the call.
 struct Person {
    audio: u32,
    /// Earlier connections of theirs the server hasn't noticed are gone.
@@ -507,7 +503,6 @@ struct Person {
 /// The server's packet that is being taken in.
 #[derive(Clone, Copy, Default)]
 struct AtHand {
-   /// Whether it was sent again.
    resent:  bool,
    /// Whether something came out of it.
    arrived: bool,

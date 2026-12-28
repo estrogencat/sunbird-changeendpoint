@@ -45,7 +45,6 @@ fn put_back(emoji: &mut Value, id: String, message: &str) {
    mended.insert((message.to_owned(), id));
 }
 
-/// Mends the reactions of `message`, and says whether there were any to mend.
 pub fn mend(message: &mut Value) -> bool {
    let Some(on) = message.get("id").and_then(Value::as_str).map(str::to_owned) else {
       return false;
@@ -68,7 +67,6 @@ pub fn mend(message: &mut Value) -> bool {
    changed
 }
 
-/// The same for a reaction that comes or goes.
 pub fn mend_event(event: &mut Value) -> bool {
    let Some(on) = event.get("message_id").and_then(Value::as_str).map(str::to_owned) else {
       return false;

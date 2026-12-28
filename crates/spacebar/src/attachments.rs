@@ -41,7 +41,6 @@ pub enum Fix {
 }
 
 impl Fix {
-   /// The fix a request needs, if it goes to a Spacebar server.
    #[must_use]
    pub fn of(method: &str, url: &str, body: &[u8]) -> Option<Self> {
       #[derive(Deserialize)]
@@ -82,7 +81,6 @@ impl Fix {
       .then_some(Self::Messages)
    }
 
-   /// Whether it is for refusals.
    #[must_use]
    pub const fn on_refusal(&self) -> bool {
       matches!(self, Self::SignUp)
@@ -124,7 +122,6 @@ fn reshaped(body: &[u8], change: fn(&mut Value)) -> Option<Vec<u8>> {
    serde_json::to_vec(&value).ok()
 }
 
-/// The id of a request for one server, `/guilds/<id>`.
 fn guild_id(path: &str) -> Option<&str> {
    path
       .rsplit_once("/guilds/")
@@ -236,7 +233,6 @@ pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> 
    invites(gifs.as_deref().unwrap_or(body)).or(gifs)
 }
 
-/// A message body with invite links as they were typed.
 fn invites(body: &[u8]) -> Option<Vec<u8>> {
    let mut value = serde_json::from_slice::<Value>(body).ok()?;
    let typed = crate::invites::typed(value.get("content")?.as_str()?)?;

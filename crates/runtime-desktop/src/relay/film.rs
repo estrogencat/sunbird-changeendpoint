@@ -44,7 +44,6 @@ fn lock<T>(held: &Mutex<T>) -> MutexGuard<'_, T> {
    held.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The host of `url`, with its port.
 fn host_in(url: &str) -> &str {
    url.split_once("://").map_or("", |(_, rest)| host_of(rest))
 }
@@ -122,7 +121,6 @@ struct State {
    /// How much of its start is in the file.
    got:     u64,
    loading: bool,
-   /// When a part was last wanted.
    wanted:  Instant,
 }
 
@@ -197,7 +195,6 @@ pub fn get(url: &str, headers: &Headers) -> io::Result<Arc<Film>> {
    Ok(film)
 }
 
-/// Forgets the oldest videos when there are too many.
 fn make_room(films: &mut Vec<Arc<Film>>) {
    let size = |film: &Arc<Film>| lock(&film.state).got;
    let mut room = films.iter().map(size).sum::<u64>();
@@ -251,7 +248,6 @@ impl Film {
       lock(&self.state).all()
    }
 
-   /// Has it load on, when it isn't.
    fn load(self: &Arc<Self>, state: &mut State) {
       state.wanted = Instant::now();
       if state.loading || state.all() {
@@ -529,7 +525,6 @@ fn pass_on(stream: &mut TcpStream, url: &str, headers: &Headers, range: Option<&
    }
 }
 
-/// What comes ahead of the body of `answer`.
 fn opening(stream: &mut TcpStream, answer: &Response, asked: bool) -> io::Result<()> {
    // one that didn't ask for a part gets all of it as if it was
    let status = if answer.status == 206 && !asked { 200 } else { answer.status };
@@ -542,8 +537,6 @@ fn opening(stream: &mut TcpStream, answer: &Response, asked: bool) -> io::Result
    stream.write_all((says + "Connection: close\r\n\r\n").as_bytes())
 }
 
-/// Answers a request for the video at `target`, [`as_path`]'s, or the `range`
-/// of it.
 pub fn serve(stream: &mut TcpStream, target: &str, sent: Headers, range: Option<&str>, head: bool) -> io::Result<()> {
    let Some(url) = address(target) else {
       return answer(stream, 403, "text/plain", b"");

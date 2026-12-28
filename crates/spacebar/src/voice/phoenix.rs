@@ -15,7 +15,6 @@ use aes_gcm::{
 use super::feedback::{Feedback, extend};
 
 pub const MODE: &str = "aead_aes256_gcm_rtpsize";
-/// The payload type Phoenix plays Opus from.
 pub const PHOENIX_OPUS: u8 = 120;
 const RTCP_HEADER: usize = 8;
 const PSFB: u8 = 206;
@@ -38,18 +37,14 @@ const TAG_LEN: usize = 16;
 const NONCE_TAIL: usize = 4;
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// What a packet from Phoenix holds.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Taken {
    /// It was only for this end.
    Nothing,
-   /// Media of this payload type.
    Media(u8, Opened),
-   /// The SSRCs Phoenix wants keyframes of.
    Keyframes(Vec<u32>),
 }
 
-/// How much Phoenix sent on one SSRC.
 struct Sent {
    ssrc:    u32,
    highest: u64,
@@ -90,7 +85,6 @@ impl Phoenix {
       }
    }
 
-   /// Where Phoenix sends its media.
    pub fn socket() -> io::Result<UdpSocket> {
       let udp = UdpSocket::bind(("127.0.0.1", 0))?;
       udp.set_read_timeout(Some(READ_TIMEOUT))?;
@@ -144,7 +138,6 @@ impl Phoenix {
       if opened.payload.is_empty() { Taken::Nothing } else { Taken::Media(kind, opened) }
    }
 
-   /// Sends Phoenix someone's media.
    pub fn play(&mut self, header: &[u8; 12], payload: &[u8]) {
       self.send(header, payload);
    }
@@ -212,7 +205,6 @@ impl Phoenix {
       self.send(&audio_header(ssrc), &[0xF8, 0xFF, 0xFE]);
    }
 
-   /// Asks Phoenix for a keyframe of its own video.
    pub fn ask_for_keyframe(&mut self, sender: u32, media: u32) {
       if self.is_there() {
          self.fir_seq = self.fir_seq.wrapping_add(1);
@@ -220,7 +212,6 @@ impl Phoenix {
       }
    }
 
-   /// When [`Self::tick`] is due.
    pub fn due(&self) -> Option<Instant> {
       self.echoes.iter().map(|(at, ..)| *at).chain(self.feedback.due()).min()
    }

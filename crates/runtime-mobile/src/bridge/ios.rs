@@ -81,7 +81,6 @@ const HOLD: Duration = Duration::from_secs(8);
 static RELEASED: AtomicBool = AtomicBool::new(false);
 static STARTING: Mutex<()> = Mutex::new(());
 static STARTED: Condvar = Condvar::new();
-/// The header of `PhoenixFatClient` and how far dyld slid it.
 static LOADED: OnceLock<(usize, isize)> = OnceLock::new();
 static DISPATCH: OnceLock<Dispatch> = OnceLock::new();
 static HOST_CALL: OnceLock<HostCall> = OnceLock::new();

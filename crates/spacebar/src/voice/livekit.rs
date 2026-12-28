@@ -145,7 +145,6 @@ pub struct Leg {
    end: Arc<End>,
 }
 
-/// What a connection of Phoenix's needs.
 pub enum Way {
    /// A websocket to this address.
    Call(String),
@@ -226,12 +225,10 @@ impl Leg {
       let _ = self.end.work.send(Work::Said(frame.to_vec()));
    }
 
-   /// Phoenix closed its side.
    pub fn phoenix_left(&self, reason: &str) {
       self.end.close(1000, reason);
    }
 
-   /// `LiveKit` closed its side.
    pub fn server_left(&self, reason: &str) {
       self.end.close(AGAIN, reason);
    }
@@ -252,7 +249,6 @@ fn listen(
    spawn(name, move || read_udp(&socket, &closed, |packet, from| work.send(wrap(packet, from)).is_ok()))
 }
 
-/// What one of Phoenix's connections is for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Role {
    Call,
@@ -263,7 +259,6 @@ enum Role {
 }
 
 impl Role {
-   /// What we send over it.
    const fn sources(&self) -> Option<(Source, Source)> {
       match self {
          Self::Call => Some((Source::Microphone, Source::Camera)),
@@ -290,7 +285,6 @@ struct Told {
    size:  (u64, u64),
 }
 
-/// One of Phoenix's connections.
 struct Line {
    end:     Arc<End>,
    role:    Role,
@@ -303,7 +297,6 @@ struct Line {
    /// When Phoenix can hear of others, once it has its key.
    settled: Option<Instant>,
    open:    bool,
-   /// The payload type Phoenix has for each codec.
    codecs:  HashMap<String, u8>,
    told:    HashMap<u64, Told>,
 }
@@ -362,7 +355,6 @@ impl Line {
    }
 }
 
-/// Something we send.
 struct Ours {
    cid:    String,
    source: Source,
@@ -370,13 +362,11 @@ struct Ours {
    sid:    Option<String>,
    mid:    Option<Mid>,
    seq:    u64,
-   /// Whether it is off for now.
    off:    bool,
    /// Whether it is over for good.
    ending: bool,
 }
 
-/// Where the packets of one SSRC go.
 struct Route {
    number: u32,
    /// The SSRC Phoenix knows it by.
@@ -387,13 +377,11 @@ struct Route {
 /// Tells voices from silence.
 #[derive(Clone, Debug, Default)]
 struct Ear {
-   /// Since when nobody speaks.
    quiet: Option<Instant>,
    /// How many packets came since that was certain.
    ended: u8,
 }
 
-/// What Phoenix gets for a packet of someone's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Heard {
    AsIs,
@@ -454,7 +442,6 @@ struct Room {
    channel:   Option<ChannelId>,
    ours:      Vec<Ours>,
    people:    HashMap<String, Person>,
-   /// The tracks asked for.
    wanted:    BTreeSet<String>,
    /// Which track each SSRC brings.
    arriving:  HashMap<u32, String>,
@@ -741,7 +728,6 @@ impl Room {
       });
    }
 
-   /// Offers what we send, with what is new.
    fn negotiate(&mut self) {
       if self.pending.is_some() {
          self.again = true;
@@ -817,7 +803,6 @@ impl Room {
       self.route();
    }
 
-   /// Works out where each track goes, and tells Phoenix what is new.
    fn route(&mut self) {
       let mut before = std::mem::take(&mut self.routes);
       // always in the same order, for someone who is here twice
@@ -865,7 +850,6 @@ impl Room {
       }
    }
 
-   /// Someone's media for Phoenix.
    fn play(&mut self, packet: &RtpPacket) {
       let Some(route) = self.routes.get_mut(&*packet.header.ssrc) else {
          return;
@@ -928,7 +912,6 @@ impl Room {
       }
    }
 
-   /// Sends a packet of what we are the `source` of.
    fn send(&mut self, source: Source, pt: u8, opened: Opened) {
       let Some(ours) = self.ours.iter_mut().find(|ours| ours.source == source) else {
          // a screen may have sound or not
@@ -960,7 +943,6 @@ impl Room {
       self.drain(Side::Up);
    }
 
-   /// Phoenix's camera or its screen went on or off.
    fn video_changed(&mut self, number: u32, d: &Value) {
       let Some(line) = self.line(number) else {
          return;
@@ -1018,7 +1000,6 @@ impl Room {
       }
    }
 
-   /// Someone can't show our video without one.
    fn keyframe_wanted(&mut self, mid: Mid) {
       let source = self.ours.iter().find(|ours| ours.mid == Some(mid)).map(|ours| ours.source);
       let number = self

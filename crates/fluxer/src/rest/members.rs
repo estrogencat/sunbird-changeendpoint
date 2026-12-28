@@ -235,7 +235,6 @@ fn search_bans(ask: &Ask) -> Reply {
    Ok(ok(all.as_array().into_iter().flatten().filter(fits).cloned().collect()))
 }
 
-/// How a ban is made: whose messages go, and why.
 fn ban_up(body: &Value) -> Value {
    let mut up = json!({});
    if let Some(seconds) = id_at(body, "delete_message_seconds") {

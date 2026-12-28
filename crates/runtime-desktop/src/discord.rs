@@ -1127,7 +1127,6 @@ mod deferred {
       spoilers::Covering,
    };
 
-   /// What a held request waits for.
    pub enum Waiting {
       /// Plugin hooks' promises, then the hooks' action on top of what
       /// `phoenix.messages.onSend` sent.
@@ -1136,7 +1135,6 @@ mod deferred {
       Link(String, RequestAction),
       /// An answer Sunbird gives itself.
       Own(Arc<Coming>),
-      /// A message whose spoilers are being covered.
       Spoilers(Arc<Covering>),
    }
 

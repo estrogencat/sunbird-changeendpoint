@@ -24,7 +24,6 @@ pub(super) enum Kind {
 pub(super) const U8: u64 = 0xFF;
 pub(super) const U32: u64 = 0xFFFF_FFFF;
 
-/// `value` as `kind` wants it, `None` when it doesn't fit.
 pub(super) fn fitted(value: &Value, kind: Kind) -> Option<Value> {
    match kind {
       Kind::MaybeId | Kind::MaybeText | Kind::MaybeBool | Kind::MaybeUint(_) if value.is_null() => {
@@ -204,7 +203,6 @@ const CHANGES: [(&str, Kind); 9] = [
    ("accent_color", Kind::MaybeUint(0xFF_FFFF)),
 ];
 
-/// A change to the own profile or account, for `PATCH /users/@me`.
 #[must_use]
 pub fn me_up(change: &Value) -> Value {
    let mut out = fit(change, &CHANGES);
