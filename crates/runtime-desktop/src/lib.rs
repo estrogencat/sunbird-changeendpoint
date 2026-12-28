@@ -878,6 +878,9 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub use relay::draw_still;
+
 /// Opens the access gate for testing Discord without the plugin runtime.
 pub fn open_gate_only(home: &Path) -> Result<(), Error> {
    phoenix_runtime::set_platform(&Desktop);

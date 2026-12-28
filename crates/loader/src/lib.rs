@@ -88,6 +88,8 @@ pub unsafe extern "system" fn DllMain(
 #[cfg(unix)]
 extern "C" fn init() {
    #[cfg(target_os = "linux")]
+   phoenix_runtime_desktop::draw_still();
+   #[cfg(target_os = "linux")]
    if linux::claim() {
       desktop();
    }

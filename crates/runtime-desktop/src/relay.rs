@@ -9,6 +9,8 @@ pub mod film;
 mod media;
 mod shrink;
 mod still;
+#[cfg(target_os = "linux")]
+pub use still::draw as draw_still;
 #[cfg(windows)]
 mod upstream;
 #[cfg(target_os = "linux")]

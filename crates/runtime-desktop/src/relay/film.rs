@@ -247,6 +247,10 @@ impl Film {
       &self.path
    }
 
+   pub fn is_whole(&self) -> bool {
+      lock(&self.state).all()
+   }
+
    /// Has it load on, when it isn't.
    fn load(self: &Arc<Self>, state: &mut State) {
       state.wanted = Instant::now();

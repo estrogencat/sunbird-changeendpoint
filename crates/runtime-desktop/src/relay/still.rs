@@ -23,6 +23,8 @@ const PICTURE: u64 = 2 << 20;
 /// A video that has to be there whole for its picture is only loaded up to
 /// here.
 const MOST: u64 = 64 << 20;
+/// One this small is loaded whole when its start gave no picture.
+const SMALL: u64 = 16 << 20;
 /// Discord's options for a picture, which the video's address goes without.
 const OPTIONS: [&str; 5] = ["format", "quality", "width", "height", "animated"];
 /// Stands in for a picture that can't be had.
@@ -43,8 +45,6 @@ pub fn route(url: &str) -> Option<String> {
 
 /// Answers Phoenix with the picture of the video at `target`.
 pub fn serve(stream: &mut TcpStream, target: &str, sent: Vec<(String, String)>) -> io::Result<()> {
-   /// One at a time, as each takes a decoder.
-   static BUSY: Mutex<()> = Mutex::new(());
    let Some(url) = film::address(target).map(|url| plain(&url)) else {
       return answer(stream, 403, "text/plain", b"");
    };
@@ -54,15 +54,10 @@ pub fn serve(stream: &mut TcpStream, target: &str, sent: Vec<(String, String)>) 
    if !film.wait(|status, got, total| status == 200 && (got >= FIRST || total == Some(got))) {
       return answer(stream, 503, "text/plain", b"");
    }
-   let picture = if is_there(&film) {
-      let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
-      match first_picture(film.path()) {
-         Ok(picture) => picture,
-         // Phoenix keeps what it gets, but asks again after an error
-         Err(Late) => return answer(stream, 503, "text/plain", b""),
-      }
-   } else {
-      None
+   let picture = match picture_of(&film) {
+      Ok(picture) => picture,
+      // Phoenix keeps what it gets, but asks again after an error
+      Err(Late) => return answer(stream, 503, "text/plain", b""),
    };
    let picture = picture.unwrap_or_else(|| RgbaImage::from_pixel(320, 180, BLANK));
    let png = wanted.png(&picture).unwrap_or_default();
@@ -84,16 +79,40 @@ fn plain(url: &str) -> String {
    if kept.is_empty() { file.to_owned() } else { format!("{file}?{}", kept.join("&")) }
 }
 
+/// The first picture of `film`, out of its start when that is enough.
+fn picture_of(film: &Arc<Film>) -> Result<Option<RgbaImage>, Late> {
+   /// One at a time, as each takes a decoder.
+   static BUSY: Mutex<()> = Mutex::new(());
+   if !is_there(film) {
+      return Ok(None);
+   }
+   let make = || {
+      let _busy = BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+      first_picture(film.path())
+   };
+   let whole = film.is_whole();
+   let picture = make();
+   if !whole && !matches!(picture, Ok(Some(_))) && all_of(film, SMALL) {
+      return make();
+   }
+   picture
+}
+
 /// Waits for as much of `film` as its first picture takes.
 fn is_there(film: &Arc<Film>) -> bool {
    let start = film.start(usize::try_from(FIRST).unwrap_or(usize::MAX));
    if let Some(end) = described_by(&start) {
       return film.wait(|_, got, total| got >= end + PICTURE || total == Some(got));
    }
+   all_of(film, MOST)
+}
+
+/// Waits for all of `film`, unless that is more than `most`.
+fn all_of(film: &Arc<Film>, most: u64) -> bool {
    let mut fits = false;
-   film.wait(|_, got, total| total == Some(got) || total.unwrap_or(got) > MOST);
+   film.wait(|_, got, total| total == Some(got) || total.unwrap_or(got) > most);
    film.wait(|_, got, total| {
-      fits = total == Some(got) && got <= MOST;
+      fits = total == Some(got) && got <= most;
       true
    });
    fits
@@ -124,28 +143,43 @@ fn described_by(start: &[u8]) -> Option<u64> {
 #[cfg(windows)]
 use media_foundation::first_picture;
 #[cfg(target_os = "linux")]
+pub use gstreamer::draw;
+#[cfg(target_os = "linux")]
 use gstreamer::first_picture;
 
-/// Through the `GStreamer` that Discord plays videos with.
+/// Through the `GStreamer` that Discord plays videos with, but in a process of
+/// its own. It can end up in ffmpeg, which Discord never lets decode a video
+/// and which a video that isn't all there yet can crash.
 #[cfg(target_os = "linux")]
 mod gstreamer {
    use std::{
-      ffi::{CString, c_char, c_int, c_uint, c_void},
+      env,
+      ffi::{CString, OsStr, c_char, c_int, c_uint, c_void},
       fs,
+      os::unix::ffi::OsStrExt,
       path::Path,
+      process::{Command, Stdio},
       ptr,
-      sync::OnceLock,
    };
 
    use image::RgbaImage;
 
    use super::Late;
-   use crate::fetch::curl::sym;
+   use crate::{fetch::curl::sym, managed};
+
+   /// Holds the steps for that process.
+   const STEPS: &str = "SUNBIRD_STILL";
+   /// How it ends when it took too long, can't start or crashed.
+   const LATE: c_int = 3;
+   const UNABLE: c_int = 4;
+   const CRASHED: c_int = 5;
 
    const PLAYING: c_int = 4;
    const NULL: c_int = 1;
    const ENDED_OR_FAILED: c_uint = 0b11;
    const PATIENCE_NS: u64 = 15_000_000_000;
+   /// When it is ended if it hangs, in seconds.
+   const END: c_uint = 25;
 
    struct Gst {
       launch:    unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut c_void,
@@ -157,33 +191,28 @@ mod gstreamer {
       drop:      unsafe extern "C" fn(*mut c_void),
    }
 
-   fn gst() -> Option<&'static Gst> {
-      static GST: OnceLock<Option<Gst>> = OnceLock::new();
-      GST
-         .get_or_init(|| {
-            // SAFETY: a NUL-terminated name, and each symbol is read with its
-            // type from GStreamer's headers. The library stays loaded.
-            unsafe {
-               let lib = libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW);
-               if lib.is_null() {
-                  return None;
-               }
-               let init: unsafe extern "C" fn(*mut c_int, *mut c_void, *mut c_void) -> c_int =
-                  sym(lib, c"gst_init_check")?;
-               if init(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) == 0 {
-                  return None;
-               }
-               Some(Gst {
-                  launch:    sym(lib, c"gst_parse_launch")?,
-                  set_state: sym(lib, c"gst_element_set_state")?,
-                  get_bus:   sym(lib, c"gst_element_get_bus")?,
-                  pop:       sym(lib, c"gst_bus_timed_pop_filtered")?,
-                  unref:     sym(lib, c"gst_object_unref")?,
-                  drop:      sym(lib, c"gst_mini_object_unref")?,
-               })
-            }
+   fn gst() -> Option<Gst> {
+      // SAFETY: a NUL-terminated name, and each symbol is read with its
+      // type from GStreamer's headers. The library stays loaded.
+      unsafe {
+         let lib = libc::dlopen(c"libgstreamer-1.0.so.0".as_ptr(), libc::RTLD_NOW);
+         if lib.is_null() {
+            return None;
+         }
+         let init: unsafe extern "C" fn(*mut c_int, *mut c_void, *mut c_void) -> c_int =
+            sym(lib, c"gst_init_check")?;
+         if init(ptr::null_mut(), ptr::null_mut(), ptr::null_mut()) == 0 {
+            return None;
+         }
+         Some(Gst {
+            launch:    sym(lib, c"gst_parse_launch")?,
+            set_state: sym(lib, c"gst_element_set_state")?,
+            get_bus:   sym(lib, c"gst_element_get_bus")?,
+            pop:       sym(lib, c"gst_bus_timed_pop_filtered")?,
+            unref:     sym(lib, c"gst_object_unref")?,
+            drop:      sym(lib, c"gst_mini_object_unref")?,
          })
-         .as_ref()
+      }
    }
 
    pub fn first_picture(video: &Path) -> Result<Option<RgbaImage>, Late> {
@@ -203,7 +232,6 @@ mod gstreamer {
    /// Has the first picture of `video` written to `out`, and says whether that
    /// came to an end in time. `None` when it can't even start.
    fn write_first(video: &Path, out: &Path) -> Option<bool> {
-      let gst = gst()?;
       let quoted = |path: &Path| Some(path.to_str()?.replace('\\', "\\\\").replace('"', "\\\""));
       let steps = format!(
          "filesrc location=\"{}\" ! decodebin ! videoconvert ! videoscale \
@@ -212,7 +240,65 @@ mod gstreamer {
          quoted(video)?,
          quoted(out)?
       );
-      let steps = CString::new(steps).ok()?;
+      let ended = managed::loaded_path().and_then(|library| {
+         // a shell that has nothing to do loads this library, see `draw`
+         Command::new("/bin/sh")
+            .args(["-c", ":"])
+            .env("LD_PRELOAD", library)
+            .env(STEPS, steps)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|err| err.to_string())
+      });
+      match ended.map(|ended| ended.code()) {
+         Ok(Some(LATE) | None) => Some(false),
+         Ok(Some(UNABLE)) => None,
+         Ok(Some(CRASHED)) => {
+            log::warn!("videos: the decoder crashed on one, it gets no preview");
+            None
+         },
+         Ok(Some(_)) => Some(true),
+         Err(err) => {
+            log::warn!("videos: no previews: {err}");
+            None
+         },
+      }
+   }
+
+   /// In a process that [`write_first`] started, does its part and ends it.
+   pub fn draw() {
+      extern "C" fn crashed(_: c_int) {
+         // SAFETY: ends the process, which a signal handler may.
+         unsafe { libc::_exit(CRASHED) };
+      }
+      let Some(steps) = env::var_os(STEPS) else {
+         return;
+      };
+      // SAFETY: the loader's constructor runs ahead of any other thread.
+      unsafe {
+         // not for the helper that GStreamer looks through its plugins with
+         env::remove_var(STEPS);
+         env::remove_var("LD_PRELOAD");
+         for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT] {
+            libc::signal(signal, crashed as *const () as libc::sighandler_t);
+         }
+         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+         libc::alarm(END);
+      }
+      let code = match follow(&steps) {
+         Some(true) => 0,
+         Some(false) => LATE,
+         None => UNABLE,
+      };
+      // SAFETY: the shell has nothing to do.
+      unsafe { libc::_exit(code) };
+   }
+
+   fn follow(steps: &OsStr) -> Option<bool> {
+      let gst = gst()?;
+      let steps = CString::new(steps.as_bytes()).ok()?;
       let mut answered = false;
       // SAFETY: the pipeline and its bus are ours until they are given back
       // below, and a message is given back once.
