@@ -963,6 +963,54 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
    Ok(UploadLimit { func: outer, field })
 }
 
+/// How much one message holds in all its files together, `fn(client) -> u64`.
+///
+/// 500 MiB, or 1 GiB with an experiment on. What picks the limit for a single
+/// file has the same two, but beside the 10 MiB everyone gets. Linux builds
+/// have it inline ([`upload_totals`]).
+#[cfg(desktop_locators)]
+pub fn upload_total(ix: &Index<'_>) -> Found<usize> {
+   let holds = |func: &crate::index::Func<'_>, bytes: u32| {
+      ix.image
+         .read(func.start, func.end - func.start)
+         .is_some_and(|body| body.windows(4).any(|word| word == bytes.to_le_bytes()))
+   };
+   ix.source("client/src/ops/premium.rs")
+      .filter(|func| holds(func, 500 << 20) && holds(func, 1 << 30) && !holds(func, 10 << 20))
+      .one("upload total")
+      .map(|func| func.start)
+}
+
+/// A place that picks [`upload_total`]'s answer by the experiment in `al`,
+/// and the register it goes to.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct UploadTotal {
+   pub at:  usize,
+   pub len: usize,
+   pub reg: u8,
+}
+
+/// Every one of those in a Linux build: `test al, al; mov eax, 1 GiB; mov
+/// <reg>, 500 MiB; cmovne <reg>, rax`.
+pub fn upload_totals(image: &Image<'_>) -> Found<Vec<UploadTotal>> {
+   const LOW: Pattern = Pattern::new("84 C0 B8 00 00 00 40 ?? 00 00 40 1F 48 0F 45 ??");
+   const HIGH: Pattern = Pattern::new("84 C0 B8 00 00 00 40 41 ?? 00 00 40 1F 4C 0F 45 ??");
+   let mut found = Vec::new();
+   for (pattern, len, first) in [(LOW, 16, 0), (HIGH, 17, 8)] {
+      for at in image.scan(pattern) {
+         let code = image.read(at, len).ok_or("upload total is unmapped")?;
+         let (mov, moved) = (code[len - 9], code[len - 1]);
+         if mov & 0xF8 == 0xB8 && moved == 0xC0 | (mov & 7) << 3 {
+            found.push(UploadTotal { at, len, reg: first + (mov & 7) });
+         }
+      }
+   }
+   if found.is_empty() {
+      return Err("upload total not found".to_owned());
+   }
+   Ok(found)
+}
+
 #[cfg(desktop_locators)]
 fn upload_limit_inlined(ix: &Index<'_>, sites: &[(usize, usize)]) -> Found<UploadLimit> {
    let mut funcs = sites.iter().map(|&(func, _)| func).collect::<Vec<_>>();

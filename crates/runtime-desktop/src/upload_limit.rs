@@ -1,5 +1,6 @@
 //! Holds the account on screen to its own server's limits, for the size of
-//! a file and the length of a message. Phoenix picks both by Nitro tier.
+//! a file and the length of a message. Phoenix picks both by Nitro tier, and
+//! caps the files of one message at 500 MiB together.
 
 use std::{
    collections::HashMap,
@@ -23,8 +24,17 @@ use crate::{
 };
 
 type PerksFn = unsafe extern "C" fn(out: *mut u8, state: *mut c_void) -> *mut u8;
+#[cfg(windows)]
+type TotalFn = unsafe extern "C" fn(client: *mut c_void) -> u64;
 
 static ORIGINAL: OnceLock<PerksFn> = OnceLock::new();
+#[cfg(windows)]
+static TOTAL: OnceLock<TotalFn> = OnceLock::new();
+#[cfg(all(x86_desktop, target_os = "linux"))]
+static TOTALS: OnceLock<&[AtomicU64; 2]> = OnceLock::new();
+/// How many files Phoenix takes for one message. A server only says how large
+/// one can be, so all of them may be that large.
+const FILES: u64 = 10;
 static FUNC: AtomicUsize = AtomicUsize::new(0);
 static FIELD: AtomicUsize = AtomicUsize::new(0);
 /// The limit for the account on screen in bytes, 0 for Phoenix's own.
@@ -78,6 +88,80 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    let _ = ORIGINAL.set(unsafe { std::mem::transmute::<usize, PerksFn>(trampoline) });
    FUNC.store(found.func, Ordering::Release);
    log::info!("upload limit: hooked @ {:#x}", found.func);
+   if let Err(err) = install_total(image, ix) {
+      log::warn!("upload limit: {err}, keeping Phoenix's for all files of a message");
+   }
+}
+
+#[cfg(windows)]
+fn install_total(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), String> {
+   let func = located::get("sunbird::upload_total", || sunbird::upload_total(ix))?;
+   // SAFETY: runs from `prepare` before Discord's threads, and `total` takes
+   // the function's one argument and returns a `u64` like it.
+   let trampoline = unsafe { image.hook_entry(func, total as *const () as usize) }
+      .map_err(|err| format!("hook failed: {err}"))?;
+   // SAFETY: the trampoline replays the prologue and jumps back into the
+   // function.
+   let _ = TOTAL.set(unsafe { std::mem::transmute::<usize, TotalFn>(trampoline) });
+   log::info!("upload limit: hooked the total @ {func:#x}");
+   Ok(())
+}
+
+#[cfg(windows)]
+unsafe extern "C" fn total(client: *mut c_void) -> u64 {
+   match LIMIT.load(Ordering::Acquire) {
+      // SAFETY: forwards the argument to the original.
+      0 => unsafe { TOTAL.wait()(client) },
+      limit => limit.saturating_mul(FILES),
+   }
+}
+
+/// Lets every place that picks the total read it from [`TOTALS`] instead.
+#[cfg(all(x86_desktop, target_os = "linux"))]
+fn install_total(image: &Image<'static>, _: &LazyIndex<'_>) -> Result<(), String> {
+   let places = located::get("sunbird::upload_totals", || sunbird::upload_totals(image))?;
+   // SAFETY: a new page, in the low 2 GiB so that a 32-bit address reaches it.
+   let page = unsafe {
+      libc::mmap(
+         std::ptr::null_mut(),
+         size_of::<[AtomicU64; 2]>(),
+         libc::PROT_READ | libc::PROT_WRITE,
+         libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_32BIT,
+         -1,
+         0,
+      )
+   };
+   let address = u32::try_from(page as usize).map_err(|_| "no memory in reach")?;
+   // SAFETY: the page is zeroed, large enough and never unmapped.
+   TOTALS.get_or_init(|| unsafe { &*page.cast() });
+   share_total(0);
+   for place in &places {
+      // movzx eax, al; mov <reg>, [rax * 8 + address]; nop..
+      let mut code = [0x90; 17];
+      code[..3].copy_from_slice(&[0x0F, 0xB6, 0xC0]);
+      code[3..7].copy_from_slice(&[0x48 | place.reg >> 3 << 2, 0x8B, 0x04 | (place.reg & 7) << 3, 0xC5]);
+      code[7..11].copy_from_slice(&address.to_le_bytes());
+      // SAFETY: runs from `prepare` before Discord's threads, and the new code
+      // leaves the same register set as the one it replaces.
+      unsafe { image.write_code(place.at, &code[..place.len]) }.map_err(|err| err.to_string())?;
+   }
+   log::info!("upload limit: {} places read the total from {address:#x}", places.len());
+   Ok(())
+}
+
+/// Phoenix's own total without and with its experiment, or the server's.
+#[cfg(all(x86_desktop, target_os = "linux"))]
+fn share_total(limit: u64) {
+   if let Some(totals) = TOTALS.get() {
+      for (total, own) in totals.iter().zip([500 << 20, 1 << 30]) {
+         total.store(if limit == 0 { own } else { limit.saturating_mul(FILES) }, Ordering::Release);
+      }
+   }
+}
+
+#[cfg(not(any(windows, all(x86_desktop, target_os = "linux"))))]
+fn install_total(_: &Image<'static>, _: &LazyIndex<'_>) -> Result<(), String> {
+   Err("no total known for this platform".to_owned())
 }
 
 /// Unlocks color themes on Fluxer in the perks that this or [`crate::stream`]
@@ -170,6 +254,8 @@ pub fn refresh() {
       _ => None,
    };
    LIMIT.store(limits.map_or(0, |limits| limits.file), Ordering::Release);
+   #[cfg(all(x86_desktop, target_os = "linux"))]
+   share_total(LIMIT.load(Ordering::Acquire));
    LENGTH.store(limits.map_or(0, |limits| limits.length), Ordering::Release);
 }
 

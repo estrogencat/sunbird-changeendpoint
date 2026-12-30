@@ -711,6 +711,15 @@ fn check(
                   .map(|limit| format!("{} (field +{:#x})", at(limit.func), limit.field)),
             );
             if matches!(ix.isa, Isa::X86_64 { .. }) && !macho {
+               if abi == x86::Abi::Win64 {
+                  checks.report("upload total", || sunbird::upload_total(ix).map(at));
+               } else {
+                  checks.report("upload total", || {
+                     sunbird::upload_totals(image).map(|found| format!("in {} places", found.len()))
+                  });
+               }
+            }
+            if matches!(ix.isa, Isa::X86_64 { .. }) && !macho {
                checks.report("channel row model", || {
                   sunbird::channel_row_model(ix)
                      .map(|row| format!("{} (channel +{:#x})", at(row.build), row.channel))
