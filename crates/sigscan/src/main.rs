@@ -668,6 +668,9 @@ fn check(
                checks.report("login QR code", || sunbird::login_qr(image, ix).map(at));
             }
             checks.report("video opener", || sunbird::video_open(ix).map(at));
+            if matches!(ix.isa, Isa::X86_64 { .. }) && !macho {
+               checks.report("picture host check", || sunbird::picture_host(ix).map(at));
+            }
             checks.report("login field check", || sunbird::login_filled(image).map(at));
             checks.report("DAVE downgrade allow", || sunbird::dave_downgrade_allow(image).map(at));
             checks.report(

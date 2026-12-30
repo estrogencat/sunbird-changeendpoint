@@ -690,6 +690,24 @@ pub fn video_open(ix: &Index<'_>) -> Found<usize> {
    one("video opener", &openers)
 }
 
+/// Whether a picture's host is one the menus offer Copy Image and Save Image
+/// for: Discord's own, a few GIF sites' or this computer.
+///
+/// `fn(host: &str, type: Option<&str>, original_type: Option<&str>) -> bool`.
+#[cfg(desktop_locators)]
+pub fn picture_host(ix: &Index<'_>) -> Found<usize> {
+   let naming = |host: &[u8]| ix.funcs(ix.text(host).into_iter().flat_map(|at| ix.loads_of(at..at + 1)).map(|(site, _)| site));
+   naming(b"discordapp.net")
+      .and(&naming(b"media.discordapp.net"))
+      .filter(|func| {
+         ix.image.read(func.start, func.end - func.start).is_some_and(|body| {
+            [b"localhos", b"127.0.0."].iter().all(|host| body.windows(host.len()).any(|word| word == *host))
+         })
+      })
+      .one("picture host check")
+      .map(|func| func.start)
+}
+
 /// The check every login form runs before it sends anything.
 ///
 /// `fn(login: &str, password: &str) -> u8`: 0 when the login is empty, 1 when

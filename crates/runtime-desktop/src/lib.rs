@@ -98,6 +98,8 @@ mod holds;
 mod icon_packs;
 mod icons;
 mod idle_timeout;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod image_menu;
 mod js;
 #[cfg(all(windows, x86_desktop))]
 mod jump_gate;
@@ -633,6 +635,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("audio", || audio::install(&image));
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    feature("videos", || video_source::install(&image, &ix));
+   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   feature("image_menu", || image_menu::install(&image, &ix));
    match config::read(home) {
       Some(config) if config.patch_build_expiry => {
          feature("build_expiry", || remove_build_expiry(&image, &ix));
