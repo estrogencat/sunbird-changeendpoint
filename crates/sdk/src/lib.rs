@@ -85,6 +85,7 @@ names! {
       TypingStart = "TYPING_START",
       VoiceStateUpdate = "VOICE_STATE_UPDATE",
       VoiceStateUpdateBatch = "VOICE_STATE_UPDATE_BATCH",
+      VoiceServerUpdate = "VOICE_SERVER_UPDATE",
       StreamCreate = "STREAM_CREATE",
       StreamDelete = "STREAM_DELETE",
       PassiveUpdateV2 = "PASSIVE_UPDATE_V2",
@@ -162,6 +163,10 @@ names! {
       /// Discord's own Delete on a message deletes it without asking, as it does on Desktop
       /// with Shift held. Requires the `discord_write` grant.
       NoDeleteConfirm = "no-delete-confirm",
+      /// A new reply starts with its ping off, and the switch over the message box turns it on
+      /// for that reply. On Desktop, Shift on Discord's own Reply starts it with the ping on.
+      /// Requires the `discord_write` grant.
+      RepliesWithoutPing = "replies-without-ping",
       /// Stops F1 from opening Discord's help page.
       NoF1 = "no-f1",
       /// A clicked mention of someone Discord has not loaded fetches their
@@ -359,6 +364,10 @@ names! {
       Roles = "roles",
       CloseDm = "close-dm",
       LeaveGroup = "leave-group",
+      /// A message's Reply.
+      Reply = "reply",
+      /// A message's Forward.
+      Forward = "forward",
       /// A message's Copy Text.
       CopyText = "copy-text",
       /// A message's Copy Message Link.
@@ -527,6 +536,13 @@ impl<'a> UserSettings<'a> {
    #[must_use]
    pub fn locale(&self) -> Option<&'a str> {
       let value = message(self.0, 12).and_then(|localization| message(localization, 1))?;
+      str::from_utf8(message(value, 1)?).ok()
+   }
+
+   /// `status.status`: `online`, `idle`, `dnd` or `invisible`.
+   #[must_use]
+   pub fn status(&self) -> Option<&'a str> {
+      let value = message(self.0, 11).and_then(|status| message(status, 1))?;
       str::from_utf8(message(value, 1)?).ok()
    }
 

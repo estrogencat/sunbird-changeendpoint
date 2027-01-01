@@ -3,7 +3,9 @@ name = "phoenix-inject"
 description = "Starts Desktop Phoenix with phoenix.dll loaded"
 edition.workspace = true
 license.workspace = true
-version.workspace = true
+# Its own, so a release that leaves the launcher alone ships the same bytes and keeps
+# the trust antivirus gave that file. Bump it when the launcher changes.
+version = "0.8.9"
 
 [target.'cfg(windows)'.dependencies]
 brotli-decompressor = "6"

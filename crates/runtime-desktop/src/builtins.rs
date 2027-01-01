@@ -1431,7 +1431,7 @@ unsafe extern "C" fn matcher(
    }
 }
 
-/// Windows 2.0.101989 added visibility arguments only to the matcher.
+/// 2.0.101989 added visibility arguments only to the matcher.
 unsafe extern "C" fn wide_matcher(
    out: *mut u8,
    state: Word,
@@ -1844,7 +1844,7 @@ fn run(
       answer(Done::Ran(None));
       attach(name, &files, arguments)?
    };
-   let text = sent(name, js::run_now(name, Input::Picked(arguments), channel));
+   let text = sent(name, js::run_any(name, Input::Picked(arguments), channel));
    (!answer(Done::Ran(text.clone()))).then_some(text).flatten()
 }
 

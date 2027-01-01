@@ -237,6 +237,16 @@ impl From<commands::Branch> for Subcommand {
    }
 }
 
+impl From<arguments::Attachment> for commands::File {
+   fn from(file: arguments::Attachment) -> Self {
+      Self {
+         filename:     file.filename,
+         content_type: file.content_type,
+         bytes:        file.bytes,
+      }
+   }
+}
+
 impl From<arguments::Argument> for commands::OptionArgument {
    fn from(argument: arguments::Argument) -> Self {
       Self {
@@ -250,13 +260,7 @@ impl From<arguments::Argument> for commands::OptionArgument {
             arguments::Value::Channel(id) => commands::OptionValue::Channel(id),
             arguments::Value::Role(id) => commands::OptionValue::Role(id),
             arguments::Value::Mentionable(id) => commands::OptionValue::Mentionable(id),
-            arguments::Value::Attachment(file) => {
-               commands::OptionValue::Attachment(commands::File {
-                  filename:     file.filename,
-                  content_type: file.content_type,
-                  bytes:        file.bytes,
-               })
-            },
+            arguments::Value::Attachment(file) => commands::OptionValue::Attachment(file.into()),
          },
       }
    }

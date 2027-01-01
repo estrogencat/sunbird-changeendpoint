@@ -30,6 +30,7 @@ fn needs_message() -> bool {
       return true;
    }
    crate::context_menu::active(phoenix_runtime::MenuTarget::MessageToolbar) != 0
+      || crate::context_menu::active(phoenix_runtime::MenuTarget::EditBox) != 0
       || crate::double_click::active()
       || crate::accessories::active()
       || crate::members::HEADERS.active()

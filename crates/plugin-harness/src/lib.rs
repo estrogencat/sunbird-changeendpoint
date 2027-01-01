@@ -65,7 +65,10 @@ pub use phoenix_runtime::{
    DmSectionOrder,
    DmSectionSpec,
 };
-pub use recorder::Host;
+pub use recorder::{
+   Host,
+   Placement,
+};
 pub use session::{
    Error,
    Paths,
@@ -104,12 +107,31 @@ macro_rules! scenario {
       $crate::scenario!($name, storage = $storage, settings = &[], |$app| $body);
    };
    ($name:ident, storage = $storage:expr, settings = $settings:expr, | $app:ident | $body:block) => {
+      $crate::scenario!(
+         $name,
+         storage = $storage,
+         settings = $settings,
+         scripts = &[],
+         |$app| $body
+      );
+   };
+   ($name:ident, scripts = $scripts:expr, | $app:ident | $body:block) => {
+      $crate::scenario!($name, storage = None, settings = &[], scripts = $scripts, |$app| $body);
+   };
+   (
+      $name:ident,
+      storage = $storage:expr,
+      settings = $settings:expr,
+      scripts = $scripts:expr,
+      | $app:ident | $body:block
+   ) => {
       #[test]
       fn $name() {
          $crate::run_with_settings(
             concat!(module_path!(), "::", stringify!($name)),
             $storage,
             $settings,
+            $scripts,
             |$app: &$crate::App| $body,
          );
       }

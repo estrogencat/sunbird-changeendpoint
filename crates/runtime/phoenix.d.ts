@@ -1084,6 +1084,58 @@ declare namespace Phoenix {
     cancelRestart(): void;
   }
 
+  /// The service `service` of the plugin with the id `plugin`, in a version that fits `version`,
+  /// like `^1.2`.
+  interface IpcTarget {
+    plugin: string;
+    service: string;
+    version: string;
+  }
+
+  interface IpcService {
+    name: string;
+    /// A semantic version, like `1.2.0`.
+    version: string;
+    /// Who may find, call and subscribe to it: every plugin, or those with these ids. Plugins
+    /// declare their own ids, so this is no protection from one that lies about its id.
+    access: "public" | string[];
+    /// Return the answer or a promise for it. What one throws rejects the call with its message.
+    /// `caller` is the calling plugin's id.
+    methods?: Record<string, (payload: any, caller: string) => unknown>;
+    events?: string[];
+  }
+
+  interface IpcServiceInfo {
+    plugin: string;
+    name: string;
+    version: string;
+    methods: string[];
+    events: string[];
+  }
+
+  interface IpcRegistration {
+    /// Reaches the plugins subscribed to `event`. One with too many waiting misses it.
+    publish(event: string, payload?: unknown): void;
+    /// Takes the service back.
+    remove(): void;
+  }
+
+  /// Services plugins offer each other. Payloads and answers pass as JSON, at most 256 KiB.
+  interface Ipc {
+    register(service: IpcService): IpcRegistration;
+    /// The services this plugin may use.
+    services(): IpcServiceInfo[];
+    /// Runs when a service this plugin may use came or went. Changes close together are told once.
+    onServicesChange(handler: () => void): void;
+    /// Works before the provider starts and across its restarts.
+    subscribe(target: IpcTarget, event: string, handler: (payload: any) => void): Remover;
+    /// Waits 5 seconds, or `timeoutMs` up to a minute. Rejects with what the method threw, or an
+    /// error whose message is `not-found`, `version-mismatch`, `limit-reached`, `unavailable` when
+    /// the provider stopped, `cancelled` also when another account came to the front, or `timeout`.
+    call<T = unknown>(target: IpcTarget, method: string, payload?: unknown, timeoutMs?: number):
+      Promise<T> & { cancel(): void };
+  }
+
   interface Api {
     /// Holds every hook point with `gateway`, and none without.
     readonly gateway: Gateway;
@@ -1094,9 +1146,8 @@ declare namespace Phoenix {
     /// while a gateway hook runs, and throws elsewhere. Returns whether the handler accepted it.
     dispatch<P>(sig: Sig<P>, payload: Partial<P>): boolean;
     /// Like `dispatch`, for use outside a gateway hook. The payload reaches the client's handler
-    /// once for each signed-in account. Desktop hands it to the open gateways right away; on
-    /// mobile, before a gateway is open, or where Desktop can't inject frames, it runs just before
-    /// the next gateway event the client handles.
+    /// once for each signed-in account, right away. Before a gateway is open, or where Sunbird
+    /// can't inject frames, it runs just before the next gateway event the client handles.
     enqueue<P>(sig: Sig<P>, payload: Partial<P>): void;
     /// Present with `messages`.
     readonly messages: Messages;
@@ -1113,6 +1164,8 @@ declare namespace Phoenix {
     readonly storage: Storage;
     /// Small values in the system's own secret store.
     readonly secrets: Secrets;
+    /// Present with `ipc`, which needs the plugin's `id`.
+    readonly ipc?: Ipc;
     readonly settings: Settings;
     /// Read-only SQL over Phoenix's own cache (`files/store/<account>/cache.sqlite`), at most
     /// 10000 rows. Arguments bind to `?` as text. Present with `gateway`.
@@ -1141,6 +1194,9 @@ declare namespace Phoenix {
     readonly bridge: Bridge;
     /// New files on the user's disk. Present with `files`.
     readonly files?: Files;
+    /// Asks before opening the phone's document picker. Only with `file-picker`.
+    /// Returns null on cancel. Rejects on desktop or for files over 16 MiB or of unknown size.
+    pickFile?(): Promise<CommandFile | null>;
     /// The plugin's own native library. Present with `native` once the user accepted it.
     readonly native?: Native;
     /// `.theme.css` and `.theme.json` themes, on Desktop Phoenix and on phones.
@@ -1241,6 +1297,9 @@ declare namespace Phoenix {
   /// as the `// @` lines that open the bundle, which the runtime and the site read without running
   /// the plugin. A plugin installed from elsewhere can carry those lines by hand.
   interface Manifest {
+    /// What other plugins call this one by over `ipc`, like `example.quests` (`// @id
+    /// example.quests`). Two plugins with one id can't run at once.
+    id?: string;
     description: string;
     version: string;
     author: string;
@@ -1273,16 +1332,19 @@ declare namespace Phoenix {
   /// - `discord` any `phoenix.discord` request or interceptor, made as the user.
   /// - `discord-read` and `discord-write` the GET half and the changing half of `discord`.
   /// - `http` `fetch` to any host, and images and links Discord draws from any host.
+  /// - `links` `ui.openUrl` with any website, or another app's link like `spotify://track/1`.
   /// - `files` `phoenix.files`, which writes new files where the user says.
+  /// - `file-picker` `phoenix.pickFile`, which reads a document the user chooses on a phone.
   /// - `messages` `phoenix.messages`, which reads and rewrites message and composer text.
   /// - `gateway-send` `gateway.onSend`, which changes or drops the frames the client sends.
   /// - `global-shortcuts` `ui.addGlobalShortcut` and `ui.recordShortcut`, keys pressed in any app.
-  /// - `hooks` `bridge` and the raw view tree, plus everything above except `files` and
-  ///   `global-shortcuts`.
+  /// - `ipc` `phoenix.ipc`, which offers services to other plugins and uses theirs.
+  /// - `hooks` `bridge` and the raw view tree, plus everything above except `files`, `file-picker`,
+  ///   `global-shortcuts`, `links` and `ipc`.
   /// - `native` `phoenix.native`, which loads the plugin's own native library. Not implied by
   ///   `hooks`: the user accepts it in a warning dialog first, and until then `native` is missing.
-  type Permission = "gateway" | "discord" | "discord-read" | "discord-write" | "http" | "files" | "messages"
-    | "gateway-send" | "global-shortcuts" | "hooks" | "native";
+  type Permission = "gateway" | "discord" | "discord-read" | "discord-write" | "http" | "links" | "files"
+    | "messages" | "file-picker" | "gateway-send" | "global-shortcuts" | "ipc" | "hooks" | "native";
 
   type Platform = "android" | "ios" | "windows" | "linux" | "macos";
   type PluginPlatform = "mobile" | "desktop" | Platform
@@ -1312,7 +1374,9 @@ declare namespace Phoenix {
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
     /// `docs/phoenix-356207.md`). Keys in `args` may be numeric `hh.jb` field IDs as strings
-    /// (e.g. `"421"`) or known Phoenix prop names.
+    /// (e.g. `"421"`) or known Phoenix prop names. Before the host connects, returns false.
+    /// Once connected, plugin calls throw if host names are unavailable. They return false for
+    /// MediaPicker or when its ID is unknown. Use `phoenix.pickFile()` to request a document.
     invoke(
       moduleId: number,
       methodId: number,
@@ -1408,8 +1472,10 @@ declare namespace Phoenix {
     /// Intercepts incoming Discord API responses matching `filter` (evaluated in Rust so
     /// non-matching replies never enter JS). May return `{ body }` or `{ status, body }` to
     /// change the status too (desktop only: mobile keeps the reply's status), synchronously or as
-    /// a Promise; runs off Phoenix's UI thread with a 4s fallback to the original reply. Like
-    /// `onRequest`, never sees replies that carry login tokens.
+    /// a Promise. On streaming desktop builds the status stays unchanged if the reply cannot
+    /// be held safely or the hook has not answered within 2s of sending the request. Body
+    /// hooks still have 4s after the body arrives. Like `onRequest`, runs off Phoenix's UI
+    /// thread and never sees replies that carry login tokens.
     onResponse(
       filter: RequestFilter,
       handler: (res: InterceptedResponse) => ResponseHookResult | Promise<ResponseHookResult>
@@ -1448,8 +1514,8 @@ declare namespace Phoenix {
     [key: string]: unknown;
   }
 
-  /// Messages shown only on this device. Nothing reaches Discord, and they land just before the
-  /// next gateway event Phoenix handles.
+  /// Messages shown only on this device. Nothing reaches Discord. They show right away, or before
+  /// the next gateway event, as `gateway.enqueue` says.
   interface Messages {
     /// Returns the new message's id.
     addLocal(channelId: string, content: string, options?: LocalOptions): string;
@@ -1502,6 +1568,8 @@ declare namespace Phoenix {
       | "roles"
       | "close-dm"
       | "leave-group"
+      | "reply"
+      | "forward"
       | "copy-text"
       | "copy-link"
       | "delete";
@@ -1529,6 +1597,16 @@ declare namespace Phoenix {
     readonly id: number;
     /// Phoenix `ViewKind` when Remote Debug Shell is enabled, else `null`.
     readonly kind: string | null;
+    /// The URI an `image` node was last given in Discord's UI batches, like a
+    /// `picked://` media handle, or `null`. Custom badge icon markers
+    /// (`/badge-icons/phx_u_...`) are reported as their decoded target URI.
+    /// Values written by `phoenix.ui.update`, `patchProps` or `holdProps` are
+    /// not reflected.
+    readonly uri: string | null;
+    /// The text a `text` node was last given in Discord's UI batches, or `null`.
+    /// Values written by `phoenix.ui.update`, `patchProps` or `holdProps` are not
+    /// reflected.
+    readonly text: string | null;
     readonly accessibilityId: string | null;
     readonly parent: number | null;
     readonly children: number[];
@@ -1820,12 +1898,24 @@ declare namespace Phoenix {
         high: number;
         /// `low` never passes `high`, so the pair stays in order.
         onSlide(low: number, high: number): void;
-      }));
+      })
+    /// A list with `lines` beside it, each side scrolling on its own. `onPress` picks an item by
+    /// updating the page with it `selected` and its own lines. `width` is the list's (205 pixels
+    /// by default), `height` the most either side takes (340 by default), and `dot` an 0xRRGGBB
+    /// color drawn ahead of its line, as a role's is.
+    | {
+        type: "panes";
+        width?: number;
+        height?: number;
+        items: { label: string; selected?: boolean; onPress(): void }[];
+        lines: { text: string; style?: "heading" | "body" | "label" | "muted"; dot?: number }[];
+      });
 
   interface PageHandle {
     close(): void;
-    /// Redraws a page opened with `view`.
-    update?(view: MountNode): void;
+    /// Redraws the page in place: on mobile one opened with `view`, on desktop one opened with
+    /// `sections`. Desktop returns false once the page is closed.
+    update?(page: MountNode | { title: string; sections: PageSection[] }): boolean | void;
   }
 
   /// Unmounts when called.
@@ -1937,8 +2027,9 @@ declare namespace Phoenix {
   /// turned off.
   interface Ui {
     /// In the chat header, left of search. On Desktop Phoenix, in the channel toolbar after the
-    /// member list button (where Discord shows one), with `label` as its tooltip and `icon` mapped
-    /// to Mana's icon of that name (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
+    /// member list button (where Discord shows one) or, on Windows x64, after a DM's last button,
+    /// with `label` as its tooltip and `icon` mapped to Mana's icon of that name
+    /// (`res://ic_mana_panel_open` is `PanelOpen`); `tint` is ignored.
     addHeaderButton(options: ButtonOptions): ButtonRemover;
     /// In the message box, left of the emoji button. On Desktop Phoenix too when `icon` is SVG
     /// source, drawn in the bar's icon color, or in `tint` while it is set; a `res://` icon shows
@@ -2301,8 +2392,10 @@ declare namespace Phoenix {
     /// Last measured window size in floating-panel points, or null if unavailable.
     /// On Linux the measurement updates on pointer movement. Desktop only.
     windowSize?(): { width: number; height: number } | null;
-    /// Opens an `https://`, `http://` or `discord://` link in the default browser, and throws for
-    /// anything else. Links off Discord need `http`. Desktop only for now.
+    /// Opens an `https://`, `http://` or `discord://` link in the default browser, or an app's own
+    /// link like `spotify://track/1` in that app. Links off Discord need `links`
+    /// (`http` also opens websites). Throws for files, scripts, network shares, shells and Windows'
+    /// `ms-` tools. Desktop only for now.
     openUrl?(url: string): void;
     /// Discord's own text for its intl key `key` (like `ROLE_PERMISSIONS_BAN_MEMBERS_DESCRIPTION`) in
     /// the language Discord shows, as it is stored, with any markdown and `{placeholders}`.
@@ -2454,6 +2547,9 @@ declare namespace Phoenix {
     /// when one is there already. Throws while another Save As is open. Desktop only, rejects
     /// elsewhere.
     saveAs(suggested: string, data: string | Uint8Array): Promise<string | null>;
+    /// On Android 10+, asks before saving up to 16 MiB in Downloads. Rejects elsewhere.
+    /// Returns null on cancel, the saved name on success, or "" if saved but the name is unknown.
+    saveToDownloads(suggested: string, data: Uint8Array): Promise<string | null>;
   }
 
   interface FetchInit {

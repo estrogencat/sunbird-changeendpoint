@@ -355,7 +355,7 @@ pub const DRAW: Duration = Duration::from_secs(6);
 ///
 /// When the debug shell cannot be asked or does not take the plugin.
 pub fn canary(shell: &str, token: &str, wasm: &[u8]) -> Result<Report, Error> {
-   check_canary(shell, token, wasm, || {
+   check_canary(shell, token, wasm, &[], || {
       thread::sleep(DRAW);
       ask(shell, token, "GET", "/logs", &[])
    })
@@ -365,6 +365,7 @@ pub fn check_canary(
    shell: &str,
    token: &str,
    wasm: &[u8],
+   extra_draws: &[&str],
    read: impl FnOnce() -> Result<String, Error>,
 ) -> Result<Report, Error> {
    let before = ask(shell, token, "GET", "/logs", &[])?;
@@ -404,6 +405,7 @@ pub fn check_canary(
       },
    }
 
+   missing.extend_from_slice(extra_draws);
    let said = run
       .lines()
       .filter_map(|line| line.split_once("[canary] canary: ").map(|(_, text)| text))

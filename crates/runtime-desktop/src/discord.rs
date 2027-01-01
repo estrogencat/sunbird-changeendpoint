@@ -48,6 +48,7 @@ use phoenix_runtime::{
       Observed,
       RequestAction,
       api_path,
+      hook_response,
       log_response_headers,
       observe_request,
       run_response_hooks,
@@ -326,7 +327,7 @@ impl BufferedResult {
 #[repr(C)]
 struct StreamedResult {
    tag:       u64,
-   _response: [u64; 46],
+   metadata:  [u64; 46],
    /// 1 for the boxed stream that follows.
    body_kind: u64,
    body:      RawPinnedFuture,
@@ -336,6 +337,20 @@ const _: () = assert!(
    size_of::<StreamedResult>() == http::STREAMED_RESULT_SIZE
       && std::mem::offset_of!(StreamedResult, body_kind) == http::STREAMED_BODY
 );
+
+impl StreamedResult {
+   const PENDING_TAG: u64 = u64::MAX;
+   const ERR_TAG: u64 = 2;
+   const STREAM_BODY: u64 = 1;
+
+   const fn is_ok(&self) -> bool {
+      self.tag != Self::PENDING_TAG && self.tag != Self::ERR_TAG
+   }
+
+   const fn has_stream(&self) -> bool {
+      self.is_ok() && self.body_kind == Self::STREAM_BODY && !self.body.vtable.is_null()
+   }
+}
 
 // `send` and `poll` are Rust-ABI trait methods, declared Rust ABI here so the
 // same lowering applies on Win64 and SysV: `send` returns its pointer pair
@@ -887,6 +902,7 @@ unsafe fn covering(
 /// # Safety
 ///
 /// `req` is null or a live request `send` may own, which this consumes.
+#[expect(clippy::too_many_lines, reason = "one arm per action, then who waits for the answer")]
 unsafe fn finish(
    self_ptr: *const c_void,
    req: *mut c_void,
@@ -984,11 +1000,6 @@ unsafe fn finish(
    // SAFETY: forward directly to the original `ReqwestTransport::send`.
    let future = unsafe { (installed.send)(self_ptr, req) };
 
-   if let Some(in_flight) = watched
-      && !future.data.is_null()
-   {
-      track_response(future.data.addr() as u64, in_flight);
-   }
    if let Some(fix) = fix
       && !future.data.is_null()
    {
@@ -1004,6 +1015,18 @@ unsafe fn finish(
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .insert(future.data.addr() as u64, server);
+   }
+   if let Some(in_flight) = watched
+      && !future.data.is_null()
+   {
+      let answers = in_flight.answers();
+      track_response(future.data.addr() as u64, in_flight);
+      if answers
+         && outgoing::frees_responses()
+         && matches!(installed.poll, Some(Poll::Streamed { .. }))
+      {
+         return deferred::hold(future);
+      }
    }
 
    future
@@ -1106,6 +1129,9 @@ fn record_login(body: &[u8], server: &str) {
 /// A request held back until its `onRequest` promises settle: a `dyn Future`
 /// that is pending until then, and then polls the future Discord's own `send`
 /// makes from the request as the hooks left it.
+///
+/// Where Discord gets a response before its body, it also holds one back until
+/// the hooks saw the body, since the status they leave goes out with it.
 mod deferred {
    use std::{
       ffi::c_void,
@@ -1158,9 +1184,11 @@ mod deferred {
       RawVec,
       StreamedPollFn,
       StreamedResult,
+      body_stream,
       claiming,
       covering,
       finish,
+      outgoing,
       with_sent,
    };
 
@@ -1179,6 +1207,8 @@ mod deferred {
       request:   Vec<u64>,
       waiting:   Option<Waiting>,
       inner:     Option<RawPinnedFuture>,
+      /// The response, while its body is still coming.
+      held:      Option<StreamedResult>,
    }
 
    // Size 0 keeps Discord from freeing the box with its allocator, `drop`
@@ -1228,11 +1258,28 @@ mod deferred {
          request,
          waiting: Some(waiting),
          inner: None,
+         held: None,
       });
       Ok(RawPinnedFuture {
          data: Box::into_raw(deferred).cast(),
          vtable,
       })
+   }
+
+   /// `inner`, Discord's own future for a request already sent, with its
+   /// response held back until the hooks answered it.
+   pub fn hold(inner: RawPinnedFuture) -> RawPinnedFuture {
+      let deferred = Box::new(Deferred {
+         transport: ptr::null(),
+         request:   Vec::new(),
+         waiting:   None,
+         inner:     Some(inner),
+         held:      None,
+      });
+      RawPinnedFuture {
+         data:   Box::into_raw(deferred).cast(),
+         vtable: (&raw const STREAMED).cast(),
+      }
    }
 
    /// Discord's own future once the hooks decided, else `None`, and `cx`'s
@@ -1310,8 +1357,8 @@ mod deferred {
 
    const fn pending_streamed() -> StreamedResult {
       StreamedResult {
-         tag:       u64::MAX,
-         _response: [0; 46],
+         tag:       StreamedResult::PENDING_TAG,
+         metadata:  [0; 46],
          body_kind: 0,
          body:      RawPinnedFuture {
             data:   ptr::null_mut(),
@@ -1330,16 +1377,40 @@ mod deferred {
    }
 
    unsafe fn poll_streamed(this: *mut c_void, cx: *mut c_void) -> StreamedResult {
-      // SAFETY: forwarded from Discord's poll.
-      unsafe { ready(this, cx) }.map_or_else(pending_streamed, |inner| {
-         // SAFETY: Discord's future is polled with Discord's context.
-         unsafe { inner_poll::<StreamedPollFn>(inner)(inner.data, cx) }
-      })
+      // SAFETY: Discord polls the box `wrap` or `hold` made.
+      let held = unsafe { (*this.cast::<Deferred>()).held.take() };
+      let mut result = held.unwrap_or_else(|| {
+         // SAFETY: forwarded from Discord's poll.
+         unsafe { ready(this, cx) }.map_or_else(pending_streamed, |inner| {
+            // SAFETY: Discord's future is polled with Discord's context.
+            unsafe { inner_poll::<StreamedPollFn>(inner)(inner.data, cx) }
+         })
+      });
+      let Some(Poll::Streamed { status, .. }) = INSTALLED.get().and_then(|inst| inst.poll) else {
+         unreachable!("a streamed future is only made for a streamed poll");
+      };
+      if !outgoing::frees_responses() {
+         return result;
+      }
+      // SAFETY: the result is a live one from Discord's poll, with its context,
+      // and `locate` saw `poll` store its `u16` status at `status`.
+      let settled = unsafe { body_stream::settle(&mut result, status, cx) };
+      if settled {
+         return result;
+      }
+      // SAFETY: as above.
+      unsafe { (*this.cast::<Deferred>()).held = Some(result) };
+      pending_streamed()
    }
 
    unsafe fn drop(this: *mut c_void) {
       // SAFETY: `this` is the box `wrap` leaked, dropped once.
       let mut deferred = unsafe { Box::from_raw(this.cast::<Deferred>()) };
+      if let Some(held) = deferred.held.take() {
+         // SAFETY: Discord's `poll` handed this response back, and Discord
+         // never got it.
+         unsafe { outgoing::drop_response(held) };
+      }
       let inner = deferred.inner.take().unwrap_or_else(|| {
          // Dropped before the hooks decided: the request still goes through
          // `send`, with no URL, so Discord's own code frees its fields.
@@ -1445,10 +1516,6 @@ unsafe fn buffered_poll_detour(future: *mut c_void, cx: *mut c_void) -> Buffered
 }
 
 unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> StreamedResult {
-   const PENDING: u64 = u64::MAX;
-   const ERR: u64 = 2;
-   const STREAM_BODY: u64 = 1;
-
    let installed = INSTALLED
       .get()
       .expect("poll detours only run after INSTALLED is set");
@@ -1457,14 +1524,14 @@ unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> Streamed
    };
    // SAFETY: forward to original `SendFuture::poll`.
    let mut result = unsafe { poll(future, cx) };
-   if result.tag == PENDING {
+   if result.tag == StreamedResult::PENDING_TAG {
       return result;
    }
    let key = future.addr() as u64;
    let mut login = LOGINS.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
    let mut fix = FIXES.lock().unwrap_or_else(PoisonError::into_inner).remove(&key);
    let in_flight = take_response(key);
-   if result.tag == ERR {
+   if !result.is_ok() {
       return result;
    }
    // SAFETY: `locate` saw `poll` store the `u16` status at `status`, inside the
@@ -1477,42 +1544,39 @@ unsafe fn streamed_poll_detour(future: *mut c_void, cx: *mut c_void) -> Streamed
    if in_flight.is_none() && login.is_none() && fix.is_none() {
       return result;
    }
-   if result.body_kind == STREAM_BODY && !result.body.vtable.is_null() {
+   if result.has_stream() {
       result.body = body_stream::wrap(result.body, in_flight, login, fix, status);
-   } else if let Some(in_flight) = in_flight
-      && panic::catch_unwind(AssertUnwindSafe(|| {
-         run_response_hooks(in_flight, status, Vec::new())
-      }))
-      .is_err()
-   {
-      log::error!("discord desktop: streamed_poll_detour panicked");
+   } else if let Some(in_flight) = in_flight {
+      // The hooks have no body to change, so Discord doesn't wait for them.
+      drop(hook_response(in_flight, status, Vec::new()));
    }
    result
 }
 
 /// A response body stream that collects Discord's chunks, links a login's
-/// account, reshapes Spacebar's answer and runs the response hooks on the
-/// whole body when it ends, and yields that as one chunk. The status is
-/// already Discord's by then, so hooks change only the body.
+/// account, reshapes Spacebar's answer, has the response hooks run on the whole
+/// body when it ends, and yields what they leave as one chunk. It is pending
+/// until then, since the thread that polls it also sends what the hooks ask
+/// Discord for. [`settle`](body_stream::settle) reads it before Discord gets
+/// the response, so the hooks can change its status too.
 mod body_stream {
    use std::{
       ffi::c_void,
       mem,
-      panic::{
-         self,
-         AssertUnwindSafe,
-      },
       ptr,
       slice,
       sync::atomic::{
          AtomicPtr,
          Ordering,
       },
+      task::Context,
    };
 
    use phoenix_runtime::discord::{
+      HookedResponse,
       InFlight,
-      run_response_hooks,
+      ResponseDeadline,
+      hook_response,
    };
 
    use crate::{
@@ -1521,7 +1585,9 @@ mod body_stream {
          INSTALLED,
          RawBytes,
          RawPinnedFuture,
+         StreamedResult,
          make_owned_bytes,
+         outgoing,
          record_login,
       },
    };
@@ -1552,8 +1618,13 @@ mod body_stream {
       in_flight: Option<InFlight>,
       login:     Option<String>,
       fix:       Option<Fix>,
+      /// The whole body, while the hooks run on it.
+      hooked:    Option<HookedResponse>,
       status:    i32,
       done:      bool,
+      deadline:  Option<ResponseDeadline>,
+      /// What [`settle`] read, for Discord's first poll of the body.
+      settled:   Option<Item>,
    }
 
    // Size 0 keeps Discord from freeing the box with its allocator, `drop`
@@ -1576,11 +1647,14 @@ mod body_stream {
       let wrapped = Box::new(Wrapped {
          inner,
          body: Vec::new(),
+         deadline: in_flight.as_ref().and_then(InFlight::status_deadline),
          in_flight,
          login,
          fix,
+         hooked: None,
          status,
          done: false,
+         settled: None,
       });
       RawPinnedFuture {
          data:   Box::into_raw(wrapped).cast(),
@@ -1601,6 +1675,10 @@ mod body_stream {
          // SAFETY: a chunk's `Bytes` holds `len` bytes at `ptr`.
          into.extend_from_slice(unsafe { slice::from_raw_parts(bytes.ptr, bytes.len) });
       }
+      drop_chunk(bytes);
+   }
+
+   fn drop_chunk(bytes: &RawBytes) {
       // SAFETY: the chunk is ours to drop, once, through its own vtable.
       unsafe { ((*bytes.vtable).drop)(bytes.data.load(Ordering::Relaxed), bytes.ptr, bytes.len) };
    }
@@ -1620,39 +1698,111 @@ mod body_stream {
    unsafe fn poll_next(this: *mut c_void, cx: *mut c_void) -> Item {
       // SAFETY: Discord polls the box `wrap` made.
       let wrapped = unsafe { &mut *this.cast::<Wrapped>() };
+      if let Some(item) = wrapped.settled.take() {
+         return item;
+      }
       if wrapped.done {
          return end();
       }
+      // SAFETY: forwarded from Discord's poll.
+      unsafe { gather(wrapped, cx) }
+   }
+
+   /// Reads the body of `result` to its end if hooks may change its status,
+   /// and gives it the status they leave. False while the body is still
+   /// coming.
+   ///
+   /// # Safety
+   ///
+   /// `result` is live and came from Discord's `poll`, polled with `cx`, and
+   /// has its `u16` status at `at`.
+   pub unsafe fn settle(result: &mut StreamedResult, at: usize, cx: *mut c_void) -> bool {
+      if !result.has_stream() || !ptr::eq(result.body.vtable, (&raw const VTABLE).cast()) {
+         return true;
+      }
+      // SAFETY: only `wrap` pairs a body with `VTABLE`.
+      let wrapped = unsafe { &mut *result.body.data.cast::<Wrapped>() };
+      let Some(deadline) = &mut wrapped.deadline else {
+         return true;
+      };
+      // SAFETY: Discord polls this future with a live Context.
+      let waiting = deadline.pending(unsafe { &mut *cx.cast::<Context<'_>>() });
+      // A hook may have answered on time even if Discord polls us late.
+      // After expiry poll only that answer, never the underlying stream.
+      if !waiting {
+         wrapped.deadline = None;
+         if wrapped.hooked.is_none() {
+            return true;
+         }
+      }
+      // SAFETY: forwarded from the caller.
+      let item = unsafe { gather(wrapped, cx) };
+      if item.tag == PENDING {
+         return !waiting;
+      }
+      wrapped.deadline = None;
+      wrapped.settled = Some(item);
+      if let Ok(status) = u16::try_from(wrapped.status) {
+         // SAFETY: forwarded from the caller.
+         unsafe {
+            ptr::from_mut(result)
+               .byte_add(at)
+               .cast::<u16>()
+               .write(status);
+         }
+      }
+      true
+   }
+
+   /// Discord's chunks up to the end as one, changed by the hooks, or its own
+   /// pending or error item.
+   unsafe fn gather(wrapped: &mut Wrapped, cx: *mut c_void) -> Item {
       loop {
+         if let Some(hooked) = &mut wrapped.hooked {
+            // SAFETY: `poll_next` gets Discord's `&mut Context`. Discord's std
+            // declares `Context` and `Waker` as ours does, so they're laid out
+            // alike.
+            let waker = unsafe { &*cx.cast::<Context<'_>>() }.waker();
+            let Some((status, body)) = hooked.poll(waker) else {
+               return Item {
+                  tag: PENDING,
+                  ..end()
+               };
+            };
+            wrapped.hooked = None;
+            wrapped.status = status;
+            wrapped.done = true;
+            if body.is_empty() {
+               return end();
+            }
+            return Item {
+               tag:   CHUNK,
+               bytes: make_owned_bytes(body),
+            };
+         }
          // SAFETY: the inner stream is polled with Discord's own context.
          let item = unsafe { (inner_vtable(wrapped).poll_next)(wrapped.inner.data, cx) };
          match item.tag {
             CHUNK => take_chunk(&item, &mut wrapped.body),
             END => {
-               wrapped.done = true;
-               let mut original = mem::take(&mut wrapped.body);
+               let mut body = mem::take(&mut wrapped.body);
                if let Some(server) = wrapped.login.take() {
-                  record_login(&original, &server);
+                  record_login(&body, &server);
                }
-               if let Some(fixed) = wrapped.fix.take().and_then(|fix| fix.apply(&original)) {
-                  original = fixed;
+               if let Some(fixed) = wrapped.fix.take().and_then(|fix| fix.apply(&body)) {
+                  body = fixed;
                }
-               let status = wrapped.status;
-               let hooked = wrapped.in_flight.take().and_then(|in_flight| {
-                  let body = original.clone();
-                  panic::catch_unwind(AssertUnwindSafe(|| {
-                     run_response_hooks(in_flight, status, body).1
-                  }))
-                  .ok()
-               });
-               let body = hooked.unwrap_or(original);
-               if body.is_empty() {
+               let Some(in_flight) = wrapped.in_flight.take() else {
+                  wrapped.done = true;
+                  if !body.is_empty() {
+                     return Item {
+                        tag:   CHUNK,
+                        bytes: make_owned_bytes(body),
+                     };
+                  }
                   return item;
-               }
-               return Item {
-                  tag:   CHUNK,
-                  bytes: make_owned_bytes(body),
                };
+               wrapped.hooked = Some(hook_response(in_flight, wrapped.status, body));
             },
             PENDING => return item,
             _ => {
@@ -1693,9 +1843,15 @@ mod body_stream {
          },
          END => Next::End,
          PENDING => Next::Pending,
-         // SAFETY: an error item keeps its error where a chunk keeps its `Bytes`.
-         _ => Next::Failed(unsafe { ptr::from_ref(&item.bytes).cast::<[usize; 4]>().read() }),
+         _ => Next::Failed(error_words(&item)),
       }
+   }
+
+   /// The error an error `item` holds.
+   const fn error_words(item: &Item) -> [usize; 4] {
+      // SAFETY: an error item keeps its error where a chunk keeps its `Bytes`,
+      // four words long.
+      unsafe { ptr::from_ref(&item.bytes).cast::<[usize; 4]>().read() }
    }
 
    unsafe fn drop(this: *mut c_void) {
@@ -1704,10 +1860,16 @@ mod body_stream {
       // Discord drops bodies it never reads, like a DELETE's 204, so the hooks
       // still see the response, with what arrived of its body.
       if let Some(in_flight) = wrapped.in_flight.take() {
-         let (status, body) = (wrapped.status, mem::take(&mut wrapped.body));
-         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-            run_response_hooks(in_flight, status, body)
-         }));
+         let body = mem::take(&mut wrapped.body);
+         mem::drop(hook_response(in_flight, wrapped.status, body));
+      }
+      if let Some(item) = wrapped.settled.take() {
+         match item.tag {
+            CHUNK => drop_chunk(&item.bytes),
+            END => {},
+            // SAFETY: the stream's error, which Discord never read.
+            _ => unsafe { outgoing::drop_error(error_words(&item)) },
+         }
       }
       let vtable = inner_vtable(&wrapped);
       // SAFETY: drops Discord's stream in place, once.
@@ -1718,6 +1880,226 @@ mod body_stream {
          // SAFETY: Discord boxed the stream with its own allocator at this
          // size and alignment.
          unsafe { dealloc(wrapped.inner.data.cast(), vtable.size, vtable.align) };
+      }
+   }
+
+   #[cfg(test)]
+   mod tests {
+      use std::{
+         cell::Cell,
+         sync::{
+            Arc,
+            Mutex,
+            PoisonError,
+         },
+         task::{
+            Wake,
+            Waker,
+         },
+         thread::{
+            self,
+            Thread,
+         },
+         time::{
+            Duration,
+            Instant,
+         },
+      };
+
+      use super::*;
+
+      /// A stream of Discord's that `poll_next` reads and nothing has to free.
+      const fn stream(poll_next: unsafe fn(*mut c_void, *mut c_void) -> Item) -> Vtable {
+         unsafe fn drop_nothing(_: *mut c_void) {}
+         Vtable {
+            drop: drop_nothing,
+            size: 0,
+            align: 1,
+            poll_next,
+            size_hint,
+         }
+      }
+
+      /// A request of Discord's that Free Listen Along answers.
+      fn watched(method: &str, url: &str) -> InFlight {
+         static SWITCH: Mutex<()> = Mutex::new(());
+         let _switch = SWITCH.lock().unwrap_or_else(PoisonError::into_inner);
+         phoenix_runtime::discord::premium_spotify(true);
+         let watched = phoenix_runtime::discord::watch_response(method, url);
+         phoenix_runtime::discord::premium_spotify(false);
+         watched.expect("Free Listen Along answers it")
+      }
+
+      /// Calls `poll` with a context as Discord's until it has something.
+      fn until<T>(mut poll: impl FnMut(*mut c_void) -> Option<T>) -> T {
+         const LONG: Duration = Duration::from_secs(5);
+
+         struct Unpark(Thread);
+         impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+               self.0.unpark();
+            }
+         }
+
+         let waker = Waker::from(Arc::new(Unpark(thread::current())));
+         let mut cx = Context::from_waker(&waker);
+         let started = Instant::now();
+         loop {
+            if let Some(ready) = poll((&raw mut cx).cast()) {
+               return ready;
+            }
+            thread::park_timeout(LONG);
+            assert!(
+               started.elapsed() < LONG,
+               "the hooks wake the stream's poller"
+            );
+         }
+      }
+
+      const AT: usize = std::mem::offset_of!(StreamedResult, metadata) + size_of::<u64>();
+
+      fn response(inner: RawPinnedFuture, in_flight: InFlight) -> StreamedResult {
+         let mut result = StreamedResult {
+            tag:       0,
+            metadata:  [0; 46],
+            body_kind: StreamedResult::STREAM_BODY,
+            body:      wrap(inner, Some(in_flight), None, None, 200),
+            _tail:     [0; 7],
+         };
+         result.metadata[1] = 200;
+         result
+      }
+
+      /// A body that comes in after one pending poll, answered by Free Listen
+      /// Along, which turns a 200 with a body into an empty 204.
+      #[test]
+      fn a_response_waits_for_the_status_its_hooks_leave() {
+         unsafe fn next(polls: *mut c_void, cx: *mut c_void) -> Item {
+            // SAFETY: the test's own counter.
+            let polls = unsafe { &*polls.cast::<Cell<u8>>() };
+            polls.set(polls.get() + 1);
+            match polls.get() {
+               1 => {
+                  // SAFETY: the context of `until`.
+                  unsafe { &*cx.cast::<Context<'_>>() }.waker().wake_by_ref();
+                  Item {
+                     tag: PENDING,
+                     ..end()
+                  }
+               },
+               2 => {
+                  Item {
+                     tag:   CHUNK,
+                     bytes: make_owned_bytes(b"{}".to_vec()),
+                  }
+               },
+               _ => end(),
+            }
+         }
+         static DISCORDS: Vtable = stream(next);
+
+         let in_flight = watched(
+            "PUT",
+            "https://api.spotify.com/v1/me/player/repeat?state=off",
+         );
+         let polls = Cell::new(0_u8);
+         let inner = RawPinnedFuture {
+            data:   (&raw const polls).cast_mut().cast(),
+            vtable: (&raw const DISCORDS).cast(),
+         };
+         let mut result = response(inner, in_flight);
+         let mut waited = 0;
+         until(|cx| {
+            // SAFETY: a result as Discord's poll leaves it, with its context.
+            let settled = unsafe { settle(&mut result, AT, cx) };
+            waited += u32::from(!settled);
+            settled.then_some(())
+         });
+         assert!(waited > 0, "the body was still coming");
+         assert_eq!(result.metadata[1], 204);
+         // SAFETY: the settled body needs no context.
+         let body = unsafe { poll_next(result.body.data, ptr::null_mut()) };
+         assert_eq!(body.tag, END);
+         // SAFETY: made above, dropped once.
+         unsafe { super::drop(result.body.data) };
+      }
+
+      #[test]
+      fn a_late_poll_keeps_an_on_time_answer() {
+         unsafe fn next(_: *mut c_void, _: *mut c_void) -> Item {
+            panic!("the body was already read")
+         }
+         static DISCORDS: Vtable = stream(next);
+         let inner = RawPinnedFuture {
+            data:   ptr::null_mut(),
+            vtable: (&raw const DISCORDS).cast(),
+         };
+         let flight = watched("PUT", "https://api.spotify.com/v1/me/player/repeat");
+         let mut result = response(inner, flight);
+         // SAFETY: the stream just wrapped by `response`, before any polls.
+         let wrapped = unsafe { &mut *result.body.data.cast::<Wrapped>() };
+         let flight = wrapped.in_flight.take().unwrap();
+         wrapped.hooked = Some(hook_response(flight, 200, b"{}".to_vec()));
+         // Let both the answer and the two-second status timer become ready.
+         thread::sleep(Duration::from_millis(2100));
+         let mut cx = Context::from_waker(Waker::noop());
+         // SAFETY: the test response and a live poll context.
+         assert!(unsafe { settle(&mut result, AT, (&raw mut cx).cast()) });
+         assert_eq!(result.metadata[1], 204);
+         // SAFETY: made above, dropped once.
+         unsafe { super::drop(result.body.data) };
+      }
+
+      #[test]
+      fn a_stalled_body_releases_the_status_and_keeps_the_chunks() {
+         unsafe fn next(chunks: *mut c_void, _cx: *mut c_void) -> Item {
+            // SAFETY: the test's own chunks, the last one first.
+            let chunks = unsafe { &mut *chunks.cast::<Vec<Item>>() };
+            chunks.pop().unwrap_or_else(|| {
+               Item {
+                  tag: PENDING,
+                  ..end()
+               }
+            })
+         }
+         static DISCORDS: Vtable = stream(next);
+
+         let in_flight = watched("GET", "https://api.spotify.com/v1/me");
+         let chunk = |bytes: &[u8]| {
+            Item {
+               tag:   CHUNK,
+               bytes: make_owned_bytes(bytes.to_vec()),
+            }
+         };
+         let mut chunks = vec![chunk(br#"{"product":"#)];
+         let inner = RawPinnedFuture {
+            data:   (&raw mut chunks).cast(),
+            vtable: (&raw const DISCORDS).cast(),
+         };
+         let mut result = response(inner, in_flight);
+         until(|cx| {
+            // SAFETY: the test response and a live poll context.
+            unsafe { settle(&mut result, AT, cx) }.then_some(())
+         });
+         assert_eq!(result.metadata[1], 200);
+         assert!(chunks.is_empty());
+         chunks.extend([end(), chunk(br#""free"}"#)]);
+         let stream = result.body;
+         let poll = || {
+            until(|cx| {
+               // SAFETY: the stream just made, with a context as Discord's.
+               let item = unsafe { poll_next(stream.data, cx) };
+               (item.tag != PENDING).then_some(item)
+            })
+         };
+
+         let (whole, last) = (poll(), poll());
+         let mut body = Vec::new();
+         take_chunk(&whole, &mut body);
+         assert_eq!(body, b"{\"product\":\"premium\"}");
+         assert_eq!(last.tag, END);
+         // SAFETY: made above, dropped once.
+         unsafe { super::drop(stream.data) };
       }
    }
 }
@@ -2060,8 +2442,7 @@ fn observe(
       .filter(|_| method.eq_ignore_ascii_case("POST"))
       .and_then(send_channel_id);
    let sent = channel.map_or(RequestAction::Pass, |channel| {
-      let engine = phoenix_runtime::engine();
-      crate::js::ui::intercept_send_body(engine.as_deref(), channel, body)
+      crate::js::ui::intercept_send_body(channel, body)
    });
    let sent = match sent {
       RequestAction::Pass => None,

@@ -33,6 +33,13 @@ use sunbird::plugin::{
       Payload,
       Subscription,
    },
+   ipc::{
+      self,
+      Access,
+      Registration,
+      Service,
+      Target,
+   },
    log::{
       Level,
       write,
@@ -135,6 +142,9 @@ enum Hook {
    Echo,
    Notes,
    Secret,
+   Greet,
+   Greeter,
+   Peer,
    Send,
    Dialog,
    Color,
@@ -158,6 +168,9 @@ struct Held {
    _echo:     Option<Command>,
    _notes:    Option<Command>,
    _secret:   Option<Command>,
+   _greet:    Option<Command>,
+   greeter:   Registration,
+   _peer:     ipc::Subscription,
    _send:     SendHook,
    typo:      Pattern,
 }
@@ -507,13 +520,23 @@ fn text(text: String) -> Rendered {
 
 struct Example;
 
+/// The service `/example-greet` calls, which any plugin with that id can offer.
+fn peer() -> Target {
+   Target {
+      plugin:  "example.peer".to_owned(),
+      service: "greeter".to_owned(),
+      version: "^1".to_owned(),
+   }
+}
+
 #[sunbird_sdk::plugin(
    tags: Hook,
    settings: Options,
-   grants: [rewrite, messages],
+   grants: [rewrite, messages, ipc],
+   id: "sunbird.example",
    description: "Demo plugin covering settings, UI, gateway rewrites and slash commands",
-   version: "0.3.2",
-   min_sunbird: "2026.12.27.1727",
+   version: "0.3.3",
+   min_sunbird: "2026.12.30.2309",
    author: "amaanq",
    enabled: false,
    unlisted: true,
@@ -575,10 +598,28 @@ impl Plugin for Example {
          )
          .inspect_err(|err| write(Level::Warn, &format!("/example-secret: {err:?}")))
          .ok(),
+         _greet:    declare(
+            Hook::Greet.into(),
+            "example-greet",
+            "Greets the plugin example.peer over ipc",
+            None,
+            &[],
+         )
+         .inspect_err(|err| write(Level::Warn, &format!("/example-greet: {err:?}")))
+         .ok(),
+         greeter:   ipc::register(Hook::Greeter.into(), &Service {
+            name:    "greeter".to_owned(),
+            version: "1.0.0".to_owned(),
+            access:  Access::Public,
+            methods: vec!["greet".to_owned()],
+            events:  vec!["greeted".to_owned()],
+         })?,
+         _peer:     ipc::subscribe(Hook::Peer.into(), &peer(), "greeted")?,
          _send:     hook_send(Hook::Send.into()),
          typo:      Pattern::parse(r"\bteh\b", PatternFlags::GLOBAL)?,
       };
       HELD.set(Some(held));
+      ipc::watch_services();
       Ok(())
    }
 
@@ -696,7 +737,40 @@ impl Plugin for Example {
       let _ = insert_composer(&format!("message {id} by {author}"));
    }
 
-   async fn command_with(_tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
+   async fn ipc_request(
+      _tag: Hook,
+      caller: String,
+      _method: String,
+      payload: String,
+   ) -> Result<String, String> {
+      if payload == "null" {
+         return Err("nothing to say".to_owned());
+      }
+      HELD.with_borrow(|held| {
+         let held = held.as_ref().ok_or("greeter stopped")?;
+         held.greeter.publish("greeted", &payload).map_err(String::from)
+      })?;
+      Ok(format!("\"hello {caller}\""))
+   }
+
+   async fn ipc_event(_tag: Hook, event: String, payload: String) {
+      toast(&format!("{event} {payload}"));
+   }
+
+   async fn ipc_services_changed() {
+      let plugins = ipc::services()
+         .into_iter()
+         .map(|service| service.plugin)
+         .collect::<Vec<_>>();
+      toast(&format!("services of {}", plugins.join(", ")));
+   }
+
+   async fn command_with(tag: Hook, arguments: Vec<Argument>, _place: Place) -> Outcome {
+      if let Hook::Greet = tag {
+         let answer = ipc::call(peer(), "greet".to_owned(), "\"hi\"".to_owned(), Some(1000)).await;
+         toast(&answer.unwrap_or_else(|err| format!("failed: {}", String::from(err))));
+         return Outcome::None;
+      }
       let text = arguments.into_iter().find_map(|argument| {
          match argument.value {
             CommandValue::Text(text) => Some(text),

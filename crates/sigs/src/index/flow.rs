@@ -230,9 +230,14 @@ pub fn follow(
 ) {
    let mut copies = 1_u32 << entry;
    let mut spills = Vec::<(Reg, isize)>::new();
+   // Set from an arm64 epilogue's move of `sp` to its return, where a spill's
+   // offset holds one of the caller's registers.
+   let mut popped = false;
    for (index, step) in steps.iter().enumerate() {
       let holds = |reg: Reg| copies & 1 << reg != 0;
       visit(step, &holds);
+      let spilled =
+         |base: Reg, at: isize| !(popped && base == isa.sp()) && spills.contains(&(base, at));
       let (spill, alias) = match step.op {
          Op::Store {
             value: Value::Reg(value),
@@ -257,18 +262,17 @@ pub fn follow(
             base,
             offset,
             size: 8,
-         } if spills.contains(&(base, offset)) => (None, Some(reg)),
+         } if spilled(base, offset) => (None, Some(reg)),
          Op::LoadPair {
             regs: [first, second],
             base,
             offset,
             size: 8,
          } => {
-            let slot = |at| spills.contains(&(base, at));
-            let reg = if slot(offset) {
+            let reg = if spilled(base, offset) {
                Some(first)
             } else {
-               slot(offset + 8).then_some(second)
+               spilled(base, offset + 8).then_some(second)
             };
             (None, reg)
          },
@@ -297,6 +301,15 @@ pub fn follow(
       if let Some(dst) = alias {
          copies |= 1 << dst;
       }
+      popped = match step.op {
+         Op::Offset {
+            reg,
+            base,
+            offset: 1..,
+         } if reg == isa.sp() && base == reg => true,
+         Op::Ret | Op::Jump(_) => false,
+         _ => popped && !jumps_away(step),
+      };
    }
 }
 
@@ -377,4 +390,31 @@ fn paired_word_store_only_kills_overlapping_spills() {
          assert_eq!(held, Some(survives));
       });
    }
+}
+
+#[test]
+fn an_epilogue_reloads_no_spill() {
+   use crate::index::test_image::{
+      BASE,
+      arm64,
+   };
+
+   let code = [
+      0xF900_0BE8, // str x8, [sp, #16]
+      0x9100_83FF, // add sp, sp, #32
+      0xF940_0BF3, // ldr x19, [sp, #16]
+      0xD65F_03C0, // ret
+      0xF940_0BF4, // ldr x20, [sp, #16]
+      0xD65F_03C0, // ret
+   ];
+   arm64(&code, |ix| {
+      let steps = ix.func(BASE).unwrap().steps();
+      let mut held = Vec::new();
+      follow(ix.isa, &steps, 8, |step, holds| {
+         if step.op == Op::Ret {
+            held.push([holds(19), holds(20)]);
+         }
+      });
+      assert_eq!(held, [[false, false], [false, true]]);
+   });
 }

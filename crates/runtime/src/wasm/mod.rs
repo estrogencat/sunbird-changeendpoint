@@ -24,6 +24,7 @@ pub mod entities;
 mod database;
 pub mod files;
 pub mod imports;
+mod ipc;
 pub mod json;
 pub mod pages;
 pub mod picks;
@@ -31,6 +32,8 @@ pub mod regex;
 mod secrets;
 pub mod session;
 pub mod tabs;
+
+pub(crate) use bindings::sunbird::plugin::ipc as ipc_types;
 
 use std::{
    borrow::Cow,
@@ -146,6 +149,7 @@ pub enum WasmError {
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Manifest {
+   id:          Option<String>,
    #[serde(default)]
    platform:    PluginPlatform,
    description: Option<String>,
@@ -188,12 +192,15 @@ const GRANTED: &[(&str, Option<Permission>)] = &[
    ("discord", Some(Permission::DiscordRead)),
    ("discord-write", Some(Permission::DiscordWrite)),
    ("http", Some(Permission::Http)),
+   ("links", Some(Permission::Links)),
    ("database", Some(Permission::Database)),
    ("files", Some(Permission::Files)),
+   ("file-picker", Some(Permission::FilePicker)),
    ("messages", Some(Permission::Messages)),
    ("native", Some(Permission::Native)),
    ("gateway-send", Some(Permission::GatewaySend)),
    ("global-shortcuts", Some(Permission::GlobalShortcuts)),
+   ("ipc", Some(Permission::Ipc)),
    ("lifecycle", None),
    ("settings-handler", None),
 ];
@@ -215,6 +222,7 @@ pub struct Guest {
    keys:     BTreeMap<String, imports::KeyHold>,
    gif_handler:   bool,
    voice_handler: bool,
+   ipc:      Option<crate::ipc::Member>,
    blocking: bool,
    /// Time the guest has run since its tasks last all waited on the host,
    /// for the async budget. Time queued behind other plugins doesn't count.
@@ -309,6 +317,7 @@ pub struct Exports {
    stopping:      Option<handlers::stopping_handler::Guest>,
    gateway_send:  Option<handlers::gateway_send_handler::Guest>,
    dm_list:       Option<handlers::dm_list_handler::Guest>,
+   ipc:           Option<handlers::ipc_handler::Guest>,
 }
 
 use bindings::exports::sunbird::plugin as handlers;
@@ -351,6 +360,7 @@ impl Exports {
          stopping:      optional!(stopping_handler),
          gateway_send:  optional!(gateway_send_handler),
          dm_list:       optional!(dm_list_handler),
+         ipc:           optional!(ipc_handler),
       })
    }
 }
@@ -864,6 +874,7 @@ impl Host {
       let Choices { enabled, chosen } = choices;
       let requested = manifest.starts(enabled);
       let header = Header {
+         id:          manifest.id,
          platform:    manifest.platform,
          description: manifest.description,
          version:     manifest.version,
@@ -930,6 +941,7 @@ impl Host {
          keys:     BTreeMap::new(),
          gif_handler:   false,
          voice_handler: false,
+         ipc:      None,
          blocking: false,
          burst:    Duration::ZERO,
          cpu_at:   Duration::ZERO,
@@ -953,6 +965,19 @@ impl Host {
             return;
          },
       };
+      if plugin.shared.permissions.allows(Permission::Ipc) {
+         let to = Arc::downgrade(&session);
+         let id = plugin.header.id.as_deref();
+         match crate::ipc::Member::join(&plugin.shared.name, id, move |_, delivery| {
+            ipc::deliver(&to, delivery);
+         }) {
+            Ok(member) => store.data_mut().ipc = Some(member),
+            Err(err) => {
+               plugin.fail_start(token, err.to_string());
+               return;
+            },
+         }
+      }
       {
          let mut state = lock(&plugin.state);
          let Lifecycle::Starting { token: now, traps } = *state else {

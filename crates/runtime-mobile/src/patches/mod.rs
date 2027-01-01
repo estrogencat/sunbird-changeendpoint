@@ -32,6 +32,7 @@ pub mod pages;
 mod pending_delete;
 mod profile;
 pub mod props;
+pub mod quiet_replies;
 mod sink;
 mod slots;
 mod tabs;
@@ -41,6 +42,12 @@ mod tints;
 pub mod tweak;
 pub mod wasm;
 mod worker;
+
+pub fn release_selection(handles: Vec<Value>) {
+   if !handles.is_empty() {
+      queue(Job::ReleaseSelection(handles));
+   }
+}
 
 /// Queues re-laying out the message box after its setting changes.
 pub fn arrange_composer() {
@@ -472,6 +479,9 @@ struct Patches {
    pending:        HashSet<(ContributionId, Place)>,
    /// Delete as pressed in a message's menu, until its question comes.
    delete_pressed: Option<delete_confirm::Pressed>,
+   /// When a reply started whose bar has not come yet.
+   reply_started:  Option<std::time::Instant>,
+   quiet_ping:     Option<i32>,
    confirmations:  HashMap<i32, delete_confirm::Question>,
    /// How often each pending answer found its plugin busy.
    busy:           HashMap<(ContributionId, Place), u8>,
@@ -537,6 +547,14 @@ struct Patches {
 }
 
 static ROOT_ID: AtomicI32 = AtomicI32::new(0);
+/// Whether the nodes in [`PATCHES`] went with a screen Discord has replaced.
+static SCREEN_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Android can replace the activity without deleting the previous view tree.
+#[cfg(target_os = "android")]
+pub fn screen_replaced() {
+   SCREEN_GONE.store(true, Ordering::Release);
+}
 
 static PATCHES: LazyLock<Mutex<Patches>> = LazyLock::new(|| {
    Mutex::new(Patches {

@@ -285,6 +285,11 @@ fn file_uri(path: &Path) -> String {
    uri
 }
 
+/// Forgets the nodes that hold a pack's icon, as their screen is gone.
+pub fn forget_shown() {
+   SHOWN.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
 /// Swaps every `res://` icon the pack has in `ops`, and remembers the nodes
 /// holding one so a pack change can update them.
 pub fn swap_icons(ops: &mut [Op]) -> bool {

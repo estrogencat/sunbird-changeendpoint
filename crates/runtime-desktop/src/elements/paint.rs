@@ -40,6 +40,7 @@ use crate::{
       Call,
       FOUND,
       Hook,
+      INTS,
       guard,
       layout::at_zoom,
       path::{
@@ -179,7 +180,7 @@ unsafe fn paint_with<const KIND: usize>(
 ///
 /// # Safety
 /// `x` are the arguments of the hooked paint function `kind`.
-unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
+unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
    let window = x[0];
    #[cfg(x86_desktop)]
    if kind == IMAGE
@@ -246,7 +247,7 @@ unsafe fn repaint(kind: usize, x: &mut [usize; 8]) {
    clippy::cast_ptr_alignment,
    reason = "vec_of requires eight-byte alignment"
 )]
-unsafe fn turn_marker(x: &mut [usize; 8]) -> Option<(*mut Floats, Floats)> {
+unsafe fn turn_marker(x: &mut [usize; INTS]) -> Option<(*mut Floats, Floats)> {
    let found = FOUND.get().filter(|_| crate::rail_row::active())?;
    let subject = found.paints.subject[QUAD];
    let stack = found.paints.clips?;
@@ -344,7 +345,7 @@ fn set(sides: &mut Floats, side: u8, value: Option<f32>) {
 ///
 /// # Safety
 /// `x` are the arguments of `paint_quad`.
-unsafe fn measure_quad(x: &[usize; 8]) {
+unsafe fn measure_quad(x: &[usize; INTS]) {
    let icons = crate::double_click::wasm_clicks() || crate::context_menu::toolbar_secondary();
    let composer = crate::composer::room::active();
    if !icons && !composer {

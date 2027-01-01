@@ -648,6 +648,7 @@ fn open_custom_manifest_prompt() {
    let known = crate::discord_update::known_manifests();
    crate::modal::open_prompt(Prompt {
       title:     "Channel & version (e.g. canary 2.0.100809 or development 2.0.1)".to_owned(),
+      submit:    "Install",
       on_submit: Arc::new(move |text| {
          match crate::discord_update::parse_custom_manifest(&text, &known) {
             Ok(entry) => crate::discord_update::install_manifest(entry),

@@ -30,7 +30,7 @@ let
     name = "plugin-rust-std-deps";
     src = fenix.latest.rust-src;
     cargoRoot = "lib/rustlib/src/rust/library";
-    hash = "sha256-ZkmORInFVnX0aiZIV4yplegUnA5IV6D1ripuLOX7E0M=";
+    hash = "sha256-G/AXZlvLkd6kxny8uEg/CVVtP2fYXpfrJeVQ46Ad+zk=";
   };
   scripts = lib.fileset.fileFilter (
     file: file.hasExt "ts" || file.name == "tsconfig.json"

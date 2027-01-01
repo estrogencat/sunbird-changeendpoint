@@ -60,7 +60,7 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
   } = JSON.parse(readFileSync(`${web}discord.json`, 'utf8'));
   // A platform still pinned to a mapped build runs this release's loader on it, so its loader stays out.
   const tested = (platform: string, build: string) => {
-    const pin = builds.distros?.[platform];
+    const pin = builds.distros?.[platform === 'macos-arm64' ? 'macos-aarch64' : platform];
     return pin?.version === build || pin?.previous?.version === build;
   };
   const map: Record<string, DiscordLoader> = {};
@@ -90,6 +90,7 @@ const discordLoaders = (): Record<string, DiscordLoader> => {
 
 // The runtime reads one manifest field per leading comment line.
 const banner = (m: Phoenix.Manifest) => [
+  m.id && `id ${m.id}`,
   `description ${m.description}`,
   `version ${m.version}`,
   `author ${m.author}`,

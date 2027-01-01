@@ -22,6 +22,15 @@ scenario!(strips_a_share_id_only_where_it_tracks, |app| {
       app.send("https://youtu.be/abc?t=42&si=xyz").as_deref(),
       Some("https://youtu.be/abc?t=42")
    );
+   assert_eq!(
+      app.send("https://www.instagram.com/p/abc/?cnvx=1&img_index=2&mdxt=3")
+         .as_deref(),
+      Some("https://www.instagram.com/p/abc/?img_index=2")
+   );
+   assert_eq!(
+      app.send("https://example.org/?cnvx=1").as_deref(),
+      Some("https://example.org/?cnvx=1")
+   );
 });
 
 scenario!(keeps_a_link_with_nothing_to_strip, |app| {

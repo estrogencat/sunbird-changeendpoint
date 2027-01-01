@@ -74,10 +74,16 @@ fn read() -> Result<Installed, String> {
           icon here.",
       ));
    }
-   if !crate::loader::sunbird_signed() {
-      return Ok(Installed::Unavailable(
-         "This Discord is signed with another key, so pick the icon in the app that patched it.",
-      ));
+   match crate::loader::signer() {
+      crate::loader::Signer::Sunbird => {},
+      crate::loader::Signer::Other => {
+         return Ok(Installed::Unavailable(
+            "This Discord is signed with another key, so pick the icon in the app that patched it.",
+         ));
+      },
+      crate::loader::Signer::Unknown => {
+         return Ok(Installed::Unavailable("The installed APK could not be read."));
+      },
    }
    let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
    patcher::launcher_icon(map.bytes())

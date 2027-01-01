@@ -28,6 +28,8 @@ wasmtime::component::bindgen!({
       "sunbird:plugin/files.file": crate::wasm::files::Output,
       "sunbird:plugin/files.folder": crate::wasm::files::Folder,
       "sunbird:plugin/gateway.payload": crate::wasm::imports::Payload,
+      "sunbird:plugin/ipc.registration": crate::ipc::Registration,
+      "sunbird:plugin/ipc.subscription": crate::ipc::Subscription,
       "sunbird:plugin/json.value": crate::wasm::entities::Entity,
       "sunbird:plugin/gateway.subscription": crate::wasm::imports::Subscription,
       "sunbird:plugin/gateway-send.send-hook": crate::wasm::imports::GatewaySendHook,

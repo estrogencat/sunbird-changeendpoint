@@ -36,6 +36,14 @@ Property and at-rule names are read in any case, IDs, type names and font famili
 
 A mistake costs what it costs in CSS: the declaration, rule or at-rule is left out and the rest loads. What is over a limit is left out the same way. Each is logged as `element rules: <file>: line <n>: <why>`. A test in `crates/themes/src/elements/mod.rs` holds the tables below to the reader.
 
+### The people in a call
+
+A call fills each person's tile with the colors of their avatar. The tiles are `#tile` in `#video-grid-tiles`, in the call and in its popped-out window, so one rule gives them all the same background:
+
+```css
+#video-grid-tiles #tile { background: #000000; }
+```
+
 ## Finding IDs
 
 The debug shell records the IDs of the containers Discord lays out, and DevTools' Elements tab shows them as a tree. `POST /themes/elements` with `{"record": true}` starts a recording and `{"record": false}` stops it, keeping what it saw; `"reset": true` forgets that. `GET /themes/elements` lists each ID path seen (`path`, the IDs from the window's root down, the container's own last as `id`) with how many times it was laid out, most often first, up to 4096 of them. `POST /themes/elements/light` with `{"path": [...]}` paints every container laid out at that path red until `{"path": null}`. Both put in the container layout hook element rules use, on the platforms they run on, and only while they last; `supported` is `false` where that hook is not there. IDs are Discord's and can change with an update.

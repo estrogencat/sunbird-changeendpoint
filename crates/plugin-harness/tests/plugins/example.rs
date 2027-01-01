@@ -1,6 +1,9 @@
 use std::fs;
 
-use phoenix_runtime::MountSlot;
+use phoenix_runtime::{
+   MountSlot,
+   discord::RequestAction,
+};
 use plugin_harness::{
    App,
    Host,
@@ -141,4 +144,193 @@ scenario!(only_the_published_copy_can_change_a_secret, |app| {
 
    phoenix_runtime::reload("other");
    reads(r#"["kept","kept","kept","kept"]"#);
+});
+
+/// Installs a JS plugin with the ipc id `example.<name>`.
+fn join(name: &str, source: &str) -> Result<(), phoenix_runtime::Error> {
+   phoenix_runtime::save_source(
+      name,
+      format!(
+         "// @id example.{name}\n// @permissions ipc\nconst {{ ipc, storage }} = phoenix;\n{source}"
+      ),
+   )
+}
+
+/// Waits until `name` has stored `entry`, as its storage file spells it.
+fn stores(app: &App, name: &str, entry: &str) {
+   let stored = phoenix_runtime::state().unwrap().storage_path(name);
+   app.wait_until(&format!("{name} storing {entry}"), |_| {
+      fs::read_to_string(&stored).is_ok_and(|stored| stored.contains(entry))
+   });
+}
+
+fn toasts(app: &App, text: &str) {
+   app.wait_until(&format!("the toast {text}"), |app| {
+      app.toasts().iter().any(|toast| toast == text)
+   });
+}
+
+const GREETER: &str = r#"
+   const example = { plugin: "sunbird.example", service: "greeter", version: "^1" };
+   const greeter = ipc.register({
+      name: "greeter",
+      version: "1.4.0",
+      access: ["sunbird.example"],
+      events: ["greeted"],
+      methods: {
+         async greet(payload, caller) {
+            greeter.publish("greeted", { payload });
+            return `${payload} ${caller}`;
+         },
+      },
+   });
+"#;
+
+scenario!(plugins_of_both_runtimes_use_each_others_services, |app| {
+   let peer = format!(
+      r#"{GREETER}
+      storage.set("found", ipc.services().map(({{ plugin }}) => plugin));
+      ipc.subscribe(example, "greeted", payload => storage.set("heard", payload));
+      ipc.call(example, "greet", {{ from: "js" }}, undefined).then(answer => storage.set("answer", answer));
+      ipc.call(example, "greet").catch(err => storage.set("refused", err.message));
+      ipc.call({{ ...example, version: "^2" }}, "greet", 1)
+         .catch(err => storage.set("mismatch", err.message));
+      "#
+   );
+   join("peer", &peer).unwrap();
+   stores(app, "peer", r#""found":["sunbird.example"]"#);
+   stores(app, "peer", r#""heard":{"from":"js"}"#);
+   stores(app, "peer", r#""answer":"hello example.peer""#);
+   stores(app, "peer", r#""refused":"nothing to say""#);
+   stores(app, "peer", r#""mismatch":"version-mismatch""#);
+   toasts(app, "services of sunbird.example, example.peer");
+
+   drop(app.command("example-greet", ""));
+   toasts(app, r#""hi sunbird.example""#);
+   toasts(app, r#"greeted {"payload":"hi"}"#);
+});
+
+scenario!(desktop_sends_run_typed_commands_and_hooks, |app| {
+   if !app.host().desktop() {
+      return;
+   }
+   let send = |text: &str| {
+      let body = serde_json::json!({ "content": text }).to_string();
+      phoenix_runtime_desktop::intercept_send_body("500", body.as_bytes())
+   };
+   let greeter = r#"
+      ipc.register({
+         name: "greeter", version: "1.0.0", access: "public", methods: { greet: () => "hi" },
+      });
+   "#;
+   join("peer", greeter).unwrap();
+
+   assert!(matches!(send("hello"), RequestAction::Pass));
+   let RequestAction::Replace(body) = send("teh cat") else {
+      panic!("onSend did not edit the message");
+   };
+   assert_eq!(body, br#"{"content":"the cat"}"#);
+   // The command waits on the JS plugin, so the send must not hold the engine.
+   assert!(matches!(send("/example-greet"), RequestAction::Drop));
+   toasts(app, r#""hi""#);
+});
+
+scenario!(a_call_fails_when_the_other_plugin_does, |app| {
+   let greet = |expected: &str| {
+      drop(app.command("example-greet", ""));
+      toasts(app, expected);
+   };
+   let greeter = |greet: &str| {
+      let source = format!(
+         r#"const held = [];
+         ipc.register({{
+            name: "greeter", version: "1.0.0", access: "public", methods: {{ greet() {{ {greet} }} }},
+         }});"#
+      );
+      join("peer", &source).unwrap();
+   };
+   greet("failed: not-found");
+   greeter("throw new Error('busy')");
+   greet("failed: busy");
+   greeter("return new Promise(resolve => held.push(resolve))");
+   greet("failed: timeout");
+
+   // A copy that fails to start leaves the last one serving.
+   greeter("return 1");
+   assert!(join("peer", "throw new Error('broken')").is_err());
+   greet("1");
+   let before = app.toasts().len();
+   phoenix_runtime::uninstall("peer").unwrap();
+   app.wait_until("word that the service is gone", |app| {
+      app.toasts()[before..].iter().any(|toast| toast == "services of sunbird.example")
+   });
+});
+
+/// Calls a service as Discord starts, before any wasm plugin has loaded.
+const EARLY: &str = r#"// @id example.early
+// @permissions ipc
+const { ipc, storage } = phoenix;
+ipc.register({
+   name: "echo", version: "1.0.0", access: "public", methods: { echo: payload => payload },
+});
+ipc.call({ plugin: "example.early", service: "echo", version: "^1" }, "echo", "early")
+   .then(answer => storage.set("answer", answer), err => storage.set("failed", err.message));
+"#;
+
+scenario!(js_plugins_call_each_other_while_discord_starts, scripts = &[("early", EARLY)], |app| {
+   stores(app, "early", r#""answer":"early""#);
+});
+
+scenario!(js_plugins_follow_a_service_across_restarts, |app| {
+   let listener = r#"
+      const example = { plugin: "sunbird.example", service: "greeter", version: "^1" };
+      let changes = 0;
+      ipc.onServicesChange(() => { throw new Error("keeps no other handler from running"); });
+      ipc.onServicesChange(() => {
+         storage.set("seen", [++changes, ipc.services().length]);
+         if (ipc.services().length) ipc.call(example, "greet", changes);
+      });
+      ipc.subscribe(example, "greeted", payload => storage.set("heard", payload));
+   "#;
+   join("listener", listener).unwrap();
+   app.turn(false);
+   stores(app, "listener", r#""seen":[1,0]"#);
+   app.turn(true);
+   stores(app, "listener", r#""seen":[2,1]"#);
+   stores(app, "listener", r#""heard":2"#);
+});
+
+scenario!(js_calls_end_when_cancelled_or_when_the_account_changes, |app| {
+   assert!(phoenix_runtime::account::current_user().is_some());
+   let provider = r#"
+      const held = [];
+      const wait = () => new Promise(resolve => held.push(resolve));
+      ipc.register({ name: "slow", version: "1.0.0", access: "public", methods: { wait } });
+   "#;
+   join("provider", provider).unwrap();
+   let caller = r#"
+      const slow = { plugin: "example.provider", service: "slow", version: "*" };
+      const wait = key => {
+         const call = ipc.call(slow, "wait", null, 60_000);
+         call.catch(err => storage.set(key, err.message));
+         return call;
+      };
+      wait("cancelled").cancel();
+      wait("switched");
+   "#;
+   join("caller", caller).unwrap();
+   stores(app, "caller", r#""cancelled":"cancelled""#);
+   app.accounts(77, false);
+   phoenix_runtime::account::nudge_now();
+   stores(app, "caller", r#""switched":"cancelled""#);
+});
+
+scenario!(ipc_needs_an_id_no_other_plugin_has, |_app| {
+   join("one", "ipc.services();").unwrap();
+   let taken = "// @id example.one\n// @permissions ipc\n";
+   assert!(phoenix_runtime::save_source("two", taken.to_owned()).is_err());
+   let nameless = "// @permissions ipc\n";
+   assert!(phoenix_runtime::save_source("two", nameless.to_owned()).is_err());
+   let ungranted = "// @id example.two\nif (phoenix.ipc) throw new Error('ipc');";
+   phoenix_runtime::save_source("two", ungranted.to_owned()).unwrap();
 });

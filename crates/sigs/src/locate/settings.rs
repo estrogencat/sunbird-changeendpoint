@@ -31,6 +31,7 @@ use crate::{
          Arg,
       },
       arm64_b,
+      gpui::reads_tagged_byte,
       stack_arity,
       vec_push::{
          InlineSite,
@@ -347,19 +348,18 @@ pub enum SectionArgs {
 
 /// The User Settings renderer and the first page byte it reads.
 ///
-/// Windows x64 2.0.101989 dropped `privacy-loading`. When it's absent,
-/// require the Accessibility and Developer Options ids in the same renderer.
+/// 2.0.101989 dropped `privacy-loading`. When it's absent, require the
+/// Accessibility and Developer Options ids in the same renderer.
 pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
    const HEAD: usize = 96;
 
    let privacy = ix.literal(b"privacy-loading");
-   let renderers =
-      if privacy.is_empty() && matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
-         ix.literal(b"accessibility-loading")
-            .and(&ix.literal(b"developer-options-loading"))
-      } else {
-         privacy
-      };
+   let renderers = if privacy.is_empty() {
+      ix.literal(b"accessibility-loading")
+         .and(&ix.literal(b"developer-options-loading"))
+   } else {
+      privacy
+   };
    let func = renderers.one("settings page loading ids load")?;
    // The hidden return pointer takes the first argument register on x86-64
    // and x8 on arm64, so `self` arrives second or first.
@@ -726,22 +726,28 @@ pub fn settings_sidebar_rows(ix: &Index<'_>, page_offset: usize) -> Found<Sideba
    let mut selected = steps
       .iter()
       .enumerate()
-      .filter(|(_, step)| {
-         matches!(
-            step.op,
-            Op::Load { offset, size: 1, .. } if offset == page
-         ) || matches!(
-            step.op,
-            Op::Load { reg, offset, size: 4, .. } if offset == page && Some(reg) == first
-         )
-      })
-      .filter_map(|(at, _)| {
-         steps.get(at + 1..at + gap)?.iter().find_map(|step| {
-            match step.op {
-               Op::Call(target) => Some((target, call_slot(ix, step), step.at)),
-               _ => None,
-            }
-         })
+      .filter_map(|(at, load)| {
+         let Op::Load {
+            reg, offset, size, ..
+         } = load.op
+         else {
+            return None;
+         };
+         if offset != page || !(size == 1 || (size == 4 && Some(reg) == first)) {
+            return None;
+         }
+         // The page load may feed a comparison instead of the next call.
+         let near = &steps[at + 1..steps.len().min(at + gap)];
+         let index = near.iter().position(flow::calls)?;
+         let call = &near[index];
+         let Op::Call(target) = call.op else {
+            return None;
+         };
+         let mut takes = false;
+         flow::follow(ix.isa, &near[..=index], reg, |_, holds| {
+            takes = first.is_some_and(holds);
+         });
+         takes.then(|| (target, call_slot(ix, call), call.at))
       })
       .collect::<Vec<_>>();
    // macOS x86-64 2.0.101557 also maps the page through a lookup table for
@@ -1071,8 +1077,8 @@ fn named<'a>(
 ///
 /// It is one of the functions that can panic in
 /// `nav/settings/user/host/load.rs`, reads the page byte early, and at least
-/// three page setters call it right after storing it, directly or through
-/// a shared helper on Windows x64 2.0.101989.
+/// three page setters call it right after storing it, directly or, from
+/// 2.0.101989, through a shared helper.
 ///
 /// Before 2.0.100825 the setters a sidebar row runs stored and called it
 /// unconditionally, so clicking the page already shown called it too.
@@ -1116,13 +1122,10 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
 
 const PAGE_SETTERS: usize = 3;
 
-/// On Windows x64 2.0.101989 several paths call the same page writer just
-/// before the page-changed handler. The sidebar setter forwards its three
-/// arguments to the writer and then calls the handler with state and cx.
+/// From 2.0.101989 several paths call the same page writer just before the
+/// page-changed handler. The sidebar setter forwards its three arguments to
+/// the writer and then calls the handler with state and cx.
 fn split_page_setter(ix: &Index<'_>, handler: &Func<'_>, offset: isize) -> Option<usize> {
-   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true }) {
-      return None;
-   }
    // The writer receives the page in the register the handler receives cx in.
    let (state, page, cx) = (ix.isa.arg(0)?, ix.isa.arg(1)?, ix.isa.arg(2)?);
    let callers = handler.callers();
@@ -1161,10 +1164,11 @@ fn split_page_setter(ix: &Index<'_>, handler: &Func<'_>, offset: isize) -> Optio
       let mut stored = false;
       flow::follow(ix.isa, &write.head(80), state, |step, holds| {
          match step.op {
+            // Linux widens the load to the page's whole dword.
             Op::Load {
                base,
                offset: at,
-               size: 1,
+               size: 1 | 4,
                ..
             } if at == offset && holds(base) => read = true,
             Op::Store {
@@ -1303,27 +1307,39 @@ fn split_setter_needs_the_page_field_context_and_shared_writer() {
       test_image::{BASE, macho},
    };
 
-   let find = |field, restore, third| {
+   let find = |win64, field, restore, third| {
       // Handler, select, then writer. The setter saves state and cx before
       // the writer and restores them as the handler's first two arguments.
-      let code = vec![
-         0xC3, 0xC3, 0x8A, 0x41, 8, 0x88, 0x51, field, 0xC3,
-         0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC6, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF,
-         0x48, 0x89, 0xF9, 0x48, 0x89, restore, 0xE8, 0xE1, 0xFF, 0xFF, 0xFF, 0xC3,
+      let mut code = if win64 {
+         vec![
+            0xC3, 0xC3, 0x8A, 0x41, 8, 0x88, 0x51, field, 0xC3,
+            0x48, 0x89, 0xCF, 0x4C, 0x89, 0xC6, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF,
+            0x48, 0x89, 0xF9, 0x48, 0x89, restore, 0xE8, 0xE1, 0xFF, 0xFF, 0xFF, 0xC3,
+         ]
+      } else {
+         vec![
+            0xC3, 0xC3, 0x8B, 0x77, 8, 0x88, 0x57, field, 0xC3,
+            0x48, 0x89, 0xFB, 0x49, 0x89, 0xD6, 0xE8, 0xEE, 0xFF, 0xFF, 0xFF,
+            0x48, 0x89, 0xDF, 0x4C, 0x89, restore, 0xE8, 0xE1, 0xFF, 0xFF, 0xFF, 0xC3,
+         ]
+      };
+      code.extend([
          // Two other callers run the same writer and handler.
          0xE8, 0xDD, 0xFF, 0xFF, 0xFF, 0xE8, 0xD6, 0xFF, 0xFF, 0xFF, 0xC3,
          0xE8, third, 0xFF, 0xFF, 0xFF, 0xE8, 0xCB, 0xFF, 0xFF, 0xFF, 0xC3,
          // Row click compares the select result before running the setter.
          0xE8, 0xC6, 0xFF, 0xFF, 0xFF, 0x3C, 2, 0x75, 5, 0xE8, 0xC5, 0xFF, 0xFF, 0xFF, 0xC3,
-      ];
+      ]);
       let image = macho(code, &[1, 1, 1, 7, 23, 11, 11]);
-      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      let ix = Index::new(&image, Isa::X86_64 { win64 });
       settings_page_select(&ix, 8, BASE).map(|pages| (pages.setter, pages.select))
    };
-   assert_eq!(find(8, 0xF2, 0xD2), Ok((BASE + 9, BASE + 1)));
-   assert!(find(9, 0xF2, 0xD2).is_err());
-   assert!(find(8, 0xFA, 0xD2).is_err());
-   assert!(find(8, 0xF2, 0xD1).is_err());
+   for (win64, cx, other) in [(true, 0xF2, 0xFA), (false, 0xF6, 0xFE)] {
+      assert_eq!(find(win64, 8, cx, 0xD2), Ok((BASE + 9, BASE + 1)));
+      assert!(find(win64, 9, cx, 0xD2).is_err());
+      assert!(find(win64, 8, other, 0xD2).is_err());
+      assert!(find(win64, 8, cx, 0xD1).is_err());
+   }
 }
 
 /// The client's own message deletes, found from the `MESSAGE_DELETE` handler.
@@ -1732,8 +1748,8 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
 /// Discord's settings setter, `fn(sret, client, key, key_len, value)`.
 ///
 /// Phoenix split edits out of `ops/settings.rs`. The setter has several
-/// callers and either applies each dotted key separately or looks up the
-/// common switches in a table.
+/// callers and either applies each dotted key separately or, from
+/// 2.0.101989, looks up the common switches in a table.
 pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    const CALLERS: usize = 4;
    const REPEATS: usize = 50;
@@ -1748,7 +1764,7 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
       for (_, callee) in func.calls_at() {
          *counts.entry(callee).or_default() += 1;
       }
-      if counts.values().copied().max().unwrap_or(0) >= REPEATS || game_activity_edit(ix, &func) {
+      if counts.values().copied().max().unwrap_or(0) >= REPEATS || applies_switch_table(ix, &func) {
          found.push(func.start);
       }
    }
@@ -1758,69 +1774,40 @@ pub fn user_settings_set(ix: &Index<'_>) -> Found<usize> {
    Ok(setter)
 }
 
-/// Windows 2.0.101989 moved switches into a table, removing the
-/// repeated calls. The game activity branch still compares the two pieces
-/// of its key, checks the fifth argument's bool tag and reads its value.
-fn game_activity_edit(ix: &Index<'_>, func: &Func<'_>) -> bool {
+/// Whether `func` finds a switch by its key in a table of `{ key: &str, .. }`
+/// and applies the bool its value argument holds, as the setter does from
+/// 2.0.101989 instead of repeating the call for each switch.
+fn applies_switch_table(ix: &Index<'_>, func: &Func<'_>) -> bool {
    const BOOL_TAG: u64 = 0x8000_0000_0000_0001;
-   if !matches!(ix.isa, crate::index::Isa::X86_64 { win64: true })
-      || stack_arity(ix, func) != Some(5)
-   {
-      return false;
-   }
-   let compares = |step: &Step, key: &[u8]| {
-      let Op::Global {
-         target,
-         store: false,
-      } = step.op
-      else {
-         return false;
-      };
-      matches!(step.native, Native::X86(iced_x86::Mnemonic::Pcmpeqb))
-         && ix.image.read(target, key.len()) == Some(key)
-   };
-   let steps = func.steps();
-   let regs = crate::locate::regs_of(ix, &steps);
-   steps.array_windows::<11>().enumerate().any(|(i, branch)| {
-      let [tail, head, _, _, _, miss, tag, value, check, reject, byte] = branch;
-      let Op::Imm {
-         reg: tag_reg,
-         value: BOOL_TAG,
-      } = tag.op
-      else {
-         return false;
-      };
-      let Op::Load {
-         reg,
-         base,
-         offset,
-         size: 8,
-      } = value.op
-      else {
-         return false;
-      };
-      let Val::Stack(at) = regs[i + 7][usize::from(base)] else {
-         return false;
-      };
-      compares(tail, b"ent_game")
-         && compares(head, b"status.show_curr")
-         && matches!(miss.op, Op::Branch(_))
-         && reg != tag_reg
-         && crate::locate::stack_arg(ix, at + offset) == Some(4)
-         && matches!(check.native, Native::X86(iced_x86::Mnemonic::Cmp))
-         && crate::locate::rows::decode(ix, check).is_some_and(|cmp| {
-            cmp.op0_kind() == iced_x86::OpKind::Memory
-               && cmp.op1_register().is_gpr64()
-               && cmp.op1_register().number() == usize::from(tag_reg)
-               && crate::locate::memory_operand(&cmp) == Some((reg, 0, 8))
+   const ENTRY: usize = 0x20;
+   const SWITCHES: usize = 32;
+
+   let switch = |entry: usize| {
+      ix.image
+         .read_usize(entry)
+         .zip(ix.image.read_usize(entry + 8))
+         .filter(|&(_, len)| len < 0x80)
+         .and_then(|(key, len)| ix.image.read(key, len))
+         .is_some_and(|key| {
+            key.contains(&b'.')
+               && key
+                  .iter()
+                  .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'.'))
          })
-         && matches!(reject.op, Op::Branch(_))
-         && matches!(byte.op, Op::Load { base, offset: 8, size: 1, .. } if base == reg)
-   })
+   };
+   // arm64 keeps the address past the key it compares.
+   let table = |at: usize| {
+      [at, at.saturating_sub(16)]
+         .into_iter()
+         .any(|table| (0..SWITCHES).all(|index| switch(table + index * ENTRY)))
+   };
+   stack_arity(ix, func).is_none_or(|arity| arity == 5)
+      && func.loads().into_iter().any(table)
+      && reads_tagged_byte(ix, &func.flat_steps(), BOOL_TAG)
 }
 
 #[test]
-fn game_activity_requires_the_fifth_argument_to_be_a_tagged_bool() {
+fn a_switch_table_needs_the_fifth_argument_to_be_a_tagged_bool() {
    use crate::index::{
       Isa,
       test_image::{
@@ -1828,28 +1815,60 @@ fn game_activity_requires_the_fifth_argument_to_be_a_tagged_bool() {
          macho,
       },
    };
-   let matches = |slot, tag, cmp, value| {
-      let mut code = vec![
-         0x66, 0x0F, 0x74, 0x0D, 49, 0, 0, 0, // pcmpeqb xmm1, tail
-         0x66, 0x0F, 0x74, 0x05, 57, 0, 0, 0, // pcmpeqb xmm0, head
-         0x66, 0x0F, 0xDB, 0xC1, 0x66, 0x0F, 0xD7, 0xC0, // pand, pmovmskb
-         0x3D, 0xFF, 0xFF, 0, 0, 0x75, 25, // cmp eax, 0xffff; jne
+   const TABLE: usize = 0x40;
+   let matches = |isa, mut code: Vec<u8>, switches: usize| {
+      const KEY: &[u8] = b"text.show_embeds";
+      code.resize(TABLE + switches * 0x20, 0xCC);
+      let key = (BASE + code.len()).to_le_bytes();
+      for entry in code[TABLE..].as_chunks_mut::<0x20>().0 {
+         entry[..8].copy_from_slice(&key);
+         entry[8..16].copy_from_slice(&KEY.len().to_le_bytes());
+      }
+      code.extend_from_slice(KEY);
+      let image = macho(code, &[1]);
+      let ix = Index::new(&image, isa);
+      applies_switch_table(&ix, &ix.func(BASE).unwrap())
+   };
+   let win64 = |slot, tag, cmp, value| {
+      vec![
+         0x48, 0x8D, 0x05, 57, 0, 0, 0, // lea rax, table
          0x48, 0xB8, tag, 0, 0, 0, 0, 0, 0, 0x80, // movabs rax, tag
          0x48, 0x8B, 0x4C, 0x24, slot, // mov rcx, [rsp + slot]
-         0x48, 0x39, cmp, 0x75, 5, // cmp [rcx], rax; jne
-         0x44, 0x0F, 0xB6, 0x41, value, 0xC3, // movzx r8d, byte [rcx + value]; ret
-      ];
-      code.extend_from_slice(b"ent_game\0\0\0\0\0\0\0\0status.show_curr");
-      let image = macho(code, &[1, 57]);
-      let ix = Index::new(&image, Isa::X86_64 { win64: true });
-      game_activity_edit(&ix, &ix.func(BASE).unwrap())
+         0x48, 0x39, cmp, 0x75, 4, // cmp [rcx], rax; jne
+         0x0F, 0xB6, 0x51, value, 0xC3, // movzx edx, byte [rcx + value]; ret
+      ]
    };
-   assert!(matches(0x28, 1, 1, 8));
-   assert!(!matches(0x30, 1, 1, 8));
-   assert!(!matches(0x28, 2, 1, 8));
-   assert!(!matches(0x28, 1, 2, 8));
-   assert!(!matches(0x28, 1, 0x11, 8)); // cmp [rcx], rdx instead of the tag in rax
-   assert!(!matches(0x28, 1, 1, 16));
+   let windows = Isa::X86_64 { win64: true };
+   assert!(matches(windows, win64(0x28, 1, 1, 8), 40));
+   assert!(!matches(windows, win64(0x28, 1, 1, 8), 20));
+   assert!(!matches(windows, win64(0x30, 1, 1, 8), 40));
+   assert!(!matches(windows, win64(0x28, 2, 1, 8), 40));
+   assert!(!matches(windows, win64(0x28, 1, 2, 8), 40));
+   assert!(!matches(windows, win64(0x28, 1, 0x11, 8), 40)); // cmp [rcx], rdx, not the tag
+   assert!(!matches(windows, win64(0x28, 1, 1, 16), 40));
+
+   let linux = vec![
+      0x48, 0x8D, 0x05, 57, 0, 0, 0, // lea rax, table
+      0x4C, 0x89, 0x44, 0x24, 0xF8, // mov [rsp - 8], r8
+      0x48, 0xB8, 3, 0, 0, 0, 0, 0, 0, 0x80, // movabs rax, another tag
+      0x48, 0x83, 0xC0, 0xFE, // add rax, -2
+      0x48, 0x8B, 0x4C, 0x24, 0xF8, // mov rcx, [rsp - 8]
+      0x48, 0x39, 1, 0x75, 4, // cmp [rcx], rax; jne
+      0x0F, 0xB6, 0x51, 8, 0xC3, // movzx edx, byte [rcx + 8]; ret
+   ];
+   assert!(matches(Isa::X86_64 { win64: false }, linux, 40));
+
+   let arm64 = [
+      0x1000_0289_u32, // adr x9, table + 16
+      0xF940_0068,     // ldr x8, [x3]
+      0xB241_07E9,     // mov x9, tag
+      0xEB09_011F,     // cmp x8, x9
+      0x5400_0041,     // b.ne
+      0x3940_2062,     // ldrb w2, [x3, #8]
+      0xD65F_03C0,     // ret
+   ];
+   let arm64 = arm64.into_iter().flat_map(u32::to_le_bytes).collect();
+   assert!(matches(Isa::Aarch64, arm64, 40));
 }
 
 /// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.

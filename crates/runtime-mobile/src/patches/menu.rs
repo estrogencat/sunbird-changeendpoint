@@ -39,7 +39,10 @@ use crate::{
          queue,
       },
    },
-   settings::ICON_CHECK,
+   settings::{
+      ICON_CHECK,
+      Search,
+   },
 };
 
 /// A menu sheet row a plugin asked for.
@@ -67,6 +70,8 @@ pub enum Answer {
       key:    String,
       values: Vec<String>,
    },
+   /// The filter of the settings page with this search box.
+   Filter(Search),
 }
 
 impl Answer {
@@ -88,6 +93,11 @@ impl Answer {
          } => {
             if let Some(value) = picked(index, values) {
                crate::settings::choose(plugin, key, value);
+            }
+         },
+         Self::Filter(page) => {
+            if let Ok(index) = usize::try_from(index) {
+               crate::settings::filter(page, index);
             }
          },
          Self::Select { page, key, values } => {
@@ -139,6 +149,16 @@ pub fn open_setting(plugin: &str, key: &str, choices: &[Choice], chosen: &str) {
          key:    key.to_owned(),
          values: choices.iter().map(|choice| choice.value.clone()).collect(),
       },
+   });
+}
+
+/// Opens the sheet of a settings page's filters, given like [`options`].
+pub fn open_filter<'label>(page: Search, filters: impl Iterator<Item = (&'label str, bool)>) {
+   queue(Job::Menu {
+      title:  None,
+      body:   None,
+      items:  options(filters),
+      answer: Answer::Filter(page),
    });
 }
 

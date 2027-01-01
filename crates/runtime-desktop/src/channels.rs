@@ -70,6 +70,11 @@ const GAP: f32 = 4.0;
 /// one view, so a render means every visible row is redrawing.
 static RENDERS: AtomicU64 = AtomicU64::new(0);
 
+/// Set as a text channel's row draws while no plugin decorates channels, which
+/// leaves its view out of [`Target::Channels`].
+#[cfg(any(x86_desktop, target_os = "macos"))]
+static UNDECORATED: AtomicBool = AtomicBool::new(false);
+
 /// Redraws for a changed channel decoration unless the channel list is drawing
 /// frames anyway. A forced frame lands between GPUI's own and cuts a scroll,
 /// while a scrolling list renders its rows each frame and picks the change up.
@@ -81,7 +86,7 @@ pub fn redraw_soon() {
    static PENDING: AtomicBool = AtomicBool::new(false);
    static WORKER: OnceLock<mpsc::Sender<()>> = OnceLock::new();
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   if redraw::invalidate(&[Target::Channels]) {
+   if !UNDECORATED.swap(false, Ordering::AcqRel) && redraw::invalidate(&[Target::Channels]) {
       return;
    }
    if PENDING.swap(true, Ordering::AcqRel) {
@@ -119,6 +124,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
    // Without it, decorations show their text instead of icons.
    gpui::locate_svg(ix);
+   #[cfg(x86_desktop)]
+   text_row::install(image, ix);
    let row = match crate::located::get("channel::channel_row", || channel::channel_row(ix)) {
       Ok(row) => row,
       Err(err) => {
@@ -360,6 +367,189 @@ fn pieces_for(channel_id: u64) -> Option<Pieces> {
    }
    let drawn = !pieces.leading.is_empty() || !pieces.start.is_empty() || !pieces.end.is_empty();
    drawn.then_some(pieces)
+}
+
+/// The rows of text channels on builds that draw them apart from the others
+/// ([`channel::TextRow`]).
+#[cfg(x86_desktop)]
+mod text_row {
+   use std::{
+      cell::Cell,
+      ffi::c_void,
+      ptr,
+      sync::{
+         OnceLock,
+         atomic::Ordering,
+      },
+   };
+
+   use phoenix_hook::image::Image;
+   use phoenix_sigs::locate::channel;
+
+   use crate::{
+      channels::{
+         RENDERS,
+         UNDECORATED,
+         pieces_for,
+      },
+      composer::buttons,
+      gpui::{
+         self,
+         RawAnyElement,
+         RcFnVtbl,
+      },
+      members::{
+         CHANNELS,
+         MIN_SNOWFLAKE,
+      },
+      redraw::{
+         self,
+         Target,
+      },
+   };
+
+   /// `line(&parts, node) -> node` and `child(node, part) -> node`.
+   type PairFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
+
+   static ORIG_LINE: OnceLock<PairFn> = OnceLock::new();
+   static ORIG_CHILD: OnceLock<PairFn> = OnceLock::new();
+
+   thread_local! {
+      /// The channel whose line is being built, 0 for none.
+      static CHANNEL: Cell<u64> = const { Cell::new(0) };
+   }
+
+   pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      let row = match crate::located::get("channel::text_row", || channel::text_row(ix)) {
+         Ok(Some(row)) => row,
+         Ok(None) => return,
+         Err(err) => {
+            log::warn!("desktop channels: {err}, text channels stay undecorated");
+            return;
+         },
+      };
+      // SAFETY: runs from `prepare` before Discord's threads; the locator
+      // checked that both functions take two words and return one.
+      unsafe {
+         let Some(child) = crate::hook_call::<PairFn>(
+            image,
+            row.site,
+            child_detour as *const () as usize,
+            "desktop channels: text channel name",
+         ) else {
+            return;
+         };
+         let _ = ORIG_CHILD.set(child);
+         let Some(line) = crate::hook::<PairFn>(
+            image,
+            row.line,
+            line_detour as *const () as usize,
+            "desktop channels: text channel line",
+         ) else {
+            return;
+         };
+         let _ = ORIG_LINE.set(line);
+      }
+      log::info!(
+         "desktop channels: hooked text channel rows @ {:#x}",
+         row.line
+      );
+   }
+
+   unsafe extern "C" fn line_detour(parts: *mut c_void, node: *mut c_void) -> *mut c_void {
+      if CHANNELS.active() {
+         // SAFETY: the locator checked that the parts start with the channel id.
+         CHANNEL.set(unsafe { parts.cast::<u64>().read() });
+      } else {
+         UNDECORATED.store(true, Ordering::Release);
+      }
+      // SAFETY: forwards the function's own arguments.
+      let node = unsafe { ORIG_LINE.wait()(parts, node) };
+      CHANNEL.set(0);
+      node
+   }
+
+   /// `child(node, name)`, with the decorations around the name.
+   unsafe extern "C" fn child_detour(node: *mut c_void, name: *mut c_void) -> *mut c_void {
+      let orig = *ORIG_CHILD.wait();
+      let channel = CHANNEL.take();
+      if channel < MIN_SNOWFLAKE {
+         // SAFETY: forwards the call's own arguments.
+         return unsafe { orig(node, name) };
+      }
+      RENDERS.fetch_add(1, Ordering::Relaxed);
+      let before =
+         pieces_for(channel).is_some_and(|it| !it.leading.is_empty() || !it.start.is_empty());
+      let node = if before {
+         buttons::push_component(node, "sunbird-channel-start", channel, &raw const START)
+      } else {
+         node
+      };
+      // SAFETY: forwards the call's own arguments.
+      let node = unsafe { orig(node, name) };
+      // Always there, since it registers the view that later changes redraw.
+      buttons::push_component(node, "sunbird-channel-end", channel, &raw const END)
+   }
+
+   static START: RcFnVtbl = RcFnVtbl::for_u64(draw_start as *const c_void);
+   static END: RcFnVtbl = RcFnVtbl::for_u64(draw_end as *const c_void);
+
+   unsafe extern "C" fn draw_start(
+      out: *mut RawAnyElement,
+      channel: *const u64,
+      window: *mut c_void,
+      app: *mut c_void,
+   ) -> *mut RawAnyElement {
+      // SAFETY: the component's own call.
+      unsafe { draw(out, channel, window, app, true) }
+   }
+
+   unsafe extern "C" fn draw_end(
+      out: *mut RawAnyElement,
+      channel: *const u64,
+      window: *mut c_void,
+      app: *mut c_void,
+   ) -> *mut RawAnyElement {
+      // SAFETY: the component's own call.
+      unsafe { draw(out, channel, window, app, false) }
+   }
+
+   /// `Fn::call(&self, (&mut Window, &mut App)) -> AnyElement` of a component
+   /// holding a channel id, drawing its pieces `before` or after the name.
+   unsafe fn draw(
+      out: *mut RawAnyElement,
+      channel: *const u64,
+      window: *mut c_void,
+      app: *mut c_void,
+      before: bool,
+   ) -> *mut RawAnyElement {
+      // SAFETY: the arguments belong to the current UI-thread render, and
+      // `channel` is the closure's data.
+      let channel = unsafe {
+         redraw::observe_app(app);
+         redraw::capture(Target::Channels, window);
+         channel.read()
+      };
+      let element = buttons::component_element(app.expose_provenance(), || {
+         let mut pieces = pieces_for(channel)?;
+         let drawn = if before {
+            pieces.leading.append(&mut pieces.start);
+            pieces.leading
+         } else {
+            pieces.end
+         };
+         gpui::pieces_row(&drawn)
+      });
+      if gpui::take_animation_drawn() {
+         // SAFETY: window and app belong to this render.
+         unsafe { crate::modal::request_animation_frame(window, app) };
+      }
+      if let Some(element) = element {
+         // SAFETY: `out` is Discord's `AnyElement` return slot.
+         unsafe { ptr::write(out, element) };
+      }
+      out
+   }
 }
 
 #[cfg(arm64_desktop)]

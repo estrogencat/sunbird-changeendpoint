@@ -461,9 +461,12 @@ pub fn place_panel(style: *mut u8) {
    if !active() || style.is_null() {
       return;
    }
-   let (Some(layout), Some(rail)) = (gpui::layout(), crate::sidebar::rail_width()) else {
+   let (Some(layout), Some(rail)) = (gpui::layout(), crate::sidebar::rail().filter(|w| *w > 0.0))
+   else {
       return;
    };
+   // The row is as high as the rail is wide on screen, with Discord's zoom.
+   let rail = (rail + crate::sidebar::RAIL_BORDER) * height() / rail;
    let at = &layout.style;
    // SAFETY: the workspace hands the box its live `StyleRefinement`.
    let style = unsafe { Style::at(style, at) };

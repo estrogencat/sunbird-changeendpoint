@@ -10,11 +10,14 @@ use sunbird::plugin::{
    types::Icon,
    ui::{
       Choice,
+      MenuSide,
       MessageAction,
+      UiError,
       add_message_action,
       choose,
    },
 };
+use sunbird_sdk::MenuRow;
 
 const ENGINES: [(&str, &str); 6] = [
    ("Google Lens", "https://lens.google.com/uploadbyurl?url="),
@@ -125,7 +128,8 @@ struct ReverseImageSearch;
 #[sunbird_sdk::plugin(
    grants: [http],
    description: "Searches the web for an image in a message, from the message menu",
-   version: "1.0.0",
+   version: "1.0.1",
+   min_sunbird: "2026.12.20.1653",
    author: "Lil Poop",
 )]
 impl Plugin for ReverseImageSearch {
@@ -149,7 +153,18 @@ impl Plugin for ReverseImageSearch {
          children,
       };
       match add_message_action(0, &action) {
-         Ok(handle) => ACTION.set(Some(handle)),
+         Ok(handle) => {
+            // Phones have one place for it.
+            if let Err(err) = handle.place(MenuSide::With, MenuRow::CopyLink.name())
+               && err != UiError::NotOnThisPlatform
+            {
+               write(
+                  Level::Warn,
+                  &format!("reverse-image-search: the row stays last: {}", err.name()),
+               );
+            }
+            ACTION.set(Some(handle));
+         },
          Err(err) => write(Level::Info, &format!("reverse-image-search: no message action: {}", err.name())),
       }
       Ok(())

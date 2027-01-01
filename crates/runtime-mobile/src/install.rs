@@ -97,7 +97,7 @@ pub fn open(apk: &Path) -> Result<(), String> {
    // SAFETY: `env` is this thread's, and every reference made here is local
    // to the frame popped below.
    unsafe {
-      if jni!(env, PushLocalFrame, 32) != 0 {
+      if jni!(env, PushLocalFrame, 48) != 0 {
          return Err(failure(env, "out of local references"));
       }
       let result = application(env).and_then(|app| {
@@ -389,7 +389,19 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
 
       let provider = bridge::jni::app_class(env, FILE_PROVIDER)
          .ok_or("Discord has no androidx FileProvider")?;
-      let uri_for_file = method_by_types(env, provider, &[CONTEXT, STRING, FILE], URI)?;
+      let authority = jni!(env, NewStringUTF, authority.as_ptr());
+      let context = (CONTEXT, jvalue { l: app });
+      let authority = (STRING, jvalue { l: authority });
+      let file = (FILE, jvalue { l: file });
+      // Discord 361 swapped the last two.
+      let (uri_for_file, args) = [[context, authority, file], [context, file, authority]]
+         .into_iter()
+         .find_map(|args| {
+            method_by_types(env, provider, &args.map(|(class, _)| class), URI)
+               .transpose()
+               .map(|found| found.map(|method| (method, args.map(|(_, value)| value))))
+         })
+         .ok_or("Discord's FileProvider has no getUriForFile")??;
       checked(
          env,
          jni!(
@@ -397,21 +409,15 @@ unsafe fn content_uri(env: *mut JNIEnv, app: jobject, apk: &CString) -> Result<j
             CallStaticObjectMethodA,
             provider,
             uri_for_file,
-            [
-               jvalue { l: app },
-               jvalue {
-                  l: jni!(env, NewStringUTF, authority.as_ptr()),
-               },
-               jvalue { l: file },
-            ]
-            .as_ptr()
+            args.as_ptr()
          ),
          "the FileProvider does not share the update",
       )
    }
 }
 
-/// The static method of `class` that takes `params` and returns `returns`.
+/// The static method of `class` that takes `params` and returns `returns`,
+/// none when it has no such method.
 /// Discord's build renames `FileProvider.getUriForFile`, so it is found by
 /// its types.
 ///
@@ -423,7 +429,7 @@ unsafe fn method_by_types(
    class: jclass,
    params: &[Class],
    returns: Class,
-) -> Result<jmethodID, String> {
+) -> Result<Option<jmethodID>, String> {
    const STATIC: jint = 0x0008;
 
    // SAFETY: forwarded from `open`. Every reflective call is on a `Method` the
@@ -475,13 +481,13 @@ unsafe fn method_by_types(
                )
             });
          if matches {
-            return Ok(jni!(env, FromReflectedMethod, candidate));
+            return Ok(Some(jni!(env, FromReflectedMethod, candidate)));
          }
          for local in [candidate, returned, types] {
             jni!(env, DeleteLocalRef, local);
          }
       }
-      Err("Discord's FileProvider has no getUriForFile".to_owned())
+      Ok(None)
    }
 }
 

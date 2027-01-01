@@ -271,6 +271,12 @@ fn runtime() -> Result<&'static Runtime, DiscordError> {
    })
 }
 
+/// Whether a response held back for a plugin can be freed whole, as Discord
+/// may drop its request first. That takes Discord's allocator and its glue.
+pub fn frees_responses() -> bool {
+   matches!(RUNTIME.get(), Some(Ok(_)))
+}
+
 fn host_dealloc() -> Option<HostDeallocFn> {
    RUNTIME.get()?.as_ref().ok().map(|runtime| runtime.dealloc)
 }
@@ -979,6 +985,33 @@ impl Drop for Held {
    }
 }
 
+/// Drops a response Discord's `poll` handed back and Discord never got.
+///
+/// # Safety
+///
+/// `response` is a ready `Ok` with a stream for its body, not used again.
+pub unsafe fn drop_response(mut response: StreamedResult) {
+   // Only held where `frees_responses`.
+   if let Some(Ok(runtime)) = RUNTIME.get() {
+      // SAFETY: the located glue for what `poll` returns. It drops the body
+      // through the body's own vtable, so a wrapped one is freed as ours.
+      unsafe { (runtime.response_drop)(&raw mut response) };
+   }
+}
+
+/// Frees a body stream's error nobody reads, where its layout is known.
+///
+/// # Safety
+///
+/// `words` is an error item's error, owned by the caller and not used again.
+pub unsafe fn drop_error(words: [usize; 4]) {
+   if let Ok(runtime) = runtime() {
+      // SAFETY: forwarded from the caller; the layout was checked when
+      // `runtime` was located.
+      let _ = unsafe { failure(words.as_ptr().cast(), runtime) };
+   }
+}
+
 /// Error messages far longer than any Discord builds.
 const MOST_MESSAGE: usize = 1 << 20;
 /// Error kinds Discord's transport tells apart, well under this.
@@ -1289,6 +1322,33 @@ fn finish(flight: &Flight, answer: Result<Response, Failure>) {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn an_error_is_freed_only_when_it_reads_as_one() {
+      use std::sync::atomic::{
+         AtomicUsize,
+         Ordering,
+      };
+
+      static FREED: AtomicUsize = AtomicUsize::new(0);
+      unsafe extern "C" fn dealloc(data: *mut u8, cap: usize, _align: usize) {
+         FREED.fetch_add(cap, Ordering::Relaxed);
+         // SAFETY: the buffer the test leaked, at its capacity.
+         drop(unsafe { Vec::from_raw_parts(data, 0, cap) });
+      }
+
+      let mut message = mem::ManuallyDrop::new(b"reset".to_vec());
+      let (cap, data) = (message.capacity(), message.as_mut_ptr().expose_provenance());
+      let read = |words: [usize; 4]| {
+         // SAFETY: four words, as an error item holds them.
+         unsafe { take_error(words.as_ptr().cast(), dealloc) }
+      };
+
+      assert!(read([cap, data, cap + 1, 0]).is_err());
+      assert_eq!(FREED.load(Ordering::Relaxed), 0);
+      assert_eq!(read([cap, data, 5, 0]).as_deref(), Ok("reset"));
+      assert_eq!(FREED.load(Ordering::Relaxed), cap);
+   }
 
    #[test]
    fn hashes_match_discords_own_maps() {

@@ -8,7 +8,10 @@ use std::sync::OnceLock;
 use phoenix_runtime::Decoration;
 use phoenix_sigs::locate::paint::Picture;
 
-use super::path::Stack;
+use super::{
+   INTS,
+   path::Stack,
+};
 
 static PICTURE: OnceLock<Picture> = OnceLock::new();
 
@@ -36,7 +39,7 @@ pub fn wanted() -> bool {
 ///
 /// # Safety
 /// `x` are the arguments of Discord's call of `paint_image`.
-pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; 8]) {
+pub unsafe fn paint(stack: Stack<'_>, x: &mut [usize; INTS]) {
    let Some(picture) = PICTURE.get() else {
       return;
    };

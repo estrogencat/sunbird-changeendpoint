@@ -68,7 +68,7 @@ unsafe fn client_poll_detour(future: *mut u8, cx: *mut c_void) -> ClientPoll {
    if polled.variant == CLIENT_OK && polled.value != 0 {
       keep(polled.value);
       #[cfg(all(x86_desktop, windows))]
-      crate::unread_badge::active::sync_front();
+      crate::active_badge::sync_front();
       log::info!("clients: a client is ready");
    }
    polled

@@ -43,7 +43,7 @@ pub struct Paints {
    pub image:     usize,
    /// `paint_svg(window, &bounds, .., &color)`.
    pub svg:       usize,
-   /// The shared scene insertion path on Win64 passes one more SVG argument.
+   /// The shared scene insertion path passes one more SVG argument.
    pub svg_ninth: bool,
    /// `paint_quad(window, &PaintQuad)`.
    pub quad:      usize,
@@ -163,11 +163,12 @@ pub fn paints(ix: &Index<'_>) -> Found<Paints> {
    })
 }
 
-/// Some Windows builds share one scene insertion function across all
-/// primitives. The SVG painter is called from `elements/svg.rs` and uses
-/// two insertions. Glyphs are reached through `elements/text.rs` and use
-/// the same window content mask. Their colors are the only standalone
-/// 16-byte arguments. The quad is checked separately by its full shape.
+/// Windows builds from 2.0.101989 and Linux ones from 2.0.102204 share one
+/// scene insertion function across all primitives. The SVG painter is called
+/// from `elements/svg.rs` and uses two insertions. Glyphs are reached through
+/// `elements/text.rs` and use the same window content mask. Their colors are
+/// the only standalone 16-byte arguments. The quad is checked separately by
+/// its full shape.
 fn scene_painters<'ix>(
    ix: &'ix Index<'ix>,
    image: Func<'ix>,
@@ -197,14 +198,15 @@ fn scene_painters<'ix>(
       .collect::<Vec<_>>();
    let insert = ix.func(only(shared, "shared scene insertion")?)?;
    let text = ix.source("elements/text.rs");
+   let color = ix.isa.int_arg(3, 3);
    let painters = insert
       .callers()
       .filter(|func| clips(ix, func).contains(&mask));
    let glyphs = painters
       .iter()
       .copied()
-      .filter(|func| stack_arity(ix, func) == Some(7))
-      .filter(|func| subject(ix, &func.steps(), "glyph color") == Ok(6))
+      .filter(|func| stack_arity(ix, func).is_none_or(|arity| arity == color + 1))
+      .filter(|func| subject(ix, &func.steps(), "glyph color") == Ok(color))
       .filter(|func| {
          func.callers().iter().any(|caller| {
             caller
@@ -243,7 +245,7 @@ fn painters_for<'ix>(
          Some((inserts, crate::one("paint_glyph", &glyph).ok()?))
       })
       .collect::<Vec<_>>();
-   if found.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+   if found.is_empty() {
       return scene_painters(ix, image);
    }
    let [(ref inserts, glyph)] = found[..] else {
@@ -533,10 +535,10 @@ fn reads_through(ix: &Index<'_>, steps: &[Step], arg: Reg, callees: bool) -> (u1
             read(offset, size);
          }
          if let Float::Add { a, b, .. } = float {
-            past |= matches!(b, Operand::Mem { base, offset: 8 | 12, size: 4 } if holds(base));
-            past |= [a, b]
-               .iter()
-               .any(|&half| held.field(half, 8, holds) == Some(8));
+            past |= [a, b].iter().any(|&half| {
+               held.field(half, 8, holds) == Some(8)
+                  || matches!(held.field(half, 4, holds), Some(8 | 12))
+            });
          }
          held.apply(&float, holds);
       }
@@ -947,7 +949,7 @@ pub(super) enum Operand {
 
 impl Float {
    /// `(base, offset, size)` of the memory it reads.
-   const fn read(&self) -> Option<(Reg, isize, usize)> {
+   pub(super) const fn read(&self) -> Option<(Reg, isize, usize)> {
       match *self {
          Self::Load(ref load) => Some((load.base, load.offset, load.regs.len() * load.size)),
          Self::Add { b, .. }
@@ -1000,7 +1002,7 @@ pub(super) fn float(ix: &Index<'_>, step: &Step) -> Option<Float> {
 fn arm64_float(word: u32) -> Option<Float> {
    let reg = |at: u32| ((word >> at) & 31) as Reg;
    let (dst, a, b) = (reg(0), Operand::Reg(reg(5)), Operand::Reg(reg(16)));
-   Some(if word & 0xFFE0_FC00 == 0x0E20_D400 {
+   Some(if matches!(word & 0xFFE0_FC00, 0x0E20_D400 | 0x1E20_2800) {
       Float::Add { dst, a, b }
    } else if word & 0xFFC0_F400 == 0x4F80_9000 {
       Float::Mul {
@@ -1087,7 +1089,6 @@ fn x86_float(ix: &Index<'_>, step: &Step) -> Option<Float> {
       (Mnemonic::Xorps | Mnemonic::Xorpd | Mnemonic::Pxor, Operand::Reg(dst), _) if a == b => {
          Float::Zero(dst)
       },
-      (Mnemonic::Addss, ..) if !matches!(ix.isa, Isa::X86_64 { win64: true }) => return None,
       (Mnemonic::Addps | Mnemonic::Addss, Operand::Reg(dst), Some(b)) => {
          Float::Add {
             dst,

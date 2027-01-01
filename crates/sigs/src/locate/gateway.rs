@@ -8,8 +8,10 @@ use crate::{
    index::{
       Func,
       Index,
+      Isa,
       Native,
       Op,
+      Reg,
       Step,
       Value,
       flow::{
@@ -95,7 +97,7 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
    let fan_outs = ix.loaders(anchor..anchor + 1);
    let mut locks = fan_outs
       .iter()
-      .flat_map(|func| list_locks(&func.steps()))
+      .flat_map(|func| list_locks(ix.isa, &func.steps()))
       .collect::<Vec<isize>>();
    if locks.is_empty() {
       // 101321 macOS x64's callers read other lists too, so a caller that calls the fan-out
@@ -112,12 +114,15 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
             let call = steps
                .iter()
                .rposition(|step| matches!(step.op, Op::Call(to) if starts.contains(&to)))?;
-            Some(list_locks(&steps[..call]))
+            Some(list_locks(ix.isa, &steps[..call]))
          })
          .flatten()
          .collect();
       if locks.is_empty() {
-         locks = callers.iter().flat_map(|steps| list_locks(steps)).collect();
+         locks = callers
+            .iter()
+            .flat_map(|steps| list_locks(ix.isa, steps))
+            .collect();
       }
    }
    locks.sort_unstable();
@@ -125,8 +130,8 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
    // Other lists sit beside the observers. The registration is the one
    // function pushing to one of them that each observer type's wrapper calls
    // with its own vtable.
-   let touches = |step: &Step| {
-      match step.op {
+   let touches = |op: Op| {
+      match op {
          Op::Offset { offset, .. } | Op::Load { offset, .. } => locks.binary_search(&offset).ok(),
          Op::Imm { value, .. } => {
             isize::try_from(value)
@@ -138,15 +143,15 @@ pub fn dispatch_observers(ix: &Index<'_>) -> Found<DispatchObservers> {
    };
    let found = ix
       .heads(REGISTER_HEAD, |head| {
-         head.iter().any(|step| touches(step).is_some())
+         far_ops(ix.isa, head).any(|op| touches(op).is_some())
       })
       .into_iter()
       .filter_map(|func| {
          let steps = func.steps();
-         let lock = locks[steps.iter().find_map(touches)?];
+         let lock = locks[far_ops(ix.isa, &steps).find_map(touches)?];
          // A constructor filling a client on its stack stores there too.
-         let pushes = steps.iter().any(|step| {
-            matches!(step.op, Op::Store { base, offset, size: 8, .. }
+         let pushes = far_ops(ix.isa, &steps).any(|op| {
+            matches!(op, Op::Store { base, offset, size: 8, .. }
                if offset == lock + OBSERVERS_LEN && base != ix.isa.sp())
          });
          (pushes && vtables_passed(ix, &func) >= MIN_OBSERVERS).then_some((func.start, lock))
@@ -193,10 +198,78 @@ fn vtables_passed(ix: &Index<'_>, func: &Func<'_>) -> usize {
    vtables.len()
 }
 
+/// What each of `steps` does, with the offset of an access through a register
+/// holding a pointer plus a constant counted from that pointer. arm64 reaches
+/// a field past 32 KB that way, from `mov w8, #0x8318; add x22, x9, x8` or `add
+/// x20, x9, #8, lsl #12`, and an `ldp` there comes as the two loads it is.
+fn far_ops(isa: Isa, steps: &[Step]) -> impl Iterator<Item = Op> + '_ {
+   /// The least constant that takes such an `add`.
+   const FAR: isize = 0x1000;
+   let mut consts = [None::<isize>; 32];
+   let mut far = [0_isize; 32];
+   steps.iter().flat_map(move |step| {
+      let mut op = step.op;
+      if isa != Isa::Aarch64 {
+         return [Some(op), None].into_iter().flatten();
+      }
+      if let Op::Load { base, offset, .. }
+      | Op::LoadPair { base, offset, .. }
+      | Op::Store { base, offset, .. }
+      | Op::Offset { base, offset, .. } = &mut op
+      {
+         *offset += far[usize::from(*base)];
+      }
+      let sum = match (op, step.native) {
+         (Op::Offset { reg, base, offset }, _) if base != isa.sp() => Some((reg, offset)),
+         // `add rd, rn, rm`.
+         (_, Native::Arm64(Insn::Other(word))) if word & 0xFFE0_FC00 == 0x8B00_0000 => {
+            let [rd, rn, rm] = [0, 5, 16].map(|shift| (word >> shift & 0x1F) as Reg);
+            consts[usize::from(rm)].map(|by| (rd, far[usize::from(rn)] + by))
+         },
+         _ => None,
+      };
+      let call = flow::calls(step);
+      for reg in 0..32 {
+         if step.writes & 1 << reg != 0 || call && isa.caller_saved() & 1 << reg != 0 {
+            consts[reg] = None;
+            far[reg] = 0;
+         }
+      }
+      if let Some((reg, offset)) = sum.filter(|&(_, offset)| offset >= FAR) {
+         far[usize::from(reg)] = offset;
+      }
+      match op {
+         Op::Imm { reg, value } => {
+            consts[usize::from(reg)] = isize::try_from(value).ok();
+            [Some(op), None]
+         },
+         Op::LoadPair {
+            regs,
+            base,
+            offset,
+            size,
+         } if offset >= FAR => {
+            [(regs[0], offset), (regs[1], offset + isize::from(size))].map(|(reg, offset)| {
+               Some(Op::Load {
+                  reg,
+                  base,
+                  offset,
+                  size,
+               })
+            })
+         },
+         _ => [Some(op), None],
+      }
+      .into_iter()
+      .flatten()
+   })
+}
+
 /// The lock word of each `RwLock<Vec<_>>` whose pointer and length `steps`
 /// load back to back after touching the lock.
-fn list_locks(steps: &[Step]) -> Vec<isize> {
-   steps
+fn list_locks(isa: Isa, steps: &[Step]) -> Vec<isize> {
+   let ops = far_ops(isa, steps).collect::<Vec<_>>();
+   ops
       .windows(2)
       .enumerate()
       .filter_map(|(at, pair)| {
@@ -213,7 +286,7 @@ fn list_locks(steps: &[Step]) -> Vec<isize> {
                size: 8,
                ..
             },
-         ) = (pair[0].op, pair[1].op)
+         ) = (pair[0], pair[1])
          else {
             return None;
          };
@@ -221,8 +294,8 @@ fn list_locks(steps: &[Step]) -> Vec<isize> {
          (reg != base && base == len_base && len == lock + OBSERVERS_LEN && lock > 0)
             .then_some(lock)
             .filter(|&lock| {
-               steps[..at].iter().any(|step| {
-                  matches!(step.op, Op::Offset { offset, .. } | Op::Load { offset, .. } if offset == lock)
+               ops[..at].iter().any(|op| {
+                  matches!(*op, Op::Offset { offset, .. } | Op::Load { offset, .. } if offset == lock)
                })
             })
       })
@@ -407,4 +480,36 @@ fn poll_next(ix: &Index<'_>, vtable: usize) -> Option<usize> {
    let [drop_fn, _, _, poll, size_hint] = vtable_words::<5>(ix, vtable)?;
    (ix.image.is_function(drop_fn) && ix.image.is_function(poll) && ix.image.is_code(size_hint))
       .then_some(poll)
+}
+
+#[test]
+fn a_list_past_a_loads_reach_is_read_and_pushed_to() {
+   use crate::index::test_image::{BASE, arm64};
+
+   // The observers' list at 0x8318 in 2.0.102170 for macOS: the dispatcher
+   // reading it, and their registration.
+   let reads = [
+      0x5290_6308, // mov w8, #0x8318
+      0xF940_77E9, // ldr x9, [sp, #0xe8]
+      0x8B08_0136, // add x22, x9, x8
+      0xF940_02C8, // ldr x8, [x22]
+      0xA941_4ED5, // ldp x21, x19, [x22, #0x10]
+      0xD65F_03C0, // ret
+   ];
+   let pushes = [
+      0xF940_0009, // ldr x9, [x0]
+      0x9140_2134, // add x20, x9, #8, lsl #12
+      0x910C_6293, // add x19, x20, #0x318
+      0xF901_9A88, // str x8, [x20, #0x330]
+      0xD65F_03C0, // ret
+   ];
+   arm64(&reads, |ix| {
+      let locks = list_locks(ix.isa, &ix.func(BASE).unwrap().steps());
+      assert_eq!(locks, [0x8318]);
+   });
+   arm64(&pushes, |ix| {
+      let ops = far_ops(ix.isa, &ix.func(BASE).unwrap().steps()).collect::<Vec<_>>();
+      assert!(matches!(ops[2], Op::Offset { offset: 0x8318, .. }));
+      assert!(matches!(ops[3], Op::Store { offset: 0x8330, .. }));
+   });
 }

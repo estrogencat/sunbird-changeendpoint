@@ -404,6 +404,8 @@ pub mod buttons {
 
    /// Hooks the chat bar's button row from [`crate::prepare`].
    pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+      // Edit buttons also use Clickable, even if the chat bar hook is unavailable.
+      install_tooltips(ix);
       let func = match crate::located::get("composer::composer_buttons", || {
          composer::composer_buttons(ix)
       }) {
@@ -441,7 +443,6 @@ pub mod buttons {
       if ids_hooked() {
          super::input::install(image, ix);
       }
-      install_tooltips(ix);
    }
 
    type ChildNodeFn = unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void;
@@ -634,9 +635,6 @@ pub mod buttons {
    /// Pushes a GPUI component leaf holding the account buttons onto the
    /// actions row `node`, right ahead of the input pair.
    fn push_account_node(node: *mut c_void) -> *mut c_void {
-      if node.is_null() || !gpui::located() {
-         return node;
-      }
       let empty = ACCOUNT
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -644,25 +642,39 @@ pub mod buttons {
       if empty {
          return node;
       }
+      push_component(node, ACCOUNT_NODE_KEY, 1, &raw const ACCOUNT_NODE_VTBL)
+   }
+
+   /// Pushes a GPUI component leaf named `key` onto `node`. It draws the
+   /// element that `vtbl`'s call, handed `data`, returns.
+   pub fn push_component(
+      node: *mut c_void,
+      key: &'static str,
+      data: u64,
+      vtbl: *const RcFnVtbl,
+   ) -> *mut c_void {
+      if node.is_null() || !gpui::located() {
+         return node;
+      }
       let Some(fns) = ACCOUNT_NODE_FNS.get() else {
          return node;
       };
-      let Some(rc) = gpui::alloc_rc_u64(1) else {
+      let Some(rc) = gpui::alloc_rc_u64(data) else {
          return node;
       };
       let mut element = gpui::Scratch::<ACCOUNT_NODE_CAP>::zeroed();
       // SAFETY: `fns` was located and ABI-checked from Discord's `row-ring`
       // builder; `element` holds the component struct, `rc` is owned by the
-      // component and freed by Discord using `ACCOUNT_NODE_VTBL`, and `push`
-      // moves `element` into `node`.
+      // component and freed by Discord using `vtbl`, and `push` moves
+      // `element` into `node`.
       unsafe {
          let fallback = (fns.node_new)();
          (fns.component)(
             element.as_mut_ptr(),
-            ACCOUNT_NODE_KEY.as_ptr(),
-            ACCOUNT_NODE_KEY.len(),
+            key.as_ptr(),
+            key.len(),
             rc,
-            &raw const ACCOUNT_NODE_VTBL,
+            vtbl,
             fallback,
          );
          (fns.push)(node, element.as_mut_ptr())
@@ -675,10 +687,18 @@ pub mod buttons {
    };
 
    fn render_account_element(app: usize) -> Option<RawAnyElement> {
+      component_element(app, || build_account_row(false))
+   }
+
+   /// What a component pushed with [`push_component`] draws: the div `build`
+   /// returns, or an empty one.
+   pub fn component_element(
+      app: usize,
+      build: impl FnOnce() -> Option<RawDiv>,
+   ) -> Option<RawAnyElement> {
       let element = panic::catch_unwind(AssertUnwindSafe(|| {
          gpui::with_app(ptr::with_exposed_provenance_mut(app), || {
-            let row = build_account_row(false)?;
-            gpui::div_any(row)
+            gpui::div_any(build()?)
          })
       }))
       .ok()
@@ -977,6 +997,11 @@ pub mod buttons {
    const CLICKABLE_CAP: usize = 0x400;
    /// `TooltipPlacement::Above`.
    const TOOLTIP_ABOVE: u8 = 0;
+
+   #[cfg(x86_desktop)]
+   pub fn tooltips_ready() -> bool {
+      CLICKABLE.get().is_some()
+   }
 
    fn install_tooltips(ix: &crate::located::LazyIndex<'_>) {
       let found = crate::located::get("clickable::clickable", || clickable::clickable(ix))

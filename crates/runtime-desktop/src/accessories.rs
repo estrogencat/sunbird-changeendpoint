@@ -751,7 +751,7 @@ pub fn invalidate_discord_windows() {
          .spawn(move || {
             while rx.recv().is_ok() {
                PENDING.store(false, Ordering::Release);
-               crate::modal::force_redraw();
+               draw_windows();
                std::thread::sleep(GAP);
             }
          });
@@ -759,8 +759,29 @@ pub fn invalidate_discord_windows() {
    });
    if worker.send(()).is_err() {
       PENDING.store(false, Ordering::Release);
-      crate::modal::force_redraw();
+      draw_windows();
    }
+}
+
+/// Whether the next shared redraw builds the rows again that Discord's lists
+/// keep.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+static REBUILD: AtomicBool = AtomicBool::new(false);
+
+/// [`invalidate_discord_windows`] for what is drawn in rows Discord's lists
+/// keep, which a redraw alone leaves as they were built.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn rebuild_rows() {
+   REBUILD.store(true, Ordering::Release);
+   invalidate_discord_windows();
+}
+
+fn draw_windows() {
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if REBUILD.swap(false, Ordering::AcqRel) && crate::mana_theme::rebuild_rows() {
+      return;
+   }
+   crate::modal::force_redraw();
 }
 
 pub fn redraw() {

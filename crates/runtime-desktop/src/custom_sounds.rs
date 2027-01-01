@@ -358,21 +358,36 @@ fn wave_header(bytes: &[u8]) -> bool {
    false
 }
 
-/// What to hand back for the sound at `name`, marking it loaded.
+/// Only a pack prefix makes a variant. `activity_user_join` is its own sound.
+fn plain(sounds: &[Sound], index: usize) -> Option<usize> {
+   let (pack, name) = short(&sounds[index].name).split_once('_')?;
+   match pack {
+      "asmr" | "bit" | "bop" | "ducky" | "halloween" | "lofi" | "winter" => {
+         sounds.iter().position(|sound| short(&sound.name) == name)
+      },
+      _ => None,
+   }
+}
+
+/// What to hand back for the sound at `name`, marking it loaded. A pack's sound
+/// without a replacement of its own takes the plain sound's.
 fn replacement(name: *const u8, len: usize) -> Option<&'static [u8]> {
    if name.is_null() || len > 64 {
       return None;
    }
    // SAFETY: the loader passes a `&str` it formatted, live for the call.
    let name = unsafe { slice::from_raw_parts(name, len) };
-   let index = SOUNDS
-      .get()?
+   let sounds = SOUNDS.get()?;
+   let index = sounds
       .binary_search_by(|sound| sound.name.as_bytes().cmp(name))
       .ok()?;
    let mut slots = lock(&SLOTS);
-   let slot = slots.get_mut(index)?;
-   slot.loaded = true;
-   let clip = slot.replacement.clone();
+   let mut loaded = |at: usize| {
+      let slot = slots.get_mut(at)?;
+      slot.loaded = true;
+      slot.replacement.clone()
+   };
+   let clip = loaded(index).or_else(|| plain(sounds, index).and_then(loaded));
    drop(slots);
    clip.as_ref().map(Clip::serve)
 }
@@ -446,6 +461,19 @@ mod tests {
       let reordered = b"RIFF\x26\0\0\0WAVEdata\x02\0\0\0\0\0fmt \x10\0\0\0\x01\0\x01\0\
                         \x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0";
       assert!(audio_header(reordered));
+   }
+
+   #[test]
+   fn only_a_pack_stands_in_for_a_plain_sound() {
+      let sounds = ["activity_user_join", "mute", "user_join", "winter_mute"].map(|name| {
+         Sound {
+            name: format!("sounds/{name}.mp3"),
+            file: Mutex::new(None),
+         }
+      });
+      assert_eq!(plain(&sounds, 0), None);
+      assert_eq!(plain(&sounds, 1), None);
+      assert_eq!(plain(&sounds, 3), Some(1));
    }
 
    #[test]

@@ -122,15 +122,15 @@ unsafe fn observed(a0: *const u8, a1: *const u8, a2: *mut c_void, a3: *mut c_voi
 
 /// Gives the editor `entity` the focus of `window` as `Window::focus` does,
 /// by its `FocusId` in the window's focused slot, which GPUI's next draw
-/// hands to focus listeners. Nothing happens before the caret observer saw
-/// that editor.
+/// hands to focus listeners. Nothing happens, and it returns false, before the
+/// caret observer saw that editor.
 ///
 /// # Safety
 ///
 /// `window` is the live `&mut Window` being drawn, on GPUI's thread.
-pub unsafe fn focus(window: *mut u8, entity: u64) {
+pub unsafe fn focus(window: *mut u8, entity: u64) -> bool {
    let Some(layout) = FOCUS.get() else {
-      return;
+      return false;
    };
    let id = EDITORS
       .lock()
@@ -142,6 +142,7 @@ pub unsafe fn focus(window: *mut u8, entity: u64) {
       // `focused` and holds a live editor's id as `Some`.
       unsafe { window.add(layout.focused).cast::<FocusId>().write_unaligned(id) };
    }
+   id.is_some()
 }
 
 /// Whether Enter swaps with Ctrl+Enter in `window`: the tweak is held and a

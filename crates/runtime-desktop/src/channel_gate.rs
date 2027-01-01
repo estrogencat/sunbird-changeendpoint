@@ -42,9 +42,6 @@ use crate::{
 /// In Sunbird's home, the last prerelease pin a start asked to download.
 /// Apart from `discord_prompt`'s record, so a stable offer never hides it.
 const PROMPTED: &str = "discord-prerelease.prompted";
-/// In Sunbird's home, the last prerelease pin a start warned was older than
-/// the installed Discord.
-const WARNED: &str = "discord-prerelease.warned";
 const INSTALL_DISCORD: &str = "curl -fsSL https://estrogencat.github.io/sunbird-changeendpoint/plugins/install-discord.sh \
                                | sh -s -- --channel prerelease";
 /// Discord's warning yellow.
@@ -539,7 +536,8 @@ pub fn on_prerelease() -> bool {
 }
 
 /// Checks the installed Discord against prerelease's pin at startup, and
-/// asks or warns once per pin. Offline, it only logs. Blocks on the network.
+/// asks once per pin or warns once per untested build. Offline, it only logs.
+/// Blocks on the network.
 pub fn check_on_start() {
    let pins = match discord_pins::fetch_for(Channel::Prerelease) {
       Ok(pins) => pins,
@@ -573,8 +571,12 @@ pub fn check_on_start() {
       },
       Startup::Untested { installed, pin } => {
          log::warn!("prerelease discord check: running {installed}, tested with {pin}");
-         if discord_pins::once_per_pin(WARNED, &pin) {
-            show(untested_notice(&installed, &pin));
+         if let Some(issues) = crate::discord_version::warning(&installed) {
+            show(sticky(
+               &format!("Discord {installed} isn't tested with this prerelease"),
+               &format!("Sunbird Prerelease is tested with Discord {pin}.{issues}"),
+               Vec::new(),
+            ));
          }
       },
    }
@@ -638,20 +640,6 @@ fn older_notice(pin: &Pin, installed: &str) -> Notice {
          pin.version
       ),
       vec![download, switch_back],
-   )
-}
-
-fn untested_notice(installed: &str, pin: &str) -> Notice {
-   let failed = crate::health::snapshot().feature_failures().len();
-   let patches = match failed {
-      0 => String::new(),
-      1 => " 1 patch is off on this Discord build.".to_owned(),
-      n => format!(" {n} patches are off on this Discord build."),
-   };
-   sticky(
-      &format!("Discord {installed} isn't tested with this prerelease"),
-      &format!("Some features may be off. Sunbird Prerelease is tested with Discord {pin}.{patches}"),
-      Vec::new(),
    )
 }
 

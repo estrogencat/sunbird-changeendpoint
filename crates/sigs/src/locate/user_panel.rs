@@ -115,8 +115,9 @@ const RBP: Reg = 5;
 const PROLOGUE: usize = 320;
 /// A `call rel32` or `call [rip + slot]`, the calls `hook_call` redirects.
 const CALL_LENS: [u8; 2] = [5, 6];
-/// How many steps before the wrap call set up its arguments.
-const SETUP: usize = 8;
+/// How many steps before the wrap call set up its arguments. macOS x86-64
+/// 2.0.102170 fills in the element between them.
+const SETUP: usize = 12;
 /// The most arguments the runtime's detour forwards.
 pub const MOST_ARGS: usize = 8;
 
@@ -320,7 +321,7 @@ fn funcs_loading<'ix>(ix: &'ix Index<'ix>, text: &[u8]) -> crate::index::Funcs<'
 /// Locates [`NodeComponent`] from Discord's tiny `row-ring` wrapper, which
 /// constructs a fallback node, wraps a GPUI closure with key `"row-ring"`, and
 /// pushes that component onto a `Node`.
-fn node_component(ix: &Index<'_>) -> Found<NodeComponent> {
+pub(super) fn node_component(ix: &Index<'_>) -> Found<NodeComponent> {
    let hits = ix.text(b"row-ring");
    let ring = funcs_loading(ix, b"row-ring").one("row-ring component builder")?;
    let steps = ring.flat_steps();

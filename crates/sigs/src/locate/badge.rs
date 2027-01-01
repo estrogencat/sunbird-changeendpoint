@@ -1,129 +1,28 @@
-//! The taskbar badge apply, which keeps the unread count even with "Enable
-//! Unread Message Badge" off.
+//! The taskbar badge apply, which `active-account-badge` narrows to the
+//! account on screen.
 //!
-//! `discord-desktop-platform`'s badge apply builds the badge state from the
-//! unread count and then folds the setting in as
-//!
-//! ```text
-//! state = None;
-//! if setting { state = badge; }
-//! if badge != Dot { state = badge; }
-//! ```
-//!
-//! so the setting only drops the unread dot, and a count still lands on the
-//! app icon. The second test overrides the first for every state but the dot:
-//! x86-64 has `cmp badge, 1; cmovne state, badge` after the `cmovne` the
-//! setting chose. Turning that `cmovne` into one that never moves restores the
-//! setting for counts too, both when the apply draws the badge and when it
-//! clears it. arm64 folds both tests into one flag that a `csel` zeroes the
-//! state by, and the flag is made the setting's alone (see [`arm64`]).
-//!
-//! On x86-64 the apply is the function that logs `app badge` for the trace
-//! target, or a helper it calls.
+//! `discord-desktop-platform`'s badge apply builds the badge state from every
+//! account's unread count, then folds in "Enable Unread Message Badge" as
+//! `cmp badge, 1; cmovne state, badge`, which leaves out only the dot. The
+//! apply is the function that logs `app badge` for the trace target, or a
+//! helper it calls.
 
 use iced_x86::{
    Decoder,
    DecoderOptions,
    OpKind,
 };
-use phoenix_hook::arm64::Insn;
 
 use crate::{
    Found,
    index::{
       Func,
       Index,
-      Isa,
-      Native,
       Op,
-      Reg,
       Step,
-      Value,
-      op::{Cond, LogicOp},
+      op::Cond,
    },
-   locate::CodePatch,
 };
-
-/// The instruction that re-applies the count after the setting dropped it.
-pub fn unread_badge(ix: &Index<'_>) -> Found<CodePatch> {
-   match ix.isa {
-      Isa::X86_64 { .. } => x86(ix),
-      Isa::Aarch64 => arm64(ix),
-      Isa::Thumb2 => Err("no badge apply on arm32".to_owned()),
-   }
-}
-
-/// The instruction after `cmp badge, #1` that keeps every badge but the dot,
-/// made to leave the setting alone in charge. 100825 has `csinc t, setting,
-/// wzr, eq; cmp t, #0` (`t` is 1 for any other badge), made `mov t, setting`.
-/// 101321 has `cset t, ne; orr u, t, setting; tst u, #1`, made `mov t, wzr`.
-/// Both end in `csel _, badge, wzr, ne`, and some builds put unrelated
-/// instructions between the steps.
-fn arm64(ix: &Index<'_>) -> Found<CodePatch> {
-   let mut found = Vec::new();
-   for start in applies(ix) {
-      if let Ok(func) = ix.func(start) {
-         let steps = func.steps();
-         found.extend((0..steps.len()).filter_map(|at| override_select(&steps[at..])));
-      }
-   }
-   let (at, mov) = crate::one("the badge apply's count override", &found)?;
-   CodePatch::at(ix, at, &mov.to_le_bytes())
-}
-
-fn override_select(steps: &[Step]) -> Option<(usize, u32)> {
-   const ZR: Reg = 31;
-   let Native::Arm64(Insn::CmpImm {
-      rn: state,
-      imm: 1,
-      wide: false,
-   }) = steps.first()?.native
-   else {
-      return None;
-   };
-   let mut rest = steps.iter().skip(1);
-   let (fold, kept, setting) = rest.by_ref().take(2).find_map(|step| {
-      let Op::Select {
-         dst,
-         cond: Cond::Eq,
-         if_true,
-         if_false: ZR,
-         increment: true,
-         size: 4,
-      } = step.op else {
-         return None;
-      };
-
-      Some((step.at, dst, if_true))
-   })?;
-
-   if setting == ZR {
-      let folded = rest.by_ref().take(4).find_map(|step| {
-         if let Op::Logic { op: LogicOp::Or, dst, lhs, src: Value::Reg(rhs), size: 4 } = step.op
-            && (lhs == kept || rhs == kept)
-         {
-            return Some(dst);
-         }
-         None
-      })?;
-
-      let test = Op::Test { lhs: folded, rhs: Value::Imm(1), size: 4 };
-      rest.by_ref().take(3).find(|step| step.op == test)?;
-   } else {
-      rest.by_ref().take(4).find(|step| {
-         matches!(step.native, Native::Arm64(Insn::CmpImm { rn, imm: 0, wide: false }) if rn == kept)
-      })?;
-   }
-
-   rest.take(3).find(|step| {
-      matches!(step.op, Op::Select {
-         cond: Cond::Ne, if_true, if_false: ZR, increment: false, size: 4, ..
-      } if if_true == state)
-   })?;
-
-   let mov = 0x2A00_03E0 | u32::from(setting) << 16 | u32::from(kept);
-   Some((fold, mov))
-}
 
 fn applies(ix: &Index<'_>) -> Vec<usize> {
    // Linux keeps `app badge` unterminated and beside a longer message that
@@ -137,9 +36,8 @@ fn applies(ix: &Index<'_>) -> Vec<usize> {
    starts
 }
 
-/// The condition byte of the `cmovne` that re-applies the count after the
-/// setting dropped it.
-fn x86(ix: &Index<'_>) -> Found<CodePatch> {
+/// The `cmovne` in the badge apply that keeps every badge but the dot.
+fn count_select(ix: &Index<'_>) -> Found<usize> {
    let found = applies(ix)
       .into_iter()
       .filter_map(|start| ix.func(start).ok())
@@ -151,12 +49,7 @@ fn x86(ix: &Index<'_>) -> Found<CodePatch> {
             .collect::<Vec<_>>()
       })
       .collect::<Vec<_>>();
-   let at = crate::one("the badge apply's count override", &found)?;
-   // The override becomes a `cmovo`, which after `cmp state, 1` needs the most
-   // negative state and no badge state is that, so the state stays as the
-   // setting's own `cmovne` left it. An x86 [`CodePatch`] is one byte, and the
-   // condition is one.
-   CodePatch::at(ix, at, &[0x40])
+   crate::one("the badge apply's count select", &found)
 }
 
 /// Where `window` holds `cmovne A, B; cmp B, 1; cmovne A, B`, the condition
@@ -193,7 +86,8 @@ fn override_cmov(ix: &Index<'_>, window: &[Step]) -> Option<usize> {
 ///
 /// Check that apply takes the App in RCX, passes it in the iterator via RSI,
 /// and is called from a GPUI update that passes the same App to finish.
-pub fn collect_accounts(ix: &Index<'_>, apply: usize) -> Found<(usize, usize)> {
+pub fn collect_accounts(ix: &Index<'_>) -> Found<(usize, usize)> {
+   let apply = count_select(ix)?;
    let func = ix.function(apply).ok_or("missing taskbar badge apply")?;
    let callers = ix.call_sites(func.start);
    let [call] = callers.as_slice() else {

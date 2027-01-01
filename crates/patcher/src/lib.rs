@@ -312,6 +312,11 @@ impl Library {
          bytes,
       })
    }
+
+   #[must_use]
+   pub fn bytes(&self) -> &[u8] {
+      &self.bytes
+   }
 }
 
 /// Phoenix Unlock's plugin runtime: the loader, the libraries it needs and the

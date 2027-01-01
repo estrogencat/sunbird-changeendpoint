@@ -207,6 +207,7 @@ pub fn attach(
    let bar = open.get_mut(id)?;
    bar.handle.track(div);
    let mut hasher = DefaultHasher::new();
+   height.to_bits().hash(&mut hasher);
    keys(nodes, &mut hasher);
    let content = hasher.finish();
    let relaid = std::mem::replace(&mut bar.content, content) != content;

@@ -37,6 +37,17 @@ struct Digits {
    len: usize,
 }
 
+/// `i64::to_string(out, &value) -> out`.
+type ToStringFn = unsafe extern "C" fn(*mut RawString, *const u64) -> *mut RawString;
+
+/// A `String`: capacity, data, length.
+#[repr(C)]
+struct RawString {
+   cap: usize,
+   ptr: *mut u8,
+   len: usize,
+}
+
 /// The tag of `None`.
 const NONE: u64 = 2;
 /// The tag of `Some`.
@@ -62,6 +73,7 @@ static DRAWN: Mutex<Drawn> = Mutex::new(Drawn {
 });
 
 static DIGITS: OnceLock<DigitsFn> = OnceLock::new();
+static NUMBER: OnceLock<ToStringFn> = OnceLock::new();
 /// Byte offsets of the characters left, the limit and the length in a count.
 static WORDS: OnceLock<[usize; 3]> = OnceLock::new();
 static STATE: OnceLock<CountFn> = OnceLock::new();
@@ -98,11 +110,22 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          let _ = DIGITS.set(orig);
       }
    }
+   if let Some(site) = found.number {
+      let detour = number_detour as *const () as usize;
+      // SAFETY: runs before Discord's threads; `detour` matches `to_string`'s
+      // ABI.
+      if let Some(orig) =
+         unsafe { crate::hook_call::<ToStringFn>(image, site, detour, "char count number") }
+      {
+         let _ = NUMBER.set(orig);
+      }
+   }
    log::info!(
-      "char count: hooked state @ {:#x}, always @ {:#x}, digits @ {:x?}",
+      "char count: hooked state @ {:#x}, always @ {:#x}, digits @ {:x?}, number @ {:x?}",
       found.state,
       found.always,
-      found.digits
+      found.digits,
+      found.number
    );
 }
 
@@ -192,4 +215,20 @@ unsafe fn digits_detour(value: u64, buf: *mut u8, cap: usize) -> Digits {
    });
    // SAFETY: forwards the formatter's own arguments.
    text.unwrap_or_else(|| unsafe { DIGITS.wait()(value, buf, cap) })
+}
+
+unsafe extern "C" fn number_detour(out: *mut RawString, value: *const u64) -> *mut RawString {
+   // SAFETY: forwards `to_string`'s own arguments, and it fills `out`.
+   let (ret, value, string) = unsafe { (NUMBER.wait()(out, value), *value, &mut *out) };
+   LAST.with_borrow(|last| {
+      if let Some((left, text)) = last
+         && *left == value
+         && text.len() <= string.cap
+      {
+         // SAFETY: the string owns `cap` bytes, room for 19 digits.
+         unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), string.ptr, text.len()) };
+         string.len = text.len();
+      }
+   });
+   ret
 }

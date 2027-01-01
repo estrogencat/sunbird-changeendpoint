@@ -40,8 +40,10 @@ pub struct Mirror {
    parent:       HashMap<i32, i32>,
    ids:          HashMap<i32, String>,
    kinds:        HashMap<i32, ViewKind>,
-   /// Each image's URI, which tells whose avatar it shows.
+   /// Each image's URI from Discord's UI batches, which tells whose avatar it shows.
    uris:         HashMap<i32, String>,
+   /// Each text node's text from Discord's UI batches.
+   texts:        HashMap<i32, String>,
    /// Every prop of each node, kept only when `capture` is on (the debug
    /// shell, or tests).
    props:        HashMap<i32, Props>,
@@ -104,11 +106,7 @@ impl Mirror {
 
    fn create(&mut self, id: i32, kind: &ViewKind, props: &Props, capture: bool) {
       self.kinds.insert(id, kind.clone());
-      if *kind == ViewKind::Image
-         && let Some(Value::Str(uri)) = get_prop(props, Prop::URI)
-      {
-         self.uris.insert(id, uri.clone());
-      }
+      self.track_content(id, props);
       if capture {
          self.props.insert(id, props.clone());
       }
@@ -141,6 +139,23 @@ impl Mirror {
       }
    }
 
+   fn track_content(&mut self, id: i32, props: &Props) {
+      let (values, key) = match self.kinds.get(&id) {
+         Some(ViewKind::Image) => (&mut self.uris, Prop::URI),
+         Some(ViewKind::Text) => (&mut self.texts, Prop::TEXT),
+         _ => return,
+      };
+      match get_prop(props, key) {
+         Some(Value::Str(value)) => {
+            values.insert(id, value.clone());
+         },
+         Some(_) => {
+            values.remove(&id);
+         },
+         None => {},
+      }
+   }
+
    fn update(&mut self, id: i32, props: &Props, capture: bool) {
       if capture {
          let stored = self.props.entry(id).or_default();
@@ -151,17 +166,7 @@ impl Mirror {
       if let Some(Value::I32(first)) = get_prop(props, FIRST) {
          self.firsts.insert(id, *first);
       }
-      if self.kinds.get(&id) == Some(&ViewKind::Image) {
-         match get_prop(props, Prop::URI) {
-            Some(Value::Str(uri)) => {
-               self.uris.insert(id, uri.clone());
-            },
-            Some(_) => {
-               self.uris.remove(&id);
-            },
-            None => {},
-         }
-      }
+      self.track_content(id, props);
       match get_prop(props, Prop::ACCESSIBILITY_ID) {
          Some(Value::Str(aid)) => self.name(id, aid),
          Some(Value::Null) => {
@@ -196,6 +201,7 @@ impl Mirror {
       self.ids.remove(&id);
       self.kinds.remove(&id);
       self.uris.remove(&id);
+      self.texts.remove(&id);
       self.props.remove(&id);
       self.sheets.remove(&id);
       self.navigators.retain(|nav| *nav != id);
@@ -226,6 +232,11 @@ impl Mirror {
    #[must_use]
    pub fn list_on(&self, id: i32) -> &[Value] {
       self.list_on.get(&id).map_or(&[], Vec::as_slice)
+   }
+
+   /// Every node on the screen, in no order.
+   pub fn nodes(&self) -> impl Iterator<Item = i32> {
+      self.kinds.keys().copied()
    }
 
    #[must_use]
@@ -271,10 +282,16 @@ impl Mirror {
       self.kinds.get(&id)
    }
 
-   /// The URI image `id` shows.
+   /// The URI image `id` was last given in Discord's UI batches.
    #[must_use]
    pub fn uri(&self, id: i32) -> Option<&str> {
       self.uris.get(&id).map(String::as_str)
+   }
+
+   /// The last text Discord gave text node `id`.
+   #[must_use]
+   pub fn text(&self, id: i32) -> Option<&str> {
+      self.texts.get(&id).map(String::as_str)
    }
 
    #[must_use]
@@ -602,6 +619,41 @@ mod tests {
       );
       mirror.apply(&[Op::Delete { ids: vec![2] }], false);
       assert_eq!(mirror.uri(2), None);
+   }
+
+   #[test]
+   fn keeps_text_without_capture() {
+      let mut mirror = Mirror::default();
+      let text = |text: &str| vec![(Prop::TEXT, Value::Str(text.to_owned()))];
+      mirror.apply(
+         &[Op::Create {
+            id:    1,
+            kind:  ViewKind::Text,
+            props: text("0:09"),
+         }],
+         false,
+      );
+      assert_eq!(mirror.text(1), Some("0:09"));
+      assert_eq!(mirror.props(1), None);
+      mirror.apply(
+         &[Op::Update {
+            id:    1,
+            props: text("0:10"),
+         }],
+         false,
+      );
+      assert_eq!(mirror.text(1), Some("0:10"));
+      mirror.apply(
+         &[Op::Update {
+            id:    1,
+            props: vec![(Prop::TEXT, Value::Null)],
+         }],
+         false,
+      );
+      assert_eq!(mirror.text(1), None);
+      mirror.apply(&[Op::Update { id: 1, props: text("again") }], false);
+      mirror.apply(&[Op::Delete { ids: vec![1] }], false);
+      assert_eq!(mirror.text(1), None);
    }
 
    #[test]

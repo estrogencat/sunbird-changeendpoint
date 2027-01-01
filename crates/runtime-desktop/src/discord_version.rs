@@ -90,9 +90,11 @@ pub fn check() {
    if dismissed(&supported) {
       return;
    }
-   let body = format!("Running {installed}, Sunbird is tested with {supported}. {advice}");
-   let actions = actions(prerelease, installable.as_ref(), supported);
-   // Stays until closed, and comes back each start until it is dismissed.
+   let Some(issues) = warning(&installed) else {
+      return;
+   };
+   let body = format!("Running {installed}, Sunbird is tested with {supported}.{issues} {advice}");
+   let actions = actions(prerelease, installable.as_ref());
    let notice = Notice {
       source: "Sunbird".to_owned(),
       title: title.to_owned(),
@@ -165,13 +167,37 @@ fn wording(
    }
 }
 
-/// Switch to Prerelease when it is tested with this build, Install where
-/// Sunbird can put the tested build in place, and Don't show again.
-fn actions(
-   prerelease: bool,
-   installable: Option<&discord_pins::Pin>,
-   supported: String,
-) -> Vec<NoticeAction> {
+/// Stable and Prerelease share one warning per installed Discord version.
+pub fn warning(installed: &str) -> Option<String> {
+   if !phoenix_runtime::first_time("discord-build-notice", installed) {
+      return None;
+   }
+   let patches = crate::health::snapshot().feature_failures().len();
+   let plugins = phoenix_runtime::plugins()
+      .iter()
+      .filter(|plugin| {
+         plugin.state.is_on()
+            && (plugin.state.error().is_some() || !crate::holds::missing(&plugin.name).is_empty())
+      })
+      .count();
+   Some(summary(patches, plugins))
+}
+
+fn summary(patches: usize, plugins: usize) -> String {
+   let text = match patches {
+      0 => String::new(),
+      1 => " 1 patch is off.".to_owned(),
+      n => format!(" {n} patches are off."),
+   };
+   let errors = match plugins {
+      0 => return text,
+      1 => "1 plugin has errors".to_owned(),
+      n => format!("{n} plugins have errors"),
+   };
+   format!("{text} {errors}. See Sunbird > Plugins for details.")
+}
+
+fn actions(prerelease: bool, installable: Option<&discord_pins::Pin>) -> Vec<NoticeAction> {
    let mut actions = Vec::new();
    if prerelease {
       actions.push(NoticeAction::new(
@@ -187,27 +213,16 @@ fn actions(
    }
    #[cfg(not(any(windows, target_os = "linux")))]
    let _ = installable;
-   actions.push(NoticeAction::new("Don't show again", false, move || {
-      dismiss(&supported);
-   }));
    actions
 }
 
-/// In Sunbird's home, the tested build whose banner was dismissed for good.
+/// Honor Don't show again from earlier releases.
 const DISMISSED: &str = "discord-build-notice.dismissed";
 
 fn dismissed(supported: &str) -> bool {
    phoenix_runtime::state().is_some_and(|state| {
       std::fs::read_to_string(state.home.join(DISMISSED)).is_ok_and(|text| text.trim() == supported)
    })
-}
-
-fn dismiss(supported: &str) {
-   if let Some(state) = phoenix_runtime::state()
-      && let Err(err) = std::fs::write(state.home.join(DISMISSED), supported)
-   {
-      log::info!("discord version: {DISMISSED}: {err}");
-   }
 }
 
 /// Stages `pin` in the launcher's `manual` slot, which installs it on the
@@ -334,6 +349,20 @@ pub fn installed() -> Option<String> {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn warning_lists_only_affected_items() {
+      assert_eq!(summary(0, 0), "");
+      assert_eq!(summary(1, 0), " 1 patch is off.");
+      assert_eq!(
+         summary(0, 1),
+         " 1 plugin has errors. See Sunbird > Plugins for details."
+      );
+      assert_eq!(
+         summary(2, 12),
+         " 2 patches are off. 12 plugins have errors. See Sunbird > Plugins for details."
+      );
+   }
 
    #[test]
    fn orders_versions() {

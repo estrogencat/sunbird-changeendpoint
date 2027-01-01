@@ -34,6 +34,8 @@ struct Channel {
    muted:      bool,
    mentions:   u32,
    kind:       u8,
+   /// The channel a post or thread is in.
+   parent:     Option<u64>,
    recipients: Vec<u64>,
    /// The newest message's id.
    last:       Option<u64>,
@@ -117,6 +119,8 @@ pub struct Discord {
    online:    Vec<u64>,
    /// Others do not see what the account plays.
    hidden:    bool,
+   /// The status the settings hold, online without one.
+   status:    Option<String>,
    /// The language Discord is set to, American English when empty.
    language:  String,
    /// Messages Phoenix has flushed to SQLite, independent of gateway delivery.
@@ -140,6 +144,7 @@ struct Counted {
 
 /// The one switch in the account's settings the harness keeps.
 pub const SHOW_CURRENT_GAME: &str = "status.show_current_game";
+pub const STATUS: &str = "status.status";
 pub const DISABLE_STREAM_PREVIEWS: &str = "voice_and_video.disable_stream_previews";
 
 /// A protobuf varint off the front of `bytes`.
@@ -239,6 +244,19 @@ impl Discord {
       self.open
    }
 
+   /// The server the open channel is in, none for a DM.
+   pub fn open_server(&self) -> Option<u64> {
+      self.channel_server(self.open?)
+   }
+
+   fn channel_server(&self, channel: u64) -> Option<u64> {
+      self
+         .servers
+         .iter()
+         .find(|(_, server)| server.channels.contains(&channel))
+         .map(|(id, _)| *id)
+   }
+
    /// Makes `user` a friend who is online.
    pub fn befriend(&mut self, user: u64) {
       self.online.push(user);
@@ -278,6 +296,26 @@ impl Discord {
          },
       }
       Ok(())
+   }
+
+   /// Sets a text setting, as Discord's own settings code does.
+   ///
+   /// # Errors
+   ///
+   /// When `key` is not the status, or `text` is none of the ones it takes.
+   pub fn set_text(&mut self, key: &str, text: &str) -> Result<(), DiscordError> {
+      if key != STATUS || !matches!(text, "online" | "idle" | "dnd" | "invisible") {
+         return Err(DiscordError::SettingRefused {
+            setting: key.to_owned(),
+         });
+      }
+      self.status = Some(text.to_owned());
+      Ok(())
+   }
+
+   /// The status the account shows.
+   pub fn status(&self) -> &str {
+      self.status.as_deref().unwrap_or("online")
    }
 
    pub const fn go_live(&mut self) -> &mut GoLive {
@@ -509,11 +547,7 @@ impl Discord {
          }
       }
       for (id, channel) in &self.channels {
-         let server = self
-            .servers
-            .iter()
-            .find(|(_, server)| server.channels.contains(id))
-            .map(|(server, _)| *server);
+         let server = self.channel_server(*id);
          // A DM's key was not read off a real cache: server 0 is a guess.
          let key = cache::key_in(server.unwrap_or(0), *id);
          let listed = if channel.cached == Cached::Stale {
@@ -534,6 +568,7 @@ impl Discord {
             position:        0,
             last_message_id: listed.map(|last| last.to_string()),
             recipient_ids:   channel.recipients.iter().map(u64::to_string).collect(),
+            parent_id:       channel.parent.map(|parent| parent.to_string()),
          })?);
          if let Some(last) = channel.last.filter(|_| channel.cached != Cached::Unopened) {
             let acked = if channel.unread { last - 1 } else { last };
@@ -618,19 +653,23 @@ impl Discord {
       Ok(rows)
    }
 
-   /// The account's `PreloadedUserSettings`: `status.show_current_game` and
-   /// `localization.locale`.
+   /// The account's `PreloadedUserSettings`: its status, and the other settings
+   /// plugins read.
    fn preloaded(&self) -> Vec<u8> {
       let locale = if self.language.is_empty() {
          "en-US"
       } else {
          &self.language
       };
-      let shown = field(3, &[1 << 3, u8::from(!self.hidden)]);
+      let status = [
+         field(1, &field(1, self.status().as_bytes())),
+         field(3, &[1 << 3, u8::from(!self.hidden)]),
+      ]
+      .concat();
       let previews_off = field(10, &[1 << 3, u8::from(self.go_live.previews_off)]);
       [
          field(5, &previews_off),
-         field(11, &shown),
+         field(11, &status),
          field(12, &field(1, &field(1, locale.as_bytes()))),
       ]
       .concat()
@@ -664,6 +703,20 @@ impl Discord {
          ..Channel::default()
       }));
       id
+   }
+
+   /// A post in a new forum of `server`.
+   pub fn add_forum_post(&mut self, server: u64) -> u64 {
+      let forum = self.add_channel(Some(server));
+      if let Some(channel) = self.channel_mut(forum) {
+         channel.kind = 15;
+      }
+      let post = self.add_channel(Some(server));
+      if let Some(channel) = self.channel_mut(post) {
+         channel.kind = 11;
+         channel.parent = Some(forum);
+      }
+      post
    }
 
    /// A group DM containing `users`.

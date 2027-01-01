@@ -158,13 +158,8 @@
         };
         fenix = fenix.packages.aarch64-darwin;
         inherit crane microcord;
-        inherit
-          (import ./nix/packages.nix {
-            pkgs = nixpkgs.legacyPackages.x86_64-linux;
-            fenix = fenix.packages.x86_64-linux;
-          })
-          plugins
-          ;
+        # The guest only installs wasm. A Mac with a cold cache cannot build Linux tools.
+        plugins = self.packages.aarch64-darwin.plugins.wasm;
       };
 
       # Circus's jobsets on GitHub: main tags each new workspace version, the tag's push releases

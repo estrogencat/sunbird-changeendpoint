@@ -11,20 +11,33 @@ use rquickjs::{
    function::Opt,
 };
 
-use crate::js::wire::js_to_wire;
+use crate::{
+   host,
+   js::wire::js_to_wire,
+};
 
 /// `phoenix.bridge`, raw access to Phoenix's host modules (`GuestHost.invoke`).
-pub fn bridge_object<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
+pub fn bridge_object<'js>(ctx: &Ctx<'js>, console: bool) -> rquickjs::Result<Object<'js>> {
    let obj = Object::new(ctx.clone())?;
    obj.set(
       "invoke",
       Function::new(
          ctx.clone(),
-         |ctx: Ctx<'js>,
-          module: u16,
-          method: u16,
-          args: Opt<Value<'js>>,
-          body: Opt<Option<String>>| {
+         move |ctx: Ctx<'js>,
+               module: u16,
+               method: u16,
+               args: Opt<Value<'js>>,
+               body: Opt<Option<String>>| {
+            if !console
+               && !host::allows_plugin_call(crate::bridge::ready(), host::table(), module).map_err(
+                  |message| {
+                     log::warn!("{message}");
+                     Exception::throw_message(&ctx, message)
+                  },
+               )?
+            {
+               return Ok(false);
+            }
             let wire_args = match args.0 {
                Some(val) if !val.is_undefined() && !val.is_null() => js_to_host_wire(&ctx, &val)?,
                _ => phoenix_wire::Value::Obj(Vec::new()),

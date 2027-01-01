@@ -26,6 +26,7 @@ use crate::settings::{
    Job,
    LOG_QUEUED,
    Press,
+   Show,
    WORKER,
    settings,
    theme::Color,
@@ -45,6 +46,7 @@ pub fn act(job: &mut Job, haptics: &mut super::haptics::Haptics) {
       },
       Job::Log => LOG_QUEUED.store(false, Ordering::Relaxed),
       Job::NavigateTo(_) | Job::Draft(..) | Job::Refresh | Job::ThemeChanged => {},
+      Job::Filter(..) => haptics.play(),
       Job::Chosen(ref name, ref key, ref value) => {
          // Gone when the plugin offers other options by now.
          let offered = phoenix_runtime::plugins()
@@ -123,7 +125,7 @@ const fn feedback(pressed: Press) -> bool {
          | Press::ToggleTheme(_)
          | Press::SelectIconPack(_)
          | Press::ThemeParam(..)
-         | Press::ToggleHideInstalled
+         | Press::OpenFilter(_)
          | Press::OpenPlugin(_)
          | Press::Listed(_)
          | Press::RepoListed(..)
@@ -380,9 +382,14 @@ fn press(pressed: Press) {
       Press::SelectIconPack(index) => select_icon_pack(index),
       Press::DeleteIconPack(index) => delete_icon_pack(index),
       Press::PickIcon => crate::picker::pick(crate::settings::picked_icon),
-      Press::ToggleHideInstalled => {
-         let mut settings = settings();
-         settings.hide_installed = !settings.hide_installed;
+      Press::OpenFilter(page) => {
+         let picked = settings().filter(page);
+         crate::patches::menu::open_filter(
+            page,
+            Show::choices(page)
+               .iter()
+               .map(|&show| (show.label(), show == picked)),
+         );
       },
       Press::OpenInstall => {
          phoenix_runtime::update::fetch_catalog();

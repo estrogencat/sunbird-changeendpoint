@@ -76,6 +76,51 @@ pub fn composer_emoji(ix: &Index<'_>, bar: usize) -> Found<Option<usize>> {
       .map(|func| Some(func.start))
 }
 
+/// The call naming the wrapper of the emoji button in the box a message is
+/// edited in, `(out, div, &{name, len, key}) -> out`.
+pub fn edit_emoji(ix: &Index<'_>) -> Found<usize> {
+   const NAME: &[u8] = b"edit-emoji-tooltip";
+   let func = ix.literal(NAME).one("edit box emoji button")?;
+   let texts = ix.text(NAME);
+   let steps = func.steps();
+   let load = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Addr { target, .. } if texts.contains(&target)))
+      .ok_or("edit box emoji id not decoded")?;
+   let call = steps[load..]
+      .iter()
+      .position(|step| matches!(step.op, Op::Call(_)))
+      .ok_or("edit box emoji id reaches no call")?
+      + load;
+   let mut lens = Vec::new();
+   let mut named = false;
+   walk(ix.isa, &steps, |index, step, regs| {
+      let arg = |n| ix.isa.arg(n).map(|reg| regs[usize::from(reg)]);
+      if index == call {
+         named = matches!(
+            (arg(0), arg(1), arg(2)),
+            (Some(Val::Stack(out)), Some(Val::Stack(div)), Some(Val::Stack(id)))
+               if out != div && lens.contains(&(id + 8))
+         );
+      } else if (load..call).contains(&index)
+         && let Op::Store {
+            value: Value::Imm(len),
+            base,
+            offset,
+            size: 8,
+         } = step.op
+         && len == NAME.len() as u64
+         && let Val::Stack(at) = regs[usize::from(base)]
+      {
+         lens.push(at + offset);
+      }
+   });
+   if !named {
+      return Err(format!("{:#x} takes no div and named id", steps[call].at));
+   }
+   Ok(steps[call].at)
+}
+
 /// The branch that leaves the composer's Nitro gift button out, and the
 /// patch jumping there unconditionally.
 ///

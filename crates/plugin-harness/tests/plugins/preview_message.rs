@@ -1,5 +1,8 @@
 use phoenix_runtime::MountSlot;
-use plugin_harness::scenario;
+use plugin_harness::{
+   Host,
+   scenario,
+};
 
 scenario!(shows_what_the_message_box_holds, |app| {
    let _channel = app.dm().open();
@@ -85,4 +88,45 @@ scenario!(avoids_an_ambiguous_account, |app| {
    app.button(MountSlot::ComposerActions).press();
    assert!(app.added().is_none());
    assert_eq!(app.toasts(), ["Could not preview here"]);
+});
+
+scenario!(shows_where_the_setting_says, |app| {
+   let channel = app.dm().open();
+   app.type_message("from the menu");
+   assert!(app.attach_actions().is_empty());
+
+   app.setting("shown").pick("menu");
+   if !matches!(app.host(), Host::Linux | Host::Windows) {
+      assert!(app.attach_actions().is_empty());
+      assert!(
+         app.has_button(MountSlot::ComposerActions),
+         "it stays in the chat bar"
+      );
+      return;
+   }
+   assert!(!app.has_button(MountSlot::ComposerActions));
+   app.attach_actions()[0].press(channel);
+   assert_eq!(app.added().unwrap().content(), "from the menu");
+
+   app.setting("shown").pick("both");
+   assert_eq!(app.attach_actions().len(), 1);
+   assert!(app.has_button(MountSlot::ComposerActions));
+});
+
+scenario!(previews_the_message_box_its_menu_is_in, |app| {
+   if !matches!(app.host(), Host::Linux | Host::Windows) {
+      return;
+   }
+   let parent = app.dm().open();
+   app.type_message("parent draft");
+   let thread = app.dm().open_beside(parent);
+   app.type_message("thread draft");
+   app.setting("shown").pick("menu");
+   for (channel, draft) in [(parent, "parent draft"), (thread, "thread draft")] {
+      app.attach_actions()[0].press(channel);
+      let preview = app.added().expect("the preview is beside its box");
+      assert_eq!(preview.content(), draft);
+      assert_eq!(preview.channel_id(), Some(channel.id()));
+   }
+   assert_eq!(app.toasts(), [""; 0]);
 });

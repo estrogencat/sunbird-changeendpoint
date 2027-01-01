@@ -22,7 +22,7 @@ struct Options {
    #[setting(
       key = "rules",
       title = "Rules",
-      description = "One per line, find=>replace. A find of /pattern/flags is a regex.",
+      description = "One per line, find=>replace. A find of /pattern/flags is a regex, whose \\n and \\t in the replacement are a new line and a tab.",
       default = "",
       multiline
    )]
@@ -42,19 +42,22 @@ impl FromStr for Rule {
    fn from_str(line: &str) -> Result<Self, Self::Err> {
       let at = line.rfind("=>").ok_or("missing '=>'")?;
       let find = line[..at].trim();
-      let pattern = match find
+      let replace = &line[at + 2..];
+      let (pattern, replace) = match find
          .strip_prefix('/')
          .and_then(|rest| rest.rsplit_once('/'))
          .filter(|(source, letters)| {
             !source.is_empty() && letters.chars().all(|letter| letter.is_ascii_lowercase())
          }) {
-         Some((source, letters)) => Pattern::parse(source, flags(letters)?)?,
-         None => Pattern::parse(&escape(find), PatternFlags::GLOBAL)?,
+         Some((source, letters)) => (Pattern::parse(source, flags(letters)?)?, unescape(replace)),
+         None => {
+            (
+               Pattern::parse(&escape(find), PatternFlags::GLOBAL)?,
+               replace.to_owned(),
+            )
+         },
       };
-      Ok(Self {
-         pattern,
-         replace: line[at + 2..].to_owned(),
-      })
+      Ok(Self { pattern, replace })
    }
 }
 
@@ -83,6 +86,27 @@ fn escape(text: &str) -> String {
       out.push(letter);
    }
    out
+}
+
+/// `text` with `\n`, `\r` and `\t` as what they stand for, and `\\n` as a
+/// written `\n`. Other backslashes stay, since Markdown needs them.
+fn unescape(text: &str) -> String {
+   let mut out = String::with_capacity(text.len());
+   let mut rest = text;
+   while let Some(at) = rest.find('\\') {
+      let (before, escape) = rest.split_at(at);
+      out.push_str(before);
+      let (written, len) = match escape.as_bytes() {
+         [_, b'n', ..] => ("\n", 2),
+         [_, b'r', ..] => ("\r", 2),
+         [_, b't', ..] => ("\t", 2),
+         [_, b'\\', b'n' | b'r' | b't', ..] => (&escape[1..3], 3),
+         _ => ("\\", 1),
+      };
+      out.push_str(written);
+      rest = &escape[len..];
+   }
+   out + rest
 }
 
 /// Every line with a `=>`, compiled. Broken rules stay out, and their count is
@@ -123,7 +147,7 @@ struct TextReplace;
    settings: Options,
    grants: [messages, http],
    description: "Rewrites your outgoing messages by find and replace rules",
-   version: "0.3.1",
+   version: "0.3.2",
    author: "amaanq",
 )]
 impl Plugin for TextReplace {

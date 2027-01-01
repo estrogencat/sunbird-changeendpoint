@@ -23,7 +23,8 @@ interface messages {
    /// None while no message box of the account in front is on screen, and where this build can't
    /// read one.
    composer-text: func() -> option<string>;
-   /// Read this visible box only during the plugin's composer button press for its channel.
+   /// Read this visible box only during a press in it for its channel, of the plugin's composer
+   /// button or its row in the box's `+` menu.
    composer-text-in: func(channel: snowflake) -> option<string>;
    /// Confirm the pressed box is still visible without reading its draft.
    composer-visible: func(channel: snowflake) -> bool;

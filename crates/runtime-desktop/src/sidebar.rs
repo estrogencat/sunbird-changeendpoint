@@ -44,7 +44,7 @@ type CoveredFn = unsafe extern "C" fn(*const c_void, *const c_void) -> bool;
 type HandleFn = unsafe extern "C" fn(f32) -> f32;
 
 /// The server rail's right border, which the column's width leaves out.
-const RAIL_BORDER: f32 = 1.0;
+pub const RAIL_BORDER: f32 = 1.0;
 
 static COLLAPSED: AtomicBool = AtomicBool::new(false);
 /// What the last publish added past the sidebar for the folder column, as
@@ -106,21 +106,14 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       found.column_site,
       column_width_detour as *const () as usize,
    );
-   let hooked = hook(
-      image,
-      &WIDTH,
-      found.width,
-      width_detour as *const () as usize,
-   ) && column
+   let hooked = hook_width(image, found.width, found.publish_site)
+      && column
       && hook(
          image,
          &PUBLISH,
          found.publish,
          publish_detour as *const () as usize,
       )
-      && found.publish_site.is_none_or(|site| {
-         hook_width_call(image, site, publish_width_detour as *const () as usize)
-      })
       && match found.gate {
          HandleGate::Call { covered, site } => hook_covered(image, covered, site),
          HandleGate::Field(patch) => FLAG.set(patch).is_ok(),
@@ -168,6 +161,46 @@ fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
          log::warn!("channel sidebar: handle gate call @ {site:#x}: {err}");
          false
       },
+   }
+}
+
+#[cfg(not(arm64_desktop))]
+fn hook_width(image: &Image<'static>, width: usize, publish_site: Option<usize>) -> bool {
+   hook(image, &WIDTH, width, width_detour as *const () as usize)
+      && publish_site.is_none_or(|site| {
+         hook_width_call(image, site, publish_width_detour as *const () as usize)
+      })
+}
+
+#[cfg(arm64_desktop)]
+static PUBLISH_RETURN: OnceLock<usize> = OnceLock::new();
+
+/// On arm64 an inlined publish calls the getter with a four-byte BL.
+/// Identify that read at the getter, leaving every other width read alone.
+#[cfg(arm64_desktop)]
+fn hook_width(image: &Image<'static>, width: usize, publish_site: Option<usize>) -> bool {
+   let detour = publish_site.map_or(width_detour as *const (), |site| {
+      let _ = PUBLISH_RETURN.set(site + 4);
+      width_entry as *const ()
+   });
+   hook(image, &WIDTH, width, detour as usize)
+}
+
+#[cfg(arm64_desktop)]
+#[unsafe(naked)]
+extern "C" fn width_entry() {
+   core::arch::naked_asm!("mov x2, x30", "b {f}", f = sym width_from);
+}
+
+#[cfg(arm64_desktop)]
+unsafe extern "C" fn width_from(root: *const c_void, cx: *const c_void, returns_to: usize) -> f32 {
+   // SAFETY: width_entry preserves the getter's root and app in x0 and x1.
+   unsafe {
+      if PUBLISH_RETURN.get() == Some(&returns_to) {
+         publish_width_detour(root, cx)
+      } else {
+         width_detour(root, cx)
+      }
    }
 }
 
@@ -279,10 +312,15 @@ pub fn published_extra() -> f32 {
    f32::from_bits(PUBLISHED_EXTRA.load(Ordering::Acquire))
 }
 
-/// The rail's width with its border, or `None` before the hooks are in.
-pub fn rail_width() -> Option<f32> {
+/// The rail's width before Discord's zoom, or `None` before the hooks are in.
+pub fn rail() -> Option<f32> {
    // SAFETY: the rail width reads only Discord's density setting.
-   RAIL.get().map(|rail| unsafe { rail() } + RAIL_BORDER)
+   RAIL.get().map(|rail| unsafe { rail() })
+}
+
+/// [`rail`] with its border.
+pub fn rail_width() -> Option<f32> {
+   rail().map(|rail| rail + RAIL_BORDER)
 }
 
 unsafe extern "C" fn column_detour(root: *const c_void, cx: *const c_void) -> f32 {

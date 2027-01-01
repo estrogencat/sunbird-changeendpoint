@@ -318,6 +318,8 @@ pub static TARGET_MENUS: Locator<TargetMenus> = Locator::new("menu::target_menus
 });
 pub static STATUS_MENU: Locator<usize> =
    Locator::new("menu::status_menu", |ix| menu::status_menu(ix));
+pub static ATTACH_MENU: Locator<usize> =
+   Locator::new("menu::attach_menu", |ix| menu::attach_menu(ix));
 #[cfg(x86_desktop)]
 pub static SERVER_MENU_OPENER: Locator<usize> = Locator::new("menu::guild_menu_open", |ix| {
    menu::guild_menu_open(ix, TARGET_MENUS.get(ix)?.guild?.build)
@@ -505,10 +507,9 @@ pub static ACCOUNT_PINGS: Locator<AccountPings> =
    Locator::new("accounts::account_pings", |ix| accounts::account_pings(ix));
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
-pub static UNREAD_BADGE: Locator<locate::CodePatch> =
-   Locator::new("badge::unread_badge", |ix| {
-      phoenix_sigs::locate::badge::unread_badge(ix)
-   });
+#[cfg(all(x86_desktop, windows))]
+pub static ACTIVE_BADGE: Locator<(usize, usize)> =
+   Locator::new("badge::collect_accounts", |ix| locate::badge::collect_accounts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
 pub static SELECTION_COPY: Locator<usize> =
@@ -525,8 +526,9 @@ pub static FOLDER_TRANSITION: Locator<usize> =
    Locator::new("rail::folder_transition", |ix| rail::folder_transition(ix));
 pub static FOLDER_AREA: Locator<rail::FolderArea> =
    Locator::new("rail::folder_area", |ix| rail::folder_area(ix));
+// Discard misses cached when this ran after the server list entry was hooked.
 pub static RAIL_TOOLTIPS: Locator<Vec<rail::Tooltip>> =
-   Locator::new("rail::tooltips", |ix| rail::tooltips(ix));
+   Locator::new("rail::tooltips:v2", |ix| rail::tooltips(ix));
 pub static RAIL_TOOLTIP: Locator<usize> =
    Locator::new("rail::tooltip", |ix| rail::tooltip(ix));
 pub static RAIL_FOCUS: Locator<usize> =
@@ -541,6 +543,9 @@ pub static PUBLISHED_COLUMN: Locator<channel::PublishedColumn> =
    Locator::new("channel::published_column", |ix| {
       channel::published_column(ix, &CHANNEL_SIDEBAR.get(ix)?)
    });
+pub static SERVER_MENU: Locator<channel::ServerMenu> = Locator::new("channel::server_menu", |ix| {
+   channel::server_menu(ix, &CHANNEL_SIDEBAR.get(ix)?, &PUBLISHED_COLUMN.get(ix)?)
+});
 pub static DISMISS_STACK: Locator<DismissStack> =
    Locator::new("dismiss_stack::dismiss_stack", |ix| {
       dismiss_stack::dismiss_stack(ix)
@@ -677,6 +682,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &PICTURE,
       &TARGET_MENUS,
       &STATUS_MENU,
+      &ATTACH_MENU,
       #[cfg(x86_desktop)]
       &SERVER_MENU_OPENER,
       #[cfg(x86_desktop)]
@@ -730,7 +736,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       #[cfg(x86_desktop)]
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
-      &UNREAD_BADGE,
+      #[cfg(all(x86_desktop, windows))]
+      &ACTIVE_BADGE,
       &SELECTABLE,
       &SELECTION_COPY,
       &RAIL_ITEM,
@@ -744,6 +751,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &RAIL_TILE,
       #[cfg(x86_desktop)]
       &RAIL_HEIGHTS,
+      &RAIL_TOOLTIPS,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
       &STREAM_QUALITY,
@@ -884,7 +892,8 @@ pub fn get<T: Serialize + DeserializeOwned>(
 }
 
 /// Writes what changed for the next start, and logs how many results were
-/// reused.
+/// reused. After a critical patch failed the next start locates everything
+/// again, or a saved miss would keep Discord on No Access until its next update.
 pub fn save() {
    let Some(cache) = cache().take() else {
       return;
@@ -894,6 +903,10 @@ pub fn save() {
       cache.reused,
       cache.found
    );
+   if !crate::health::snapshot().critical_failures().is_empty() {
+      let _ = fs::remove_file(&cache.path);
+      return;
+   }
    if !cache.changed {
       return;
    }
@@ -903,7 +916,9 @@ pub fn save() {
 }
 
 /// This Discord file and these locators: the file's size and modification
-/// time, its unwind table or build ID, and the locators' source hash.
+/// time, its unwind table or build ID, this Sunbird's version, since some
+/// locators are in this crate, and the source hash of the rest, which a
+/// development build changes without a new version.
 fn key(image: &Image<'_>) -> String {
    let file = fs::metadata(&image.path).ok();
    let size = file.as_ref().map_or(0, fs::Metadata::len);
@@ -922,7 +937,11 @@ fn key(image: &Image<'_>) -> String {
       },
       |id| fnv(id.as_bytes()),
    );
-   format!("{}:{size}:{modified}:{build}", phoenix_sigs::SOURCE)
+   format!(
+      "{}:{}:{size}:{modified}:{build}",
+      phoenix_runtime::update::VERSION,
+      phoenix_sigs::SOURCE
+   )
 }
 
 fn fnv(bytes: &[u8]) -> u64 {

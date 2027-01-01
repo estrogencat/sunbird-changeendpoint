@@ -13,12 +13,18 @@ use phoenix_hook::image::Image;
 use serde::Serialize;
 use serde_json::Value;
 
-/// `path` with its size and modification time, which every install changes.
+/// `path` with its size and modification time, which every install changes, and
+/// this loader's version, since the Xposed module updates it on its own.
 #[must_use]
 pub fn stamp(path: &str) -> Option<String> {
    let meta = fs::metadata(path).ok()?;
    let modified = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-   Some(format!("{path}:{}:{}", meta.len(), modified.as_nanos()))
+   Some(format!(
+      "{}:{path}:{}:{}",
+      crate::update::VERSION,
+      meta.len(),
+      modified.as_nanos()
+   ))
 }
 
 /// Writes `value` as JSON aside and moves it over `path`, so a crash

@@ -53,11 +53,7 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static FRONT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let site = crate::located::get("badge::native_accounts", || {
-      let apply = crate::located::UNREAD_BADGE.get(ix)?;
-      phoenix_sigs::locate::badge::collect_accounts(ix, apply.site)
-   });
-   let (site, apply) = match site {
+   let (site, apply) = match crate::located::ACTIVE_BADGE.get(ix) {
       Ok(site) => site,
       Err(error) => {
          log::warn!("taskbar badge: {error}");

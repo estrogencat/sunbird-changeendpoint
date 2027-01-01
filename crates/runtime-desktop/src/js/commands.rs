@@ -235,10 +235,11 @@ pub fn run(ctx: &Ctx<'_>, name: &str, input: Input<'_>, channel: &str) -> Outcom
       .map_or(Outcome::Nothing, Outcome::Send)
 }
 
-/// Runs the JS or else the wasm command `name` with `input`.
-pub fn run_any(ctx: Option<&Ctx<'_>>, name: &str, input: Input<'_>, channel: &str) -> Outcome {
-   let js = ctx.map_or(Outcome::Unknown, |ctx| {
-      run(ctx, name, input.clone(), channel)
+/// Runs the JS or else the wasm command `name` with `input`. A wasm command
+/// may wait on a JS plugin, so it runs once the JS engine is free.
+pub fn run_any(name: &str, input: Input<'_>, channel: &str) -> Outcome {
+   let js = phoenix_runtime::engine().map_or(Outcome::Unknown, |engine| {
+      engine.with(|ctx| run(&ctx, name, input.clone(), channel))
    });
    let Outcome::Unknown = js else {
       return js;
@@ -247,15 +248,6 @@ pub fn run_any(ctx: Option<&Ctx<'_>>, name: &str, input: Input<'_>, channel: &st
       Some(CommandOutcome::Send(text)) => Outcome::Send(text),
       Some(CommandOutcome::Nothing) => Outcome::Nothing,
       None => Outcome::Unknown,
-   }
-}
-
-/// Runs the JS or else the wasm command `name` with `input`, on the JS engine
-/// when there is one.
-pub fn run_now(name: &str, input: Input<'_>, channel: &str) -> Outcome {
-   match phoenix_runtime::engine() {
-      Some(engine) => engine.with(|ctx| run_any(Some(&ctx), name, input, channel)),
-      None => run_any(None, name, input, channel),
    }
 }
 

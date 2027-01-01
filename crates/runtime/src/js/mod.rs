@@ -4,6 +4,7 @@ mod files;
 mod hooks;
 pub mod http;
 mod intercept;
+mod ipc;
 mod lockdown;
 pub mod messages;
 mod secrets;
@@ -86,7 +87,7 @@ use crate::{
    gateway,
    io_error,
    js::{
-      files::files_object,
+      files::add_file_api,
       hooks::{
          Hook,
          add_gateway_api,
@@ -396,6 +397,7 @@ pub struct Registry<'js> {
    /// What each loaded plugin may reach, for the checks platform code makes by
    /// plugin name.
    granted:            RefCell<HashMap<String, Arc<Permissions>>>,
+   ipc:                RefCell<ipc::Locals<'js>>,
    seen:               RefCell<SeenUrls>,
    /// `phoenix.messages.onSend` interceptors in registration order, by id, and
    /// whether the message is cancelled when the interceptor fails.
@@ -649,6 +651,9 @@ impl Engine {
             self.with(|ctx| {
                let run = || -> rquickjs::Result<()> {
                   let phoenix = api(&ctx, name, &permissions)?;
+                  if permissions.allows(Permission::Ipc) {
+                     ipc::attach(&ctx, name, loaded.header.id.as_deref(), &phoenix)?;
+                  }
                   compile(&ctx, source)?.call((phoenix,))
                };
                run()
@@ -718,6 +723,10 @@ impl Engine {
          registry.switches.borrow_mut().remove(name);
          registry.defined.borrow_mut().remove(name);
          registry.granted.borrow_mut().remove(name);
+         registry
+            .ipc
+            .borrow_mut()
+            .retain(|_, local| local.plugin != name);
          crate::secrets::unload_js(name);
          registry
             .pending
@@ -1135,6 +1144,7 @@ fn registry<'js>(
       response_hooks: RefCell::default(),
       gateway_send_hooks: RefCell::default(),
       granted: RefCell::default(),
+      ipc: RefCell::default(),
       seen: RefCell::default(),
       interceptors: RefCell::default(),
    })
@@ -1246,9 +1256,7 @@ fn api<'js>(
       api.set("stores", stores_object(ctx, plugin)?)?;
    }
    api.set("discord", discord_object(ctx, plugin, permissions)?)?;
-   if permissions.allows(Permission::Files) {
-      api.set("files", files_object(ctx, plugin)?)?;
-   }
+   add_file_api(ctx, plugin, &api, permissions)?;
    let granted = Arc::clone(permissions);
    let owner = plugin.to_owned();
    api.set(

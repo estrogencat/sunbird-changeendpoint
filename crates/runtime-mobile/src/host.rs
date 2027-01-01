@@ -20,10 +20,14 @@ use std::{
       mpsc::{
          self,
          Receiver,
+         RecvTimeoutError,
          Sender,
       },
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 pub use phoenix_wire::names::{
@@ -36,14 +40,18 @@ use phoenix_wire::{
    DispatchEvent,
    HostCall,
    Key,
+   Reader,
    Value,
    decode_dispatch,
    edit_frames,
 };
 
-use crate::bridge::{
-   self,
-   Action,
+use crate::{
+   bridge::{
+      self,
+      Action,
+   },
+   picker,
 };
 
 /// The numbers, laid out as the module and method of each [`Method`], then
@@ -69,6 +77,21 @@ impl Table {
    pub fn module(&self, module: Module) -> Option<u16> {
       self.0[2 * Method::ALL.len() + Event::ALL.len() + Field::ALL.len() + module as usize]
    }
+}
+
+/// Even plugins with file-picker go through the named confirmation.
+pub fn allows_plugin_call(
+   ready: bool,
+   host: Option<&Table>,
+   module: u16,
+) -> Result<bool, &'static str> {
+   if !ready {
+      return Ok(false);
+   }
+   let host = host.ok_or("phoenix.bridge.invoke: host names are not available yet")?;
+   Ok(host
+      .module(Module::MediaPicker)
+      .is_some_and(|picker| module != picker))
 }
 
 #[derive(Debug, flub::Error)]
@@ -104,8 +127,8 @@ pub fn table() -> Option<&'static Table> {
 pub fn load() -> Result<(), LoadError> {
    let path = base_apk()?;
    let names = phoenix_wire::names::all();
-   // The loader ships inside the APK, so a stamp that still matches means the
-   // same Discord and the same names.
+   // The stamp holds the loader's version too, so one that still matches means
+   // the same Discord and the same names.
    let saved = phoenix_runtime::state()
       .map(|state| state.home.join("host-names.json"))
       .zip(phoenix_runtime::located::stamp(&path));
@@ -264,19 +287,56 @@ const FIRST_ID: i32 = 0x6000_0000;
 
 static NEXT_ID: AtomicI32 = AtomicI32::new(FIRST_ID);
 /// Who waits for which event with which id.
-static WAITING: Mutex<Vec<(u16, i32, Sender<Reply>)>> = Mutex::new(Vec::new());
+static WAITING: Mutex<Vec<Waiting>> = Mutex::new(Vec::new());
 
-/// Calls `method` with an `id` field and waits up to `timeout` for the
-/// `event` that answers it.
+struct Waiting {
+   event: u16,
+   id:    i32,
+   limit: usize,
+   send:  Sender<Reply>,
+}
+
+/// Poll the plugin's lifetime on the calling worker, never on the guest thread.
+pub fn wait<T>(
+   receiver: &Receiver<T>,
+   timeout: Duration,
+   active: Option<&dyn Fn() -> bool>,
+) -> Result<Option<T>, RecvTimeoutError> {
+   let start = Instant::now();
+   loop {
+      let left = timeout.saturating_sub(start.elapsed());
+      let poll = if active.is_some() { left.min(Duration::from_secs(1)) } else { left };
+      match receiver.recv_timeout(poll) {
+         Err(RecvTimeoutError::Timeout) if active.is_some_and(|f| !f()) => return Ok(None),
+         Err(RecvTimeoutError::Timeout) if start.elapsed() < timeout => {},
+         result => return result.map(Some),
+      }
+   }
+}
+
+/// Calls `method` with an `id` field and waits for `event` while the caller is active.
 pub fn ask(
    method: Method,
    args: &[(Field, Value)],
    event: Event,
    timeout: Duration,
-) -> Result<Reply, CallError> {
-   let (id, receiver) = call_with_id(method, args, event)?;
-   let reply = receiver.recv_timeout(timeout);
-   forget(id);
+   limit: usize,
+   active: Option<&dyn Fn() -> bool>,
+) -> Result<Option<Reply>, CallError> {
+   if active.is_some_and(|active| !active()) {
+      return Ok(None);
+   }
+   let (id, receiver) = call_with_id(method, args, event, limit)?;
+   let reply = wait(&receiver, timeout, active);
+   if !matches!(reply, Ok(Some(_))) {
+      forget(id);
+      // Dispatch may have sent a handle between the last poll and removal.
+      if matches!(event, Event::Picked)
+         && let Ok(late) = receiver.try_recv()
+      {
+         picker::release(picker::handles(&late.args));
+      }
+   }
    reply.map_err(|_| CallError::NoAnswer(method.name()))
 }
 
@@ -284,13 +344,14 @@ pub fn ask(
 /// never reaches the guest.
 #[cfg(target_os = "ios")]
 pub fn poke(method: Method, args: &[(Field, Value)], event: Event) -> Result<(), CallError> {
-   call_with_id(method, args, event).map(|_| ())
+   call_with_id(method, args, event, 0).map(|_| ())
 }
 
 fn call_with_id(
    method: Method,
    args: &[(Field, Value)],
    event: Event,
+   limit: usize,
 ) -> Result<(i32, Receiver<Reply>), CallError> {
    let number = table()
       .ok_or(CallError::NotLoaded)?
@@ -301,7 +362,12 @@ fn call_with_id(
    WAITING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .push((number, id, sender));
+      .push(Waiting {
+         event: number,
+         id,
+         limit,
+         send: sender,
+      });
    let mut with_id = vec![(Field::Id, Value::I32(id))];
    with_id.extend_from_slice(args);
    if let Err(err) = send(method, &with_id, Vec::new()) {
@@ -315,54 +381,101 @@ fn forget(id: i32) {
    WAITING
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
-      .retain(|(_, waiting, _)| *waiting != id);
+      .retain(|waiting| waiting.id != id);
 }
 
 /// Takes the events answering [`ask`] out of a dispatch, since
 /// Phoenix's guest knows nothing of their ids.
 pub fn filter(bytes: &[u8]) -> Action {
-   if WAITING
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .is_empty()
+   let next_id = NEXT_ID.load(Ordering::Relaxed);
+   // An I32 id is little-endian. Skip ordinary UI batches even after a picker has closed.
+   let high = FIRST_ID.to_le_bytes()[3];
+   if next_id == FIRST_ID || (next_id.to_le_bytes()[3] == high && !bytes.contains(&high)) {
+      return Action::Pass;
+   }
+   table().and_then(|host| filter_frame(host, bytes, next_id)).unwrap_or(Action::Pass)
+}
+
+fn filter_frame(host: &Table, bytes: &[u8], next_id: i32) -> Option<Action> {
+   const MAX_DEPTH: u8 = 128;
+   // A bad length anywhere passes the original batch, so validate before delivering any reply.
+   walk(bytes, MAX_DEPTH, &|_| Action::Pass)?;
+   walk(bytes, MAX_DEPTH, &|frame| {
+      filter_event(host, frame, next_id).unwrap_or(Action::Pass)
+   })
+}
+
+// edit_frames removes direct children, not nested ones.
+fn walk(bytes: &[u8], depth: u8, visit: &impl Fn(&[u8]) -> Action) -> Option<Action> {
+   if bytes.first() != Some(&4) {
+      return Some(visit(bytes));
+   }
+   let depth = depth.checked_sub(1)?;
+   let mut batch = Reader::new(bytes);
+   batch.take(12).ok()?;
+   let header = batch.count().ok()?;
+   batch.take(header).ok()?;
+   let mut edits = Vec::new();
+   let mut kept = false;
+   while !batch.at_end() {
+      let len = batch.count().ok()?;
+      let offset = batch.pos();
+      let frame = batch.take(len).ok()?;
+      match walk(frame, depth, visit)? {
+         Action::Drop => edits.push((offset, None)),
+         Action::Replace(rest) => {
+            kept = true;
+            edits.push((offset, Some(rest)));
+         },
+         Action::Pass => kept = true,
+      }
+   }
+   Some(if edits.is_empty() {
+      Action::Pass
+   } else if kept {
+      Action::Replace(edit_frames(bytes, &edits))
+   } else {
+      Action::Drop
+   })
+}
+
+fn filter_event(host: &Table, bytes: &[u8], next_id: i32) -> Option<Action> {
+   let [3, _, _, _, low, high, ..] = *bytes else {
+      return None;
+   };
+   let event = u16::from_le_bytes([low, high]);
+   let picked = host.event(Event::Picked) == Some(event);
+   let document = picked || host.event(Event::Read) == Some(event);
+   let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+   if !document && !waiting.iter().any(|call| call.event == event) {
+      return None;
+   }
+   let DispatchEvent::Host { args, body, .. } = decode_dispatch(bytes).ok()?.pop()?.event else {
+      return None;
+   };
+   let id = args.field(host.key(Field::Id)?)?.as_i32()?;
+   if let Some(at) = waiting
+      .iter()
+      .position(|call| call.event == event && call.id == id)
    {
-      return Action::Pass;
+      let call = waiting.swap_remove(at);
+      // Keep removal and delivery atomic with respect to cancellation in ask.
+      if body.len() <= call.limit {
+         let _ = call.send.send(Reply {
+            args,
+            body: body.to_vec(),
+         });
+         return Some(Action::Drop);
+      }
+   } else if !document || !(FIRST_ID..next_id).contains(&id) {
+      return None;
    }
-   let Some(id_key) = table().and_then(|host| host.key(Field::Id)) else {
-      return Action::Pass;
-   };
-   let Ok(items) = decode_dispatch(bytes) else {
-      return Action::Pass;
-   };
-   let count = items.len();
-   let mut taken = Vec::new();
-   for item in items {
-      let DispatchEvent::Host { event, args, body } = item.event else {
-         continue;
-      };
-      let Some(id) = args.field(id_key).and_then(Value::as_i32) else {
-         continue;
-      };
-      let mut waiting = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
-      let Some(at) = waiting
-         .iter()
-         .position(|(number, waiting_id, _)| *number == event && *waiting_id == id)
-      else {
-         continue;
-      };
-      let (_, _, sender) = waiting.swap_remove(at);
-      drop(waiting);
-      let _ = sender.send(Reply {
-         args,
-         body: body.to_vec(),
-      });
-      taken.push((item.offset, None));
+   drop(waiting);
+   // Dispatch can run on the main thread, which must not invoke the host.
+   if picked {
+      crate::patches::release_selection(picker::handles(&args));
    }
-   match taken.len() {
-      0 => Action::Pass,
-      len if len == count => Action::Drop,
-      _ => Action::Replace(edit_frames(bytes, &taken)),
-   }
+   Some(Action::Drop)
 }
 
 /// A read-only mapping of a whole file.
@@ -407,5 +520,95 @@ impl Drop for Map {
    fn drop(&mut self) {
       // SAFETY: `at` and `len` came from the `mmap` in `new`.
       unsafe { libc::munmap(self.at, self.len) };
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use phoenix_wire::encode_batch;
+
+   use super::*;
+
+   #[test]
+   fn unloaded_picker_stops_waiting_without_a_reply() {
+      let (_sender, answer) = mpsc::channel::<Reply>();
+      assert!(matches!(wait(&answer, Duration::ZERO, Some(&|| false)), Ok(None)));
+      assert!(matches!(
+         wait(&answer, Duration::ZERO, Some(&|| true)),
+         Err(RecvTimeoutError::Timeout)
+      ));
+   }
+
+   fn test_host() -> Table {
+      Table((0..).map(Some).take(phoenix_wire::names::all().len()).collect())
+   }
+
+   #[test]
+   fn raw_plugin_calls_leave_the_picker_to_the_host() {
+      let host = test_host();
+      let other = host.module(Module::Haptics).unwrap();
+      let picker = host.module(Module::MediaPicker).unwrap();
+      assert_eq!(allows_plugin_call(false, None, other), Ok(false));
+      assert_eq!(allows_plugin_call(false, Some(&host), other), Ok(false));
+      assert!(allows_plugin_call(true, None, other).is_err());
+      assert_eq!(allows_plugin_call(true, Some(&host), other), Ok(true));
+      assert_eq!(allows_plugin_call(true, Some(&host), picker), Ok(false));
+      let missing = Table(vec![None; phoenix_wire::names::all().len()]);
+      assert_eq!(allows_plugin_call(true, Some(&missing), other), Ok(false));
+   }
+
+   fn reply_frame(host: &Table, event: Event, id: i32) -> Vec<u8> {
+      let mut frame = HostCall {
+         module: 0,
+         method: host.event(event).unwrap(),
+         args:   Value::Obj(vec![(host.key(Field::Id).unwrap(), Value::I32(id))]),
+         body:   vec![7],
+      }
+      .encode();
+      frame[0] = 3;
+      frame
+   }
+
+   #[test]
+   fn malformed_batches_leave_earlier_replies_pending() {
+      let host = test_host();
+      let id = FIRST_ID + 10;
+      let (send, answer) = mpsc::channel();
+      WAITING.lock().unwrap().push(Waiting {
+         event: host.event(Event::Read).unwrap(),
+         id,
+         limit: 1,
+         send,
+      });
+      let read = reply_frame(&host, Event::Read, id);
+      let mut truncated = encode_batch(&[read.clone(), vec![1]]);
+      truncated.pop();
+      let nested = encode_batch(&[read.clone(), truncated.clone()]);
+      let mut trailing = encode_batch(std::slice::from_ref(&read));
+      trailing.push(1);
+      for batch in [truncated, nested, trailing] {
+         assert!(filter_frame(&host, &batch, id + 1).is_none());
+         assert!(matches!(answer.try_recv(), Err(mpsc::TryRecvError::Empty)));
+      }
+      assert!(matches!(filter_frame(&host, &read, id + 1), Some(Action::Drop)));
+      assert_eq!(answer.try_recv().unwrap().body, [7]);
+   }
+
+   #[test]
+   fn late_picker_replies_leave_guest_events_in_the_batch() {
+      let host = test_host();
+      let reply = |event, id| reply_frame(&host, event, id);
+      let next = FIRST_ID + 2;
+      let guest = [
+         reply(Event::Picked, 1),
+         reply(Event::Read, next),
+         reply(Event::Http, FIRST_ID),
+      ];
+      let late = encode_batch(&[reply(Event::Picked, FIRST_ID), reply(Event::Read, FIRST_ID + 1)]);
+      let batch = encode_batch(&[encode_batch(&guest), late]);
+      let Some(Action::Replace(rest)) = filter_frame(&host, &batch, next) else {
+         panic!("expected a filtered batch");
+      };
+      assert_eq!(rest, encode_batch(&[encode_batch(&guest)]));
    }
 }

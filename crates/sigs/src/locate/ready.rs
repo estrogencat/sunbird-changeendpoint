@@ -4,6 +4,7 @@ use crate::{
    Found,
    index::{
       Func,
+      Funcs,
       Index,
       Isa,
       Op,
@@ -14,12 +15,15 @@ use crate::{
    },
 };
 
-/// How many instructions open a READY caller before what tells it apart.
-const HEAD: usize = 48;
+/// How many instructions open a READY caller before what tells it apart. The
+/// poll stores the text in its 55th on Windows arm64 2.0.102170.
+const HEAD: usize = 64;
 
 /// `serde_json::from_slice::<Ready>`, `fn(out, &mut SliceRead)`, the first
-/// call of the `READY` handler `ready`. The session's handler and its text
-/// parse call it too.
+/// call of the `READY` handler `ready`.
+///
+/// The session's text parse calls it too, and so does its dispatch, which on
+/// Linux 2.0.102204 calls `ready` instead.
 pub fn ready_parse<'ix>(ix: &'ix Index<'ix>, ready: usize) -> Found<Func<'ix>> {
    let first = *ix
       .func(ready)?
@@ -28,7 +32,7 @@ pub fn ready_parse<'ix>(ix: &'ix Index<'ix>, ready: usize) -> Found<Func<'ix>> {
       .ok_or_else(|| format!("READY handler at {ready:#x} makes no call"))?;
    let parse = ix.func(first)?;
    let callers = parse.callers().len();
-   if callers < 3 {
+   if callers < 2 {
       return Err(format!(
          "READY's first call at {first:#x} has {callers} callers, too few for its parse"
       ));
@@ -79,13 +83,13 @@ fn text_path(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadyText> {
    let direct = parse
       .callers()
       .filter(|func| stores_text(&func.head(HEAD), ptr, len));
-   if !direct.is_empty() || !matches!(ix.isa, Isa::X86_64 { win64: true }) {
+   if !direct.is_empty() {
       return Ok(ReadyText::Slice(direct.one("READY text parse")?.start));
    }
    let mut found = Vec::new();
    for parser in parse.callers() {
       for poll in parser.callers() {
-         if let Some(text) = reader_text(&poll.head(HEAD)) {
+         if let Some(text) = reader_text(ix.isa, &poll.head(HEAD)) {
             found.push((parser.start, poll.start, text));
          }
       }
@@ -99,10 +103,17 @@ fn text_path(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadyText> {
    })
 }
 
-/// Windows 2.0.101989 reads the frame twice. It compares the first length
-/// with the 2 MiB streaming threshold, then saves the second (rax, rdx) in
-/// the reader. Both calls must name the same accessor.
-fn reader_text(head: &[Step]) -> Option<usize> {
+/// The register a returned `&str`'s length comes in, its pointer coming in
+/// [`Isa::ret`].
+const fn returned_len(isa: Isa) -> Reg {
+   if matches!(isa, Isa::Aarch64) { 1 } else { 2 }
+}
+
+/// From 2.0.101989 the poll reads the frame twice. It compares the first
+/// length with the 2 MiB streaming threshold, then saves the second pointer
+/// and length in the reader. Both calls must name the same accessor.
+fn reader_text(isa: Isa, head: &[Step]) -> Option<usize> {
+   let len = returned_len(isa);
    let mut calls = head
       .iter()
       .enumerate()
@@ -112,15 +123,15 @@ fn reader_text(head: &[Step]) -> Option<usize> {
    let (second, again) = calls.next()?;
    let compared = head[first + 1..second]
       .iter()
-      .take_while(|step| step.writes & (1 << 2) == 0)
+      .take_while(|step| step.writes & (1 << len) == 0)
       .any(|step| {
          matches!(step.op, Op::Cmp {
-            reg:   2,
+            reg,
             value: 0x20_0000 | 0x20_0001,
-         })
+         } if reg == len)
       });
    let end = calls.next().map_or(head.len(), |(at, _)| at);
-   (compared && again.op == Op::Call(text) && stores_text(&head[second + 1..end], 0, 2))
+   (compared && again.op == Op::Call(text) && stores_text(&head[second + 1..end], isa.ret(), len))
       .then_some(text)
 }
 
@@ -153,13 +164,22 @@ pub fn ready_source(ix: &Index<'_>, parse: &Func<'_>) -> Found<ReadySource> {
          handler,
          text,
       } => {
-         // The other caller of the same parse checks both words of the
-         // prepared slice against the text passed in r8 and r9.
-         let mut found = Vec::new();
-         for caller in parse.callers() {
-            if caller.start != parser {
-               found.extend(feeds(ix, caller.start, 8, Some(9)));
-            }
+         // The dispatch checks both words of the prepared slice against the
+         // text it takes after its store. It calls the parse, or on Linux
+         // 2.0.102204 the registry's handler, one of the parse's callers.
+         let ptr = ix.isa.slot_arg(1).ok_or("no text argument register")?;
+         let len = ix.isa.slot_arg(2).ok_or("no length argument register")?;
+         let texts = |funcs: &Funcs<'_>| {
+            funcs
+               .iter()
+               .filter(|func| func.start != parser && func.start != handler)
+               .flat_map(|func| feeds(ix, func.start, ptr, Some(len)))
+               .collect::<Vec<_>>()
+         };
+         let callers = parse.callers();
+         let mut found = texts(&callers);
+         if found.is_empty() {
+            found = texts(&callers.callers());
          }
          let (_, dispatch) = crate::only(found, "READY dispatch text")?;
          Ok(ReadySource {
@@ -198,7 +218,7 @@ fn feeds(ix: &Index<'_>, target: usize, ptr: Reg, len: Option<Reg>) -> Vec<(usiz
          });
          passed
       };
-      if fed(ret, ptr) && len.is_none_or(|reg| fed(2, reg)) {
+      if fed(ret, ptr) && len.is_none_or(|reg| fed(returned_len(ix.isa), reg)) {
          found.push((caller.start, source));
       }
    }
@@ -257,8 +277,12 @@ mod tests {
    }
 
    fn locate(code: Vec<u8>, starts: &[u8]) -> Found<ReadySource> {
+      locate_in(code, starts, true)
+   }
+
+   fn locate_in(code: Vec<u8>, starts: &[u8], win64: bool) -> Found<ReadySource> {
       let image = macho(code, starts);
-      let ix = Index::new(&image, Isa::X86_64 { win64: true });
+      let ix = Index::new(&image, Isa::X86_64 { win64 });
       let parse = ready_parse(&ix, BASE + 3)?;
       ready_source(&ix, &parse)
    }
@@ -270,6 +294,17 @@ mod tests {
          code.push(0xC3);
       }
       code
+   }
+
+   /// A poll reading the frame through 1 and then `second`, for `parser`.
+   fn poll(code: &mut Vec<u8>, second: i32, parser: i32) {
+      call(code, 1);
+      code.extend([0x48, 0x81, 0xFA, 1, 0, 0x20, 0]); // cmp rdx, 2 MiB + 1
+      call(code, second);
+      code.extend([0x90; 45]); // the reader's other fields
+      code.extend([0x48, 0x89, 0x03, 0x48, 0x89, 0x53, 8]); // [rbx] = rax, rdx
+      call(code, parser);
+      code.push(0xC3);
    }
 
    #[test]
@@ -297,19 +332,11 @@ mod tests {
       code.extend([0x49, 0x89, 0xD1, 0x49, 0x89, 0xC0]); // r9 = rdx, r8 = rax
       call(&mut code, 9);
       code.push(0xC3);
-      let poll = |code: &mut Vec<u8>, second| {
-         call(code, 1);
-         code.extend([0x48, 0x81, 0xFA, 1, 0, 0x20, 0]); // cmp rdx, 2 MiB + 1
-         call(code, second);
-         code.extend([0x48, 0x89, 0x03, 0x48, 0x89, 0x53, 8]); // [rbx] = rax, rdx
-         call(code, 15);
-         code.push(0xC3);
-      };
       let mut starts = vec![1, 1, 1, 1, 6, 6, 6, 17];
       let mut wrong = code.clone();
-      poll(&mut wrong, 2);
+      poll(&mut wrong, 2, 15);
       assert!(locate(wrong, &starts).is_err());
-      poll(&mut code, 1);
+      poll(&mut code, 1, 15);
       let source = locate(code.clone(), &starts).unwrap();
       assert_eq!(source.handler, BASE + 38);
       assert_eq!(source.text, BASE + 1);
@@ -317,8 +344,28 @@ mod tests {
       let mut wrong = code.clone();
       wrong[28] = 0xC1; // r9 = rax instead of rdx
       assert!(locate(wrong, &starts).is_err());
-      poll(&mut code, 1);
-      starts.push(30);
+      let start = code.len();
+      poll(&mut code, 1, 15);
+      starts.push(u8::try_from(code.len() - start).unwrap());
       assert!(locate(code, &starts).is_err());
+   }
+
+   #[test]
+   fn dispatch_may_reach_the_parse_through_the_registry_handler() {
+      let mut code = decoder();
+      call(&mut code, 3);
+      code.push(0xC3);
+      call(&mut code, 2);
+      code.extend([0x48, 0x89, 0xD1, 0x48, 0x89, 0xC2]); // rcx = rdx, rdx = rax
+      call(&mut code, 15);
+      code.push(0xC3);
+      poll(&mut code, 1, 9);
+      let starts = [1, 1, 1, 1, 6, 6, 6, 17];
+      let source = locate_in(code.clone(), &starts, false).unwrap();
+      assert_eq!(source.handler, BASE + 38);
+      assert_eq!(source.text, BASE + 1);
+      assert_eq!(source.dispatch, Some(BASE + 2));
+      code[28] = 0xC1; // rcx = rax instead of rdx
+      assert!(locate_in(code, &starts, false).is_err());
    }
 }

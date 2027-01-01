@@ -31,7 +31,8 @@ use crate::banner;
 pub enum PermissionError {
    #[error(
       "@permissions: {0} is not one of gateway, rewrite, gateway-send, discord, discord-read, \
-       discord-write, http, database, files, messages, global-shortcuts, hooks, native"
+       discord-write, http, links, database, files, file-picker, messages, global-shortcuts, \
+       ipc, hooks, native"
    )]
    Unknown(String),
 }
@@ -53,15 +54,22 @@ pub enum Permission {
    DiscordWrite,
    /// `phoenix.fetch` to any host, and images and links from any host.
    Http,
+   /// Opening any link outside Discord: websites, and other apps' links like
+   /// `spotify://`.
+   Links,
    /// A private SQLite database managed by the host.
    Database,
-   /// Create files in a new export folder, without read access.
+   /// Create new files, without read access.
    Files,
+   /// Read one file the user chooses, never a path supplied by a plugin.
+   FilePicker,
    /// Reading and rewriting message and composer text.
    Messages,
    /// Shortcuts pressed in any app, and recording one, which takes the next key
    /// pressed anywhere.
    GlobalShortcuts,
+   /// Calling and exposing services to other plugins.
+   Ipc,
    /// Host modules and the raw view tree.
    Hooks,
    /// `phoenix.native` and the plugin's own native library, which reaches
@@ -79,10 +87,13 @@ impl Permission {
          Self::DiscordRead => "Discord API reads",
          Self::DiscordWrite => "Discord API writes",
          Self::Http => "Web requests",
+         Self::Links => "Open links",
          Self::Database => "Plugin database",
          Self::Files => "Save files",
+         Self::FilePicker => "Pick files",
          Self::Messages => "Messages",
          Self::GlobalShortcuts => "Global shortcuts",
+         Self::Ipc => "Inter-plugin communication",
          Self::Hooks => "Hooks",
          Self::Native => "Native code",
       }
@@ -97,10 +108,13 @@ impl Permission {
          Self::DiscordRead => "read anything as you",
          Self::DiscordWrite => "change anything as you",
          Self::Http => "any host",
+         Self::Links => "any website or app",
          Self::Database => "read and write its own SQLite database",
-         Self::Files => "write new files in Sunbird's exports folder",
+         Self::Files => "save new files on your device",
+         Self::FilePicker => "read files you choose on a phone",
          Self::Messages => "read and rewrite",
          Self::GlobalShortcuts => "keys pressed in any app",
+         Self::Ipc => "exchange data with other plugins",
          Self::Hooks => "full access",
          Self::Native => "runs its own code, unchecked",
       }
@@ -116,10 +130,13 @@ impl fmt::Display for Permission {
          Self::DiscordRead => "discord-read",
          Self::DiscordWrite => "discord-write",
          Self::Http => "http",
+         Self::Links => "links",
          Self::Database => "database",
          Self::Files => "files",
+         Self::FilePicker => "file-picker",
          Self::Messages => "messages",
          Self::GlobalShortcuts => "global-shortcuts",
+         Self::Ipc => "ipc",
          Self::Hooks => "hooks",
          Self::Native => "native",
       })
@@ -137,10 +154,13 @@ impl FromStr for Permission {
          "discord-read" => Ok(Self::DiscordRead),
          "discord-write" => Ok(Self::DiscordWrite),
          "http" => Ok(Self::Http),
+         "links" => Ok(Self::Links),
          "database" => Ok(Self::Database),
          "files" => Ok(Self::Files),
+         "file-picker" => Ok(Self::FilePicker),
          "messages" => Ok(Self::Messages),
          "global-shortcuts" => Ok(Self::GlobalShortcuts),
+         "ipc" => Ok(Self::Ipc),
          "hooks" => Ok(Self::Hooks),
          "native" => Ok(Self::Native),
          _ => Err(PermissionError::Unknown(name.to_owned())),
@@ -290,6 +310,56 @@ pub fn web_url(url: &str) -> bool {
    ["http://", "https://"].iter().any(|scheme| {
       url.get(..scheme.len())
          .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+   })
+}
+
+/// Whether `url` is an app's own link, like `spotify://track/1`, that the
+/// system hands to the app registered for it.
+///
+/// Leaves out the web, files, scripts, network shares and shells, and Windows'
+/// `ms-` tools, some of which run commands a link carries.
+#[must_use]
+pub fn app_url(url: &str) -> bool {
+   const REFUSED: [&str; 27] = [
+      "about",
+      "admin",
+      "afp",
+      "applescript",
+      "cifs",
+      "content",
+      "data",
+      "dav",
+      "davs",
+      "discord",
+      "file",
+      "ftp",
+      "http",
+      "https",
+      "intent",
+      "jar",
+      "javascript",
+      "nfs",
+      "search",
+      "search-ms",
+      "sftp",
+      "shell",
+      "smb",
+      "ssh",
+      "telnet",
+      "vbscript",
+      "x-man-page",
+   ];
+   url.split_once("://").is_some_and(|(scheme, rest)| {
+      let scheme = scheme.to_ascii_lowercase();
+      // One letter is a Windows drive.
+      scheme.len() > 1
+         && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+         && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+         && !scheme.starts_with("ms-")
+         && !REFUSED.contains(&scheme.as_str())
+         && !rest.contains(|c: char| c.is_control() || c.is_whitespace() || c == '"')
    })
 }
 
@@ -484,8 +554,11 @@ impl Permissions {
                   permission,
                   Permission::Native
                      | Permission::GlobalShortcuts
+                     | Permission::Links
                      | Permission::Files
+                     | Permission::FilePicker
                      | Permission::Database
+                     | Permission::Ipc
                ) && declared.contains(&Permission::Hooks))
          },
       }
@@ -556,17 +629,18 @@ impl Permissions {
       links.0.values().all(|found| self.refused(found).is_none())
    }
 
-   /// Whether the plugin may open `url` in the browser: Discord's own links,
-   /// or any web link with `http`.
+   /// Whether the plugin may open `url`: Discord's own links, any web link with
+   /// `links` or `http`, or an app's link with `links`.
    #[must_use]
    pub fn link(&self, url: &str) -> bool {
       url.starts_with("discord://")
          || url_hosts(url).is_some_and(|found| self.refused(&found).is_none())
+         || self.allows(Permission::Links) && (url_hosts(url).is_some() || app_url(url))
    }
 
    /// A magnet hands off to another application. Only a decoration click can open it.
    pub(crate) fn magnet(&self, url: &str) -> bool {
-      self.allows(Permission::Http)
+      (self.allows(Permission::Http) || self.allows(Permission::Links))
          && url.strip_prefix("magnet:?").is_some_and(|query| {
             !query.chars().any(|c| c.is_control() || c.is_whitespace())
                && query.split('&').any(|p| p.strip_prefix("xt=").is_some_and(|v| !v.is_empty()))
@@ -645,6 +719,40 @@ mod tests {
    }
 
    #[test]
+   fn app_links_need_links() {
+      let apps: Permissions = "// @permissions links".parse().unwrap();
+      assert!(apps.link("https://example.org/"));
+      assert!(!apps.fetch("https://example.org/"));
+      assert!(!apps.image("https://example.org/cover.png"));
+      let others: Permissions = "// @permissions http hooks".parse().unwrap();
+      for url in [
+         "spotify://track/1",
+         "tg://resolve?domain=a",
+         "com.epicgames.launcher://apps/x",
+      ] {
+         assert!(apps.link(url), "{url}");
+         assert!(!others.link(url), "{url}");
+      }
+      for url in [
+         "file:///C:/Windows/notepad.exe",
+         "FILE://server/share/run.exe",
+         "C://Windows/notepad.exe",
+         r"\\server\share",
+         "ms-msdt://id",
+         "Search-MS://query=x",
+         "shell:startup",
+         "cifs://server/share",
+         "javascript://%0aalert(1)",
+         "spotify:track:1",
+         "spotify://a b",
+         "spotify://a\"--flag",
+         "://x",
+      ] {
+         assert!(!apps.link(url), "{url}");
+      }
+   }
+
+   #[test]
    fn web_images_need_http_however_the_scheme_is_split() {
       let none = Permissions::Declared(BTreeSet::new());
       assert!(none.image("res://ic_mana_id"));
@@ -699,13 +807,24 @@ mod tests {
    }
 
    #[test]
+   fn file_access_is_separate_in_both_directions() {
+      let picker: Permissions = "// @permissions file-picker".parse().unwrap();
+      let save: Permissions = "// @permissions files".parse().unwrap();
+      assert_eq!(picker.widened(&save), [Permission::Files]);
+      assert_eq!(save.widened(&picker), [Permission::FilePicker]);
+   }
+
+   #[test]
    fn hooks_do_not_imply_separate_grants() {
       let hooks = Permissions::Declared(BTreeSet::from([Permission::Hooks]));
       assert!(hooks.allows(Permission::Http));
       for grant in [
          Permission::Files,
+         Permission::FilePicker,
          Permission::Database,
+         Permission::Ipc,
          Permission::GlobalShortcuts,
+         Permission::Links,
          Permission::Native,
       ] {
          assert!(!hooks.allows(grant));

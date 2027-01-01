@@ -269,7 +269,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 fn install_render(image: &Image<'static>, found: &FavoriteMedia) {
    // SAFETY: both signatures use three floats and playback at argument 13.
-   // The locator checks the extra byte before the final context on Win64.
+   // The locator checks the extra byte before the final context.
    unsafe {
       if found.render_extra_flag {
          if let Some(orig) = crate::hook_sret(
@@ -795,7 +795,7 @@ extern "C" fn render_wide(
    context: usize,
 ) -> usize {
    render_media(index, item, width, height, play, context, |play| {
-      // SAFETY: forwards the Win64 byte in slot 17 and the context in slot 18.
+      // SAFETY: forwards the extra byte in slot 17 and the context in slot 18.
       unsafe {
          WIDE_RENDER.wait()(
             message, index, item, width, height, scale, a7, a8, a9, a10, a11, a12, play, a14, a15,

@@ -36,12 +36,19 @@ impl NodeMatch {
 pub struct NodeInfo {
    pub id:               i32,
    pub kind:             Option<String>,
+   pub uri:              Option<String>,
+   pub text:             Option<String>,
    pub accessibility_id: Option<String>,
    pub parent:           Option<i32>,
    pub children:         Vec<i32>,
    pub sheet:            Option<i32>,
    pub list:             Option<i32>,
    pub on:               Vec<String>,
+}
+
+/// Tracks every UI batch so raw view queries see the current tree.
+pub fn track_all_batches() {
+   ACTIVE.store(true, Ordering::Release);
 }
 
 /// Registers a raw node creation watcher (`phoenix.ui.onNode`).
@@ -118,6 +125,8 @@ impl Patches {
       NodeInfo {
          id,
          kind: self.mirror.kind(id).map(|k| k.as_str().to_owned()),
+         uri: self.mirror.uri(id).map(str::to_owned),
+         text: self.mirror.text(id).map(str::to_owned),
          accessibility_id: self.mirror.accessibility_id(id).map(str::to_owned),
          parent: self.mirror.parent(id),
          children: self.mirror.kids(id).to_vec(),

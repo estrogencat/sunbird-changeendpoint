@@ -602,6 +602,7 @@ unsafe fn remember_guest_host(env: *mut JNIEnv, obj: jobject, method: jmethodID)
    // thread may still be calling through it.
    GUEST_HOST.store(global, Ordering::Release);
    if !current.is_null() {
+      crate::patches::screen_replaced();
       log::info!("bridge: GuestHost replaced after the activity was recreated");
    }
 }

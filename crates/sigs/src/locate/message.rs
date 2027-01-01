@@ -275,10 +275,14 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       },
       None => (func.start, &flat[..], message, &flat[..], config),
    };
+   // On Windows 101989 and 102170 the attachment is in the head, but
+   // the id used by the edited marker is loaded later in the block.
    let head = &message_steps[..message_steps.len().min(HEAD)];
+   let block = &message_steps[..message_steps.len().min(BLOCK)];
 
    let mut fields = Vec::new();
-   flow::follow(ix.isa, &without_restores(ix.isa, head), message, |step, holds| {
+   let mut early = 0;
+   flow::follow(ix.isa, &without_restores(ix.isa, block), message, |step, holds| {
       if let Op::Load {
          base,
          offset,
@@ -289,9 +293,12 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
          && (0x100..0x800).contains(&offset)
       {
          fields.push(offset);
+         if head.iter().any(|load| load.at == step.at) {
+            early = fields.len();
+         }
       }
    });
-   let message_id = body_id(ix, &flat, &fields)?;
+   let message_id = body_id(ix, &flat, &fields, early)?;
 
    let mut row_colors = None;
    // arm64 101056 steps a copy of the config with `ldr x8, [x11, #0xc0]!` and
@@ -333,7 +340,7 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
 /// Newer builders read an optional attachment before the id. Prefer the
 /// field also addressed when formatting the edited marker, either as a
 /// displacement or an immediate added to the saved message pointer.
-fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize]) -> Found<usize> {
+fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize], early: usize) -> Found<usize> {
    let templates = ix.text(b"\x0fmessage-edited-");
    let mut named = Vec::new();
    for (at, step) in steps.iter().enumerate() {
@@ -350,10 +357,15 @@ fn body_id(ix: &Index<'_>, steps: &[Step], fields: &[isize]) -> Found<usize> {
          }
       }
    }
-   let offset = match fields {
-      [] => return Err("message body id load not found".to_owned()),
-      [first, ..] if named.is_empty() => *first,
-      _ => crate::only(named, "message body id field")?,
+   // Preserve the old preference and fallback for builds with early loads.
+   let head = &fields[..early];
+   let offset = if named.is_empty() {
+      *head.first().ok_or("message body id load not found")?
+   } else {
+      if named.iter().any(|field| head.contains(field)) {
+         named.retain(|field| head.contains(field));
+      }
+      crate::only(named, "message body id field")?
    };
    usize::try_from(offset).map_err(|err| err.to_string())
 }

@@ -617,6 +617,12 @@ pub fn open_url(url: &str) -> Result<(), Error> {
    Os::open(url)
 }
 
+/// Hands `url` to the app registered for its scheme. The caller checks that it
+/// is an app's link and not a file or a script.
+pub fn open_app(url: &str) -> Result<(), Error> {
+   Os::open(url)
+}
+
 fn validate_url(url: &str) -> Result<(), Error> {
    let starts = |prefix: &str| {
       url.get(..prefix.len())

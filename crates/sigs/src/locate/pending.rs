@@ -46,7 +46,8 @@ pub enum Replay {
    Shared,
    /// A copy with the same signature, called only at startup.
    Copy(usize),
-   /// Win64 inlines the removal in the replay.
+   /// Win64 inlines the removal in the replay, as do arm64 and macOS x86-64
+   /// from 2.0.102170, where the runtime leaves its calls alone.
    Inline(Vec<ReplaySite>),
 }
 
@@ -135,10 +136,7 @@ pub fn pending_delete(ix: &Index<'_>, family: Family) -> Found<PendingDelete> {
    removes.sort_unstable();
    removes.dedup();
    #[cfg(desktop_locators)]
-   if removes.is_empty()
-      && family == Family::Desktop
-      && ix.isa == (crate::index::Isa::X86_64 { win64: true })
-   {
+   if removes.is_empty() && family == Family::Desktop {
       let remove = inlined_replay(ix, &record, &replayed, &messages, &steps)?;
       let sites = replay_sites(ix, &replay, &ix.func(remove)?.calls())
          .ok_or("unrecognized pending delete replay calls")?;
@@ -198,8 +196,9 @@ fn record_action<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       .one("pending action record")
 }
 
-/// Windows 2.0.101989 inlines the removal in startup replay. The normal
-/// confirmation still calls the messages operation taking store and two IDs.
+/// Windows 2.0.101989 and macOS 2.0.102170 inline the removal in startup
+/// replay. The normal confirmation still calls the messages operation taking
+/// store and two IDs, from far away on macOS arm64 through a branch island.
 /// It starts with the same three calls as the replay's delete arm. The edit
 /// arm takes a fourth argument and must not be mistaken for the removal.
 #[cfg(desktop_locators)]
@@ -235,7 +234,7 @@ fn inlined_replay(
          if !same_removal(&calls, replayed) || stack_arity(ix, func).is_some() {
             return false;
          }
-         let callers = func.callers();
+         let callers = func.flat_callers();
          let direct = record.flat_callers();
          let wrappers = callers
             .iter()
@@ -289,14 +288,34 @@ fn same_removal(calls: &[usize], replayed: &[usize]) -> bool {
 }
 
 /// Only patch complete pairs in the replay itself. A single unfamiliar arm
-/// rejects the entire match.
+/// rejects the entire match. Outside Windows x86-64, where nothing is patched,
+/// the pairs [`same_removal`] checked are enough.
 #[cfg(desktop_locators)]
 fn replay_sites(ix: &Index<'_>, replay: &Func<'_>, calls: &[usize]) -> Option<Vec<ReplaySite>> {
-   use crate::index::Op;
+   use crate::index::{
+      Isa,
+      Op,
+   };
 
    let &[stored, cached, _, _] = calls else {
       return None;
    };
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      let sites = replay.calls_at();
+      let pairs = sites
+         .windows(2)
+         .filter(|pair| (pair[0].1, pair[1].1) == (stored, cached));
+      return Some(
+         pairs
+            .map(|pair| {
+               ReplaySite {
+                  stored: pair[0].0,
+                  cached: pair[1].0,
+               }
+            })
+            .collect(),
+      );
+   }
    if super::stack_arity(ix, &ix.func(stored).ok()?) != Some(6)
       || super::stack_arity(ix, &ix.func(cached).ok()?).is_some()
    {

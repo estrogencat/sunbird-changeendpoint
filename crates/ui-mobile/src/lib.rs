@@ -878,6 +878,36 @@ mod word_patches {
    }
 
    #[test]
+   fn nested_lists_take_their_place_in_the_batch() {
+      let nested = |value| Value::Obj(vec![(Prop::COLOR.key(), Value::Arr(vec![value]))]);
+      let patch = |list| {
+         Value::WPatch {
+            list,
+            set: vec![(1, 7)],
+         }
+      };
+      let mut ops = [
+         update(1, nested(Value::Words(vec![1, 2]))),
+         update(2, Value::Map(vec![("colors".into(), patch(0))])),
+         update(3, patch(1)),
+      ];
+      assert_eq!(rejected(&ops), None);
+      assert!(resolve_word_patches(&mut ops));
+      assert_eq!(
+         ops[1],
+         update(
+            2,
+            Value::Map(vec![("colors".into(), Value::Words(vec![1, 7]))])
+         )
+      );
+      assert_eq!(ops[2], update(3, Value::Words(vec![1, 7])));
+
+      let mut invalid = [update(1, nested(patch(0)))];
+      assert!(rejected(&invalid).is_some());
+      assert!(!resolve_word_patches(&mut invalid));
+   }
+
+   #[test]
    fn a_patch_becomes_the_list_it_copies_and_survives_an_insert() {
       let mut ops = vec![
          update(1, Value::Words(vec![1, 2, 3])),

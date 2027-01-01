@@ -574,7 +574,7 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    } else {
       own
    };
-   if found.is_empty() && matches!(ix.isa, Isa::X86_64 { win64: true }) {
+   if found.is_empty() {
       // When construction allocates more, require a constructor in
       // selectable.rs itself that fills the three words the scope clones.
       found.extend(source.into_iter().filter(|func| {
@@ -584,7 +584,7 @@ fn handle_new<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    crate::one("selection handle constructor", &found)
 }
 
-/// A Win64 triple takes only a return slot and initializes every word once.
+/// A triple takes only a return slot and initializes every word once.
 fn builds_triple(ix: &Index<'_>, func: &Func<'_>) -> bool {
    let out = ix.isa.sret();
    let steps = func.steps();

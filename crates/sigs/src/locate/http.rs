@@ -862,7 +862,7 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
    };
    let steps = parked_slots(ix, seeded_steps(ix, steps, &[(slot, 0)]));
    let regs = regs_of(ix, &steps);
-   let spills = result_spills(ix, &steps, &regs);
+   let spills = seeded_spills(ix, &steps, &regs);
    let result_offset = |value: Val| {
       match value {
          Val::Spilled { slot, bias } => spills.get(&slot).map(|&at| at + bias),
@@ -914,10 +914,11 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
 }
 
 /// `steps` with each reload of a frame slot that a straight run above it
-/// stored the result slot into turned into the result slot itself. x86
-/// macOS's `poll` on 2.0.101321 parks it there across a call while it
-/// borrows its register, and stores other values in that slot elsewhere.
-fn parked_slots(ix: &Index<'_>, mut steps: Vec<Step>) -> Vec<Step> {
+/// stored a seeded argument into turned into the argument itself. x86
+/// macOS's `poll` on 2.0.101321 parks its result slot there across a call
+/// while it borrows its register, and stores other values in that slot
+/// elsewhere.
+pub(super) fn parked_slots(ix: &Index<'_>, mut steps: Vec<Step>) -> Vec<Step> {
    let sp = ix.isa.sp();
    let targets = steps
       .iter()
@@ -1050,14 +1051,18 @@ fn writes_into(
    writes
 }
 
-/// The frame slots holding `poll`'s result slot, by the offset into the
-/// result each points at.
+/// The frame slots holding an argument [`seeded_steps`] seeded, by the offset
+/// each points at.
 ///
 /// x86 macOS's `poll` spills the result slot to its frame on entry and
 /// reloads it before it stores the response, so a reload of a slot that held
 /// nothing else addresses the result too. A slot any other write reaches is
 /// left out.
-fn result_spills(ix: &Index<'_>, steps: &[Step], regs: &[Regs]) -> HashMap<isize, isize> {
+pub(super) fn seeded_spills(
+   ix: &Index<'_>,
+   steps: &[Step],
+   regs: &[Regs],
+) -> HashMap<isize, isize> {
    let frame = |value: Val| {
       match value {
          Val::Stack(at) if arg_offset(value).is_none() => Some(at),
@@ -1684,7 +1689,7 @@ pub fn response_drop(ix: &Index<'_>) -> Found<usize> {
 /// `steps` with each reload of a frame slot holding the argument, or a field's address in it,
 /// turned into that address, which [`regs_of`] then follows.
 fn reload_spills(ix: &Index<'_>, mut steps: Vec<Step>, regs: &[Regs]) -> Vec<Step> {
-   let spills = result_spills(ix, &steps, regs);
+   let spills = seeded_spills(ix, &steps, regs);
    if spills.is_empty() {
       return steps;
    }

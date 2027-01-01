@@ -244,6 +244,13 @@ impl<'img> Index<'img> {
          // `Op::Other`.
          match step.native {
             op::Native::Arm64(Insn::Br { .. }) => {
+               // A `match` ends its head in `br` too, to its own cases.
+               if steps
+                  .iter()
+                  .any(|step: &Step| matches!(step.op, Op::Addr { target, .. } if inner(target)))
+               {
+                  return None;
+               }
                steps.push(step);
                return Some(steps);
             },

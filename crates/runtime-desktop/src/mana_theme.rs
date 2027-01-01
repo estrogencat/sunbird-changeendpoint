@@ -76,6 +76,8 @@ type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut u8);
 type PoolSetFn = unsafe extern "C" fn(usize, *mut u8, *mut c_void);
 type SyncPoolFn = unsafe extern "C" fn(*const c_void, *mut c_void) -> bool;
 type SyncThemeFn = unsafe extern "C" fn(*mut c_void);
+#[cfg(any(x86_desktop, target_os = "macos"))]
+type RaiseVersionFn = unsafe extern "C" fn();
 type DropInPlaceFn = unsafe extern "C" fn(*mut u8);
 type GetMutFn = unsafe extern "C" fn(*mut u8, *const u8, usize) -> *mut u32;
 
@@ -93,6 +95,8 @@ struct Hooks {
    /// so snapshotting never allocates or leaks a color table on Discord theme
    /// switches.
    dummy_colors:    Box<[u64]>,
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   raise_version:   Option<RaiseVersionFn>,
 }
 
 impl Hooks {
@@ -463,6 +467,11 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       layout: found.layout,
       gradient: found.gradient,
       dummy_colors,
+      // SAFETY: the locator checked that it takes nothing.
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      raise_version: found
+         .raise_version
+         .map(|raise| unsafe { std::mem::transmute::<usize, RaiseVersionFn>(raise) }),
    });
    match found.pool_set {
       // SAFETY: runs during `prepare` like the `set_global` hook, and
@@ -479,6 +488,10 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
              colors"
          );
       },
+   }
+   #[cfg(any(x86_desktop, target_os = "macos"))]
+   if found.raise_version.is_none() {
+      log::warn!("mana theme: no theme version, member decorations stay as first drawn");
    }
    log::info!(
       "mana theme: hooked set_global @ {:#x} (size {:#x}, colors {:#x}, get_mut {:#x})",
@@ -1373,6 +1386,20 @@ pub fn repaint() {
    request_apply();
 }
 
+/// Has Discord's lists build the rows again that they keep between redraws,
+/// as they do when the theme changes. False where this build can't.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn rebuild_rows() -> bool {
+   let Some(raise) = HOOKS.get().and_then(|hooks| hooks.raise_version) else {
+      return false;
+   };
+   crate::redraw::with_app(Box::new(move |_| {
+      // SAFETY: the version is the UI thread's, where this runs.
+      unsafe { raise() };
+      crate::modal::force_redraw();
+   }))
+}
+
 pub(crate) fn request_apply() {
    if HOOKS.get().is_some() {
       PENDING_APPLY.store(true, Ordering::Release);
@@ -2090,6 +2117,8 @@ pub(crate) mod tests {
          },
          gradient: None,
          dummy_colors: Box::new([0; COLORS / 8]),
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         raise_version: None,
       };
       let tables = [[0xFF00_0000_u32, 0xFFFF_FFFF, 0, 0], [0xFFFF_FFFF, 0xFF00_0000, 0, 0]];
       let [mut dark, mut light] = tables.each_ref().map(|table| {
@@ -2174,6 +2203,8 @@ pub(crate) mod tests {
          layout,
          gradient: None,
          dummy_colors: Box::new([0; COLORS.div_ceil(8)]),
+         #[cfg(any(x86_desktop, target_os = "macos"))]
+         raise_version: None,
       };
       let mut table = [0_u32; COLORS / 4];
       table[0] = 0xFF00_0000;

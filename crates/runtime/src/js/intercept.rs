@@ -5,7 +5,6 @@ use std::sync::{
    Arc,
    Mutex,
    PoisonError,
-   mpsc::Sender,
 };
 
 use rquickjs::{
@@ -60,7 +59,7 @@ impl Engine {
    }
 
    /// Runs matching `phoenix.discord.onResponse` hooks (sync or async) on an
-   /// incoming Discord API reply, sending the final body through `done`.
+   /// incoming Discord API reply, handing the final body to `done`.
    pub fn intercept_response(
       &self,
       matched: Vec<u64>,
@@ -68,7 +67,7 @@ impl Engine {
       path: String,
       status: i32,
       body: Vec<u8>,
-      done: Sender<(i32, Vec<u8>)>,
+      done: discord::Deliver,
    ) {
       let pending = Pending {
          remaining: matched,
@@ -124,7 +123,7 @@ fn extract_hook_status(value: &Value<'_>) -> Option<i32> {
       .get::<_, Value<'_>>("status")
       .ok()?
       .as_int()?;
-   (100..=599).contains(&status).then_some(status)
+   discord::hook_status(status)
 }
 
 /// Extracts `{ response: { status?, body? } }` returned by `onRequest`, which
@@ -357,7 +356,7 @@ struct Pending {
    path:      String,
    status:    i32,
    body:      Vec<u8>,
-   done:      Sender<(i32, Vec<u8>)>,
+   done:      discord::Deliver,
 }
 
 fn take_pending<T>(shared: &Mutex<Option<T>>) -> Option<T> {
@@ -440,13 +439,12 @@ fn run_response_chain<'js>(ctx: &Ctx<'js>, mut pending: Pending) {
       })();
       if let Err(err) = attach.catch(ctx) {
          log::error!("[{plugin}] onResponse promise: {err}");
-         // Dropping the sender causes `run_response_hooks` to deliver the
-         // original frame.
+         // Dropping its `done` delivers the original frame.
          drop(take_pending(&shared));
       }
       return;
    }
-   let _ = pending.done.send((pending.status, pending.body));
+   (pending.done)(pending.status, pending.body);
 }
 
 pub fn add_discord_hooks<'js>(

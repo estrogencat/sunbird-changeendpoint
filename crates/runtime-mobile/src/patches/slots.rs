@@ -102,7 +102,11 @@ impl Patches {
             SlotKind::Mounted(mount) => {
                self.mounted.remove(&mount);
             },
-            SlotKind::Target(_) | SlotKind::Suggestions | SlotKind::Banner(_) => {},
+            // Frees a plugin's callback, which can't run under this lock.
+            SlotKind::Banner(banner) => {
+               queue(Job::DismissBanner(banner));
+            },
+            SlotKind::Target(_) | SlotKind::Suggestions => {},
          }
          self.grown.remove(&slot.parent);
          if self.mirror.exists(slot.parent) {
@@ -684,6 +688,23 @@ mod tests {
       worker::queued,
    };
 
+   fn create(id: i32, aid: Option<&str>) -> Op {
+      Op::Create {
+         id,
+         kind: ViewKind::View,
+         props: aid.map_or_else(Vec::new, |aid| {
+            vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
+         }),
+      }
+   }
+
+   fn kids(id: i32, ids: &[i32]) -> Op {
+      Op::Children {
+         id,
+         ids: ids.to_vec(),
+      }
+   }
+
    #[test]
    fn draws_a_mark_into_a_gutter_with_no_children() {
       const MESSAGE: &str = "100000000000000002";
@@ -691,21 +712,6 @@ mod tests {
       let mut patches = Patches {
          next_id: 1000,
          ..Patches::default()
-      };
-      let create = |id, aid: Option<&str>| {
-         Op::Create {
-            id,
-            kind: ViewKind::View,
-            props: aid.map_or_else(Vec::new, |aid| {
-               vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
-            }),
-         }
-      };
-      let kids = |id, ids: &[i32]| {
-         Op::Children {
-            id,
-            ids: ids.to_vec(),
-         }
       };
       // row > [gutter, column > [content]]
       patches.mirror.apply(
@@ -761,6 +767,84 @@ mod tests {
    }
 
    #[test]
+   fn a_new_screen_takes_nothing_from_the_one_before() {
+      const MESSAGE: &str = "100000000000000002";
+      let mut patches = Patches {
+         next_id: 1000,
+         ..Patches::default()
+      };
+      let screen = |aid: Option<&str>| {
+         vec![
+            Op::Root { id: 1 },
+            create(1, None),
+            create(20, None),
+            create(21, aid),
+            Op::Create {
+               id:    22,
+               kind:  ViewKind::Text,
+               props: Vec::new(),
+            },
+            kids(21, &[22]),
+            kids(20, &[21]),
+            kids(1, &[20]),
+         ]
+      };
+      let id = ContributionId::next();
+      patches.contributions.push(Contribution {
+         id,
+         plugin: "platform-indicators".to_owned(),
+         target: Target::Author,
+         label: String::new(),
+         icon: None,
+         tint: None,
+         danger: false,
+         priority: 0,
+         conditional: false,
+      });
+      patches.results.insert(
+         (id, Place::Message(MESSAGE.to_owned())),
+         Outcome::Text(Some(Rendered {
+            pieces: vec![Piece {
+               icons: vec![("res://icon".to_owned(), None)],
+               ..Piece::default()
+            }],
+            tint:   None,
+         })),
+      );
+      let author = format!("message.author:{MESSAGE}");
+      drop(patches.rewrite(screen(Some(&author)), false));
+      assert_eq!(patches.slots.len(), 1);
+      patches.slots.push(Slot {
+         kind:   SlotKind::Banner(7),
+         anchor: 1,
+         parent: 1,
+         before: Before::End,
+         place:  Place::Screen,
+         roots:  vec![900],
+         all:    vec![900],
+      });
+      patches
+         .banner_actions
+         .insert(7, crate::patches::banners::BannerAction::JsCallback);
+
+      // Discord deletes nothing when its activity goes, and gives the message
+      // box of the next one the number the author's name had.
+      patches.composer_width = Some(360.0);
+      patches.forget_screen();
+      assert_eq!(patches.composer_width, None);
+      let sent = patches.rewrite(screen(None), false);
+      assert_eq!(patches.mirror.accessibility_id(21), None);
+      assert_eq!(patches.slots.len(), 0);
+      assert!(
+         queued()
+            .iter()
+            .any(|job| matches!(job, Job::DismissBanner(7))),
+         "its callback is freed"
+      );
+      assert!(sent.is_none(), "nothing is drawn into the message box");
+   }
+
+   #[test]
    fn draws_the_line_of_a_message_without_text() {
       const FIRST: &str = "100000000000000001";
       let first = Place::Message(FIRST.to_owned());
@@ -772,46 +856,29 @@ mod tests {
          next_id: 1000,
          ..Patches::default()
       };
-      let create = |id, aid: &str| {
-         Op::Create {
-            id,
-            kind: ViewKind::View,
-            props: if aid.is_empty() {
-               Vec::new()
-            } else {
-               vec![(Prop::ACCESSIBILITY_ID, Value::Str(aid.to_owned()))]
-            },
-         }
-      };
-      let kids = |id, ids: &[i32]| {
-         Op::Children {
-            id,
-            ids: ids.to_vec(),
-         }
-      };
       patches.mirror.apply(
          &[
             Op::Root { id: 1 },
-            create(1, ""),
+            create(1, None),
             Op::Create {
                id:    2,
                kind:  ViewKind::List,
                props: vec![(prop!("first"), Value::I32(0))],
             },
             // row > [line > [avatar, column > [header > [timestamp], media]]]
-            create(10, aids::MESSAGE_ROW),
-            create(11, ""),
-            create(12, &format!("message.avatar:{FIRST}")),
-            create(13, ""),
-            create(14, ""),
-            create(15, &format!("message.timestamp:{FIRST}")),
-            create(16, ""),
+            create(10, Some(aids::MESSAGE_ROW)),
+            create(11, None),
+            create(12, Some(&format!("message.avatar:{FIRST}"))),
+            create(13, None),
+            create(14, None),
+            create(15, Some(&format!("message.timestamp:{FIRST}"))),
+            create(16, None),
             // A message under the same header, with nothing left in it:
             // row > [line > [gutter, column]]
-            create(20, aids::MESSAGE_ROW),
-            create(21, ""),
-            create(22, ""),
-            create(23, ""),
+            create(20, Some(aids::MESSAGE_ROW)),
+            create(21, None),
+            create(22, None),
+            create(23, None),
             kids(14, &[15]),
             kids(13, &[14, 16]),
             kids(11, &[12, 13]),
@@ -927,7 +994,7 @@ mod tests {
       // Once the message has text, the line hangs on that instead.
       patches.mirror.apply(
          &[
-            create(17, &format!("message.content:{FIRST}")),
+            create(17, Some(&format!("message.content:{FIRST}"))),
             kids(13, &[14, 17, 16]),
          ],
          true,

@@ -205,6 +205,8 @@ pub enum Tweak {
    StayAfterForward,
    /// Discord's own Delete on a message deletes it without asking.
    NoDeleteConfirm,
+   /// A new reply starts with its ping off.
+   RepliesWithoutPing,
    /// Stops F1 from opening Discord's help page.
    NoF1,
    /// Pressing a mention of a user Discord has not loaded fetches their profile.
@@ -370,6 +372,7 @@ impl FromStr for Tweak {
          "expand-profile-roles" => Self::ExpandProfileRoles,
          "stay-after-forward" => Self::StayAfterForward,
          "no-delete-confirm" => Self::NoDeleteConfirm,
+         "replies-without-ping" => Self::RepliesWithoutPing,
          "no-f1" => Self::NoF1,
          "open-unloaded-users" => Self::OpenUnloadedUsers,
          "super-reactions" => Self::SuperReactions,
@@ -1086,10 +1089,14 @@ pub enum MenuTarget {
    Guild,
    /// The toolbar over a hovered message, where a row is a button.
    MessageToolbar,
+   /// The box a message is edited in, where a row is a button.
+   EditBox,
    /// A server folder in the server list.
    Folder,
    /// The menu where you set your status, on yourself.
    Status,
+   /// The menu of the message box's `+` button, on the open channel.
+   Attach,
 }
 
 /// Which side of one of Discord's own menu rows a plugin's row goes.
@@ -1368,6 +1375,11 @@ pub trait Platform: Sync {
    /// `status.show_current_game`, on or off through Discord's own user
    /// settings update. Desktop only.
    fn set_account_switch(&self, _key: &str, _on: bool) -> Result<(), DiscordError> {
+      Err(DiscordError::NotOnThisPlatform)
+   }
+
+   /// Sets the account's text setting `key` the same way. Desktop only.
+   fn set_account_text(&self, _key: &str, _text: &str) -> Result<(), DiscordError> {
       Err(DiscordError::NotOnThisPlatform)
    }
 
@@ -1866,6 +1878,26 @@ pub trait Platform: Sync {
 
    /// Native Save As dialog. Blocks until the user chooses a path or cancels.
    fn save_path(&self, _suggested: &str) -> Result<Option<PathBuf>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// One document the user agrees to give a phone plugin. Blocks.
+   fn pick_file(
+      &self,
+      _plugin: &str,
+      _active: &dyn Fn() -> bool,
+   ) -> Result<Option<crate::arguments::Attachment>, UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Asks before publishing a new file to Downloads. Blocks until the user answers.
+   fn save_download(
+      &self,
+      _plugin: &str,
+      _name: &str,
+      _bytes: &[u8],
+      _active: &dyn Fn() -> bool,
+   ) -> Result<Option<String>, UiRefusal> {
       Err(UiRefusal::NotOnThisPlatform)
    }
 

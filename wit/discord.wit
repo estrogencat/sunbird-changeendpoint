@@ -160,6 +160,11 @@ interface discord-write {
    /// new one never changes this interface, and one the running build refuses is an error.
    /// Desktop only.
    set-account-switch: async func(key: string, on: bool) -> result<_, string>;
+   /// Sets the account's setting `key`, one that holds text, through Discord's own user settings
+   /// update, like `set-account-switch`. `status.status` is the status you show, one of `online`,
+   /// `idle`, `dnd` and `invisible`. A key or text the running build refuses is an error. Desktop
+   /// only.
+   set-account-text: async func(key: string, text: string) -> result<_, string>;
    /// Toggles mute or deafen, or leaves the voice channel, the way Discord's own buttons do.
    /// Desktop only.
    voice: async func(action: voice-action) -> result<_, string>;

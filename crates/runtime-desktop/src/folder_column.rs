@@ -12,7 +12,8 @@
 //! The sidebar then publishes its width past the column, for the views placed
 //! beside it. The channel list's rows read their own width from that, less the
 //! rail, so the published column gives the column back to them, all but the
-//! calls that add the rail back for the sidebar's edge.
+//! calls that add the rail back for the sidebar's edge. The server name's
+//! menu, placed from the rail, moves by the column too.
 //!
 //! A folder also opens and closes at once while the tweak is held: the
 //! folder drawer's open transition reads as already settled, so neither the
@@ -38,7 +39,10 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_sigs::locate::{
-   channel::PublishedColumn,
+   channel::{
+      PublishedColumn,
+      ServerMenu,
+   },
    rail::{
       FolderArea,
       Folders,
@@ -71,6 +75,8 @@ type ColumnFn = unsafe extern "C" fn(usize, usize, usize) -> f32;
 /// [`ColumnFn`] behind an sret caller, return slot first.
 #[cfg(arm64_desktop)]
 type ColumnFn = unsafe extern "C" fn(*mut u8, usize, usize, usize) -> f32;
+/// The same less the rows' padding.
+type PaddedFn = unsafe extern "C" fn(usize, usize, usize) -> f32;
 /// `fn(out, id, open: bool, cx, window, config) -> out`, the folder drawer's
 /// open transition, forwarded as its six argument words.
 type TransitionFn = unsafe extern "C" fn(*mut u8, usize, usize, usize, usize, usize) -> *mut u8;
@@ -87,6 +93,19 @@ struct Captures {
 }
 
 type ClosureFn = unsafe extern "C" fn(*mut u8, usize, *const Captures) -> *mut u8;
+
+/// `Corner place(f32 column, &RootModel, &App)`, where the server name's menu
+/// goes.
+#[cfg(arm64_desktop)]
+type MenuFn = unsafe extern "C" fn(f32, usize, usize) -> Corner;
+
+/// Returned in `s0` and `s1`, as Discord's own pair is.
+#[cfg(arm64_desktop)]
+#[repr(C)]
+struct Corner {
+   x: f32,
+   y: f32,
+}
 
 /// A tile's servers' capacity for a lone server, and for no tile at all.
 const LONE: u64 = u64::MAX;
@@ -113,6 +132,10 @@ static COLUMN: OnceLock<ColumnFn> = OnceLock::new();
 static TRANSITION: OnceLock<TransitionFn> = OnceLock::new();
 static AREA: OnceLock<AreaFn> = OnceLock::new();
 static CLOSURE: OnceLock<ClosureFn> = OnceLock::new();
+static PADDED: OnceLock<PaddedFn> = OnceLock::new();
+static READ: OnceLock<ColumnFn> = OnceLock::new();
+#[cfg(arm64_desktop)]
+static MENU: OnceLock<MenuFn> = OnceLock::new();
 /// Whether the published column and every call adding the rail back to it are
 /// hooked, so the sidebar may publish its width past the column.
 static SPANS: AtomicBool = AtomicBool::new(false);
@@ -120,6 +143,10 @@ static SPANS: AtomicBool = AtomicBool::new(false);
 /// arm64, where the column itself is hooked.
 #[cfg(arm64_desktop)]
 static EDGE_RETURNS: OnceLock<Vec<usize>> = OnceLock::new();
+/// The calls reading the published width for an inlined column return here on
+/// arm64, where the reader itself is hooked.
+#[cfg(arm64_desktop)]
+static INLINED_RETURNS: OnceLock<Vec<usize>> = OnceLock::new();
 /// The calls boxing the rail and the user panel return here on arm64, where
 /// the box function itself is hooked.
 #[cfg(arm64_desktop)]
@@ -168,12 +195,24 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    hook_transition(image, ix);
    hook_area(image, ix);
    match crate::located::PUBLISHED_COLUMN.get(ix) {
-      Ok(column) => SPANS.store(hook_column(image, &column), Ordering::Release),
+      Ok(column) => {
+         SPANS.store(hook_column(image, &column), Ordering::Release);
+         if let Some(padded) = column.padded {
+            hook_padded(image, padded);
+         }
+         if !column.inlined.is_empty() {
+            hook_inlined(image, &column);
+         }
+      },
       Err(err) => {
          log::warn!(
             "folder column: {err}, the views past the sidebar keep its width without the column"
          );
       },
+   }
+   match crate::located::SERVER_MENU.get(ix) {
+      Ok(menu) => hook_menu(image, menu),
+      Err(err) => log::warn!("folder column: {err}, the server name's menu stays at the rail"),
    }
    // SAFETY: the locator found `contains` as the call the folder drawer asks
    // with the open set and a folder id, returning a `bool`.
@@ -428,10 +467,151 @@ fn hook_column(image: &Image<'static>, found: &PublishedColumn) -> bool {
    }
 }
 
+/// Hooks the published column less its rows' padding, which the channel rows
+/// read from 2.0.101989 on.
+fn hook_padded(image: &Image<'static>, func: usize) {
+   // SAFETY: runs from `prepare` before Discord's threads; the detour takes
+   // the function's argument registers and calls it through `PADDED`.
+   if let Some(original) = unsafe {
+      crate::hook::<PaddedFn>(
+         image,
+         func,
+         padded_detour as *const () as usize,
+         "folder column",
+      )
+   } {
+      let _ = PADDED.set(original);
+   }
+}
+
+unsafe extern "C" fn padded_detour(a0: usize, a1: usize, a2: usize) -> f32 {
+   // SAFETY: forwards the call's own argument registers.
+   let width = unsafe { PADDED.wait()(a0, a1, a2) };
+   width - crate::sidebar::published_extra()
+}
+
+/// Hooks the calls reading the published width where Discord inlined the
+/// column, on arm64 as calls returning there.
+#[cfg(not(arm64_desktop))]
+fn hook_inlined(image: &Image<'static>, found: &PublishedColumn) {
+   for &site in &found.inlined {
+      // SAFETY: runs from `prepare` before Discord's threads; the detour takes
+      // the reader's argument registers and calls it through `READ`.
+      if let Some(read) = unsafe {
+         crate::hook_call::<ColumnFn>(
+            image,
+            site,
+            read_detour as *const () as usize,
+            "folder column",
+         )
+      } {
+         let _ = READ.set(read);
+      }
+   }
+}
+
+#[cfg(arm64_desktop)]
+fn hook_inlined(image: &Image<'static>, found: &PublishedColumn) {
+   let _ = INLINED_RETURNS.set(found.inlined.iter().map(|site| site + 4).collect());
+   // SAFETY: as for the published column.
+   match unsafe { image.hook_sret_entry(found.read, read_detour as *const () as usize, Some(4)) } {
+      Ok(original) => {
+         // SAFETY: the original entry behind an sret caller, of `ColumnFn`'s
+         // signature.
+         let _ = READ.set(unsafe { std::mem::transmute::<usize, ColumnFn>(original) });
+      },
+      Err(err) => log::warn!("folder column: published width @ {:#x}: {err}", found.read),
+   }
+}
+
+#[cfg(not(arm64_desktop))]
+unsafe extern "C" fn read_detour(a0: usize, a1: usize, a2: usize) -> f32 {
+   // SAFETY: forwards the call's own argument registers.
+   let width = unsafe { READ.wait()(a0, a1, a2) };
+   width - crate::sidebar::published_extra()
+}
+
+#[cfg(arm64_desktop)]
+unsafe extern "C" fn read_detour(
+   slot: *mut u8,
+   a0: usize,
+   a1: usize,
+   a2: usize,
+   ret: usize,
+) -> f32 {
+   // SAFETY: forwards the call's own arguments.
+   let width = unsafe { READ.wait()(slot, a0, a1, a2) };
+   if INLINED_RETURNS
+      .get()
+      .is_some_and(|returns| returns.contains(&ret))
+   {
+      width - crate::sidebar::published_extra()
+   } else {
+      width
+   }
+}
+
+/// Hooks what places the server name's menu: on x86 its call reading the
+/// rail, and on arm64 the whole function.
+#[cfg(not(arm64_desktop))]
+fn hook_menu(image: &Image<'static>, found: ServerMenu) {
+   // SAFETY: runs from `prepare` before Discord's threads; the detour takes
+   // and returns what `rail()` does.
+   let _ = unsafe {
+      crate::hook_call::<usize>(
+         image,
+         found.rail,
+         menu_rail as *const () as usize,
+         "server name menu",
+      )
+   };
+}
+
+#[cfg(arm64_desktop)]
+fn hook_menu(image: &Image<'static>, found: ServerMenu) {
+   // SAFETY: runs from `prepare` before Discord's threads; the detour takes
+   // the function's own arguments and calls it through `MENU`.
+   if let Some(original) = unsafe {
+      crate::hook::<MenuFn>(
+         image,
+         found.func,
+         menu_place as *const () as usize,
+         "server name menu",
+      )
+   } {
+      let _ = MENU.set(original);
+   }
+}
+
+/// The rail and the column beside it, for the menu Discord places from the
+/// rail's edge.
+#[cfg(not(arm64_desktop))]
+unsafe extern "C" fn menu_rail() -> f32 {
+   crate::sidebar::rail().unwrap_or_default() + unscaled_width()
+}
+
+#[cfg(arm64_desktop)]
+unsafe extern "C" fn menu_place(column: f32, root: usize, cx: usize) -> Corner {
+   // SAFETY: forwards the call's own arguments.
+   let mut corner = unsafe { MENU.wait()(column, root, cx) };
+   corner.x += unscaled_width();
+   corner
+}
+
 /// The width the sidebar can include when the channel list can subtract it.
 pub fn published_width() -> f32 {
    if SPANS.load(Ordering::Acquire) {
-      width()
+      unscaled_width()
+   } else {
+      0.0
+   }
+}
+
+/// The column's width before Discord's zoom, as Discord keeps the rail's and
+/// the sidebar's.
+fn unscaled_width() -> f32 {
+   if width() > 0.0 {
+      crate::sidebar::rail().unwrap_or_default() * (1.0 - crate::rail_row::SIDE)
    } else {
       0.0
    }

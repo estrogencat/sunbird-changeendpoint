@@ -21,7 +21,10 @@ use crate::{
       },
       op,
    },
-   locate::regs_of,
+   locate::{
+      regs_of,
+      user_panel::node_component,
+   },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -364,6 +367,73 @@ pub fn gif_picker(ix: &Index<'_>) -> Found<GifPicker> {
    })
 }
 
+/// `child(row, search) -> row`, the call adding the search box to the header
+/// row of Discord's own GIF tab. `None` on builds without the tab.
+///
+/// From 2.0.101989 the tab opens in the place of [`gif_picker`]'s, but for
+/// accounts in the reaction menu redesign. Its render names the row, hands it
+/// through calls that return it, the search box's last, and adds it to the
+/// header with the callee that added the box. That callee has to store the
+/// child as [`NodeComponent::push`] stores the runtime's component.
+///
+/// [`NodeComponent::push`]: super::user_panel::NodeComponent::push
+pub fn gif_tab_row(ix: &Index<'_>) -> Found<Option<usize>> {
+   const NAME: &[u8] = b"gif-picker-header-row";
+   if ix.text(b"expression_picker_view::gif::GifTab").is_empty() {
+      return Ok(None);
+   }
+   let render = ix.literal(NAME).one("GIF tab render")?;
+   let names = ix.text(NAME);
+   let steps = render.flat_steps();
+   let load = steps
+      .iter()
+      .position(|step| matches!(step.op, Op::Addr { target, .. } if names.contains(&target)))
+      .ok_or("GIF tab render does not name its header row")?;
+   let (Some(first), Some(second)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   let mut at = load
+      + steps[load..]
+         .iter()
+         .position(flow::calls)
+         .ok_or("GIF tab header row gets no name")?;
+   let mut search = None;
+   let (site, child) = loop {
+      let mut next = None;
+      flow::walk_returned(ix.isa, &steps[at..], |index, step, regs| {
+         let row = |reg: Reg| regs[usize::from(reg)] == Val::Returned(0);
+         if index > 0 && next.is_none() && flow::calls(step) && (row(first) || row(second)) {
+            next = Some((at + index, row(first)));
+         }
+      });
+      let (to, returns) = next.ok_or("GIF tab header row is added to no header")?;
+      if returns {
+         search = Some(to);
+         at = to;
+         continue;
+      }
+      match (search.map(|search: usize| steps[search]), steps[to].op) {
+         (Some(step), Op::Call(child)) if step.op == Op::Call(child) => break (step.at, child),
+         _ => return Err("GIF tab header row gets no search box".to_owned()),
+      }
+   };
+   let last_call = |func: usize| {
+      let steps = ix.function(func)?.flat_steps();
+      let end = steps.iter().position(|step| step.op == Op::Ret)?;
+      steps[..end].iter().rev().find_map(|step| {
+         match step.op {
+            Op::Call(target) => Some(target),
+            _ => None,
+         }
+      })
+   };
+   let keeps = last_call(child);
+   if keeps.is_none() || keeps != last_call(node_component(ix)?.push) {
+      return Err("GIF tab header row takes other children than the runtime's nodes".to_owned());
+   }
+   Ok(Some(site))
+}
+
 /// `<ChatPaneView as PanePickers>::chat_send_gif_link`, which sends the link
 /// of the GIF the picker chose.
 ///
@@ -392,7 +462,8 @@ pub fn gif_send(ix: &Index<'_>) -> Found<usize> {
 /// Discord keeps them for the session under the locale and media format
 /// alone, and the read writes `u64::MAX` to `out` when nothing is cached. The
 /// picker's constructor and `gif_shared` call it, the only client GIF op with
-/// two callers that writes that miss. Windows 2.0.101989 has a third caller.
+/// two callers that writes that miss. From 2.0.101989 the expression picker's
+/// GIF tab is a third caller.
 pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
    let reads = ix
       .source("client/src/ops/gif_picker.rs")
@@ -402,13 +473,13 @@ pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
       .filter(|func| func.callers().len() == 2)
       .map(|func| func.start)
       .collect::<Vec<_>>();
-   if !legacy.is_empty() || ix.isa != (crate::index::Isa::X86_64 { win64: true }) {
+   if !legacy.is_empty() {
       return crate::one("GIF front page cache read", &legacy);
    }
    let read = reads
       .filter(|func| func.callers().len() == 3)
       .one("GIF front page cache read")?;
-   if super::stack_arity(ix, &read).is_some() {
+   if !in_registers(ix, &read) {
       return Err("unexpected GIF front page cache arguments".into());
    }
    super::abi::Abi::sret(&[super::abi::Arg::Ptr, super::abi::Arg::Ptr]).check(
@@ -417,6 +488,18 @@ pub fn gif_front_page(ix: &Index<'_>) -> Found<usize> {
       read.start,
    )?;
    Ok(read.start)
+}
+
+/// Whether `func` takes every argument in a register. Linux and macOS put
+/// unwind cleanup after the last return, where the frame is already gone for
+/// the walk and a local reads as an argument.
+fn in_registers(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let end = func
+      .steps()
+      .iter()
+      .rfind(|step| step.op == Op::Ret)
+      .map_or(func.end, |step| step.at);
+   super::stack_arity_where(ix, func, |step| step.at < end).is_none()
 }
 
 fn writes_miss(ix: &Index<'_>, func: &Func<'_>) -> bool {
@@ -452,13 +535,12 @@ pub struct GifSearch {
    pub spawn:         usize,
 }
 
-/// The picker's searches.
+/// The picker's searches, given the original [`gif_front_page`] address.
 ///
 /// The constructor reading the front page also runs the change handler. It
 /// and `search` share a task builder that loads the vtable of an async block
 /// in the picker's file.
-pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
-   let front = gif_front_page(ix)?;
+pub fn gif_search(ix: &Index<'_>, front: usize) -> Found<GifSearch> {
    let blocks = ix
       .source("chat/gif_picker.rs")
       .iter()
@@ -507,10 +589,10 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
          {
             let (query_changed, search) = if near.contains(&a) { (a, b) } else { (b, a) };
             found.insert((search, query_changed, spawn.start));
-         } else if ix.isa == (Isa::X86_64 { win64: true })
-            && from.len() == 3
+         } else if from.len() == 3
             && spawns(&spawn)
-            && let Some((search, changed)) = win64_searches(ix, &spawn, &from, &near)
+            && let Some((search, changed)) =
+               (0..2).find_map(|delay| delayed_searches(ix, &spawn, &from, &near, delay))
          {
             found.insert((search, changed, spawn.start));
          }
@@ -526,30 +608,37 @@ pub fn gif_search(ix: &Index<'_>) -> Found<GifSearch> {
    })
 }
 
-/// Windows 2.0.101989 adds another caller of the delayed search. Only the
-/// field change handler runs from the constructor. The category search has
-/// no delay. All three replace the previous task using the same drop glue.
-fn win64_searches(
+/// From 2.0.101989 the refreshed picker is another caller of the delayed
+/// search. Only the field change handler runs from the constructor. The
+/// category search has no delay. All three replace the previous task using the
+/// same drop glue.
+///
+/// `delay` counts the arguments before the delay's nanoseconds: its seconds,
+/// which only Linux still passes.
+fn delayed_searches(
    ix: &Index<'_>,
    spawn: &Func<'_>,
    from: &[usize],
    near: &[usize],
+   delay: usize,
 ) -> Option<(usize, usize)> {
    use super::abi::{
       Abi,
       Arg,
    };
 
-   if super::stack_arity(ix, spawn).is_some() {
+   const ARGS: &[Arg] = &[Arg::Scalar, Arg::Scalar, Arg::Ptr, Arg::Ptr];
+
+   if !in_registers(ix, spawn) {
       return None;
    }
-   Abi::sret(&[Arg::Scalar, Arg::Ptr, Arg::Ptr])
+   Abi::sret(&ARGS[1 - delay..])
       .check(ix, "GIF search task", spawn.start)
       .ok()?;
    let mut sites = Vec::new();
    let mut replace = None;
    let cx = ix.isa.arg(2)?;
-   let task_cx = ix.isa.arg(3)?;
+   let task_cx = ix.isa.slot_arg(delay + 2)?;
    for &caller in from {
       let func = ix.function(caller)?;
       let steps = func.steps();
@@ -568,8 +657,12 @@ fn win64_searches(
          return None;
       }
       let regs = regs_of(ix, &steps[..=at]);
-      let arg = |n| Some(regs[at][usize::from(ix.isa.arg(n)?)]);
-      let (Val::Stack(out), Val::Imm(delay), Val::Stack(text)) = (arg(0)?, arg(1)?, arg(2)?) else {
+      let held = |reg: Option<Reg>| Some(regs[at][usize::from(reg?)]);
+      let (Val::Stack(out), Val::Imm(nanos), Val::Stack(text)) = (
+         held(ix.isa.slot())?,
+         held(ix.isa.slot_arg(delay))?,
+         held(ix.isa.slot_arg(delay + 1))?,
+      ) else {
          return None;
       };
       if out == text {
@@ -581,8 +674,8 @@ fn win64_searches(
             forwards = holds(task_cx);
          }
       });
-      let compatible = forwards && super::stack_arity(ix, &func).is_none();
-      sites.push((delay, near.contains(&caller), compatible, caller));
+      let compatible = forwards && in_registers(ix, &func);
+      sites.push((nanos, near.contains(&caller), compatible, caller));
    }
    search_pair(&mut sites)
 }

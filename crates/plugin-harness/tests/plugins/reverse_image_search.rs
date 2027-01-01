@@ -1,9 +1,19 @@
+use phoenix_runtime::MenuSide;
 use plugin_harness::{
    Message,
+   Placement,
    scenario,
 };
 
 const TINEYE: u32 = 3;
+
+scenario!(sits_by_discords_own_rows, |app| {
+   let place = app.host().desktop().then(|| Placement {
+      side: MenuSide::With,
+      row:  "copy-link".to_owned(),
+   });
+   assert_eq!(app.action().place(), place);
+});
 
 scenario!(shows_only_on_a_message_with_an_image, |app| {
    let row = app.action();

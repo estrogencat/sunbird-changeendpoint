@@ -9,27 +9,30 @@
 
 use std::{
    collections::{
+      BTreeMap,
       HashMap,
-      VecDeque,
    },
+   future::poll_fn,
    mem,
+   pin::Pin,
    sync::{
       Arc,
       Condvar,
       LazyLock,
       Mutex,
       MutexGuard,
-      OnceLock,
       PoisonError,
-      Weak,
       atomic::{
          AtomicBool,
+         AtomicU64,
          AtomicUsize,
          Ordering,
       },
       mpsc,
    },
    task::{
+      Context,
+      Poll,
       Wake,
       Waker,
    },
@@ -38,6 +41,11 @@ use std::{
       Duration,
       Instant,
    },
+};
+
+use futures::{
+   channel::oneshot,
+   executor::block_on,
 };
 
 use crate::{
@@ -279,6 +287,15 @@ pub fn rewritten_url(url: &str, path: &str) -> Option<String> {
 
 /// How long a request waits for `onRequest` promises before it is dropped.
 const REQUEST_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a response waits for its `onResponse` hooks before it goes on as it
+/// came.
+const RESPONSE_HOOK_TIMEOUT: Duration = Duration::from_secs(4);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// An invalid hook status leaves the previous status in place.
+pub(crate) fn hook_status(status: i32) -> Option<i32> {
+   (100..=599).contains(&status).then_some(status)
+}
 
 /// What [`observe_request`] makes of a request: the hooks' action, or one
 /// still to come when a hook returned a promise.
@@ -426,67 +443,77 @@ impl Verdict {
    /// [`REQUEST_HOOK_TIMEOUT`], false when the thread that would drop it can't
    /// start.
    pub(crate) fn expire_later(self: &Arc<Self>) -> bool {
-      static STARTED: OnceLock<bool> = OnceLock::new();
-      let started = STARTED.get_or_init(|| {
-         thread::Builder::new()
-            .name("sunbird-request-hook".to_owned())
-            .spawn(expire_pending)
-            .is_ok()
-      });
-      if !started {
-         return false;
-      }
-      PENDING
-         .queue
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .push_back((Instant::now() + REQUEST_HOOK_TIMEOUT, Arc::downgrade(self)));
-      PENDING.added.notify_one();
-      true
+      let verdict = Arc::downgrade(self);
+      end_after(REQUEST_HOOK_TIMEOUT, move || {
+         let Some(verdict) = verdict.upgrade().filter(|verdict| verdict.waiting()) else {
+            return;
+         };
+         let expired = verdict.lock().expired.take();
+         if let Some(expired) = expired.filter(|action| !matches!(action, RequestAction::Drop)) {
+            log::warn!("onRequest: a held request waited over 60s, sending it as it was");
+            verdict.settle(expired);
+         } else {
+            log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
+            verdict.settle(RequestAction::Drop);
+         }
+      })
    }
 }
 
-/// Requests waiting on `onRequest` promises with their deadlines, oldest
-/// first. Every one waits the same timeout, so the front always expires first.
+/// What ends the waits on hooks, by when it does.
 #[derive(Default)]
 struct Pending {
-   queue: Mutex<VecDeque<(Instant, Weak<Verdict>)>>,
+   queue: Mutex<BTreeMap<(Instant, u64), crate::wasm::session::Work>>,
    added: Condvar,
 }
 
 static PENDING: LazyLock<Pending> = LazyLock::new(Pending::default);
 
-fn expire_pending() {
+/// Runs `end` after `wait`, on a thread no hook runs on, so none can delay it.
+/// False when that thread can't start, which the next call tries again.
+fn end_after(wait: Duration, end: impl FnOnce() + Send + 'static) -> bool {
+   static STARTED: Mutex<bool> = Mutex::new(false);
+   static NEXT: AtomicU64 = AtomicU64::new(0);
+   let mut started = STARTED.lock().unwrap_or_else(PoisonError::into_inner);
+   if !*started {
+      *started = thread::Builder::new()
+         .name("sunbird-hook-timeout".to_owned())
+         .spawn(end_waits)
+         .is_ok();
+   }
+   if !*started {
+      return false;
+   }
+   drop(started);
+   let at = (Instant::now() + wait, NEXT.fetch_add(1, Ordering::Relaxed));
+   PENDING
+      .queue
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .insert(at, Box::new(end));
+   PENDING.added.notify_one();
+   true
+}
+
+fn end_waits() {
    let added = &PENDING.added;
    let mut queue = PENDING.queue.lock().unwrap_or_else(PoisonError::into_inner);
    loop {
-      let Some((deadline, verdict)) = queue.front().map(|(at, verdict)| (*at, verdict.upgrade()))
-      else {
+      let Some(first) = queue.first_entry() else {
          queue = added.wait(queue).unwrap_or_else(PoisonError::into_inner);
          continue;
       };
-      let Some(verdict) = verdict.filter(|verdict| verdict.waiting()) else {
-         queue.pop_front();
-         continue;
-      };
-      let now = Instant::now();
-      if deadline > now {
+      let left = first.key().0.saturating_duration_since(Instant::now());
+      if !left.is_zero() {
          queue = added
-            .wait_timeout(queue, deadline - now)
+            .wait_timeout(queue, left)
             .unwrap_or_else(PoisonError::into_inner)
             .0;
          continue;
       }
-      queue.pop_front();
+      let end = first.remove();
       drop(queue);
-      let expired = verdict.lock().expired.take();
-      if let Some(expired) = expired.filter(|action| !matches!(action, RequestAction::Drop)) {
-         log::warn!("onRequest: a held request waited over 60s, sending it as it was");
-         verdict.settle(expired);
-      } else {
-         log::warn!("onRequest: a hook's promise took over 60s, dropping the request");
-         verdict.settle(RequestAction::Drop);
-      }
+      end();
       queue = PENDING.queue.lock().unwrap_or_else(PoisonError::into_inner);
    }
 }
@@ -666,6 +693,23 @@ pub struct InFlight {
    awaited: Vec<mpsc::Sender<i32>>,
    /// How Free Listen Along answers it, when it is a Spotify request.
    spotify: SpotifyAnswer,
+}
+
+impl InFlight {
+   /// Whether [`run_response_hooks`] may change the response.
+   #[must_use]
+   pub fn answers(&self) -> bool {
+      !self.hooks.is_empty() || self.spotify != SpotifyAnswer::Untouched
+   }
+
+   /// Discord can retry after three seconds without a status. Include transit
+   /// and the time spent reading the body in the budget for changing it.
+   #[must_use]
+   pub fn status_deadline(&self) -> Option<ResponseDeadline> {
+      self
+         .answers()
+         .then(|| ResponseDeadline::after(STATUS_TIMEOUT.saturating_sub(self.at.elapsed())))
+   }
 }
 
 /// What Free Listen Along does to the answer of one of Discord's Spotify
@@ -1018,47 +1062,149 @@ pub fn take_response(id: u64) -> Option<InFlight> {
    in_flight
 }
 
+/// Takes the status and body a response goes on with.
+pub type Deliver = Box<dyn FnOnce(i32, Vec<u8>) + Send>;
+
+/// Runs `in_flight`'s `onResponse` hooks on `body` and hands `done` the status
+/// and body to deliver, later and on another thread when a hook takes its time.
+fn start_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>, done: Deliver) {
+   if let Some(id) = in_flight.logged {
+      crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+   }
+   match in_flight.spotify {
+      SpotifyAnswer::Premium => return done(status, premium_profile(&body).unwrap_or(body)),
+      // A free account's repeat change came back as 200 with a body, and
+      // Listen Along then did not follow the host, so it gets the empty 204
+      // Spotify documents.
+      SpotifyAnswer::Empty if status == 200 => return done(204, Vec::new()),
+      SpotifyAnswer::Empty | SpotifyAnswer::Untouched => {},
+   }
+   if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
+      return done(status, body);
+   }
+   crate::intercept_response(
+      in_flight.hooks,
+      in_flight.method,
+      in_flight.path,
+      status,
+      body,
+      done,
+   );
+}
+
 /// Runs `in_flight`'s `onResponse` hooks on `body` and returns the status and
 /// body to deliver, the originals when they take longer than 4 seconds. Blocks.
 #[must_use]
 pub fn run_response_hooks(in_flight: InFlight, status: i32, body: Vec<u8>) -> (i32, Vec<u8>) {
-   if let Some(id) = in_flight.logged {
-      crate::traffic::finish(id, status, &body, in_flight.at.elapsed());
+   let (response, start) =
+      HookedResponse::within(RESPONSE_HOOK_TIMEOUT, None, in_flight, status, body);
+   start();
+   response.wait()
+}
+
+/// [`run_response_hooks`] for a caller on one of the threads Discord's network
+/// runs on, which must not block: a request a plugin makes in its hook can wait
+/// for that very thread.
+#[must_use]
+pub fn hook_response(in_flight: InFlight, status: i32, body: Vec<u8>) -> HookedResponse {
+   let until = in_flight.at + STATUS_TIMEOUT;
+   let (response, start) =
+      HookedResponse::within(RESPONSE_HOOK_TIMEOUT, Some(until), in_flight, status, body);
+   crate::wasm::session::response_job(start);
+   response
+}
+
+/// Wakes a response's poller even if neither the body nor a hook makes progress.
+pub struct ResponseDeadline(oneshot::Receiver<()>);
+
+impl ResponseDeadline {
+   fn after(wait: Duration) -> Self {
+      let (over, deadline) = oneshot::channel();
+      // Without a thread to keep it, the deadline is now.
+      if !wait.is_zero() {
+         end_after(wait, move || drop(over));
+      }
+      Self(deadline)
    }
-   for awaited in &in_flight.awaited {
-      let _ = awaited.send(status);
+
+   /// Whether time remains, registering the caller to wake when it runs out.
+   pub fn pending(&mut self, cx: &mut Context<'_>) -> bool {
+      Pin::new(&mut self.0).poll(cx).is_pending()
    }
-   match in_flight.spotify {
-      SpotifyAnswer::Premium => return (status, premium_profile(&body).unwrap_or(body)),
-      // A free account's repeat change came back as 200 with a body, and
-      // Listen Along then did not follow the host, so it gets the empty 204
-      // Spotify documents.
-      SpotifyAnswer::Empty if status == 200 => return (204, Vec::new()),
-      SpotifyAnswer::Empty | SpotifyAnswer::Untouched => {},
+}
+
+/// A response waiting for its `onResponse` hooks.
+pub struct HookedResponse {
+   hooked:   oneshot::Receiver<(i32, Vec<u8>)>,
+   /// Canceled once the hooks took too long.
+   deadline: ResponseDeadline,
+   /// What to deliver when the hooks were cut short.
+   original: (i32, Vec<u8>),
+   request:  String,
+}
+
+impl HookedResponse {
+   /// One that waits for `wait` at most, counted from now, and what starts its
+   /// hooks.
+   fn within(
+      wait: Duration,
+      status_until: Option<Instant>,
+      in_flight: InFlight,
+      status: i32,
+      body: Vec<u8>,
+   ) -> (Self, impl FnOnce() + Send) {
+      let started = Instant::now();
+      // Mark As Read needs the server's status even if no worker can run the hooks.
+      for awaited in &in_flight.awaited {
+         let _ = awaited.send(status);
+      }
+      let (sender, hooked) = oneshot::channel();
+      let response = Self {
+         hooked,
+         deadline: ResponseDeadline::after(wait),
+         original: (status, body.clone()),
+         request: format!("{} {}", in_flight.method, in_flight.path),
+      };
+      let done = Box::new(move |replacement, body| {
+         // A delayed poll can find both timers and the answer ready.
+         let now = Instant::now();
+         if now.duration_since(started) < wait {
+            let code = if status_until.is_some_and(|until| now >= until) {
+               status
+            } else {
+               replacement
+            };
+            let _ = sender.send((code, body));
+         }
+      });
+      let start = move || start_response_hooks(in_flight, status, body, done);
+      (response, start)
    }
-   if in_flight.hooks.is_empty() || private_edit(&in_flight.path, &body) {
-      return (status, body);
+
+   /// The status and body to deliver once the hooks are done or took too long,
+   /// else `None`, and `waker` is woken when they are.
+   #[must_use]
+   pub fn poll(&mut self, waker: &Waker) -> Option<(i32, Vec<u8>)> {
+      let mut cx = Context::from_waker(waker);
+      match Pin::new(&mut self.hooked).poll(&mut cx) {
+         Poll::Ready(Ok(hooked)) => return Some(hooked),
+         Poll::Pending if self.deadline.pending(&mut cx) => return None,
+         Poll::Pending | Poll::Ready(Err(oneshot::Canceled)) => {},
+      }
+      log::warn!(
+         "discord onResponse: {} timed out, delivering original",
+         self.request
+      );
+      Some(mem::take(&mut self.original))
    }
-   let original = body.clone();
-   let (sender, receiver) = mpsc::channel::<(i32, Vec<u8>)>();
-   crate::intercept_response(
-      in_flight.hooks,
-      in_flight.method.clone(),
-      in_flight.path.clone(),
-      status,
-      body,
-      sender,
-   );
-   receiver
-      .recv_timeout(Duration::from_secs(4))
-      .unwrap_or_else(|_| {
-         log::warn!(
-            "discord onResponse: {} {} timed out, delivering original",
-            in_flight.method,
-            in_flight.path
-         );
-         (status, original)
-      })
+
+   /// Blocks the caller until the hooks answer or their deadline passes.
+   #[must_use]
+   pub fn wait(mut self) -> (i32, Vec<u8>) {
+      block_on(poll_fn(|cx| {
+         self.poll(cx.waker()).map_or(Poll::Pending, Poll::Ready)
+      }))
+   }
 }
 
 /// The URL and headers of a plugin's request to `path` as `account`.
@@ -1414,6 +1560,54 @@ mod tests {
          later.poll(Waker::noop()),
          Some(RequestAction::Drop)
       ));
+   }
+
+   #[test]
+   fn a_response_goes_on_though_no_thread_starts_its_hooks() {
+      // A held request, which has a minute, is ahead of it.
+      let held = Arc::new(Verdict::default());
+      assert!(held.expire_later());
+      let status = await_response("POST", "/test/ack");
+      let in_flight = watch_response("POST", "https://example.org/api/v9/test/ack").unwrap();
+      let wait = Duration::from_millis(50);
+      let handed_over = Instant::now();
+      let (response, start) = HookedResponse::within(wait, None, in_flight, 200, b"[]".to_vec());
+      assert_eq!(status.try_recv(), Ok(200));
+      assert_eq!(response.wait(), (200, b"[]".to_vec()));
+      let took = handed_over.elapsed();
+      assert!(took >= wait && took < REQUEST_HOOK_TIMEOUT / 2, "{took:?}");
+      drop(start);
+   }
+
+   #[test]
+   fn hook_status_accepts_only_http_codes() {
+      for status in [0, 99, 600, 1000, i32::from(u16::MAX)] {
+         assert_eq!(hook_status(status), None);
+      }
+      for status in [100, 200, 599] {
+         assert_eq!(hook_status(status), Some(status));
+      }
+   }
+
+   #[test]
+   fn a_late_status_still_delivers_the_body() {
+      let _status = await_response("PUT", "/test/late-status");
+      let mut flight =
+         watch_response("PUT", "https://example.org/api/v9/test/late-status").unwrap();
+      flight.spotify = SpotifyAnswer::Empty;
+      flight.at -= STATUS_TIMEOUT;
+      let answer = hook_response(flight, 200, b"{}".to_vec()).wait();
+      assert_eq!(answer, (200, Vec::new()));
+   }
+
+   #[test]
+   fn a_late_answer_is_discarded_before_the_first_poll() {
+      let _status = await_response("GET", "/test/late");
+      let in_flight = watch_response("GET", "https://example.org/api/v9/test/late").unwrap();
+      let (mut response, start) =
+         HookedResponse::within(Duration::ZERO, None, in_flight, 200, Vec::new());
+      start();
+      assert!(response.hooked.try_recv().is_err());
    }
 
    #[test]

@@ -22,7 +22,10 @@ use phoenix_ui_mobile::{
    decode,
    encode,
    get_prop,
-   mirror::Created,
+   mirror::{
+      Created,
+      Mirror,
+   },
    prop,
    set_prop,
 };
@@ -42,6 +45,7 @@ use crate::{
       PAGE,
       Patches,
       ROOT_ID,
+      SCREEN_GONE,
       Slot,
       SlotKind,
       aids,
@@ -170,6 +174,12 @@ pub struct PatchSink;
 
 impl Sink for PatchSink {
    fn ops(&self, batch: &[u8]) -> Action {
+      if SCREEN_GONE.swap(false, Ordering::AcqRel) {
+         ROOT_ID.store(0, Ordering::Release);
+         // Under the UI lock, so no batch of the old screen adds one after.
+         crate::icons::forget_shown();
+         patches().forget_screen();
+      }
       let active = ACTIVE.load(Ordering::Acquire);
       let debug = phoenix_runtime::remote::enabled();
       let has_badge_uri = memmem::find(batch, b"/badge-icons/phx_u_").is_some();
@@ -204,12 +214,15 @@ impl Sink for PatchSink {
       if debug {
          crate::debug::record_ops(&ops);
       }
+      // Unwrap badge markers before tracking too, so NodeInfo.uri reads the
+      // same decoded target with and without active patches.
+      let badge = has_badge_uri && unwrap_badge_uris(&mut ops);
       let root = ROOT_ID.load(Ordering::Acquire);
       if !active && (debug || root == 0 || memmem::find(batch, &root.to_le_bytes()).is_some()) {
          track(&ops, debug);
       }
       let restored = restore_originals(&mut ops)
-         | (has_badge_uri && unwrap_badge_uris(&mut ops))
+         | badge
          | (has_pictures && images::route(&mut ops))
          | (no_haptics && phoenix_ui_mobile::strip_haptic_props(&mut ops))
          | colors::apply(&mut ops);
@@ -238,9 +251,27 @@ impl Sink for PatchSink {
 }
 
 impl Patches {
+   /// Android reuses node IDs after Back closes the activity. Retire the slots
+   /// without running plugin rewrites or sending ops to views that are gone.
+   pub(super) fn forget_screen(&mut self) {
+      let ids = self.mirror.nodes().collect::<Vec<_>>();
+      self.mirror = Mirror::default();
+      drop(self.drop_deleted(&ids));
+      self.holds.clear();
+      self.confirmations.clear();
+      self.delete_pressed = None;
+      self.seen = super::Seen::default();
+      self.channel = None;
+      self.texts.clear();
+      self.resent.clear();
+      self.late.clear();
+      self.composer_width = None;
+      self.raised = None;
+   }
+
    /// Mirrors `ops` and splices plugin nodes in. `None` leaves the batch as
    /// it was.
-   fn rewrite(&mut self, ops: Vec<Op>, restored: bool) -> Option<Vec<Op>> {
+   pub(super) fn rewrite(&mut self, ops: Vec<Op>, restored: bool) -> Option<Vec<Op>> {
       let mut mine = Vec::new();
       let mut touched = HashSet::new();
       let mut patch_ops: HashMap<i32, (Props, Vec<String>)> = HashMap::new();
@@ -263,6 +294,7 @@ impl Patches {
             self.match_prop_patches(&named, &created, &mut patch_ops, &mut list_updates);
          self.notify_watchers(&named);
          self.answer_delete(&named, &mut patch_ops);
+         self.quiet_reply(&ops);
          self.learn(&named, &ops, &created);
          self.anchor(
             named,

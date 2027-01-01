@@ -1,10 +1,14 @@
-use phoenix_runtime::Decoration;
+use phoenix_runtime::{
+   Decoration,
+   MenuSide,
+};
 use plugin_harness::{
    App,
    Channel,
    Event,
    Host,
    Message,
+   Placement,
    Server,
    scenario,
 };
@@ -89,6 +93,21 @@ scenario!(shows_only_on_a_message_with_text, |app| {
    let row = app.action();
    assert!(row.shown_on(&Message::new(900).saying("hola")));
    assert!(!row.shown_on(&Message::new(901)));
+});
+
+scenario!(puts_its_row_below_forward_or_first_on_phones, |app| {
+   let (side, row) = if app.host().desktop() {
+      (MenuSide::After, "forward")
+   } else {
+      (MenuSide::Before, "first")
+   };
+   assert_eq!(
+      app.action().place(),
+      Some(Placement {
+         side,
+         row: row.to_owned(),
+      })
+   );
 });
 
 scenario!(draws_the_translation_under_the_message, |app| {

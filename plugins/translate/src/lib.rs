@@ -29,6 +29,7 @@ use sunbird::plugin::{
       Choice as UiChoice,
       Decorator,
       MenuAction,
+      MenuSide,
       MenuTarget,
       MessageAction,
       Piece,
@@ -44,6 +45,7 @@ use sunbird::plugin::{
 use sunbird_sdk::{
    Decoration,
    Event,
+   MenuRow,
 };
 
 #[derive(Clone, Copy, sunbird_sdk::Choice)]
@@ -524,7 +526,7 @@ struct Translate;
    settings: Options,
    grants: [gateway, http],
    description: "Translates messages from the message menu, or every message in selected servers and channels, using Kagi or Google",
-   version: "0.4.0",
+   version: "0.4.2",
    author: "amaanq",
    // The first loader with ui.add_message_button, newer than settings.set, which
    // the menus write through.
@@ -539,6 +541,12 @@ impl Plugin for Translate {
       })?;
       let decorator = decorate(0, Decoration::MessageContent.name(), 0)?;
       let action = add_message_action(0, &translate_action())?;
+      // Phones have only the top of the menu to offer. Loaders without the name
+      // refuse it, and the row stays at the end, where a message without Forward
+      // has it too.
+      if action.place(MenuSide::After, MenuRow::Forward.name()) == Err(UiError::NotOnThisPlatform) {
+         let _ = action.place(MenuSide::Before, MenuRow::First.name());
+      }
       DECORATOR.set(Some(decorator));
       HOOKS.set(Some(subscription));
       ACTION.set(Some(action));

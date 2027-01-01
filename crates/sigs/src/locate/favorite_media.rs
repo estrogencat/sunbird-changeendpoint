@@ -73,7 +73,7 @@ pub struct FavoriteMedia {
    pub embed_animated_call: usize,
    pub animated_test:       AnimatedTest,
    pub render:              usize,
-   /// Win64 builds passing an extra byte immediately before the context.
+   /// Builds passing an extra byte immediately before the context.
    pub render_extra_flag:   bool,
    pub clickable:           usize,
    pub click_flag:          ClickFlag,
@@ -559,15 +559,12 @@ fn is_vtable(ix: &Index<'_>, table: usize) -> bool {
    )
 }
 
-/// Windows 2.0.101989 adjusts the component pointer on an early return path
-/// that the linear tracker walks before reaching the accessory call. Follow
-/// the branches backwards from the call, then only consider those paths when
+/// 2.0.101989 adjusts the component pointer on an early return path that the
+/// linear tracker walks before reaching the accessory call. Follow the
+/// branches backwards from the call, then only consider those paths when
 /// tracing the metadata argument. Keep the instruction indices and frame
 /// depths of the original function.
 fn favorite_on_path(ix: &Index<'_>, render: usize, call: &flow::Call) -> Option<i64> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return None;
-   }
    let mut body = Body::at(ix, Abi::of(ix.isa).ok()?, render)?;
    let reaches = paths_to(&body.code, call.index)?;
    for (insn, keep) in body.code.iter_mut().zip(reaches) {
@@ -637,7 +634,7 @@ fn video_parts(
 ) -> Found<VideoStar> {
    let favorite = match call.int(2) {
       Some(Val::FieldAddr(COMPONENT, field)) => Some(field),
-      Some(Val::Imm(0)) if props.is_some() => favorite_on_path(ix, render, call),
+      _ if props.is_some() => favorite_on_path(ix, render, call),
       _ => None,
    }
    .ok_or("video accessory has no metadata")?;
@@ -647,7 +644,7 @@ fn video_parts(
    let Some(Val::Field(COMPONENT, id)) = call.int(3) else {
       return Err("video accessory id is not a field".to_owned());
    };
-   let (finish, children) = player_finish(ix.isa, body, flow, out)?;
+   let (finish, children) = player_finish(body, flow, out)?;
    let (src, size) = match props {
       Some(props) => props,
       None => media_args(flow, id)?,
@@ -716,7 +713,7 @@ fn media_args(flow: &Flow, id: i64) -> Found<(usize, usize)> {
 /// The render's `into_any(out, root)` calls on its return slot each follow
 /// a `children` call. The animated branch's pushes the accessory from the
 /// selector's `out` slot; the player branch's never reads it.
-fn player_finish(isa: Isa, body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
+fn player_finish(body: &Body, flow: &Flow, out: i64) -> Found<(usize, usize)> {
    let mut player = Vec::new();
    let mut animated = 0;
    for (at, call) in flow.calls.iter().enumerate() {
@@ -746,7 +743,7 @@ fn player_finish(isa: Isa, body: &Body, flow: &Flow, out: i64) -> Found<(usize, 
    if animated != 1 {
       return Err(format!("{animated} animated video finishes"));
    }
-   if player.len() > 1 && isa == (Isa::X86_64 { win64: true }) {
+   if player.len() > 1 {
       player.retain(|&(_, _, pushes)| pushes);
    }
    let (finish, children, _) = crate::one("video player finish", &player)?;
@@ -916,9 +913,9 @@ fn clickable_wrapper(ix: &Index<'_>, abi: Abi, render: usize) -> Found<(usize, C
    only(found, "attachment media click wrappers")
 }
 
-/// The renderer takes seventeen arguments including three floats. Windows
-/// 2.0.101989 adds a byte just before the final context pointer. Both read
-/// playback from the thirteenth slot and test the item's optional animation.
+/// The renderer takes seventeen arguments including three floats. 2.0.101989
+/// adds a byte just before the final context pointer. Both read playback from
+/// the thirteenth slot and test the item's optional animation.
 fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool> {
    let (ints, play) = match ix.isa {
       Isa::X86_64 { win64: true } => (17, 0x68),
@@ -935,13 +932,16 @@ fn renderer_abi(ix: &Index<'_>, func: Func<'_>, animation: usize) -> Option<bool
          && matches!(step.native, Native::X86(Mnemonic::Mov))
       {
          reads_play |= at + offset == play && size == 1;
-         if let Some(slot @ 13..=17) = locate::stack_arg(ix, at + offset) {
-            tail[slot - 13] |= size;
+         if let Some(slot) = locate::stack_arg(ix, at + offset)
+            .and_then(|arg| arg.checked_sub(ints - 4))
+            .and_then(|slot| tail.get_mut(slot))
+         {
+            *slot |= size;
          }
       }
    });
    let arity = locate::stack_arity(ix, &func)?;
-   let extra = ix.isa == (Isa::X86_64 { win64: true }) && arity == 18 && tail == [8, 8, 1, 1, 8];
+   let extra = arity == ints + 1 && tail == [8, 8, 1, 1, 8];
    (reads_play
       && (extra || arity == ints)
       && steps.iter().any(|s| {
@@ -1407,9 +1407,9 @@ fn play_cover(
       .collect::<Vec<_>>();
    helpers.sort_unstable();
    helpers.dedup();
-   // Windows 2.0.101989 names a different kind of element the same way.
-   // Only the helper building a node can take a star as a child.
-   let check_node = helpers.len() > 1 && ix.isa == (Isa::X86_64 { win64: true });
+   // 2.0.101989 names a different kind of element the same way. Only the
+   // helper building a node can take a star as a child.
+   let check_node = helpers.len() > 1;
    let sites = helpers
       .into_iter()
       .filter_map(|helper| {

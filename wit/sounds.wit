@@ -2,7 +2,8 @@ package sunbird:plugin@0.1.0;
 
 /// Discord's bundled sounds on Desktop, like `message1`, `call_ringing` and `winter_user_join`.
 /// Discord reads a sound's file once, the first time it plays, so a change to a sound that already
-/// played applies after a restart.
+/// played applies after a restart. A sound pack's `winter_mute` with no hold of its own takes the one
+/// on `mute`.
 interface sounds {
    use ui.{ui-error};
    use tweaks.{held};

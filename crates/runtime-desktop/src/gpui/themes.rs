@@ -238,6 +238,7 @@ pub(super) fn import_file() {
 pub(super) fn import_url() {
    crate::modal::open_prompt(crate::modal::Prompt {
       title:     "Theme or icon pack link (https://...)".to_owned(),
+      submit:    "Import",
       on_submit: Arc::new(|url| report(download(&url))),
    });
 }

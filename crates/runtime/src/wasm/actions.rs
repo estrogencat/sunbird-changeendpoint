@@ -224,6 +224,16 @@ impl Guest {
       self.register_action(tag, MenuTarget::MessageToolbar, action)
    }
 
+   /// A button in the box a message is edited in, asked and pressed like a
+   /// message row on that message.
+   pub(crate) fn add_edit_button(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      self.register_action(tag, MenuTarget::EditBox, action)
+   }
+
    /// A row in one of the menus about a single thing, which only Desktop
    /// draws. It shares the message row's registry and `Action` resource.
    pub(crate) fn add_menu_row(
@@ -243,6 +253,16 @@ impl Guest {
       action: ui::MenuAction,
    ) -> Result<Resource<Action>, ui::UiError> {
       self.register_action(tag, MenuTarget::Status, action)
+   }
+
+   /// A row in the menu of the message box's `+` button. Its callbacks get
+   /// the channel menu's target and the open channel.
+   pub(crate) fn add_attach_row(
+      &mut self,
+      tag: u32,
+      action: ui::MenuAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      self.register_action(tag, MenuTarget::Attach, action)
    }
 
    pub(crate) fn add_gif_action(
@@ -787,9 +807,13 @@ const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
    match target {
       // The status menu is on yourself.
       MenuTarget::User | MenuTarget::Status => Some(ui::MenuTarget::User),
-      MenuTarget::Channel => Some(ui::MenuTarget::Channel),
+      // The message box's menu is on its channel.
+      MenuTarget::Channel | MenuTarget::Attach => Some(ui::MenuTarget::Channel),
       MenuTarget::Guild => Some(ui::MenuTarget::Guild),
-      MenuTarget::Message | MenuTarget::MessageToolbar | MenuTarget::Folder => None,
+      MenuTarget::Message
+      | MenuTarget::MessageToolbar
+      | MenuTarget::EditBox
+      | MenuTarget::Folder => None,
    }
 }
 
@@ -833,6 +857,13 @@ pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceS
 }
 
 pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
+   // That menu is part of a message box, so its rows act on it as buttons do.
+   let composer = matches!(target, MenuTarget::Attach).then(|| {
+      crate::ComposerTarget {
+         channel: on,
+         input:   crate::platform().and_then(crate::Platform::composer_input),
+      }
+   });
    let (Some((session, tag)), Some(target)) = (registered(id), to_wit(target)) else {
       return;
    };
@@ -841,9 +872,8 @@ pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
          let Some(handler) = instance.menu.as_ref() else {
             return Ok(());
          };
-         handler
-            .call_on_menu_action(accessor, tag, child, target, on)
-            .await
+         let call = handler.call_on_menu_action(accessor, tag, child, target, on);
+         super::imports::pressed_in(accessor, composer, call).await
       })
    }));
 }

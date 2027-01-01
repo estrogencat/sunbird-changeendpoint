@@ -123,7 +123,7 @@ pub struct Session {
 impl Session {
    /// Starts plugin `name` as `host`'s client and turns it on.
    pub fn start(paths: &Paths, host: Host, name: &str) -> Result<Self, Error> {
-      Self::start_with_storage(paths, host, name, None, &[])
+      Self::start_with_storage(paths, host, name, None, &[], &[])
    }
 
    pub(crate) fn start_with_storage(
@@ -132,6 +132,7 @@ impl Session {
       name: &str,
       storage: Option<&str>,
       settings: &[(&str, phoenix_runtime::Chosen)],
+      scripts: &[(&str, &str)],
    ) -> Result<Self, Error> {
       let read = |path: &Path| {
          fs::read(path).map_err(|source| {
@@ -183,10 +184,16 @@ impl Session {
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
       let registry = phoenix_runtime::hook_walked(&image, registry).map_err(start)?;
-      let bundled = vec![Plugin {
+      let mut bundled = vec![Plugin {
          name: name.to_owned(),
          code: Code::Wasm(bytes),
       }];
+      bundled.extend(scripts.iter().map(|&(name, source)| {
+         Plugin {
+            name: name.to_owned(),
+            code: Code::Js(source.to_owned()),
+         }
+      }));
       phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled)
          .map_err(start)?;
       let session = Self {

@@ -5,6 +5,9 @@ pub const SEARCH_ENTRY: &str = "search.entry";
 pub const COMPOSER_EXPRESSIONS: &str = "composer.expressions";
 pub const MESSAGE_ACTIONS: &str = "message.actions.root";
 pub const MESSAGE_DELETE: &str = "message.actions.delete";
+pub const MESSAGE_REPLY: &str = "message.actions.reply";
+/// The switch for a reply's ping, in the bar over the message box.
+pub const REPLY_PING: &str = "composer.reply_mention";
 /// The scroll in the question Delete asks, before the message's id.
 pub const DELETE_QUESTION_PREFIX: &str = "alert-scroll:delete-message-";
 /// An alert's buttons, the one that does it first.

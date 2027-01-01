@@ -4,9 +4,12 @@
 //! [`patcher::swap_loader`], signed again and handed to Android's installer
 //! through Discord's own `FileProvider`. The new loader moves the staged
 //! plugins in before it loads any. An install from separate splits cannot
-//! update from one APK, so it opens the site instead.
+//! update from one APK, so it opens the site instead. The Xposed module
+//! (sunbird-tools/xposed) leaves Discord's APK alone, so there the new loader
+//! only goes where the module loads it from.
 
 use std::{
+   env,
    fs::{
       self,
       File,
@@ -51,6 +54,12 @@ const ELF: &[u8] = b"\x7fELF";
 /// How an APK signed with another key gets a newer loader.
 pub const REPATCH: &str = "repatch Discord in the app that installed it";
 
+/// Where the Xposed module loads an updated loader from on Discord's next
+/// start, when the module loaded this one. Only it sets `PHOENIX_HOME`.
+pub fn module() -> Option<PathBuf> {
+   env::var_os("PHOENIX_HOME").map(|home| Path::new(&home).join(patcher::LOADER))
+}
+
 /// Stages `update`'s plugins for loader `version`, then installs it.
 pub fn install(slot: Slot, version: &str, update: &Update) {
    slot.step("Downloading plugins...");
@@ -70,7 +79,7 @@ pub fn self_update_from_site() {
 
 fn run_loader_self_update(slot: Slot, loader: impl FnOnce() -> Result<patcher::Library, String>) {
    match self_update(&slot, loader) {
-      Ok(()) => slot.finish(None),
+      Ok(done) => slot.finish(done),
       Err(message) => {
          log::error!("self-update: {message}");
          slot.finish(Some(message.clone()));
@@ -82,14 +91,25 @@ fn run_loader_self_update(slot: Slot, loader: impl FnOnce() -> Result<patcher::L
 fn self_update(
    slot: &Slot,
    loader: impl FnOnce() -> Result<patcher::Library, String>,
-) -> Result<(), String> {
-   if !sunbird_signed() {
-      return Err(format!("Signed with another key, {REPATCH}"));
+) -> Result<Option<String>, String> {
+   let module = module();
+   match signer() {
+      _ if module.is_some() => {},
+      Signer::Sunbird => {},
+      Signer::Other => return Err(format!("Signed with another key, {REPATCH}")),
+      Signer::Unknown => return Err(format!("Could not verify the APK's signer, {REPATCH}")),
    }
    slot.step("Downloading loader...");
    let _ = crate::picker::toast("Downloading Sunbird update...");
 
    let loader = loader()?;
+   if let Some(path) = module {
+      phoenix_runtime::atomic_file::replace(&path, loader.bytes())
+         .map_err(|err| format!("Self-update failed: {}: {err}", path.display()))?;
+      let done = "Restart Discord to finish the Sunbird update";
+      let _ = crate::picker::toast(done);
+      return Ok(Some(done.to_owned()));
+   }
    let base = crate::host::base_apk().map_err(|err| format!("Self-update failed: {err}"))?;
    if installed_from_splits(&base) {
       let _ = crate::picker::open(update::SITE);
@@ -100,7 +120,8 @@ fn self_update(
    let path = update_path(UPDATE_APK).map_err(|err| format!("Self-update failed: {err}"))?;
    write_update(&base, &loader, &path).map_err(|err| format!("Self-update failed: {err}"))?;
    slot.step("Opening Android's installer...");
-   crate::install::open(&path).map_err(|err| format!("Self-update failed: {err}"))
+   crate::install::open(&path).map_err(|err| format!("Self-update failed: {err}"))?;
+   Ok(None)
 }
 
 /// The loader for `version`, which a release landing after the check replaces
@@ -122,22 +143,34 @@ pub fn download() -> Result<patcher::Library, String> {
    library(bytes)
 }
 
-/// Whether the installed APK is signed with Sunbird's key. Android refuses an
-/// update signed with another key than the installed one, and Morphe Manager
-/// signs with the user's own.
-pub fn sunbird_signed() -> bool {
-   static SIGNED: OnceLock<bool> = OnceLock::new();
-   *SIGNED.get_or_init(|| {
+/// Who signed the installed APK. Android refuses an update signed with another
+/// key than the installed one, and Morphe Manager signs with the user's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signer {
+   Sunbird,
+   Other,
+   Unknown,
+}
+
+/// Inspects the installed APK's signing block once for the process lifetime,
+/// failing closed to [`Signer::Unknown`] on read errors.
+pub fn signer() -> Signer {
+   static SIGNER: OnceLock<Signer> = OnceLock::new();
+   *SIGNER.get_or_init(|| {
       let signed = crate::host::base_apk()
          .map_err(|err| err.to_string())
          .and_then(|base| {
             let map = crate::host::Map::open(&base).map_err(|err| format!("{base}: {err}"))?;
             patcher::signed_by_sunbird(map.bytes()).map_err(|err| err.to_string())
          });
-      signed.unwrap_or_else(|err| {
-         log::warn!("reading the APK's signer: {err}");
-         true
-      })
+      match signed {
+         Ok(true) => Signer::Sunbird,
+         Ok(false) => Signer::Other,
+         Err(err) => {
+            log::warn!("reading the APK's signer: {err}");
+            Signer::Unknown
+         },
+      }
    })
 }
 

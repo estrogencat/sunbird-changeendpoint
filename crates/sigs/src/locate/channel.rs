@@ -41,6 +41,13 @@ const SIDEBAR_RESIZE: &[u8] = b"sidebar_resize::SidebarResize";
 const SIDEBAR_HANDLE_ID: &[u8] = b"channel-sidebar-resize";
 /// The channel header toolbar's member list button id.
 const TOOLBAR_MEMBERS_ID: &[u8] = b"tb-members";
+/// The id of a hover target only [`TextRow`]'s row has.
+const TEXT_ROW_ID: &[u8] = b"row-slop";
+/// The format string of the channel name's element id in [`TextRow`]'s row,
+/// after its length.
+const TEXT_NAME_ID: &[u8] = b"\x08ch-name-";
+/// The most bytes [`TextRow::line`] takes.
+const MAX_LINE: usize = 0x200;
 /// The most bytes the width getter and the two small functions calling it
 /// take. The getter's third caller, which saves the width, takes 160 or more.
 const SMALL: usize = 0x60;
@@ -302,25 +309,36 @@ pub fn rail_boxes(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<RailBoxes> 
 pub struct PublishedColumn {
    /// `f32 column(&RootModel, &App)`, the published width less `rail()` and
    /// the rail's border. The channel list's rows size themselves from it.
-   pub func:  usize,
+   pub func:    usize,
+   /// `func` less the padding of the list's rows, which some rows read.
+   pub padded:  Option<usize>,
+   /// `f32 read(&RootModel, &App)`, the published width itself.
+   pub read:    usize,
+   /// The calls to `read` where Discord has `func` inlined, which most of the
+   /// list is from 2.0.101989 on.
+   pub inlined: Vec<usize>,
    /// The calls to `func` that add `rail()` back for the sidebar's right edge,
    /// each right after its own call to `rail()`: the user panel's width and
    /// the workspace's sums of the views beside each other.
-   pub edges: Vec<usize>,
+   pub edges:   Vec<usize>,
 }
 
 /// Finds the published column by its use in computing the sidebar's right edge.
 ///
 /// Both the column and a padded variant subtract the rail from a width read.
 /// Only the column itself has callers adding the rail back. The reader may
-/// inline a state copy on Intel Macs.
+/// inline a state copy on Intel Macs. From 2.0.102170 on the column inlines
+/// the reader there and on Windows arm64, copying the state before its read.
 pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<PublishedColumn> {
    let mut found = None;
+   let mut others = Vec::new();
    for func in ix.func(sidebar.rail)?.flat_callers() {
-      if func.size() > SMALL || func.start == sidebar.column {
+      if func.size() > SMALL * 2 || func.start == sidebar.column {
          continue;
       }
-      let [(_, read), (_, rail)] = flat_calls(&func)[..] else { continue };
+      let ([(_, read), (_, rail)] | [_, (_, read), (_, rail)]) = flat_calls(&func)[..] else {
+         continue;
+      };
       if rail != sidebar.rail || [sidebar.width, rail].contains(&read) || ix.func(read).is_err() {
          continue;
       }
@@ -336,14 +354,105 @@ pub fn published_column(ix: &Index<'_>, sidebar: &ChannelSidebar) -> Found<Publi
             }
          }
       }
-      if !edges.is_empty() {
-         if found.is_some() {
-            return Err("ambiguous published channel width".to_owned());
+      if edges.is_empty() {
+         others.push(func.start);
+         continue;
+      }
+      if found.is_some() {
+         return Err("ambiguous published channel width".to_owned());
+      }
+      found = Some(PublishedColumn {
+         func: func.start,
+         padded: None,
+         read,
+         inlined: Vec::new(),
+         edges,
+      });
+   }
+   let mut found = found.ok_or_else(|| "no published column adds the rail back".to_owned())?;
+   if !others.is_empty() {
+      found.padded = Some(one("padded published column", &others)?);
+   }
+   // Callers scale the column next, so one inlined is a read, the rail and one
+   // of the calls that come after `func` elsewhere. With the rail before the
+   // read too, the code computes the sidebar's right edge.
+   let mut next = Vec::new();
+   for caller in ix.func(found.func)?.flat_callers() {
+      next.extend(
+         caller.calls_at()
+            .windows(2)
+            .filter(|calls| calls[0].1 == found.func)
+            .map(|calls| calls[1].1),
+      );
+   }
+   for caller in ix.func(found.read)?.flat_callers() {
+      let calls = caller.calls_at();
+      for (at, three) in calls.windows(3).enumerate() {
+         if three[0].1 == found.read
+            && three[1].1 == sidebar.rail
+            && next.contains(&three[2].1)
+            && (at == 0 || calls[at - 1].1 != sidebar.rail)
+         {
+            found.inlined.push(three[0].0);
          }
-         found = Some(PublishedColumn { func: func.start, edges });
       }
    }
-   found.ok_or_else(|| "no published column adds the rail back".to_owned())
+   Ok(found)
+}
+
+/// Where the server name's menu goes.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ServerMenu {
+   /// `(f32, f32) place(f32 column, &RootModel, &App)`, the menu's corner,
+   /// centered below a channel list `column` wide that starts at the rail.
+   pub func: usize,
+   /// The call to `rail()` in it.
+   pub rail: usize,
+}
+
+/// Finds [`ServerMenu`] as the function given the published column right
+/// after it is read, which reads the rail before anything else.
+pub fn server_menu(
+   ix: &Index<'_>,
+   sidebar: &ChannelSidebar,
+   column: &PublishedColumn,
+) -> Found<ServerMenu> {
+   let mut found = ix
+      .func(column.func)?
+      .flat_callers()
+      .into_iter()
+      .flat_map(|caller| {
+         flat_calls(&caller)
+            .windows(2)
+            .filter(|calls| calls[0].1 == column.func)
+            .filter_map(|calls| {
+               let func = ix.func(calls[1].1).ok()?;
+               if flat_calls(&func).first()?.1 != sidebar.rail {
+                  return None;
+               }
+               let rail = func.steps().into_iter().find(|step| {
+                  matches!(step.op, Op::Call(_)) && func.callee(step) == Some(sidebar.rail)
+               })?;
+               Some((func.start, rail.at))
+            })
+            .collect::<Vec<_>>()
+      })
+      .collect::<Vec<_>>();
+   found.sort_unstable();
+   found.dedup();
+   let (func, rail) = one("place of the server name's menu", &found)?;
+   // Both menu paths share this hook. One uses the published column
+   // above and the other reads the sidebar column directly.
+   if ix.func(func)?.flat_call_sites().len() != 2
+      || !ix.func(sidebar.column)?.flat_callers().into_iter().any(|caller| {
+         flat_calls(&caller)
+            .windows(2)
+            .any(|pair| pair[0].1 == sidebar.column && pair[1].1 == func)
+      })
+   {
+      return Err("unexpected callers of the server name menu".to_owned());
+   }
+   Ok(ServerMenu { func, rail })
 }
 
 /// Whether `func` branches on its third argument past the return slot before
@@ -617,7 +726,8 @@ pub struct ChannelToolbar {
    /// `button(out, id, id_len, icon: u16, tooltip: &mut SharedString,
    /// selected, _, cx) -> out`, the toolbar icon button builder.
    pub button:       usize,
-   /// Windows 2.0.101989 passes the app immediately after the selected flag.
+   /// Whether the builder takes the app right after the selected flag, as
+   /// from 2.0.101989.
    pub short_button: bool,
    /// `append(out, &mut toolbar, &mut button) -> out`, which pushes the button
    /// into the toolbar in place and then moves the toolbar to `out`.
@@ -630,6 +740,8 @@ pub struct ChannelToolbar {
    pub toolbar_size: usize,
    /// The button's `Option<Rc<dyn Fn>>` click handler: data, then vtable.
    pub on_click:     usize,
+   /// The function that builds the last button in a channel header.
+   pub row:          usize,
 }
 
 /// Finds [`ChannelToolbar`] from the member list button's id.
@@ -638,11 +750,7 @@ pub struct ChannelToolbar {
 /// takes the id, sets its click handler, and appends it to the toolbar it
 /// returns with the last call before its first return past the build.
 pub fn channel_toolbar(ix: &Index<'_>) -> Found<ChannelToolbar> {
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      let (load, id) = exact_load(ix, TOOLBAR_MEMBERS_ID)?;
-      return toolbar_at(ix, load, id);
-   }
-   // Windows 2.0.101989 reuses the member list id in other views.
+   // From 2.0.101989 other views use the member list id too.
    let loads = ix
       .text(TOOLBAR_MEMBERS_ID)
       .into_iter()
@@ -751,37 +859,100 @@ fn toolbar_at(ix: &Index<'_>, load: usize, members_id: usize) -> Found<ChannelTo
       button_size,
       toolbar_size,
       on_click,
+      row: toolbar.start,
    })
 }
 
-/// Distinguish the Windows builders by their complete trailing argument layout.
-fn short_toolbar_button(ix: &Index<'_>, button: usize) -> Found<bool> {
-   Ok(if ix.isa == (Isa::X86_64 { win64: true }) {
-      let func = ix.func(button)?;
-      match super::stack_arity(ix, &func) {
-         Some(8) => false,
-         Some(7) => {
-            let mut sizes = [0; 3];
-            flow::walk(ix.isa, &super::framed_steps(&func), |_, step, vals| {
-               if let Op::Load {
-                  base, offset, size, ..
-               } = step.op
-                  && let Val::Stack(at) = vals[usize::from(base)]
-                  && let Some(arg @ 4..=6) = super::stack_arg(ix, at + offset)
-               {
-                  sizes[arg - 4] = sizes[arg - 4].max(size);
-               }
-            });
-            if sizes != [8, 1, 8] {
-               return Err("unrecognized toolbar button arguments".into());
-            }
-            true
-         },
-         _ => return Err("unknown toolbar button signature".into()),
+/// Windows 101989 ends the profile and group DM paths with the same
+/// toolbar move. Older rows only append the server member list button.
+pub fn dm_appends(ix: &Index<'_>, toolbar: &ChannelToolbar) -> Found<Option<[usize; 2]>> {
+   if ix.isa != (Isa::X86_64 { win64: true }) {
+      return Ok(None);
+   }
+   let src = ix.isa.slot_arg(0).ok_or("no toolbar argument register")?;
+   // Both appends jump straight to the member-list append's return path.
+   // The intermediate builders also copy a toolbar of the same size.
+   let steps = ix.func(toolbar.row)?.steps();
+   let mut ops = steps
+      .iter()
+      .filter(|step| !matches!(step.native, Native::X86(Mnemonic::Nop)));
+   let Some(ret) = ops
+      .find(|step| step.op == Op::Call(toolbar.append))
+      .and_then(|_| ops.next())
+   else {
+      return Err("missing toolbar return".to_owned());
+   };
+   let mut matches = steps.iter().enumerate().filter_map(|(i, step)| {
+      let Op::Call(target) = step.op else {
+         return None;
+      };
+      let next = steps[i + 1..]
+         .iter()
+         .find(|s| !matches!(s.native, Native::X86(Mnemonic::Nop)))?;
+      if next.op != Op::Jump(ret.at) {
+         return None;
       }
-   } else {
-      false
-   })
+      // Older rows also reach this return through a plain memcpy.
+      let func = ix.func(target).ok()?;
+      (super::stack_arity(ix, &func).is_none()
+         && copies_from(ix, &func.flat_steps(), src) == [toolbar.toolbar_size])
+         .then_some((step.at, target))
+   });
+   match (matches.next(), matches.next(), matches.next()) {
+      (None, ..) => Ok(None),
+      (Some((a, first)), Some((b, second)), None) if first == second => Ok(Some([a, b])),
+      _ => Err("ambiguous DM toolbar appends".to_owned()),
+   }
+}
+
+/// Distinguish the builders by their complete trailing argument layout, on
+/// x86-64 in the stack slots. arm64 takes it all in registers, where the
+/// builder passes the app on as the last argument of its one call.
+fn short_toolbar_button(ix: &Index<'_>, button: usize) -> Found<bool> {
+   const APP_PASSED: Reg = 7;
+   let func = ix.func(button)?;
+   if ix.isa == Isa::Aarch64 {
+      let steps = func.flat_steps();
+      let passes_on = |app: Reg| {
+         let mut passed = false;
+         flow::follow(ix.isa, &steps, app, |step, holds| {
+            passed |= flow::calls(step) && holds(APP_PASSED);
+         });
+         passed
+      };
+      return match (passes_on(5), passes_on(6)) {
+         (true, false) => Ok(true),
+         (false, true) => Ok(false),
+         _ => Err("unknown toolbar button signature".into()),
+      };
+   }
+   match super::stack_arity(ix, &func) {
+      Some(8) => Ok(false),
+      Some(7) => {
+         let mut sizes = [0; 3];
+         flow::walk(ix.isa, &super::framed_steps(&func), |_, step, vals| {
+            if let Op::Load {
+               base, offset, size, ..
+            } = step.op
+               && let Val::Stack(at) = vals[usize::from(base)]
+               && let Some(arg @ 4..=6) = super::stack_arg(ix, at + offset)
+            {
+               sizes[arg - 4] = sizes[arg - 4].max(size);
+            }
+         });
+         // System V has the tooltip and the selected flag in registers.
+         let trailing = if ix.isa == (Isa::X86_64 { win64: true }) {
+            [8, 1, 8]
+         } else {
+            [0, 0, 8]
+         };
+         if sizes != trailing {
+            return Err("unrecognized toolbar button arguments".into());
+         }
+         Ok(true)
+      },
+      _ => Err("unknown toolbar button signature".into()),
+   }
 }
 
 /// Where a click handler setter stores the handler in the button it takes,
@@ -1268,6 +1439,140 @@ fn render_args(ix: &Index<'_>, steps: &[Step], call_at: usize) -> Option<RenderA
    })
 }
 
+/// The row of a text channel, which Windows 2.0.101989 and Linux 2.0.102204
+/// draw apart from [`ChannelRow`]'s.
+///
+/// The row puts its channel id and the parts it built into a struct and calls
+/// `line(&parts, node) -> node`, which adds each through `child(node, part) ->
+/// node`: the name, then two parts a row can lack.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TextRow {
+   pub line: usize,
+   /// The call adding the name in `line`.
+   pub site: usize,
+   /// `[parts+name]` is the name's node, and `[parts]` the channel id.
+   pub name: usize,
+}
+
+/// Finds [`TextRow`], none on a build whose rows are all [`ChannelRow`]'s.
+pub fn text_row(ix: &Index<'_>) -> Found<Option<TextRow>> {
+   let rows = ix.literal(TEXT_ROW_ID).and(&ix.literal(CHANNEL_ROW_ID));
+   if rows.is_empty() {
+      return Ok(None);
+   }
+   let row = rows.one("text channel row")?;
+   let mut callees = row.calls();
+   callees.sort_unstable();
+   callees.dedup();
+   let lines = callees
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .filter(|func| func.size() <= MAX_LINE)
+      .filter_map(|func| {
+         let (site, name) = name_child(ix, &func)?;
+         Some(TextRow {
+            line: func.start,
+            site,
+            name,
+         })
+      })
+      .collect::<Vec<_>>();
+   let found = one("text channel row line", &lines)?;
+   parts_start_with_channel(ix, &row, found.name)?;
+   Ok(Some(found))
+}
+
+/// The call in `line` adding the part it does not check for null, and that
+/// part's offset, when the function adds three parts of its first argument.
+fn name_child(ix: &Index<'_>, line: &Func<'_>) -> Option<(usize, usize)> {
+   let steps = line.steps();
+   let (parts, part) = (ix.isa.arg(0)?, ix.isa.arg(1)?);
+   let held = holders(ix.isa, &steps, parts);
+   let spilled = steps.iter().take(PROLOGUE).find_map(|step| {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } if reg == parts => Some((base, offset)),
+         _ => None,
+      }
+   });
+   let holds_parts = |at: usize, reg: Reg| {
+      held[at] & 1 << reg != 0
+         || setter_of(ix, &steps, at, reg).is_some_and(|set| {
+            matches!(steps[set].op, Op::Load { base, offset, size: 8, .. }
+               if Some((base, offset)) == spilled)
+         })
+   };
+   let added = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Call(child) = step.op else {
+            return None;
+         };
+         let set = setter_of(ix, &steps, at, part)?;
+         let Op::Load {
+            base,
+            offset,
+            size: 8,
+            ..
+         } = steps[set].op
+         else {
+            return None;
+         };
+         let checked = steps[set + 1..at].iter().any(|step| {
+            matches!(step.op, Op::Test { lhs, .. } if lhs == part)
+               || matches!(step.op, Op::Cmp { reg, value: 0 } if reg == part)
+         });
+         holds_parts(set, base).then_some((at, child, offset, checked))
+      })
+      .collect::<Vec<_>>();
+   let [(at, first, name, false), (_, second, _, true), (_, third, _, true)] = added[..] else {
+      return None;
+   };
+   (first == second && first == third && rows::hookable(ix, &steps[at]))
+      .then_some((steps[at].at, usize::try_from(name).ok()?))
+}
+
+/// Checks that the struct `row` stores its name's node into, `name` bytes in,
+/// starts with the channel id that keys the name's element.
+fn parts_start_with_channel(ix: &Index<'_>, row: &Func<'_>, name: usize) -> Found<()> {
+   let first = usize::from(ix.isa.arg(0).ok_or("no first argument register")?);
+   let builders = ix.literal(TEXT_NAME_ID);
+   let mut channels = Vec::new();
+   let mut stores = Vec::new();
+   flow::walk(ix.isa, &row.steps(), |_, step, regs| {
+      match step.op {
+         Op::Call(callee) if builders.iter().any(|func| func.start == callee) => {
+            channels.push(regs[first]);
+         },
+         Op::Store {
+            value: Value::Reg(reg),
+            base,
+            offset,
+            size: 8,
+         } => {
+            if let Val::Stack(slot) = regs[usize::from(base)] {
+               stores.push((slot + offset, regs[usize::from(reg)]));
+            }
+         },
+         _ => {},
+      }
+   });
+   let channel = one("text channel name builder", &channels)?;
+   let name = isize::try_from(name).map_err(|_| "the name's offset does not fit")?;
+   let starts = channel != Val::Unknown
+      && stores.iter().any(|&(slot, value)| {
+         value == channel && stores.iter().any(|&(other, _)| other == slot + name)
+      });
+   starts
+      .then_some(())
+      .ok_or_else(|| "the text channel row's parts do not start with its channel id".to_owned())
+}
+
 /// The one `ListItem` label setter call in the row, after the channel id's
 /// store at `stored_at`, with the label's field. The call must pass three
 /// frame slots, the third the name built after its id, and nothing from the
@@ -1579,21 +1884,28 @@ fn item_field(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
 #[test]
 fn only_the_published_column_has_a_caller_adding_the_rail_back() {
    use crate::index::test_image::{BASE, macho};
+   const NOP: u32 = 0xD503_201F;
+   const BL_READER: u32 = 0x97FF_FFFE;
+   const SCALE: u32 = 0x97FF_FFF9;
 
-   let find = |second_edge: u32| {
-      // Two column functions make identical calls. Only one is used to
+   let find = |copy: u32, second_edge: u32, scale: u32| {
+      // Two column functions read the width and the rail. Only one is used to
       // compute the right edge unless the second caller also reads the rail.
       const RET: u32 = 0xD65F_03C0;
       let code = [
          0x9100_03FD, RET, // rail
          0x9100_03FD, RET, // reader
-         0x97FF_FFFE, 0x97FF_FFFB, RET, // reader, rail
-         0x97FF_FFFB, 0x97FF_FFF8, RET, // reader, rail
-         0x97FF_FFF6, 0x97FF_FFF9, RET, // rail, column
+         copy, 0x97FF_FFFD, 0x97FF_FFFA, RET, // optional copy, reader, rail
+         0x97FF_FFFA, 0x97FF_FFF7, RET, // reader, rail
+         0x97FF_FFF5, 0x97FF_FFF8, RET, // rail, column
          second_edge, 0x97FF_FFF9, RET, // optional rail, padded column
+         0x9100_03FD, RET, // scale
+         0x97FF_FFF1, 0x97FF_FFFD, RET, // column, scale
+         0x97FF_FFEC, 0x97FF_FFE9, scale, RET, // inlined column, scale
+         0x97FF_FFE6, 0x97FF_FFE7, 0x97FF_FFE4, 0x97FF_FFF4, RET, // rail, the same
       ];
       let bytes = code.into_iter().flat_map(u32::to_le_bytes).collect();
-      let image = macho(bytes, &[1, 8, 8, 12, 12, 12]);
+      let image = macho(bytes, &[1, 8, 8, 16, 12, 12, 12, 8, 12, 16]);
       let ix = Index::new(&image, Isa::Aarch64);
       let sidebar = ChannelSidebar {
          rail:         BASE,
@@ -1610,8 +1922,15 @@ fn only_the_published_column_has_a_caller_adding_the_rail_back() {
       };
       published_column(&ix, &sidebar)
    };
-   let column = find(0xD503_201F).unwrap(); // nop
-   assert_eq!(column.func, BASE + 16);
-   assert_eq!(column.edges, [BASE + 44]);
-   assert!(find(0x97FF_FFF3).is_err()); // bl rail
+   for copy in [NOP, BL_READER] {
+      let column = find(copy, NOP, SCALE).unwrap();
+      assert_eq!(column.func, BASE + 16);
+      assert_eq!(column.padded, Some(BASE + 32));
+      assert_eq!(column.read, BASE + 8);
+      assert_eq!(column.inlined, [BASE + 88]);
+      assert_eq!(column.edges, [BASE + 48]);
+      assert!(find(copy, 0x97FF_FFF2, SCALE).is_err()); // bl rail
+      // Without its scale, the inlined one passes for a second padded column.
+      assert!(find(copy, NOP, NOP).unwrap_err().contains("padded"));
+   }
 }

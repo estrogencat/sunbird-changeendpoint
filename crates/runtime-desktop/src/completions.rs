@@ -132,7 +132,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
             )
             .is_some_and(|orig| BUILD.set(orig).is_ok())
          },
-         14 if cfg!(windows) => {
+         14 => {
             crate::hook::<WideBuildFn>(
                image,
                target,

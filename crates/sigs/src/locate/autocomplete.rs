@@ -101,14 +101,14 @@ fn copies_returned(ix: &Index<'_>, steps: &[Step], at: usize) -> bool {
          .any(|step| step.op == Op::Move { dst: ret, src: slot })
 }
 
-/// The x64 builder takes twelve words, or fourteen on Windows 2.0.101989.
-/// The original return slot must still receive the final state copy.
+/// The x64 builder takes twelve words, or fourteen from 2.0.101989 on, which
+/// ends them in a `&dyn` context. The original return slot must still receive
+/// the final state copy.
 pub fn autocomplete(ix: &Index<'_>) -> Found<Autocomplete> {
    let func = builder(ix)?;
    let build = func.start;
    let args = match (ix.isa, crate::locate::stack_arity(ix, &func)) {
-      (Isa::X86_64 { .. }, Some(12)) => 12,
-      (Isa::X86_64 { win64: true }, Some(14)) => 14,
+      (Isa::X86_64 { .. }, Some(args @ (12 | 14))) => args,
       (_, count) => return Err(format!("unsupported autocomplete builder arity {count:?}")),
    };
    let first = ix.isa.arg(0).ok_or("no return slot")?;

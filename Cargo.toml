@@ -37,7 +37,7 @@ str0m-proto = { git = "https://github.com/estrogencat/str0m", rev = "8b6d0a20158
 [workspace.package]
 edition = "2024"
 license = "EUPL-1.2"
-version = "0.8.9"
+version = "0.9.0"
 
 [workspace.dependencies]
 aes-gcm                 = { features = [ "getrandom" ], version = "0.10" }

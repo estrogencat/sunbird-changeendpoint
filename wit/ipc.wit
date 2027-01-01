@@ -1,0 +1,90 @@
+package sunbird:plugin@0.1.0;
+
+/// Needs the `ipc` grant and an `id` in the plugin's manifest. Payloads and answers are JSON, at
+/// most 256 KiB.
+///
+/// Plugins declare their own ids, and nothing proves one. `restricted` keeps a service from plugins
+/// it was not made for, not from one that lies about its id.
+interface ipc {
+   variant access {
+      public,
+      /// The plugin ids that may find, call and subscribe to the service.
+      restricted(list<string>),
+   }
+
+   record service {
+      name: string,
+      /// A semantic version, like `1.2.0`.
+      version: string,
+      access: access,
+      methods: list<string>,
+      events: list<string>,
+   }
+
+   record service-info {
+      plugin: string,
+      name: string,
+      version: string,
+      methods: list<string>,
+      events: list<string>,
+   }
+
+   record target {
+      /// The id of the plugin that offers the service.
+      plugin: string,
+      service: string,
+      /// The versions that will do, like `^1.2`.
+      version: string,
+   }
+
+   variant ipc-error {
+      /// A name, version, id or payload that is not one.
+      invalid(string),
+      /// No such service, method or event, or none this plugin may use.
+      not-found,
+      version-mismatch,
+      already-exists,
+      limit-reached,
+      /// The provider stopped, or never answered.
+      unavailable,
+      /// Another account came to the front.
+      cancelled,
+      timeout,
+      /// What the provider's `on-request` returned as its error.
+      rejected(string),
+   }
+
+   /// Dropping it takes the service back.
+   resource registration {
+      /// Reaches the plugins subscribed to `event`. One with too many waiting misses it.
+      publish: func(event: string, payload: string) -> result<_, ipc-error>;
+   }
+
+   resource subscription;
+
+   register: func(tag: u32, service: service) -> result<registration, ipc-error>;
+
+   /// The services this plugin may use.
+   services: func() -> list<service-info>;
+
+   /// Asks for `on-services-changed` from now on.
+   watch-services: func();
+
+   /// Works before the provider starts and across its restarts.
+   subscribe: func(tag: u32, target: target, event: string) -> result<subscription, ipc-error>;
+
+   /// Waits 5 seconds, or `timeout-ms` up to a minute. Dropping the future cancels the call.
+   call: async func(target: target, method: string, payload: string, timeout-ms: option<u32>)
+      -> result<string, ipc-error>;
+}
+
+interface ipc-handler {
+   /// `caller` is the calling plugin's id.
+   on-request: async func(tag: u32, caller: string, method: string, payload: string)
+      -> result<string, string>;
+
+   on-event: async func(tag: u32, event: string, payload: string);
+
+   /// A service this plugin may use came or went. Changes close together are told once.
+   on-services-changed: async func();
+}

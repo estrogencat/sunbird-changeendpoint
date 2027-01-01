@@ -191,6 +191,8 @@ impl DesktopAction<'_> {
          id:          self.id,
          label:       self.label.clone(),
          icon:        self.icon.clone(),
+         #[cfg(x86_desktop)]
+         asset:       None,
          danger:      self.danger,
          priority:    self.priority,
          has_visible: self.visible.is_some(),
@@ -948,8 +950,12 @@ fn build_menu_context<'js>(
       MenuTarget::Folder => ("folder", "folderId"),
       // The status menu is on yourself.
       MenuTarget::Status => ("status", "userId"),
+      // JS plugins have no way to add a row there.
+      MenuTarget::Attach => ("attach", "channelId"),
       // Message rows are called with `build_message_context` instead.
-      MenuTarget::Message | MenuTarget::MessageToolbar => ("message", "messageId"),
+      MenuTarget::Message | MenuTarget::MessageToolbar | MenuTarget::EditBox => {
+         ("message", "messageId")
+      },
    };
    arg.set("target", kind)?;
    arg.set("id", id.to_string())?;
@@ -1477,6 +1483,113 @@ fn register_sections<'js>(
    }
 }
 
+/// A list beside the lines of what is picked in it, the `at`th section of
+/// `owner`. That place numbers the panes themselves, which keeps both sides
+/// scrolled where they were through an update.
+fn panes<'js>(
+   sec: &Object<'js>,
+   owner: u64,
+   at: usize,
+   new_buttons: &mut Vec<(u64, Function<'js>)>,
+) -> rquickjs::Result<ModalSection> {
+   let first = u32::try_from(at).unwrap_or_default() << 20;
+   let mut key = first;
+   let mut node = |kind, children| {
+      key += 1;
+      PageNode {
+         key,
+         kind,
+         children,
+      }
+   };
+   let mut presses = Vec::new();
+   let mut items = Vec::new();
+   if let Some(given) = sec.get::<_, Option<Array<'js>>>("items")? {
+      for item in given.iter::<Object<'js>>() {
+         let item = item?;
+         let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
+         if let Some(func) = item.get::<_, Option<Function<'js>>>("onPress")? {
+            new_buttons.push((btn_id, func));
+         }
+         presses.push(btn_id);
+         items.push(node(
+            PageKind::Button {
+               label:    item.get("label")?,
+               icon:     None,
+               style:    ButtonStyle::Ghost,
+               active:   item.get::<_, Option<bool>>("selected")?.unwrap_or(false),
+               disabled: false,
+            },
+            Vec::new(),
+         ));
+      }
+   }
+   let mut children = vec![node(
+      PageKind::Column {
+         gap:   Space::None,
+         align: Align::Stretch,
+      },
+      items,
+   )];
+   if let Some(given) = sec.get::<_, Option<Array<'js>>>("lines")? {
+      for line in given.iter::<Object<'js>>() {
+         let line = line?;
+         let text = node(
+            PageKind::Text {
+               text:  line.get("text")?,
+               style: match line.get::<_, Option<String>>("style")?.as_deref() {
+                  Some("heading") => TextStyle::Heading,
+                  Some("label") => TextStyle::Label,
+                  Some("muted") => TextStyle::Muted,
+                  _ => TextStyle::Body,
+               },
+               color: None,
+            },
+            Vec::new(),
+         );
+         let Some(color) = line.get::<_, Option<u32>>("dot")? else {
+            children.push(text);
+            continue;
+         };
+         let dot = node(
+            PageKind::Text {
+               text:  "●".to_owned(),
+               style: TextStyle::Body,
+               color: Some(color),
+            },
+            Vec::new(),
+         );
+         children.push(node(
+            PageKind::Row {
+               gap:   Space::Sm,
+               align: Align::Center,
+               wrap:  false,
+            },
+            vec![dot, text],
+         ));
+      }
+   }
+   Ok(ModalSection::Tree {
+      page:     modal::section_tree(owner),
+      root:     PageNode {
+         key: first,
+         kind: PageKind::Panes {
+            width:  sec.get::<_, Option<u32>>("width")?.unwrap_or(205),
+            height: sec.get::<_, Option<u32>>("height")?.unwrap_or(340),
+         },
+         children,
+      },
+      on_event: Arc::new(move |event| {
+         // The items are numbered first.
+         if let PageEvent::Pressed(key) = event
+            && let Some(&btn_id) = presses.get((key - first - 1) as usize)
+         {
+            invoke_page_button(btn_id, None);
+         }
+      }),
+   })
+}
+
 /// Parses the `sections` of a page or a floating panel, collecting the
 /// handlers everything in it carries so the caller can register them: a
 /// button's by its own id, everything else's by its place in the page.
@@ -1518,6 +1631,7 @@ fn page_sections<'js>(
             max_width: sec.get::<_, Option<f32>>("maxWidth")?.filter(|px| size(*px)),
          };
          match kind.as_str() {
+            "panes" => sections.push(panes(&sec, owner, sections.len(), new_buttons)?),
             "buttons" => {
                let mut buttons = Vec::new();
                if let Some(btns) = sec.get::<_, Option<Array<'js>>>("buttons")? {
@@ -1949,7 +2063,7 @@ fn update_panel<'js>(
    let mut new_buttons = Vec::new();
    let mut new_controls = Vec::new();
    let mut frames = Vec::new();
-   let mut sections = page_sections(
+   let sections = page_sections(
       ctx,
       plugin,
       options,
@@ -1969,25 +2083,39 @@ fn update_panel<'js>(
       .or_else(|| crate::floating_panels::title(panel_id))
       .unwrap_or_else(|| opened_with.to_owned());
    register_sections(ctx, panel_id, plugin, new_buttons, new_controls);
-   modal::name_sections(panel_id, &mut sections);
    crate::floating_panels::set_chrome(panel_id, asked.merge(was));
-   // The boxes the new sections dropped are freed once the panel draws them
-   // and no longer the old ones, which `update` takes away.
-   let kept = modal::kept_fields(&sections);
-   modal::keep_selects(panel_id, &sections);
-   modal::follow_page_fields(&sections);
-   let drawn = crate::floating_panels::update(panel_id, PageModalSpec {
+   let spec = PageModalSpec {
       title,
       sections,
       frames,
+   };
+   let drawn = redraw_sections(panel_id, spec, |spec| {
+      crate::floating_panels::update(panel_id, spec)
    });
-   modal::keep_page_fields(panel_id, if drawn { &kept } else { &[] });
    if !drawn {
       // Closed on the drawing thread since the check above, after its close
       // cleared what it held. `onClose` stays for that close to report.
       drop_page_callbacks(ctx, panel_id);
    }
    Ok(drawn)
+}
+
+/// Hands `spec` to `draw`, which puts it in place of what `owner` draws and
+/// says whether `owner` was still open.
+fn redraw_sections(
+   owner: u64,
+   mut spec: PageModalSpec,
+   draw: impl FnOnce(PageModalSpec) -> bool,
+) -> bool {
+   modal::name_sections(owner, &mut spec.sections);
+   let kept = modal::kept_fields(&spec.sections);
+   modal::keep_selects(owner, &spec.sections);
+   modal::follow_page_fields(&spec.sections);
+   let drawn = draw(spec);
+   // The boxes the new sections dropped are freed now that the old ones are
+   // no longer drawn.
+   modal::keep_page_fields(owner, if drawn { &kept } else { &[] });
+   drawn
 }
 
 /// What a panel handle's `setHeader` does: the items alone, so feeding a
@@ -2156,26 +2284,50 @@ fn call_panel_handler<A>(
    });
 }
 
+/// What `openPage` and its handle's `update` draw from `options`.
+fn page_spec<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+   page_id: u64,
+   new_buttons: &mut Vec<(u64, Function<'js>)>,
+   new_controls: &mut Vec<StagedControl<'js>>,
+) -> rquickjs::Result<PageModalSpec> {
+   let title = options
+      .get::<_, Option<String>>("title")?
+      .unwrap_or_else(|| "Sunbird".to_owned());
+   let mut frames = Vec::new();
+   let sections = page_sections(
+      ctx,
+      plugin,
+      options,
+      page_id,
+      new_buttons,
+      new_controls,
+      &mut frames,
+   )?;
+   Ok(PageModalSpec {
+      title,
+      sections,
+      frames,
+   })
+}
+
 fn open_page<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<Object<'js>> {
    let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
-   let title = options
-      .get::<_, Option<String>>("title")?
-      .unwrap_or_else(|| "Sunbird".to_owned());
    let mut new_buttons = Vec::new();
    let mut new_controls = Vec::new();
-   let mut frames = Vec::new();
-   let mut sections = page_sections(
+   let mut spec = page_spec(
       ctx,
       plugin,
       options,
       page_id,
       &mut new_buttons,
       &mut new_controls,
-      &mut frames,
    )?;
    // A promise job of an unloaded plugin can still get here, and a getter
    // above can unload it, so this is checked once they have run.
@@ -2185,7 +2337,7 @@ fn open_page<'js>(
       return Ok(obj);
    }
    register_sections(ctx, page_id, plugin, new_buttons, new_controls);
-   modal::name_sections(page_id, &mut sections);
+   modal::name_sections(page_id, &mut spec.sections);
 
    // Its text boxes and handlers go however it ends: the user's cross and a
    // replacing page report here, the handle's `close` does it itself.
@@ -2193,14 +2345,7 @@ fn open_page<'js>(
       modal::recycle_page_later(Some(page_id), &[]);
       forget_page_callbacks(page_id);
    });
-   let modal_id = modal::open_page_freeing(
-      PageModalSpec {
-         title,
-         sections,
-         frames,
-      },
-      dismissed,
-   );
+   let modal_id = modal::open_page_freeing(spec, dismissed);
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
       *registry.open_page.borrow_mut() = Some(OpenPage {
          plugin: plugin.to_owned(),
@@ -2227,6 +2372,20 @@ fn open_page<'js>(
          if modal::close_page(modal_id) {
             modal::recycle_page_later(Some(page_id), &[]);
          }
+      })?,
+   )?;
+   let owner = plugin.to_owned();
+   obj.set(
+      "update",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         let mut buttons = Vec::new();
+         let mut controls = Vec::new();
+         let spec = page_spec(&ctx, &owner, &options, page_id, &mut buttons, &mut controls)?;
+         let drawn = redraw_sections(page_id, spec, |spec| modal::replace_page(modal_id, spec));
+         if drawn {
+            register_sections(&ctx, page_id, &owner, buttons, controls);
+         }
+         Ok::<_, rquickjs::Error>(drawn)
       })?,
    )?;
    Ok(obj)
@@ -2551,6 +2710,7 @@ fn profile_sections<'js>(
                   on_press: Arc::new(move || {
                      modal::open_prompt(Prompt {
                         title:     title.clone(),
+                        submit:    "Send",
                         on_submit: Arc::new(move |text| invoke_page_button(btn_id, Some(text))),
                      });
                   }),
@@ -3820,12 +3980,12 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
             return Err(Exception::throw_message(
                &ctx,
                &format!(
-                  "{}: links off Discord need http on the plugin's // @permissions line",
+                  "{}: links off Discord need links on the plugin's // @permissions line",
                   url_host(&url).as_deref().unwrap_or("openUrl")
                ),
             ));
          }
-         phoenix_ui_desktop::open_url(&url)
+         crate::open_url(&url)
             .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))
       })?,
    )?;
@@ -4227,63 +4387,58 @@ fn parse_choice_options<'js>(options: &Object<'js>) -> rquickjs::Result<Vec<moda
 /// Runs a plugin command the message types out, then the
 /// `phoenix.messages.onSend` hooks and slash commands, against the JSON payload
 /// of an outgoing `POST /channels/<channel_id>/messages` request on desktop.
-pub fn intercept_send_body(
-   engine: Option<&Engine>,
-   channel_id: &str,
-   body: &[u8],
-) -> RequestAction {
-   let run_body = |ctx: Option<&Ctx<'_>>| {
-      let hooked = ctx.is_some_and(|ctx| {
-         ctx.userdata::<Registry<'_>>()
-            .is_some_and(|registry| !registry.interceptors.borrow().is_empty())
-      });
-      let commanded = ctx.is_some_and(|ctx| {
-         ctx.userdata::<Desktop<'_>>()
-            .is_some_and(|registry| !registry.commands.borrow().is_empty())
-      });
-      if !hooked
-         && !commanded
-         && !phoenix_runtime::wasm_intercepts_sends()
-         && !phoenix_runtime::wasm::commands::has_commands()
-      {
-         return RequestAction::Pass;
-      }
-      let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
-         return RequestAction::Pass;
-      };
-      let Some(original) = payload
-         .get("content")
-         .and_then(serde_json::Value::as_str)
-         .map(str::to_owned)
-      else {
-         return RequestAction::Pass;
-      };
-      let typed = match commands::typed(&original) {
-         Some((name, args)) => commands::run_any(ctx, name, Input::Typed(args), channel_id),
-         None => Outcome::Unknown,
-      };
-      let value = match typed {
-         Outcome::Unknown => original.clone(),
-         Outcome::Nothing => return RequestAction::Drop,
-         Outcome::Send(text) => text,
-      };
-      let value = match ctx {
-         Some(ctx) => intercept_text(ctx, channel_id, value),
-         None => Some(value),
-      };
-      let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
-      else {
-         return RequestAction::Drop;
-      };
-      if value == original {
-         return RequestAction::Pass;
-      }
-      if let Some(obj) = payload.as_object_mut() {
-         obj.insert("content".to_owned(), serde_json::Value::String(value));
-      }
-      serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
+pub fn intercept_send_body(channel_id: &str, body: &[u8]) -> RequestAction {
+   let scripted = phoenix_runtime::engine().is_some_and(|engine| {
+      engine.with(|ctx| {
+         let hooked = ctx
+            .userdata::<Registry<'_>>()
+            .is_some_and(|registry| !registry.interceptors.borrow().is_empty());
+         let commanded = ctx
+            .userdata::<Desktop<'_>>()
+            .is_some_and(|registry| !registry.commands.borrow().is_empty());
+         hooked || commanded
+      })
+   });
+   if !scripted
+      && !phoenix_runtime::wasm_intercepts_sends()
+      && !phoenix_runtime::wasm::commands::has_commands()
+   {
+      return RequestAction::Pass;
+   }
+   let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(body) else {
+      return RequestAction::Pass;
    };
-   engine.map_or_else(|| run_body(None), |engine| engine.with(|ctx| run_body(Some(&ctx))))
+   let Some(original) = payload
+      .get("content")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_owned)
+   else {
+      return RequestAction::Pass;
+   };
+   let typed = match commands::typed(&original) {
+      Some((name, args)) => commands::run_any(name, Input::Typed(args), channel_id),
+      None => Outcome::Unknown,
+   };
+   let value = match typed {
+      Outcome::Unknown => original.clone(),
+      Outcome::Nothing => return RequestAction::Drop,
+      Outcome::Send(text) => text,
+   };
+   let value = match phoenix_runtime::engine() {
+      Some(engine) => engine.with(|ctx| intercept_text(&ctx, channel_id, value)),
+      None => Some(value),
+   };
+   let Some(value) = value.and_then(|value| phoenix_runtime::wasm_on_send(value, Some(channel_id)))
+   else {
+      return RequestAction::Drop;
+   };
+   if value == original {
+      return RequestAction::Pass;
+   }
+   if let Some(obj) = payload.as_object_mut() {
+      obj.insert("content".to_owned(), serde_json::Value::String(value));
+   }
+   serde_json::to_vec(&payload).map_or(RequestAction::Pass, RequestAction::Replace)
 }
 
 /// Counts the handler toward the emoji unlock. Desktop has no picker presses
@@ -4424,4 +4579,44 @@ pub fn on_send<'js>(
             .retain(|(existing, ..)| *existing != id);
       }
    })
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn panes_keep_their_place_through_an_update() {
+      let runtime = rquickjs::Runtime::new().expect("a runtime");
+      let context = rquickjs::Context::full(&runtime).expect("a context");
+      context.with(|ctx| {
+         let drawn = |lines: &str| {
+            let sec = ctx
+               .eval::<Object<'_>, _>(format!(
+                  "({{ items: [{{ label: 'a', onPress() {{}} }}, {{ label: 'b' }}], lines: \
+                   {lines} }})"
+               ))
+               .expect("a section");
+            let mut buttons = Vec::new();
+            let section = panes(&sec, 7, 2, &mut buttons).expect("panes");
+            let ModalSection::Tree { page, root, .. } = section else {
+               panic!("panes are a tree");
+            };
+            assert_eq!(buttons.len(), 1, "an item without onPress has no handler");
+            let items = root.children[0]
+               .children
+               .iter()
+               .map(|item| item.key)
+               .collect::<Vec<_>>();
+            (page, root.key, items, root.children.len())
+         };
+         let (page, key, items, sides) = drawn("[{ text: 'x' }]");
+         assert_eq!(items, [key + 1, key + 2]);
+         assert_eq!(sides, 2);
+         assert_eq!(
+            drawn("[{ text: 'x', dot: 0xFF0000 }, { text: 'y' }, { text: 'z' }]"),
+            (page, key, items, 4)
+         );
+      });
+   }
 }

@@ -1,4 +1,4 @@
-//! Searching plugin lists and sharing installed plugins through
+//! Searching and filtering plugin lists, and sharing installed plugins through
 //! `sunbird-plugins.json`.
 //!
 //! The file names each plugin an install has, whether it is on, and the
@@ -35,6 +35,34 @@ pub fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool
    fold(query)
       .split_whitespace()
       .all(|word| text.contains(word) || compact.contains(word))
+}
+
+/// Which installed plugins a plugin list shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PluginFilter {
+   All,
+   Enabled,
+   Disabled,
+}
+
+impl PluginFilter {
+   #[must_use]
+   pub const fn label(self) -> &'static str {
+      match self {
+         Self::All => "Show All",
+         Self::Enabled => "Show Enabled",
+         Self::Disabled => "Show Disabled",
+      }
+   }
+
+   #[must_use]
+   pub const fn keeps(self, plugin: &PluginInfo) -> bool {
+      match self {
+         Self::All => true,
+         Self::Enabled => plugin.state.is_on(),
+         Self::Disabled => !plugin.state.is_on(),
+      }
+   }
 }
 
 /// The format version this build writes and reads.
@@ -329,6 +357,34 @@ mod tests {
       ] {
          assert!(matches_query("no_blocked_messages", None, query), "{query}");
       }
+   }
+
+   #[test]
+   fn a_failed_plugin_is_enabled_and_an_unsupported_one_is_not() {
+      let keeps = |state: PluginState| {
+         let plugin = PluginInfo {
+            name: "demo".to_owned(),
+            state,
+            installed: true,
+            header: Header::default(),
+            settings: Vec::new(),
+            permissions: Vec::new(),
+         };
+         [
+            PluginFilter::All,
+            PluginFilter::Enabled,
+            PluginFilter::Disabled,
+         ]
+         .map(|filter| filter.keeps(&plugin))
+      };
+      assert_eq!(keeps(PluginState::On), [true, true, false]);
+      assert_eq!(keeps(PluginState::Failed("threw".to_owned())), [
+         true, true, false
+      ]);
+      assert_eq!(keeps(PluginState::Off), [true, false, true]);
+      assert_eq!(keeps(PluginState::Unsupported { requested: true }), [
+         true, false, true
+      ]);
    }
 
    fn setting(key: &str, control: Control) -> Setting {

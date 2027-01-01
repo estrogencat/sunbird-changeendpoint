@@ -273,10 +273,15 @@ pub fn supports(target: MenuTarget) -> bool {
       MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
       MenuTarget::Folder => TARGET_ORIG[4].get().is_some(),
       MenuTarget::Status => STATUS_ORIG.get().is_some(),
+      // Its rows get the channel of the message box, which the store may not
+      // know yet.
+      MenuTarget::Attach => ATTACH_ORIG.get().is_some() && crate::composer::input::tracks_channel(),
       #[cfg(x86_desktop)]
       MenuTarget::MessageToolbar => crate::message_toolbar::ready(),
+      #[cfg(x86_desktop)]
+      MenuTarget::EditBox => crate::edit_box::ready(),
       #[cfg(not(x86_desktop))]
-      MenuTarget::MessageToolbar => false,
+      MenuTarget::MessageToolbar | MenuTarget::EditBox => false,
    }
 }
 
@@ -295,6 +300,8 @@ pub enum Target {
    Folder(u64),
    /// The menu where you set your status, on your own id.
    Status(u64),
+   /// The menu of the message box's `+` button, on the open channel.
+   Attach(u64),
 }
 
 impl Target {
@@ -306,6 +313,7 @@ impl Target {
          Self::Guild(_) => MenuTarget::Guild,
          Self::Folder(_) => MenuTarget::Folder,
          Self::Status(_) => MenuTarget::Status,
+         Self::Attach(_) => MenuTarget::Attach,
       }
    }
 
@@ -316,13 +324,14 @@ impl Target {
          | Self::Channel(id)
          | Self::Guild(id)
          | Self::Folder(id)
-         | Self::Status(id) => id,
+         | Self::Status(id)
+         | Self::Attach(id) => id,
       }
    }
 }
 
 /// One slot per [`MenuTarget`].
-const KINDS: usize = 7;
+const KINDS: usize = 9;
 
 const fn slot(kind: MenuTarget) -> usize {
    match kind {
@@ -333,6 +342,8 @@ const fn slot(kind: MenuTarget) -> usize {
       MenuTarget::MessageToolbar => 4,
       MenuTarget::Folder => 5,
       MenuTarget::Status => 6,
+      MenuTarget::EditBox => 7,
+      MenuTarget::Attach => 8,
    }
 }
 
@@ -343,6 +354,9 @@ pub struct ActionMeta {
    pub id:          u64,
    pub label:       String,
    pub icon:        Option<String>,
+   /// Registered SVG path for edit buttons.
+   #[cfg(x86_desktop)]
+   pub asset:       Option<&'static str>,
    pub danger:      bool,
    pub priority:    i32,
    pub has_visible: bool,
@@ -479,6 +493,12 @@ pub fn wasm_added(action: &WasmAction) {
             Some(IconSpec::Mana(name)) => Some(name.clone()),
             Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
          },
+         #[cfg(x86_desktop)]
+         asset: if action.target == MenuTarget::EditBox && parent.is_none() {
+            choice.icon.as_ref().and_then(crate::icons::path)
+         } else {
+            None
+         },
          danger: choice.danger,
          priority: action.priority,
          has_visible: action.conditional && parent.is_none(),
@@ -525,6 +545,8 @@ pub fn tab_added(tab: &WasmTab) {
       id:          NEXT.fetch_add(1, Ordering::Relaxed),
       label:       tab.title.clone(),
       icon:        None,
+      #[cfg(x86_desktop)]
+      asset:       None,
       danger:      false,
       priority:    tab.priority,
       has_visible: false,
@@ -626,7 +648,8 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                   | Target::Channel(_)
                   | Target::Guild(_)
                   | Target::Folder(_)
-                  | Target::Status(_) => None,
+                  | Target::Status(_)
+                  | Target::Attach(_) => None,
                };
                match (owner, message) {
                   (Owner::Wasm { action, child }, Some((id, channel))) => {
@@ -789,17 +812,56 @@ fn secondary_click(parent: u64, target: Target, actions: &[ActionMeta]) -> Optio
    Some(PendingClick { action: item.id, target })
 }
 
+#[cfg(x86_desktop)]
+pub struct EditButton {
+   pub action: u64,
+   pub label:  String,
+   pub icon:   Option<&'static str>,
+   /// What [`press`] takes.
+   pub token:  u64,
+}
+
+/// Actions for the message being edited, in priority order.
+#[cfg(x86_desktop)]
+pub fn edit_buttons(message: u64) -> Vec<EditButton> {
+   if active(MenuTarget::EditBox) == 0 {
+      return Vec::new();
+   }
+   let target = toolbar_target(message);
+   all_actions()
+      .into_iter()
+      .filter(|action| action.kind == MenuTarget::EditBox && action.parent.is_none())
+      .filter(|action| is_action_visible(action, target))
+      .map(|action| {
+         EditButton {
+            action: action.id,
+            icon:   action.asset,
+            token:  register_click(PendingClick {
+               action: action.id,
+               target,
+            }),
+            label:  action.label,
+         }
+      })
+      .collect()
+}
+
+/// Visibility callbacks can change registrations, so release the lock first.
+#[cfg(x86_desktop)]
+fn all_actions() -> Vec<ActionMeta> {
+   ACTIONS
+      .read()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clone()
+}
+
 /// The buttons plugins show in the toolbar over `message`.
 #[cfg(x86_desktop)]
 pub fn toolbar_buttons(message: u64) -> Vec<ToolbarButton> {
    if active(MenuTarget::MessageToolbar) == 0 {
       return Vec::new();
    }
-   // Cloned, since asking a plugin whether its button shows may change them.
-   let actions = ACTIONS
-      .read()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clone();
+   let actions = all_actions();
    let target = toolbar_target(message);
    actions
       .iter()
@@ -826,7 +888,7 @@ fn message_json(kind: MenuTarget, message_id: u64, channel_id: u64) -> String {
    let menu = || menu_message(message_id);
    let row = || crate::rows::json(message_id).map(|json| json.to_string());
    // A previous context menu can still hold the pre-edit text.
-   let json = if kind == MenuTarget::MessageToolbar {
+   let json = if matches!(kind, MenuTarget::MessageToolbar | MenuTarget::EditBox) {
       row().or_else(menu)
    } else {
       menu().or_else(row)
@@ -987,7 +1049,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       menu.layout,
    );
    install_target_menus(image, ix);
-   install_status_menu(image, ix);
+   install_button_menus(image, ix);
    #[cfg(x86_desktop)]
    install_dropdown(image, ix);
    install_search_menu(image, ix);
@@ -1476,32 +1538,53 @@ static STATUS_ORIG: OnceLock<StatusMenuFn> = OnceLock::new();
 /// The id the account panel gives the dropdown where you set your status.
 const STATUS_MENU_ID: &[u8] = b"account-status";
 
-/// Hooks the dropdown the account panel opens to set a status, so plugin
-/// rows show under Invisible. Its items reach it in an `Rc` only it holds.
-fn install_status_menu(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   // The builder is located on the Windows and Linux x86-64 builds alone, which
-   // is where `sigscan check` runs its locator.
+/// The chat pane's builder of the same shape, a copy of its own.
+static ATTACH_ORIG: OnceLock<StatusMenuFn> = OnceLock::new();
+/// The id the chat pane gives the menu of the message box's `+` button.
+const ATTACH_MENU_ID: &[u8] = b"channel-attach";
+
+/// Hooks the menu where you set your status and the one of the message box's
+/// `+` button, so plugin rows show under Discord's. Their items reach the
+/// builder in an `Rc` only it holds.
+fn install_button_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   // The builders are located on the Windows and Linux x86-64 builds alone,
+   // which is where `sigscan check` runs their locators.
    if !crate::X86_CODE || cfg!(target_os = "macos") {
-      log::info!("desktop context menu: no rows in the status menu on this platform");
+      log::info!("desktop context menu: no rows in the status and + menus on this platform");
       return;
    }
    if MENU_SYMS.get().is_none() {
       return;
    }
-   let build = match crate::located::STATUS_MENU.get(ix) {
-      Ok(build) => build,
-      Err(err) => {
-         log::warn!("desktop context menu: {err}, no rows in the status menu");
-         return;
-      },
-   };
-   let detour = status_menu_detour as *const () as usize;
-   // SAFETY: runs before Discord's threads, `build` is the located builder, and
-   // the detour has its ABI.
-   let hooked = unsafe { crate::hook::<StatusMenuFn>(image, build, detour, "status menu") };
-   if let Some(original) = hooked {
-      let _ = STATUS_ORIG.set(original);
-      log::info!("desktop context menu: hooked the status menu @ {build:#x}");
+   for (name, located, detour, original) in [
+      (
+         "status menu",
+         &crate::located::STATUS_MENU,
+         status_menu_detour as *const (),
+         &STATUS_ORIG,
+      ),
+      (
+         "+ menu",
+         &crate::located::ATTACH_MENU,
+         attach_menu_detour as *const (),
+         &ATTACH_ORIG,
+      ),
+   ] {
+      let build = match located.get(ix) {
+         Ok(build) => build,
+         Err(err) => {
+            log::warn!("desktop context menu: {err}, no rows in the {name}");
+            continue;
+         },
+      };
+      // SAFETY: runs before Discord's threads, `build` is the located builder,
+      // and the detour has its ABI.
+      if let Some(hooked) =
+         unsafe { crate::hook::<StatusMenuFn>(image, build, detour as usize, name) }
+      {
+         let _ = original.set(hooked);
+         log::info!("desktop context menu: hooked the {name} @ {build:#x}");
+      }
    }
 }
 
@@ -1531,30 +1614,76 @@ unsafe extern "C" fn status_menu_detour(
    // SAFETY: `id` and `len` are the menu's id string, which the panel passes
    // from a static.
    let is_status = !id.is_null() && unsafe { std::slice::from_raw_parts(id, len) } == STATUS_MENU_ID;
-   if is_status
-      && !items.is_null()
-      && active(MenuTarget::Status) > 0
-      && let Some(syms) = MENU_SYMS.get()
-   {
-      let _ = std::panic::catch_unwind(|| {
-         // SAFETY: `items` points at the `Rc` the panel just made of the
-         // statuses' items, which nothing else holds yet.
-         let rc = unsafe { *items }.cast::<RcBox>();
-         if rc.is_null() || unsafe { (*rc).strong } != 1 || unsafe { (*rc).weak } != 1 {
-            return;
-         }
-         // The rows are about you, so there are none while nobody is known
-         // to be signed in.
-         let Some(me) = phoenix_runtime::account::current_user() else {
-            log::warn!("desktop context menu: no account yet, no rows in the status menu");
-            return;
-         };
-         // SAFETY: as above; the vec is the `Rc`'s value, ours to grow.
-         add_rows(syms, unsafe { &raw mut (*rc).value }, Target::Status(me));
-      });
+   if is_status {
+      // SAFETY: `items` is the panel's argument, forwarded.
+      unsafe {
+         add_to_new(items, MenuTarget::Status, || {
+            phoenix_runtime::account::current_user().map(Target::Status)
+         });
+      }
    }
    // SAFETY: forwards every argument to the original builder.
    unsafe { original(out, open, id, len, items, cx) }
+}
+
+/// Pushes the plugins' rows into the items of the message box's `+` menu,
+/// then builds it as Discord would.
+unsafe extern "C" fn attach_menu_detour(
+   out: *mut c_void,
+   open: usize,
+   id: *const u8,
+   len: usize,
+   items: *mut *mut c_void,
+   cx: usize,
+) -> *mut c_void {
+   let original = *ATTACH_ORIG
+      .get()
+      .expect("attach_menu_detour only runs after ATTACH_ORIG is set");
+   // SAFETY: `id` and `len` are the menu's id string, which the pane passes
+   // from a static.
+   if !id.is_null() && unsafe { std::slice::from_raw_parts(id, len) } == ATTACH_MENU_ID {
+      // SAFETY: `items` is the pane's argument, forwarded.
+      unsafe {
+         add_to_new(items, MenuTarget::Attach, || {
+            // The box this menu belongs to was drawn with it.
+            crate::composer::input::drawn_channel().map(Target::Attach)
+         });
+      }
+   }
+   // SAFETY: forwards every argument to the original builder.
+   unsafe { original(out, open, id, len, items, cx) }
+}
+
+/// Adds the rows plugins have for `menu` to `items`, on what `target` gives.
+/// There are none while it gives nothing, as before an account is known.
+///
+/// # Safety
+/// `items` is null or points at the `Rc` a menu was just given its items in,
+/// which nothing else holds yet.
+unsafe fn add_to_new(
+   items: *mut *mut c_void,
+   menu: MenuTarget,
+   target: impl FnOnce() -> Option<Target>,
+) {
+   if items.is_null() || active(menu) == 0 {
+      return;
+   }
+   let Some(syms) = MENU_SYMS.get() else {
+      return;
+   };
+   let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      // SAFETY: the caller's guarantee.
+      let rc = unsafe { *items }.cast::<RcBox>();
+      if rc.is_null() || unsafe { (*rc).strong } != 1 || unsafe { (*rc).weak } != 1 {
+         return;
+      }
+      let Some(target) = target() else {
+         log::warn!("desktop context menu: nothing for the {menu:?} menu to be on, no rows in it");
+         return;
+      };
+      // SAFETY: as above; the vec is the `Rc`'s value, ours to grow.
+      add_rows(syms, unsafe { &raw mut (*rc).value }, target);
+   }));
 }
 
 /// Appends the plugin rows to the items a builder just finished, which is the
@@ -2080,6 +2209,16 @@ const ROWS: &[(&str, &[Label])] = &[
       "LEAVE_GROUP_DM",
       0x9EC3_072C_A2B8_A0DB,
       "Leave Group",
+   )]),
+   ("reply", &[label(
+      "MESSAGE_ACTION_REPLY",
+      0x0150_BA13_1B2C_81E4,
+      "Reply",
+   )]),
+   ("forward", &[label(
+      "MESSAGE_ACTION_FORWARD",
+      0x56D1_E1E2_5C6D_7923,
+      "Forward",
    )]),
    ("copy-text", &[label(
       "COPY_TEXT",
@@ -2728,7 +2867,7 @@ mod arm64 {
       let _ = IDS.set((menu.message_id_offset, menu.channel_id_offset, menu.message));
       log::info!("desktop context menu: hooked MessageContextMenu {menu:x?}");
       super::install_target_menus(image, ix);
-      super::install_status_menu(image, ix);
+      super::install_button_menus(image, ix);
       #[cfg(x86_desktop)]
       super::install_dropdown(image, ix);
    }
@@ -2922,6 +3061,7 @@ mod tests {
          id:          77,
          label:       "Copy raw message".into(),
          icon:        None,
+         asset:       None,
          danger:      false,
          priority:    0,
          has_visible: false,
@@ -2939,8 +3079,28 @@ mod tests {
       assert_eq!((click.action, click.target), (77, target));
       assert!(secondary_click(41, target, actions).is_none());
       assert!(secondary_click(42, target, &[]).is_none());
+      child.kind = MenuTarget::EditBox;
+      assert!(secondary_click(42, target, std::slice::from_ref(&child)).is_none());
       child.kind = MenuTarget::Message;
       assert!(secondary_click(42, target, &[child]).is_none());
+   }
+
+   #[test]
+   fn the_rows_have_the_names_plugins_are_tested_with() {
+      let names = ROWS.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+      assert_eq!(names, phoenix_runtime::capabilities::DESKTOP_MENU_ROWS);
+   }
+
+   #[test]
+   fn every_row_is_looked_up_by_the_hash_of_its_key() {
+      for label in ROWS.iter().flat_map(|(_, labels)| *labels) {
+         assert_eq!(
+            label.hash,
+            crate::discord_text::xxh64(label.key.as_bytes()),
+            "{}",
+            label.key
+         );
+      }
    }
 
    #[test]
@@ -2963,6 +3123,24 @@ mod tests {
       }
       assert_eq!(table.map.get(&token).copied(), Some(row));
       assert!(table.order.len() <= MAX_PENDING_CLICKS);
+   }
+
+   #[test]
+   fn every_menu_has_a_slot_of_its_own() {
+      let menus = [
+         MenuTarget::Message,
+         MenuTarget::User,
+         MenuTarget::Channel,
+         MenuTarget::Guild,
+         MenuTarget::MessageToolbar,
+         MenuTarget::Folder,
+         MenuTarget::Status,
+         MenuTarget::EditBox,
+         MenuTarget::Attach,
+      ];
+      let mut slots = menus.map(slot);
+      slots.sort_unstable();
+      assert_eq!(slots, std::array::from_fn::<_, KINDS, _>(|at| at));
    }
 
    #[test]

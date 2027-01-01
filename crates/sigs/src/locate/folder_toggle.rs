@@ -35,7 +35,10 @@ use crate::{
       Op,
       Reg,
       Step,
-      flow,
+      flow::{
+         self,
+         Val,
+      },
    },
    only,
 };
@@ -86,8 +89,8 @@ pub struct Selected {
 /// The listener asks `contains(&rail.open, &id)`, then calls `client(cx)`,
 /// gets the store from it, calls the click's setter and `reload(rail, cx)`,
 /// and tail calls `cx.notify()`. `reload` opens with the same `client` call and
-/// store. The arrow keys call the same setter directly on recent Windows
-/// builds, or a sibling without the analytics report on earlier ones.
+/// store. The arrow keys call the setter inside the click's, or on builds
+/// before 2.0.101989 a sibling of it without the analytics report.
 pub fn folder_toggle(ix: &Index<'_>) -> Found<FolderToggle> {
    let folders = rail::folders(ix)?;
    let (Some(set), Some(rail_reg)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
@@ -171,9 +174,9 @@ fn store(ix: &Index<'_>, reload: usize, client: usize) -> Found<Store> {
    ))
 }
 
-/// On Windows 2.0.101989, the click inverts the open bit, calls the setter,
-/// then reports the click. Both arrow keys call the setter directly between
-/// the very same store lookup and reload.
+/// From 2.0.101989 the click inverts the open bit, calls the setter, then
+/// reports the click. Both arrow keys call the setter directly between the
+/// very same store lookup and reload.
 fn direct_setter(
    ix: &Index<'_>,
    client: usize,
@@ -181,9 +184,6 @@ fn direct_setter(
    flip: usize,
    reload: usize,
 ) -> Option<usize> {
-   let (Isa::X86_64 { win64: true }, Store::Call(store)) = (ix.isa, store) else {
-      return None;
-   };
    let click = ix.func(flip).ok()?;
    let [setter, report] = *click.calls().as_slice() else {
       return None;
@@ -193,54 +193,90 @@ fn direct_setter(
       return None;
    }
    target
-      .callers()
+      .flat_callers()
       .iter()
       .filter(|caller| caller.start != flip)
       .any(|caller| {
-         let ops = caller
-            .steps()
-            .into_iter()
-            .filter(|step| !matches!(step.native, Native::X86(Mnemonic::Nop)))
-            .map(|step| step.op)
-            .collect::<Vec<_>>();
-         arrow_keys(&ops, [client, store, setter, reload])
+         arrow_keys(ix.isa, &caller.flat_steps(), client, store, [
+            setter, reload,
+         ])
       })
       .then_some(setter)
 }
 
-/// Check both values of the third argument in the same key handler. Win64
-/// passes the store in RCX from RAX, the folder ID in RDX and the bit in R8.
-fn arrow_keys(ops: &[Op], calls: [usize; 4]) -> bool {
-   let [client, store, setter, reload] = calls.map(Op::Call);
-   let returned = Op::Move { dst: 1, src: 0 };
-   let mut seen = [false; 2];
-   for w in ops.windows(10) {
-      if w[0] == client
-         && w[1] == returned
-         && w[2] == store
-         && w[3] == returned
-         && matches!(w[4], Op::Move { dst: 2, .. })
-         && let Op::Imm {
-            reg: 8,
-            value: bit @ 0..=1,
-         } = w[5]
-         && w[6] == setter
-         && matches!(w[7], Op::Load {
-            reg: 1,
-            size: 8,
-            ..
-         })
-         && matches!(w[8], Op::Load {
-            reg: 2,
-            size: 8,
-            ..
-         })
-         && w[9] == reload
-      {
-         seen[usize::from(bit == 1)] = true;
-      }
+/// Whether one key handler passes the setter both open bits.
+fn arrow_keys(isa: Isa, steps: &[Step], client: usize, store: Store, then: [usize; 2]) -> bool {
+   (0..steps.len())
+      .filter(|&at| steps[at].op == Op::Call(client))
+      .filter_map(|at| set_bit(isa, &straight(steps, at), store, then))
+      .collect::<BTreeSet<_>>()
+      .into_iter()
+      .eq([0, 1])
+}
+
+/// The steps run from `at` on, through jumps, until a branch or return.
+fn straight(steps: &[Step], mut at: usize) -> Vec<Step> {
+   /// The most between a store lookup and the reload.
+   const REACH: usize = 24;
+   let mut run = Vec::new();
+   while run.len() < REACH
+      && let Some(&step) = steps.get(at)
+      && !matches!(step.op, Op::Branch(_) | Op::Ret)
+   {
+      run.push(step);
+      at = match step.op {
+         Op::Jump(target) => {
+            steps
+               .iter()
+               .position(|step| step.at == target)
+               .unwrap_or(steps.len())
+         },
+         _ => at + 1,
+      };
    }
-   seen == [true; 2]
+   run
+}
+
+/// The open bit that `run`, which starts with the client's call, passes the
+/// setter with the store it got just before, if it calls nothing but `then`,
+/// the setter and the reload. Windows has a setter call for each bit,
+/// elsewhere the runs of both meet before one.
+fn set_bit(isa: Isa, run: &[Step], store: Store, then: [usize; 2]) -> Option<u64> {
+   let this = usize::from(isa.arg(0)?);
+   let open = usize::from(isa.arg(2)?);
+   // The registers before `run[to]`, with what the call at `from` returned.
+   let held = |from: usize, to: usize| {
+      let mut held = [Val::Unknown; 32];
+      flow::walk_returned(isa, &run[from..=to], |index, _, regs| {
+         if from + index == to {
+            held = *regs;
+         }
+      });
+      held
+   };
+   let mut calls = run
+      .iter()
+      .enumerate()
+      .skip(1)
+      .filter(|(_, step)| flow::calls(step));
+   let (from, offset) = match store {
+      Store::Call(target) => {
+         let (at, call) = calls.next()?;
+         (call.op == Op::Call(target) && held(0, at)[this] == Val::Returned(0))
+            .then_some((at, 0))?
+      },
+      Store::Field(offset) => (0, offset),
+   };
+   let (set, call) = calls.next()?;
+   let (_, next) = calls.next()?;
+   if [call.op, next.op] != then.map(Op::Call) {
+      return None;
+   }
+   let regs = held(from, set);
+   match regs[open] {
+      Val::Imm(bit @ 0..=1) if regs[this] == Val::Returned(offset) => Some(bit),
+      _ => None,
+   }
 }
 
 /// The function that calls every one of `flip`'s callees but one.
@@ -387,14 +423,34 @@ fn base_of(ix: &Index<'_>, step: &Step) -> Option<Reg> {
 
 #[cfg(test)]
 mod tests {
-   use super::{
-      Op,
-      arrow_keys,
-   };
+   use super::*;
+
+   /// [`arrow_keys`] over `ops`, each at its index.
+   fn keys(win64: bool, ops: &[Op]) -> bool {
+      let steps = ops
+         .iter()
+         .enumerate()
+         .map(|(at, &op)| {
+            Step {
+               at,
+               len: 1,
+               op,
+               writeback: None,
+               writes: match op {
+                  Op::Imm { reg, .. } | Op::Load { reg, .. } | Op::Move { dst: reg, .. } => {
+                     1 << reg
+                  },
+                  _ => 0,
+               },
+               native: Native::X86(Mnemonic::INVALID),
+            }
+         })
+         .collect::<Vec<_>>();
+      arrow_keys(Isa::X86_64 { win64 }, &steps, 1, Store::Call(2), [3, 4])
+   }
 
    #[test]
    fn both_arrows_must_use_the_same_store_setter_and_reload() {
-      let calls = [1, 2, 3, 4];
       let key = |value| {
          [
             Op::Call(1),
@@ -420,12 +476,42 @@ mod tests {
          ]
       };
       let pair = [key(1), key(0)].concat();
-      assert!(arrow_keys(&pair, calls));
-      assert!(!arrow_keys(&[key(1), key(1)].concat(), calls));
-      for at in [2, 3, 4, 5, 6, 9] {
+      assert!(keys(true, &pair));
+      assert!(!keys(true, &[key(1), key(1)].concat()));
+      for at in [1, 2, 3, 5, 6, 9] {
          let mut changed = pair.clone();
          changed[at] = Op::Other;
-         assert!(!arrow_keys(&changed, calls));
+         assert!(!keys(true, &changed));
+      }
+   }
+
+   #[test]
+   fn both_arrows_may_meet_before_one_setter_call() {
+      let met = [
+         Op::Call(1),
+         Op::Move { dst: 7, src: 0 },
+         Op::Call(2),
+         Op::Imm { reg: 1, value: 1 },
+         Op::Jump(9),
+         Op::Call(1),
+         Op::Move { dst: 7, src: 0 },
+         Op::Call(2),
+         Op::Imm { reg: 1, value: 0 },
+         Op::Move { dst: 2, src: 1 },
+         Op::Move { dst: 7, src: 0 },
+         Op::Call(3),
+         Op::Call(4),
+      ];
+      assert!(keys(false, &met));
+      for (at, op) in [
+         (3, Op::Imm { reg: 1, value: 0 }),
+         (4, Op::Branch(9)),
+         (9, Op::Call(5)),
+         (10, Op::Other),
+      ] {
+         let mut changed = met;
+         changed[at] = op;
+         assert!(!keys(false, &changed));
       }
    }
 }

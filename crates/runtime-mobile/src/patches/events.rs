@@ -96,6 +96,9 @@ impl Patches {
       let mut changed = false;
       let mut frames = Vec::new();
       for item in &items {
+         if let DispatchEvent::View { node, event, .. } = &item.event {
+            self.reply_starts(*node, *event);
+         }
          let raw = frame[item.offset..item.offset + item.len].to_vec();
          if let Some(at) = self.resent.iter().position(|sent| *sent == raw) {
             self.resent.swap_remove(at);

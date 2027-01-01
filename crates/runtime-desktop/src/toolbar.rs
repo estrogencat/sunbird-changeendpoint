@@ -8,6 +8,10 @@
 //! a click handler of ours, and adds it after. The toolbar has no member list
 //! button where Discord shows no member list, and plugin buttons follow it
 //! there.
+//!
+//! In a DM the same function adds the last button, profile or a group's member
+//! list, with another `append`. On Windows x64 [`dm_append`] adds the plugin
+//! buttons after it once the function has returned the toolbar.
 
 use std::{
    cell::Cell,
@@ -50,7 +54,7 @@ type ButtonFn = unsafe extern "C" fn(
    u8,
    *mut c_void,
 ) -> *mut u8;
-/// The Windows builder that omits the flag between selected and app.
+/// The builder from 2.0.101989, without the flag between selected and app.
 type ShortButtonFn = unsafe extern "C" fn(
    *mut u8,
    *const u8,
@@ -72,11 +76,17 @@ pub struct HeaderButton {
    pub priority: i32,
    /// Element id, `sunbird-header-{id}`.
    element:      &'static str,
+   /// Element id in a DM, `sunbird-header-dm-{id}`, so a theme can place the
+   /// button among a DM's own.
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   dm_element:   &'static str,
 }
 
 static BUTTON: OnceLock<ButtonFn> = OnceLock::new();
 static SHORT_BUTTON: OnceLock<ShortButtonFn> = OnceLock::new();
 static APPEND: OnceLock<AppendFn> = OnceLock::new();
+#[cfg(all(windows, target_arch = "x86_64"))]
+static DM_APPEND: OnceLock<AppendFn> = OnceLock::new();
 static MEMBERS_ID: AtomicUsize = AtomicUsize::new(0);
 static ON_CLICK: AtomicUsize = AtomicUsize::new(0);
 static TOOLBAR_SIZE: AtomicUsize = AtomicUsize::new(0);
@@ -136,6 +146,29 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          append_detour as *const () as usize,
       );
    READY.store(hooked, Ordering::Release);
+   #[cfg(all(windows, target_arch = "x86_64"))]
+   if hooked {
+      match crate::located::get("channel::dm_appends", || channel::dm_appends(ix, &found)) {
+         Ok(Some(sites)) => {
+            for site in sites {
+               // SAFETY: both calls move the same toolbar from the second argument
+               // into the return slot, with the button in the third argument.
+               if let Some(append) = unsafe {
+                  crate::hook_call::<AppendFn>(
+                     image,
+                     site,
+                     dm_append as *const () as usize,
+                     "DM header",
+                  )
+               } {
+                  let _ = DM_APPEND.set(append);
+               }
+            }
+         },
+         Ok(None) => log::warn!("header buttons: no separate DM buttons on this build"),
+         Err(err) => log::warn!("header buttons: {err}, none are drawn in DMs"),
+      }
+   }
 }
 
 /// Hooks `target` with `detour` and stores its original in `slot`.
@@ -173,6 +206,8 @@ pub fn set(id: u64, icon: u16, label: String, priority: i32) {
             label,
             priority,
             element: gpui::intern_str(&format!("sunbird-header-{id}")),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            dm_element: gpui::intern_str(&format!("sunbird-header-dm-{id}")),
          });
       },
    }
@@ -242,23 +277,41 @@ unsafe extern "C" fn append_detour(out: *mut u8, toolbar: *mut u8, button: *mut 
    if cx == 0 || toolbar.is_null() || !ready() {
       return toolbar;
    }
+   add_all(toolbar, cx as *mut c_void, |button| button.element);
+   toolbar
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe extern "C" fn dm_append(out: *mut u8, toolbar: *mut u8, button: *mut u8) -> *mut u8 {
+   // SAFETY: forwards the original arguments at this DM-only call site.
+   let toolbar = unsafe { DM_APPEND.wait()(out, toolbar, button) };
+   if !toolbar.is_null()
+      && let Some(cx) = crate::redraw::rendering_app()
+   {
+      add_all(toolbar, cx, |button| button.dm_element);
+   }
+   toolbar
+}
+
+/// Adds every plugin button to `toolbar`, named by `element`.
+fn add_all(toolbar: *mut u8, cx: *mut c_void, element: fn(&HeaderButton) -> &'static str) {
    let buttons = BUTTONS
       .read()
       .unwrap_or_else(PoisonError::into_inner)
       .clone();
-   if !buttons.is_empty() {
-      for button in &buttons {
-         let _ = std::panic::catch_unwind(|| add(toolbar, button, cx as *mut c_void));
-      }
-      crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
+   if buttons.is_empty() {
+      return;
    }
-   toolbar
+   for button in &buttons {
+      let _ = std::panic::catch_unwind(|| add(toolbar, button, element(button), cx));
+   }
+   crate::health::slot_drawn(phoenix_runtime::MountSlot::HeaderActions);
 }
 
 /// Builds `button` like the member list button and adds it to `toolbar`,
 /// which `append` pushes into in place before moving it to a separate return
 /// slot.
-fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
+fn add(toolbar: *mut u8, button: &HeaderButton, element: &'static str, cx: *mut c_void) {
    let Some(append) = APPEND.get() else {
       return;
    };
@@ -270,8 +323,8 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    // shapes; it moves `tooltip` into the button and writes at most the
    // decoded button size, which fits `raw`.
    unsafe {
-      let id = button.element.as_ptr();
-      let len = button.element.len();
+      let id = element.as_ptr();
+      let len = element.len();
       let icon = u32::from(button.icon);
       if let Some(build) = SHORT_BUTTON.get() {
          build(raw.as_mut_ptr(), id, len, icon, &raw mut tooltip, 0, cx);
@@ -295,7 +348,7 @@ fn add(toolbar: *mut u8, button: &HeaderButton, cx: *mut c_void) {
    {
       raw.put(on_click, [rc as usize, ptr::from_ref(&CLICK_VTBL) as usize]);
    }
-   // SAFETY: `toolbar` is the live toolbar `append` just returned, and `raw`
+   // SAFETY: `toolbar` is the live toolbar Discord just returned, and `raw`
    // holds a whole button, which `append` moves out of.
    unsafe {
       append(out.as_mut_ptr(), toolbar, raw.as_mut_ptr());

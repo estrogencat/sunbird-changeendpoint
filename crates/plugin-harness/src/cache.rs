@@ -173,6 +173,8 @@ pub struct Channel {
    pub last_message_id: Option<String>,
    #[serde(default, skip_serializing_if = "Vec::is_empty")]
    pub recipient_ids:   Vec<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
+   pub parent_id:       Option<String>,
 }
 
 /// A channel's row of `read_states`, keyed by the channel.

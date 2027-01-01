@@ -73,7 +73,12 @@ pub fn mouse_input(ix: &Index<'_>, dispatch: usize, first: u32) -> Found<MouseIn
    }
    let func = ix.func(dispatch)?;
    let steps = func.steps();
-   let mut found = tables(&steps)
+   // Linux 2.0.102204 has a copy of the jump through one table at eight sites.
+   let mut tables = tables(&steps).collect::<Vec<_>>();
+   tables.sort_unstable();
+   tables.dedup();
+   let mut found = tables
+      .into_iter()
       .filter_map(|table| {
          let case = |index: usize| case(ix, &steps, target(ix, &func, table, index)?);
          Some([case(DOWN)?, case(UP)?, case(MOVE)?, case(WHEEL)?])

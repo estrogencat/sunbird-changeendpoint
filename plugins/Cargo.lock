@@ -50,6 +50,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto-dnd-while-playing"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -98,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "call-timer"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -119,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "clear-urls"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -230,7 +237,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
 name = "example"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -386,6 +393,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "jump-to-top"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "leb128fmt"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -537,7 +551,7 @@ dependencies = [
 
 [[package]]
 name = "no-reply-mention"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -572,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "pin-dms"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -589,7 +603,7 @@ dependencies = [
 
 [[package]]
 name = "preview-message"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -642,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "reverse-image-search"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -738,6 +752,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "server-time-limit"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "session-notifier"
 version = "1.0.0"
 dependencies = [
@@ -747,6 +768,13 @@ dependencies = [
 [[package]]
 name = "shortcut-screenshare"
 version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "show-image-links"
+version = "0.1.0"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -802,7 +830,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -811,7 +839,7 @@ dependencies = [
 
 [[package]]
 name = "sunbird-sdk-macros"
-version = "0.8.9"
+version = "0.9.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -850,14 +878,14 @@ dependencies = [
 
 [[package]]
 name = "text-replace"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "sunbird-sdk",
 ]
 
 [[package]]
 name = "translate"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "sunbird-sdk",
 ]
@@ -884,7 +912,7 @@ dependencies = [
 
 [[package]]
 name = "unsuppress-embeds"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "sunbird-sdk",
 ]
