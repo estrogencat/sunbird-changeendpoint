@@ -2395,6 +2395,16 @@ pub unsafe fn interactivity_at(div: *mut u8) -> Option<*mut u8> {
    (!boxed.is_null()).then_some(boxed)
 }
 
+/// Where in `bytes` the `Div` of `size` with this `interactivity` is.
+pub fn div_in(bytes: &[u8], interactivity: *mut u8, size: usize) -> Option<usize> {
+   let field = DISMISS_SYM.get()?.interactivity;
+   (0..=bytes.len().checked_sub(size)?).step_by(align_of::<usize>()).find(|&at| {
+      bytes
+         .get(at + field..at + field + size_of::<usize>())
+         .is_some_and(|word| word == interactivity.addr().to_ne_bytes())
+   })
+}
+
 /// Whether [`listen_mouse_down`] can work in this build.
 pub fn listens() -> bool {
    DISMISS_SYM.get().is_some()

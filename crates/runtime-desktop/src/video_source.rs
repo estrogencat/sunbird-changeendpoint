@@ -9,8 +9,9 @@ use phoenix_sigs::locate::sunbird;
 use crate::located::{self, LazyIndex};
 
 /// Phoenix's opener takes the address and returns the loader's two ends in two
-/// registers, which only Rust's own calls do on Windows.
-type Open = unsafe fn(*const u8, usize) -> (usize, usize);
+/// registers, which only Rust's own calls do on Windows. Linux builds from
+/// 101989 take two more words, which the others never look at.
+type Open = unsafe fn(*const u8, usize, usize, usize) -> (usize, usize);
 
 /// Longer addresses are left alone.
 const LONGEST: usize = 8192;
@@ -37,7 +38,7 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
    }
 }
 
-unsafe fn detour(url: *const u8, len: usize) -> (usize, usize) {
+unsafe fn detour(url: *const u8, len: usize, asks: usize, how: usize) -> (usize, usize) {
    let moved = panic::catch_unwind(|| {
       if url.is_null() || len > LONGEST {
          return None;
@@ -49,8 +50,8 @@ unsafe fn detour(url: *const u8, len: usize) -> (usize, usize) {
    let original = ORIGINAL.wait();
    match moved {
       // SAFETY: the opener copies the address, which lives until it returns.
-      Ok(Some(moved)) => unsafe { original(moved.as_ptr(), moved.len()) },
+      Ok(Some(moved)) => unsafe { original(moved.as_ptr(), moved.len(), asks, how) },
       // SAFETY: as called.
-      _ => unsafe { original(url, len) },
+      _ => unsafe { original(url, len, asks, how) },
    }
 }

@@ -95,15 +95,17 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
 
 #[cfg(windows)]
 fn install_total(image: &Image<'static>, ix: &LazyIndex<'_>) -> Result<(), String> {
-   let func = located::get("sunbird::upload_total", || sunbird::upload_total(ix))?;
-   // SAFETY: runs from `prepare` before Discord's threads, and `total` takes
-   // the function's one argument and returns a `u64` like it.
-   let trampoline = unsafe { image.hook_entry(func, total as *const () as usize) }
-      .map_err(|err| format!("hook failed: {err}"))?;
-   // SAFETY: the trampoline replays the prologue and jumps back into the
-   // function.
-   let _ = TOTAL.set(unsafe { std::mem::transmute::<usize, TotalFn>(trampoline) });
-   log::info!("upload limit: hooked the total @ {func:#x}");
+   for func in located::get("sunbird::upload_totals", || sunbird::upload_total(ix))? {
+      // SAFETY: runs from `prepare` before Discord's threads, and `total` takes
+      // the function's one argument and returns a `u64` like it.
+      let trampoline = unsafe { image.hook_entry(func, total as *const () as usize) }
+         .map_err(|err| format!("hook failed: {err}"))?;
+      // All of them are the same code, so the first one's answer is every one's.
+      // SAFETY: the trampoline replays the prologue and jumps back into the
+      // function.
+      let _ = TOTAL.set(unsafe { std::mem::transmute::<usize, TotalFn>(trampoline) });
+      log::info!("upload limit: hooked the total @ {func:#x}");
+   }
    Ok(())
 }
 

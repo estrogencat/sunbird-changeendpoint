@@ -677,17 +677,11 @@ pub fn login_page(ix: &Index<'_>) -> Found<LoginPage> {
 }
 
 /// What opens a video by its address, `fn(url: &str) -> (_, _)`, and starts the
-/// thread that asks for its parts.
+/// thread that asks for its parts. Only it says when that thread can't start.
 #[cfg(desktop_locators)]
 pub fn video_open(ix: &Index<'_>) -> Found<usize> {
-   let playlists = ix.literal(b".m3u8");
-   let openers: Vec<usize> = ix
-      .literal(b"video-range-loader")
-      .iter()
-      .map(|func| func.start)
-      .filter(|&start| playlists.iter().any(|func| func.start == start))
-      .collect();
-   one("video opener", &openers)
+   let complaint = ix.text(b"video: no range loader thread").into_iter().flat_map(|at| ix.loads_of(at..at + 1));
+   ix.funcs(complaint.map(|(site, _)| site)).one("video opener").map(|func| func.start)
 }
 
 /// Whether a picture's host is one the menus offer Copy Image and Save Image
@@ -984,19 +978,26 @@ pub fn upload_limit(image: &Image<'_>, ix: &Index<'_>) -> Found<UploadLimit> {
 /// How much one message holds in all its files together, `fn(client) -> u64`.
 ///
 /// 500 MiB, or 1 GiB with an experiment on. What picks the limit for a single
-/// file has the same two, but beside the 10 MiB everyone gets. Linux builds
-/// have it inline ([`upload_totals`]).
+/// file has the same two, but beside the 10 MiB everyone gets. Builds from
+/// 101989 have it twice, the same code. Linux builds have it inline
+/// ([`upload_totals`]).
 #[cfg(desktop_locators)]
-pub fn upload_total(ix: &Index<'_>) -> Found<usize> {
+pub fn upload_total(ix: &Index<'_>) -> Found<Vec<usize>> {
    let holds = |func: &crate::index::Func<'_>, bytes: u32| {
       ix.image
          .read(func.start, func.end - func.start)
          .is_some_and(|body| body.windows(4).any(|word| word == bytes.to_le_bytes()))
    };
-   ix.source("client/src/ops/premium.rs")
+   let found: Vec<usize> = ix
+      .source("client/src/ops/premium.rs")
       .filter(|func| holds(func, 500 << 20) && holds(func, 1 << 30) && !holds(func, 10 << 20))
-      .one("upload total")
+      .iter()
       .map(|func| func.start)
+      .collect();
+   if found.is_empty() {
+      return Err("upload total not found".to_owned());
+   }
+   Ok(found)
 }
 
 /// A place that picks [`upload_total`]'s answer by the experiment in `al`,

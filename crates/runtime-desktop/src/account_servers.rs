@@ -18,6 +18,7 @@ use std::{
    ptr,
    sync::{
       Mutex,
+      Once,
       OnceLock,
       PoisonError,
       atomic::{
@@ -1534,7 +1535,7 @@ fn slot(face: Face<'_>, target: Target, drawing: &mut Drawing) -> Option<RawDiv>
       .is_some_and(|moves| modal::listen_mouse_up(&mut slot, moves.listeners, data, &RELEASE_VTBL));
    RELEASES.store(releases, Ordering::Release);
    listen_moves(&mut slot, data);
-   Some(attach_tip(slot, target, px, tip))
+   attach_tip(slot, target, px, tip)
 }
 
 /// How much of the index a tile's listeners carry is its part.
@@ -3112,17 +3113,17 @@ fn noted(target: Target, name: &str, note: Note) -> usize {
 
 /// `slot` with Discord's own tooltip for `tip`, which follows it as the list
 /// scrolls and fades in and out as the others do.
-fn attach_tip(mut slot: RawDiv, target: Target, px: f32, tip: &Tip) -> RawDiv {
+fn attach_tip(mut slot: RawDiv, target: Target, px: f32, tip: &Tip) -> Option<RawDiv> {
    let app = gpui::current_app();
-   let (Some(&(attach, make)), Some(layout)) = (ATTACH.get(), gpui::layout()) else {
-      return slot;
+   let (Some(&(attach, make)), Some(layout), Some(inside)) = (ATTACH.get(), gpui::layout(), modal::interactivity(&mut slot)) else {
+      return Some(slot);
    };
    // the tooltip keeps whether it is open under the tile's id.
    if app.is_null()
       || layout.div.size > layout::DIV_CAP
       || !modal::set_div_id(&mut slot, tile_id(target))
    {
-      return slot;
+      return Some(slot);
    }
    // Discord clones the text into what it returns, so it is one it won't free.
    let mut text = SharedString::from_static(gpui::intern_str(&tip.label));
@@ -3147,8 +3148,7 @@ fn attach_tip(mut slot: RawDiv, target: Target, px: f32, tip: &Tip) -> RawDiv {
    let mut out = Tipped::zeroed();
    let mut tipped = RawDiv::zeroed();
    // SAFETY: the locator found the function of this signature. It takes the
-   // tile, texts and closures over, clones `focus` and opens `out` with a
-   // `Div`, copied out in its own size. The rest of `out` holds copies of the static texts.
+   // tile, texts and closures over and clones `focus`.
    unsafe {
       attach(
          &raw mut out,
@@ -3160,9 +3160,17 @@ fn attach_tip(mut slot: RawDiv, target: Target, px: f32, tip: &Tip) -> RawDiv {
          &raw mut slots,
          &raw const focus,
       );
-      ptr::copy_nonoverlapping(out.as_ptr(), tipped.as_mut_ptr(), layout.div.size);
    }
-   tipped
+   // The tile opens `out` up to 101652 and follows the texts since.
+   let Some(at) = modal::div_in(out.bytes(), inside, layout.div.size) else {
+      static WARNED: Once = Once::new();
+      WARNED.call_once(|| log::warn!("account servers: a tile got lost under its tooltip, leaving tiles out"));
+      return None;
+   };
+   // SAFETY: `at` has room for a `Div`, which is moved out in its own size. The
+   // rest of `out` holds copies of the static texts.
+   unsafe { ptr::copy_nonoverlapping(out.as_ptr().add(at), tipped.as_mut_ptr(), layout.div.size) };
+   Some(tipped)
 }
 
 /// An `Rc<dyn Fn>` over `value`, which Discord frees.

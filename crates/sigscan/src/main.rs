@@ -715,7 +715,10 @@ fn check(
             );
             if matches!(ix.isa, Isa::X86_64 { .. }) && !macho {
                if abi == x86::Abi::Win64 {
-                  checks.report("upload total", || sunbird::upload_total(ix).map(at));
+                  checks.report("upload total", || {
+                     sunbird::upload_total(ix)
+                        .map(|found| found.into_iter().map(&at).collect::<Vec<_>>().join(", "))
+                  });
                } else {
                   checks.report("upload total", || {
                      sunbird::upload_totals(image).map(|found| format!("in {} places", found.len()))
