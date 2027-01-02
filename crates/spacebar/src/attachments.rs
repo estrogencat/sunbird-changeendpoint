@@ -228,9 +228,22 @@ pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> 
       return None;
    }
    let known = known_fields(body);
-   let spoilered = spoiler_names(known.as_deref().unwrap_or(body)).or(known);
+   let placed = reply_place(known.as_deref().unwrap_or(body)).or(known);
+   let spoilered = spoiler_names(placed.as_deref().unwrap_or(body)).or(placed);
    let gifs = crate::gifs::outgoing(spoilered.as_deref().unwrap_or(body)).or(spoilered);
    invites(gifs.as_deref().unwrap_or(body)).or(gifs)
+}
+
+/// A reply without the `guild_id: null` Phoenix sends in DMs, which Spacebar
+/// keeps and hands on as an empty text.
+fn reply_place(body: &[u8]) -> Option<Vec<u8>> {
+   let mut value = serde_json::from_slice::<Value>(body).ok()?;
+   let reference = value.get_mut("message_reference")?.as_object_mut()?;
+   if !reference.get("guild_id")?.is_null() {
+      return None;
+   }
+   reference.remove("guild_id");
+   serde_json::to_vec(&value).ok()
 }
 
 fn invites(body: &[u8]) -> Option<Vec<u8>> {
@@ -341,7 +354,8 @@ fn is_webp_media(media: &Value) -> bool {
 /// to, and mends their reactions.
 ///
 /// Spacebar's `components: null` becomes a list, since Phoenix can't read it
-/// and shows a send as failed until the gateway's copy arrives.
+/// and shows a send as failed until the gateway's copy arrives. The same goes
+/// for a DM reply's empty server id, which is left out.
 /// Returns whether anything changed.
 pub fn flag_message(message: &mut Value) -> bool {
    let mut changed = message.get("components").is_some_and(Value::is_null);
@@ -349,6 +363,11 @@ pub fn flag_message(message: &mut Value) -> bool {
       message["components"] = Value::Array(Vec::new());
    }
    changed |= crate::reactions::mend(message);
+   if let Some(Value::Object(reference)) = message.get_mut("message_reference") {
+      let sent = reference.len();
+      reference.retain(|_, id| id.as_str() != Some(""));
+      changed |= reference.len() != sent;
+   }
    if let Some(Value::String(content)) = message.get_mut("content")
       && let Some(shown) = crate::invites::shown(content)
    {
@@ -439,6 +458,21 @@ mod tests {
       let body = br#"{"id":"1","embeds":[{"type":"image","thumbnail":{"url":"https://x.test/a.webp?b=1"}}]}"#;
       let out: serde_json::Value = serde_json::from_slice(&flag_response(body).unwrap()).unwrap();
       assert_eq!(out["embeds"][0]["thumbnail"]["flags"], 32);
+   }
+
+   #[test]
+   fn replies_in_dms_have_no_server() {
+      let sent = br#"{"content":"a","message_reference":{"guild_id":null,"channel_id":"1","message_id":"2"}}"#;
+      let to = "https://spacebar.example/api/v9/channels/1/messages";
+      let out = rewrite_request("POST", to, sent).unwrap();
+      let plain = br#"{"content":"a","message_reference":{"channel_id":"1","message_id":"2"}}"#;
+      assert_eq!(out, plain);
+      assert!(rewrite_request("POST", to, plain).is_none());
+      let answer = br#"{"id":"3","message_reference":{"guild_id":"","channel_id":"1","message_id":"2"},"type":19}"#;
+      let out: serde_json::Value = serde_json::from_slice(&flag_response(answer).unwrap()).unwrap();
+      assert_eq!(out["message_reference"], serde_json::json!({"channel_id":"1","message_id":"2"}));
+      let server = br#"{"id":"3","message_reference":{"guild_id":"9","channel_id":"1","message_id":"2"}}"#;
+      assert!(flag_response(server).is_none());
    }
 
    #[test]
