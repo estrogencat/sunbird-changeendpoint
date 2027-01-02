@@ -191,8 +191,8 @@ fn post(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// A request body to send in place of the one Phoenix built, for message
-/// sends and edits, forum posts, server edits and channel moves to a Spacebar
-/// server.
+/// sends and edits, uploads, forum posts, server edits and channel moves to a
+/// Spacebar server.
 pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> {
    let path = spacebar_path(url)?;
    if method == "PATCH" && crate::profile::is(url) {
@@ -221,12 +221,19 @@ pub fn rewrite_request(method: &str, url: &str, body: &[u8]) -> Option<Vec<u8>> 
                   .strip_prefix('/')
                   .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
          });
-   if method == "POST" && path.contains("/channels/") && path.ends_with("/threads") {
-      return post(body);
+   if method == "POST" && path.contains("/channels/") {
+      if path.ends_with("/attachments") {
+         return crate::names::distinct(path, body);
+      }
+      if path.ends_with("/threads") {
+         crate::names::free(path, body);
+         return post(body);
+      }
    }
    if !sends {
       return None;
    }
+   crate::names::free(path, body);
    let known = known_fields(body);
    let placed = reply_place(known.as_deref().unwrap_or(body)).or(known);
    let spoilered = spoiler_names(placed.as_deref().unwrap_or(body)).or(placed);

@@ -16,6 +16,7 @@ pub mod leave;
 pub mod links;
 pub mod media;
 pub mod members;
+mod names;
 pub mod notify;
 pub mod page;
 pub mod profile;
