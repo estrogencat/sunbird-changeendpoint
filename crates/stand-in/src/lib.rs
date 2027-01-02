@@ -3,7 +3,7 @@
 //! Mirrors the parts of `liblibdiscord_wasm_host.so` that phoenix touches. The
 //! gateway registry is a static array of `{name ptr, name len, handler}` in
 //! `.data.rel.ro`, and every handler is `extern "C" fn(store, &Event, ctx) ->
-//! Result`, where the 32-byte result travels through the hidden return pointer.
+//! Result`, where the result travels through the hidden return pointer.
 //! Handlers are not exported, so after `strip` the only way to them is a
 //! signature. `stand_in_gateway_receive` plays the websocket, taking one
 //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.

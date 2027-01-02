@@ -141,22 +141,12 @@ pub struct GatewayEvent {
 
 /// The Rust `Result` a handler returns through a hidden pointer.
 ///
-/// It is 96 bytes on Desktop Phoenix (`Discord.exe`, Linux `discord-phoenix`,
-/// macOS `Discord`), 32 on mobile 64-bit and 16 on armeabi-v7a. Its first word
-/// is the `Ok` niche [`GatewayRegistry::ok_word`](registry::GatewayRegistry::ok_word)
-/// reads, which moves between builds.
-#[cfg(any(
-   target_os = "windows",
-   target_os = "macos",
-   target_os = "linux"
-))]
+/// It is 96 bytes, and 48 on armeabi-v7a. Only an `Err` fills them all, so one
+/// that is too small here overwrites the caller's stack on a dispatch Phoenix
+/// can't read. Its first word is the `Ok` niche
+/// [`GatewayRegistry::ok_word`](registry::GatewayRegistry::ok_word) reads,
+/// which moves between builds.
 pub const RESULT_WORDS: usize = 12;
-#[cfg(not(any(
-   target_os = "windows",
-   target_os = "macos",
-   target_os = "linux"
-)))]
-pub const RESULT_WORDS: usize = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -187,22 +177,9 @@ mod tests {
 
    #[test]
    fn handler_result_abi_matches_target() {
-      #[cfg(any(
-         target_os = "windows",
-         target_os = "macos",
-         target_os = "linux"
-      ))]
+      #[cfg(target_pointer_width = "64")]
       assert_eq!(size_of::<HandlerResult>(), 96);
-      #[cfg(all(
-         target_pointer_width = "64",
-         not(any(
-            target_os = "windows",
-            target_os = "macos",
-            target_os = "linux"
-         ))
-      ))]
-      assert_eq!(size_of::<HandlerResult>(), 32);
       #[cfg(target_arch = "arm")]
-      assert_eq!(size_of::<HandlerResult>(), 16);
+      assert_eq!(size_of::<HandlerResult>(), 48);
    }
 }
